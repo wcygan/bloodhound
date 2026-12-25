@@ -1,0 +1,365 @@
+namespace blawpy.string_table
+
+// Source 2 string tables (`instancebaseline`, `userinfo`, etc.) with
+// circular-buffer prefix history, Snappy decompression, and direct class_id -> baseline cache.
+
+const HISTORY_SIZE: u64 = 32
+const HISTORY_MASK: u64 = 31
+const MAX_STRING_BITS: u32 = 5
+const MAX_STRING_SIZE: u64 = 32
+const MAX_USERDATA_BITS: u32 = 17
+const MAX_USERDATA_SIZE: u64 = 131_072
+
+pub struct StringTableEntry {
+    pub has_str: bool
+    pub key: str
+    pub has_data: bool
+    pub data: Vec<u8>
+}
+
+pub struct StringTable {
+    pub name: str
+    pub user_data_fixed_size: bool
+    pub user_data_size: i32
+    pub user_data_size_bits: i32
+    pub flags: i32
+    pub using_varint_bitcounts: bool
+    pub entries: Vec<StringTableEntry>
+}
+
+pub struct StringTables {
+    pub tables: Vec<StringTable>
+    // Dense class_id -> baseline raw bytes (empty Vec if absent)
+    pub baselines: Vec<Vec<u8>>
+    pub baseline_table_id: i32
+    pub userinfo_table_id: i32
+    pub baseline_rev: u64
+}
+
+pub fn StringTables.new() -> StringTables {
+    StringTables {
+        tables: [],
+        baselines: [],
+        baseline_table_id: -1,
+        userinfo_table_id: -1,
+        baseline_rev: 0,
+    }
+}
+
+priv fn parse_class_id_key(key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let bs: [u8] = key
+    // Baseline keys can be "123" or "123:0"; take the prefix before ':'
+    let val: u64 = 0
+    let digits: u64 = 0
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == ':' { break }
+        if c < '0' || c > '9' { return .None }
+        val = val * 10 + (c - '0').to_u64()
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(val) }
+}
+
+priv fn slice_to_vec(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn set_baseline(mut st: StringTables, key: str, data: [u8]) {
+    if parse_class_id_key(key) is .Some(cid) {
+        if cid < 4096 {
+            while st.baselines.len() <= cid {
+                st.baselines.push([])
+            }
+            st.baselines[cid] = slice_to_vec(data)
+            st.baseline_rev += 1
+        }
+    }
+}
+
+priv fn apply_table_bits(
+    mut table: StringTable,
+    raw_bits: [u8],
+    num_entries: i32,
+    is_baseline: bool,
+    mut out_baselines: Vec<(str, Vec<u8>)>,
+) fails { blawpy.error.Error } {
+    if num_entries <= 0 { return }
+    let br = blawpy.bits.BitCursor.new(raw_bits)
+    let entry_index: i64 = -1
+    let history: Vec<[u8; 32]> = Vec.with_capacity(HISTORY_SIZE)
+    for _ in 0..HISTORY_SIZE {
+        history.push([0u8; 32])
+    }
+    let hist_idx: u64 = 0
+    let str_buf: [u8; 1024] = [0u8; 1024]
+    let ud_scratch = std.bytes.Bytes.with_capacity(4096)
+    let decomp_scratch = std.bytes.Bytes.with_capacity(4096)
+
+    for _ in 0..num_entries.to_u64() {
+        let delta: i64 = if br.read_bool()? { 1 } else { br.read_uvarint32()?.to_i64() + 2 }
+        entry_index += delta
+        if entry_index < 0 {
+            fail blawpy.error.parse_err("negative string table index")
+        }
+        let idx = entry_index.to_u64()
+
+        let has_str = br.read_bool()?
+        let key: str = ""
+        if has_str {
+            let size: u64 = 0
+            if br.read_bool()? {
+                let hist_zero: u64 = if hist_idx > HISTORY_SIZE { hist_idx & HISTORY_MASK } else { 0 }
+                let h_slot = (hist_zero + br.read_bits(5)?) & HISTORY_MASK
+                let copy_n = br.read_bits(MAX_STRING_BITS)?
+                for k in 0..copy_n {
+                    str_buf[k] = history[h_slot][k]
+                }
+                size = copy_n + br.read_string_into_buf(mut str_buf[copy_n..1024])?
+            } else {
+                size = br.read_string_into_buf(mut str_buf[0..1024])?
+            }
+            let copy_h = if size < MAX_STRING_SIZE { size } else { MAX_STRING_SIZE }
+            let h_entry: [u8; 32] = [0u8; 32]
+            for k in 0..copy_h {
+                h_entry[k] = str_buf[k]
+            }
+            history[hist_idx & HISTORY_MASK] = h_entry
+            hist_idx += 1
+            key = std.text.from_utf8_lossy(str_buf[0..size])
+        }
+
+        let has_ud = br.read_bool()?
+        let ud: Vec<u8> = []
+        if has_ud {
+            if table.user_data_fixed_size {
+                let sz = table.user_data_size.to_u64()
+                let sz_bits = table.user_data_size_bits.to_u64()
+                let req_bytes = (sz_bits + 7) >> 3
+                let need = if sz > req_bytes { sz } else { req_bytes }
+                if need > MAX_USERDATA_SIZE {
+                    fail blawpy.error.parse_err("fixed string table userdata too large")
+                }
+                if ud_scratch.len() < need { ud_scratch.resize(need, 0) }
+                br.read_bits_to_bytes(mut ud_scratch.slice_mut(0, need), sz_bits)?
+                ud = slice_to_vec(ud_scratch.view_of()[0..sz])
+            } else {
+                let is_comp = if (table.flags & 1) != 0 { br.read_bool()? } else { false }
+                let sz: u64 = if table.using_varint_bitcounts {
+                    br.read_ubitvar()?.to_u64()
+                } else {
+                    br.read_bits(MAX_USERDATA_BITS)?
+                }
+                if sz > MAX_USERDATA_SIZE {
+                    fail blawpy.error.parse_err("string table userdata too large")
+                }
+                if ud_scratch.len() < sz { ud_scratch.resize(sz, 0) }
+                br.read_bytes_into(mut ud_scratch.slice_mut(0, sz))?
+                if is_comp {
+                    let ulen = blawpy.wire.decompress_cmd_body_into(ud_scratch.view_of()[0..sz], mut decomp_scratch)?
+                    ud = slice_to_vec(decomp_scratch.view_of()[0..ulen])
+                } else {
+                    ud = slice_to_vec(ud_scratch.view_of()[0..sz])
+                }
+            }
+        }
+
+        while table.entries.len() <= idx {
+            table.entries.push(StringTableEntry { has_str: false, key: "", has_data: false, data: [] })
+        }
+        if has_str {
+            table.entries[idx].has_str = true
+            table.entries[idx].key = key.clone()
+        }
+        if has_ud {
+            table.entries[idx].has_data = true
+            if is_baseline && table.entries[idx].has_str {
+                out_baselines.push((table.entries[idx].key.clone(), slice_to_vec(ud.view_of())))
+            }
+            table.entries[idx].data = move ud
+        }
+    }
+}
+
+pub fn StringTables.handle_create(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
+    let msg = blawpy.wire.decode_create_string_table(body)?
+    let name = std.text.from_utf8_lossy(msg.name)
+    let is_baseline = name == "instancebaseline"
+    let tid = st.tables.len().to_i32()
+    if is_baseline { st.baseline_table_id = tid }
+    if name == "userinfo" { st.userinfo_table_id = tid }
+
+    let table = StringTable {
+        name,
+        user_data_fixed_size: msg.user_data_fixed_size,
+        user_data_size: msg.user_data_size,
+        user_data_size_bits: msg.user_data_size_bits,
+        flags: msg.flags,
+        using_varint_bitcounts: msg.using_varint_bitcounts,
+        entries: [],
+    }
+
+    if is_baseline {
+        let pending: Vec<(str, Vec<u8>)> = []
+        if msg.data_compressed {
+            let decomp = std.bytes.Bytes.new()
+            let ulen = blawpy.wire.decompress_cmd_body_into(msg.string_data, mut decomp)?
+            apply_table_bits(mut table, decomp.view_of()[0..ulen], msg.num_entries, true, mut pending)?
+        } else {
+            apply_table_bits(mut table, msg.string_data, msg.num_entries, true, mut pending)?
+        }
+        st.tables.push(move table)
+        for i in 0..pending.len() {
+            set_baseline(mut st, pending[i].0, pending[i].1.view_of())
+        }
+    } else {
+        st.tables.push(move table)
+    }
+}
+
+pub fn StringTables.handle_update(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
+    let msg = blawpy.wire.decode_update_string_table(body)?
+    if msg.table_id < 0 || msg.table_id != st.baseline_table_id || msg.table_id.to_u64() >= st.tables.len() { return }
+    let tid = msg.table_id
+    let pending: Vec<(str, Vec<u8>)> = []
+    apply_table_bits(mut st.tables[tid.to_u64()], msg.string_data, msg.num_changed_entries, true, mut pending)?
+    for i in 0..pending.len() {
+        set_baseline(mut st, pending[i].0, pending[i].1.view_of())
+    }
+}
+
+/// Apply `CDemoStringTables` snapshot from a `DEM_FullPacket`.
+/// Only parses `instancebaseline` and `userinfo` (or existing tables) for speed!
+pub fn StringTables.apply_full_tables(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            let tsub = body[a..b]
+            st.apply_one_full_table(tsub)?
+        } else {
+            blawpy.wire.skip_field(mut cur, wt)?
+        }
+    }
+}
+
+priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(sub)
+    let tname: [u8] = sub[0..0]
+    let item_spans: Vec<(u64, u64)> = []
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            tname = sub[a..b]
+        } else if field == 2 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            item_spans.push(cur.read_span(n)?)
+        } else {
+            blawpy.wire.skip_field(mut cur, wt)?
+        }
+    }
+    // Only instancebaseline is read during entity decoding
+    if tname.len() != 16 || std.text.from_utf8_lossy(tname) != "instancebaseline" {
+        return
+    }
+    let tid: i32 = st.baseline_table_id
+    if tid < 0 {
+        tid = st.tables.len().to_i32()
+        st.tables.push(StringTable {
+            name: "instancebaseline",
+            user_data_fixed_size: false,
+            user_data_size: 0,
+            user_data_size_bits: 0,
+            flags: 0,
+            using_varint_bitcounts: false,
+            entries: [],
+        })
+        st.baseline_table_id = tid
+    }
+    let utid = tid.to_u64()
+    if st.tables[utid].entries.len() < item_spans.len() {
+        st.tables[utid].entries.reserve(item_spans.len() - st.tables[utid].entries.len())
+    }
+    for i in 0..item_spans.len() {
+        let (ia, ib) = item_spans[i]
+        let isub = sub[ia..ib]
+        let icur = blawpy.bits.ByteCursor.new(isub)
+        let has_s = false
+        let kstr: str = ""
+        let has_d = false
+        let da: u64 = 0
+        let db: u64 = 0
+        while !icur.is_empty() {
+            let itag = icur.read_uvarint64()?
+            let ifield = itag >> 3
+            let iwt = itag & 7
+            if ifield == 1 && iwt == 2 {
+                let sn = icur.read_uvarint64()?
+                let (sa, sb) = icur.read_span(sn)?
+                has_s = true
+                kstr = std.text.from_utf8_lossy(isub[sa..sb])
+            } else if ifield == 2 && iwt == 2 {
+                let dn = icur.read_uvarint64()?
+                let (a2, b2) = icur.read_span(dn)?
+                has_d = true
+                da = a2
+                db = b2
+            } else {
+                blawpy.wire.skip_field(mut icur, iwt)?
+            }
+        }
+        if i < st.tables[utid].entries.len() {
+            if has_s && !kstr.is_empty() {
+                st.tables[utid].entries[i].has_str = true
+                st.tables[utid].entries[i].key = kstr
+            }
+            if has_d {
+                st.tables[utid].entries[i].has_data = true
+                st.tables[utid].entries[i].data = slice_to_vec(isub[da..db])
+            }
+            if st.tables[utid].entries[i].has_str && st.tables[utid].entries[i].has_data {
+                if has_d {
+                    set_baseline(mut st, st.tables[utid].entries[i].key, isub[da..db])
+                } else {
+                    let bcopy = slice_to_vec(st.tables[utid].entries[i].data.view_of())
+                    set_baseline(mut st, st.tables[utid].entries[i].key, bcopy.view_of())
+                }
+            }
+        } else {
+            while st.tables[utid].entries.len() < i {
+                st.tables[utid].entries.push(StringTableEntry {
+                    has_str: false, key: "", has_data: false, data: [],
+                })
+            }
+            let dvec: Vec<u8> = if has_d { slice_to_vec(isub[da..db]) } else { [] }
+            if has_s && has_d {
+                set_baseline(mut st, kstr, isub[da..db])
+            }
+            st.tables[utid].entries.push(StringTableEntry { has_str: has_s, key: kstr, has_data: has_d, data: move dvec })
+        }
+    }
+}
+
+pub fn StringTables.baseline_for(st: StringTables, class_id: i32) -> Option<[u8]> {
+    if class_id < 0 || class_id.to_u64() >= st.baselines.len() { return .None }
+    let v = st.baselines[class_id.to_u64()].view_of()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn StringTables.userinfo_entry(st: StringTables, slot: u64) -> Option<[u8]> {
+    if st.userinfo_table_id < 0 { return .None }
+    let t = st.tables[st.userinfo_table_id.to_u64()].entries.view_of()
+    if slot >= t.len() || !t[slot].has_data { return .None }
+    .Some(t[slot].data.view_of())
+}

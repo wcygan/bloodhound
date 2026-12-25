@@ -1,0 +1,699 @@
+namespace blawpy
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = ns / 1000
+    let ms_whole = us / 1000
+    let ms_frac = (us % 1000) / 10
+    if ms_frac < 10 {
+        "${ms_whole}.0${ms_frac}"
+    } else {
+        "${ms_whole}.${ms_frac}"
+    }
+}
+
+priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blawpy bench: ${path} (${data.len()} bytes, workers=${workers}, iters=${iters})\n")?
+
+    let t0 = std.perf.now_ns()
+    let fh_res = try blawpy.demo.read_file_header(data)
+    let fh_ok = match fh_res {
+        .Ok(fh) => {
+            std.sys.Stdio.write_out("map=${fh.map_name} build=${fh.build_num}\n")?
+            true
+        }
+        .Err(_) => false
+    }
+    let t1 = std.perf.now_ns()
+    if !fh_ok {
+        std.sys.Stdio.eprintln("read_file_header failed")
+        return
+    }
+    std.sys.Stdio.write_out("file_header: ${fmt_ms(t1 - t0)} ms\n")?
+
+    let t2 = std.perf.now_ns()
+    let fi_res = try blawpy.demo.read_file_info(data)
+    let t3 = std.perf.now_ns()
+    match fi_res {
+        .Ok(fi) => {
+            std.sys.Stdio.write_out("file_info:   ${fmt_ms(t3 - t2)} ms (ticks=${fi.playback_ticks})\n")?
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("file_info failed") }
+    }
+
+    let t4 = std.perf.now_ns()
+    let msgs_res = try blawpy.demo.list_messages(data)
+    let t5 = std.perf.now_ns()
+    match msgs_res {
+        .Ok(ms) => {
+            std.sys.Stdio.write_out("messages:    ${fmt_ms(t5 - t4)} ms (count=${ms.len()})\n")?
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("list_messages failed") }
+    }
+
+    let all_mask = blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_ALL)
+    let best_prep: u64 = std.u64.MAX
+    let best_full: u64 = std.u64.MAX
+    let best_total: u64 = std.u64.MAX
+    let best_stats: u64 = std.u64.MAX
+
+    for it in 0..iters {
+        let tp0 = std.perf.now_ns()
+        let prep_res = try blawpy.demo.prepare_demo_par(data)
+        let prep = match move prep_res {
+            .Ok(p) => move p
+            .Err(_) => {
+                std.sys.Stdio.eprintln("prepare_demo failed")
+                return
+            }
+        }
+        let tp1 = std.perf.now_ns()
+        let m_res = try blawpy.demo.parse_match_with_workers(
+            data, prep, all_mask, .Some(64), Set.new(), 0, 2_147_483_647, workers,
+        )
+        let m = match move m_res {
+            .Ok(md) => move md
+            .Err(_) => {
+                std.sys.Stdio.eprintln("parse_match failed")
+                return
+            }
+        }
+        let tp2 = std.perf.now_ns()
+        let st = blawpy.stats.player_stats(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+            m.shots.view_of(), m.rounds.view_of(),
+            blawpy.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+        )
+        let tp3 = std.perf.now_ns()
+
+        let d_prep = tp1 - tp0
+        let d_parse = tp2 - tp1
+        let d_stats = tp3 - tp2
+        let d_tot = tp3 - tp0
+        if d_prep < best_prep { best_prep = d_prep }
+        if d_parse < best_full { best_full = d_parse }
+        if d_stats < best_stats { best_stats = d_stats }
+        if d_tot < best_total { best_total = d_tot }
+
+        if it == 0 {
+            std.sys.Stdio.write_out("keyframes=${prep.keyframes.len()} distinct_ticks=${prep.distinct_ticks.len()}\n")?
+            std.sys.Stdio.write_out("COUNTS: rounds=${m.rounds.len()} players=${m.players.len()} kills=${m.kills.len()} damages=${m.damages.len()} bomb=${m.bomb.len()} blinds=${m.blinds.len()} shots=${m.shots.len()} grenades=${m.grenades.len()} fires=${m.fires.len()} smokes=${m.smokes.len()} items=${m.item_events.len()} chat=${m.chat.len()} econ=${m.round_economy.len()} stats=${st.len()} snaps64=${m.snapshots.len()}\n")?
+            for si in 0..st.len() {
+                let ps = st[si]
+                std.sys.Stdio.write_out("  STAT ${ps.steamid} ${ps.name}: R=${ps.rounds_played} K=${ps.kills} D=${ps.deaths} A=${ps.assists} FA=${ps.flash_assists} HS=${ps.headshot_kills} OK=${ps.opening_kills} OD=${ps.opening_deaths} TD=${ps.traded_deaths} 2k=${ps.multikill_2k} 3k=${ps.multikill_3k} 4k=${ps.multikill_4k} 5k=${ps.multikill_5k} CP=${ps.clutches_played} CW=${ps.clutches_won} UD=${ps.utility_damage} FT=${ps.flashes_thrown} EF=${ps.enemies_flashed} ADR=${ps.adr} KAST=${ps.kast}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("  iter ${it}: prep=${fmt_ms(d_prep)} ms  parse=${fmt_ms(d_parse)} ms  stats=${fmt_ms(d_stats)} ms  TOTAL=${fmt_ms(d_tot)} ms\n")?
+    }
+    std.sys.Stdio.write_out("BEST: prep=${fmt_ms(best_prep)} ms  parse=${fmt_ms(best_full)} ms  stats=${fmt_ms(best_stats)} ms  TOTAL=${fmt_ms(best_total)} ms\n")?
+}
+
+priv fn run_bench(path: str, workers: u64, iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_bench_data(path, map.view_of(), workers, iters)
+    let _ = try std.ReadMap.close(move map)
+    match res { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn push_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v { .Some(s) => b.push_str(s), .None => b.push_str("") }
+}
+
+priv fn push_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_wpn_id(mut b: std.bytes.Bytes, id: u8) {
+    if id == 0 { b.push_str("null") } else { b.push_str(blawpy.tables.weapon_name_by_id(id)) }
+}
+
+priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let prep_res = try blawpy.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(_) => { std.sys.Stdio.eprintln("prepare_demo failed"); return }
+    }
+    let m_res = try blawpy.demo.parse_match_with_workers(
+        data, prep, blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_ALL), .Some(64), Set.new(), 0, 2_147_483_647, workers,
+    )
+    let m = match move m_res {
+        .Ok(md) => move md
+        .Err(_) => { std.sys.Stdio.eprintln("parse_match failed"); return }
+    }
+    let st = blawpy.stats.player_stats(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+        m.shots.view_of(), m.rounds.view_of(),
+        blawpy.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+    )
+
+    let b = std.bytes.Bytes.new()
+    for i in 0..m.rounds.len() {
+        let r = m.rounds[i]
+        b.push_str("${r.round_num}\t"); push_opt_i32(mut b, r.start_tick)
+        b.push_str("\t"); push_opt_i32(mut b, r.freeze_end_tick)
+        b.push_str("\t${r.end_tick}\t"); push_opt_i32(mut b, r.official_end_tick)
+        b.push_str("\t${r.winner}\t${r.winner_side}\t${r.reason}\t${r.reason_name}\t${r.is_knife_round}\n")
+    }
+    std.sys.Fs.write("${out_dir}/rounds.tsv", std.bytes.Bytes.into_vec(move b))?
+
+    let bk = std.bytes.Bytes.new()
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        bk.push_str("${k.tick}\t"); push_opt_u64(mut bk, k.attacker_steamid)
+        bk.push_str("\t"); push_opt_u64(mut bk, k.victim_steamid)
+        bk.push_str("\t"); push_opt_u64(mut bk, k.assister_steamid)
+        bk.push_str("\t${k.weapon}\t${k.headshot}\t${k.assist_flash}\t${k.hitgroup}\t${k.is_trade}\t${k.victim_traded}\n")
+    }
+    std.sys.Fs.write("${out_dir}/kills.tsv", std.bytes.Bytes.into_vec(move bk))?
+
+    let bd = std.bytes.Bytes.new()
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        bd.push_str("${d.tick}\t"); push_opt_u64(mut bd, d.attacker_steamid)
+        bd.push_str("\t"); push_opt_u64(mut bd, d.victim_steamid)
+        bd.push_str("\t${d.weapon}\t${d.dmg_health}\t${d.dmg_armor}\t${d.hitgroup}\t${d.health_pre}\t${d.health_post}\n")
+    }
+    std.sys.Fs.write("${out_dir}/damages.tsv", std.bytes.Bytes.into_vec(move bd))?
+
+    let bb = std.bytes.Bytes.new()
+    for i in 0..m.bomb.len() {
+        let e = m.bomb[i]
+        bb.push_str("${e.tick}\t${e.event}\t"); push_opt_u64(mut bb, e.steamid)
+        bb.push_str("\t"); push_opt_str(mut bb, e.bombsite); bb.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/bomb.tsv", std.bytes.Bytes.into_vec(move bb))?
+
+    let bbl = std.bytes.Bytes.new()
+    for i in 0..m.blinds.len() {
+        let e = m.blinds[i]
+        bbl.push_str("${e.tick}\t"); push_opt_u64(mut bbl, e.attacker_steamid)
+        bbl.push_str("\t"); push_opt_u64(mut bbl, e.victim_steamid)
+        bbl.push_str("\t${e.duration}\n")
+    }
+    std.sys.Fs.write("${out_dir}/blinds.tsv", std.bytes.Bytes.into_vec(move bbl))?
+
+    let bf = std.bytes.Bytes.new()
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        bf.push_str("${f.start_tick}\t${f.end_tick}\t${f.entity_id}\t${f.entity_serial}\t"); push_opt_u64(mut bf, f.thrower_steamid); bf.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/fires.tsv", std.bytes.Bytes.into_vec(move bf))?
+
+    let bs = std.bytes.Bytes.new()
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        bs.push_str("${s.start_tick}\t${s.end_tick}\t${s.entity_id}\t${s.entity_serial}\t"); push_opt_u64(mut bs, s.thrower_steamid); bs.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/smokes.tsv", std.bytes.Bytes.into_vec(move bs))?
+
+    let bi = std.bytes.Bytes.new()
+    for i in 0..m.item_events.len() {
+        let e = m.item_events[i]
+        bi.push_str("${e.tick}\t${e.action}\t"); push_opt_u64(mut bi, e.steamid)
+        bi.push_str("\t${e.item}\t"); push_opt_i32(mut bi, e.cost); bi.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/item_events.tsv", std.bytes.Bytes.into_vec(move bi))?
+
+    let be = std.bytes.Bytes.new()
+    for i in 0..m.round_economy.len() {
+        let e = m.round_economy[i]
+        be.push_str("${e.round_num}\t${e.side}\t${e.equipment_value}\t${e.buy_type}\t${e.n_players}\n")
+    }
+    std.sys.Fs.write("${out_dir}/round_economy.tsv", std.bytes.Bytes.into_vec(move be))?
+
+    let bp = std.bytes.Bytes.new()
+    for i in 0..st.len() {
+        let ps = st[i]
+        bp.push_str("${ps.steamid}\t${ps.name}\t${ps.rounds_played}\t${ps.kills}\t${ps.deaths}\t${ps.assists}\t${ps.flash_assists}\t${ps.headshot_kills}\t${ps.opening_kills}\t${ps.opening_deaths}\t${ps.traded_deaths}\t${ps.multikill_2k}\t${ps.multikill_3k}\t${ps.multikill_4k}\t${ps.multikill_5k}\t${ps.kast}\t${ps.adr}\t${ps.clutches_played}\t${ps.clutches_won}\t${ps.clutch_1v1}\t${ps.clutch_1v2}\t${ps.clutch_1v3}\t${ps.clutch_1v4}\t${ps.clutch_1v5}\t${ps.utility_damage}\t${ps.flashes_thrown}\t${ps.enemies_flashed}\t${ps.flash_duration_dealt}\n")
+    }
+    std.sys.Fs.write("${out_dir}/player_stats.tsv", std.bytes.Bytes.into_vec(move bp))?
+
+    let bpl = std.bytes.Bytes.new()
+    for i in 0..m.players.len() {
+        let p = m.players[i]
+        push_opt_u64(mut bpl, p.steamid); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.name); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.side); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.team_clan_name); bpl.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/players.tsv", std.bytes.Bytes.into_vec(move bpl))?
+
+    let bsh = std.bytes.Bytes.with_capacity(m.shots.len() * 96)
+    for i in 0..m.shots.len() {
+        let sh = m.shots[i]
+        bsh.push_str("${sh.tick}\t"); push_opt_i32(mut bsh, sh.entity_id); bsh.push_str("\t")
+        push_opt_u32(mut bsh, sh.entity_serial); bsh.push_str("\t")
+        push_opt_u64(mut bsh, sh.steamid); bsh.push_str("\t")
+        push_opt_str(mut bsh, sh.name); bsh.push_str("\t")
+        push_opt_str(mut bsh, sh.side); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.x); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.y); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.z); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.pitch); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.yaw); bsh.push_str("\t")
+        bsh.push_str("${sh.weapon}\t"); push_opt_bool(mut bsh, sh.scoped); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.inaccuracy); bsh.push_str("\t")
+        push_opt_i32(mut bsh, sh.num_bullets_remaining); bsh.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/shots.tsv", std.bytes.Bytes.into_vec(move bsh))?
+
+    let bgr = std.bytes.Bytes.with_capacity(m.grenades.len() * 80)
+    for i in 0..m.grenades.len() {
+        let g = m.grenades[i]
+        bgr.push_str("${g.tick}\t"); push_opt_str(mut bgr, g.thrower_name); bgr.push_str("\t")
+        push_opt_u64(mut bgr, g.thrower_steamid); bgr.push_str("\t")
+        push_opt_str(mut bgr, g.thrower_side); bgr.push_str("\t")
+        bgr.push_str("${g.grenade_type}\t${g.entity_id}\t${g.entity_serial}\t${g.x}\t${g.y}\t${g.z}\t${g.start_tick}\t${g.end_tick}\n")
+    }
+    std.sys.Fs.write("${out_dir}/grenades.tsv", std.bytes.Bytes.into_vec(move bgr))?
+
+    let bch = std.bytes.Bytes.new()
+    for i in 0..m.chat.len() {
+        let c = m.chat[i]
+        bch.push_str("${c.tick}\t"); push_opt_i32(mut bch, c.entity_index); bch.push_str("\t")
+        push_opt_str(mut bch, c.name); bch.push_str("\t${c.message}\t")
+        push_opt_str(mut bch, c.channel); bch.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/chat.tsv", std.bytes.Bytes.into_vec(move bch))?
+
+    let sv = m.snapshots.view_of()
+    let nsnap = m.snapshots.len()
+    let bsn = std.bytes.Bytes.with_capacity(nsnap * 160)
+    for i in 0..nsnap {
+        bsn.push_str("${sv.tick[i]}\t")
+        if sv.has_steamid[i] { bsn.push_str("${sv.steamid[i]}") } else { bsn.push_str("null") }
+        bsn.push_str("\t")
+        let nidx = sv.name_idx[i]
+        if nidx != 0xFFFF && nidx.to_u64() < m.player_names.len() { bsn.push_str(m.player_names[nidx.to_u64()]) }
+        bsn.push_str("\t")
+        let sd = sv.side[i]
+        if sd == 3 { bsn.push_str("counter-terrorist") }
+        else if sd == 2 { bsn.push_str("terrorist") }
+        else if sd == 1 { bsn.push_str("spectator") }
+        bsn.push_str("\t")
+        if sv.has_pos[i] { bsn.push_str("${sv.x[i]}\t${sv.y[i]}\t${sv.z[i]}") } else { bsn.push_str("null\tnull\tnull") }
+        bsn.push_str("\t")
+        if sv.has_vel[i] { bsn.push_str("${sv.vx[i]}\t${sv.vy[i]}\t${sv.vz[i]}\t${sv.velocity[i]}") } else { bsn.push_str("null\tnull\tnull\tnull") }
+        let sb = sv.status_bits[i]
+        let has_helm = (sb & (1 << 0)) != 0
+        let has_def = (sb & (1 << 1)) != 0
+        let has_bomb = (sb & (1 << 2)) != 0
+        let crouched = (sb & (1 << 3)) != 0
+        let walking = (sb & (1 << 4)) != 0
+        let jumping = (sb & (1 << 5)) != 0
+        let in_bz = (sb & (1 << 6)) != 0
+        let scoped = (sb & (1 << 7)) != 0
+        let defusing = (sb & (1 << 8)) != 0
+        let blinded = (sb & (1 << 9)) != 0
+        bsn.push_str("\t${sv.pitch[i]}\t${sv.yaw[i]}\t${sv.health[i]}\t${sv.armor[i]}\t${has_helm}\t${has_def}\t${has_bomb}\t")
+        push_wpn_id(mut bsn, sv.active_weapon[i]); bsn.push_str("\t")
+        push_wpn_id(mut bsn, sv.primary_weapon[i]); bsn.push_str("\t")
+        push_wpn_id(mut bsn, sv.secondary_weapon[i])
+        bsn.push_str("\t${sv.fire_grenades[i]}\t${sv.smoke_grenades[i]}\t${sv.he_grenades[i]}\t${sv.flashbangs[i]}\t${sv.decoy_grenades[i]}\t${sv.equipment_value[i]}\t${sv.equipment_value_round_start[i]}\t${sv.money[i]}\t${crouched}\t${walking}\t${jumping}\t${in_bz}\t${scoped}\t${defusing}\t${blinded}\t${sv.flash_duration[i]}\n")
+    }
+    std.sys.Fs.write("${out_dir}/snapshots_64.tsv", std.bytes.Bytes.into_vec(move bsn))?
+    std.sys.Stdio.write_out("dumped to ${out_dir}\n")?
+}
+
+priv fn run_dump(path: str, out_dir: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_dump_data(map.view_of(), out_dir, workers)
+    let _ = try std.ReadMap.close(move map)
+    match res { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    // 1. Load nav & mesh
+    let t0 = std.perf.now_ns()
+    let nav_res = try blawpy.nav.Nav.from_file(nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(_) => { std.sys.Stdio.eprintln("nav load failed"); return }
+    }
+    let t1 = std.perf.now_ns()
+
+    let t2 = std.perf.now_ns()
+    let vis_res = try blawpy.geometry.VisibilityMesh.from_file_par(mesh_path)
+    let vis = match move vis_res {
+        .Ok(v) => move v
+        .Err(_) => { std.sys.Stdio.eprintln("mesh load failed"); return }
+    }
+    let t3 = std.perf.now_ns()
+
+    std.sys.Stdio.write_out("nav_from_file:     ${fmt_ms(t1 - t0)} ms (areas=${nav.area_count()} v=${nav.version})\n")?
+    std.sys.Stdio.write_out("vis_from_file_par: ${fmt_ms(t3 - t2)} ms (tris=${vis.tri_count} bvh4_nodes=${vis.nodes4.len()})\n")?
+
+    // Parse demo snapshots (step 64) to match awpy-oracle inputs bit-for-bit
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(dem_path))?
+    let snap_res = try {
+        let data = map.view_of()
+        let prep = blawpy.demo.prepare_demo_par(data)?
+        blawpy.demo.parse_match(data, prep, blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_SNAPSHOTS), .Some(64))?
+    }
+    let _ = try std.ReadMap.close(move map)
+    let md = match move snap_res {
+        .Ok(m) => move m
+        .Err(_) => { std.sys.Stdio.eprintln("demo snap parse failed"); return }
+    }
+
+    let snaps = md.snapshots.view_of()
+    let n_snaps = md.snapshots.len()
+    let pts: Vec<[f32; 3]> = Vec.with_capacity(n_snaps)
+    let by_tick_t: Vec<i32> = []
+    let by_tick_obs: Vec<Vec<blawpy.map_control.Observer>> = []
+    for i in 0..n_snaps {
+        if snaps.has_pos[i] {
+            pts.push([snaps.x[i], snaps.y[i], snaps.z[i]])
+        }
+        if snaps.health[i] <= 0 || !snaps.has_pos[i] { continue }
+        let side = snaps.side[i]
+        let team: blawpy.map_control.Team = if side == 3 {
+            blawpy.map_control.Team.Ct
+        } else if side == 2 {
+            blawpy.map_control.Team.T
+        } else { continue }
+        let sbits = snaps.status_bits[i]
+        let obs = blawpy.map_control.Observer {
+            pos: [snaps.x[i], snaps.y[i], snaps.z[i]],
+            team,
+            crouched: (sbits & (1 << 3)) != 0,
+            blind: (sbits & (1 << 9)) != 0,
+            yaw: .Some(snaps.yaw[i]),
+        }
+        let tk = snaps.tick[i]
+        if !by_tick_t.is_empty() && by_tick_t[by_tick_t.len() - 1] == tk {
+            by_tick_obs[by_tick_obs.len() - 1].push(obs)
+        } else {
+            by_tick_t.push(tk)
+            let v: Vec<blawpy.map_control.Observer> = []
+            v.push(obs)
+            by_tick_obs.push(move v)
+        }
+    }
+
+    let smoke_occ: [blawpy.map_control.Occluder; 1] = [
+        blawpy.map_control.Occluder { center: [-1000.0, -500.0, -100.0], radius: 144.0 },
+    ]
+    let sample_inputs_smoke: Vec<blawpy.map_control.TickControlInput> = []
+    let sample_inputs_empty: Vec<blawpy.map_control.TickControlInput> = []
+    for i in 0..by_tick_obs.len() {
+        if by_tick_obs[i].len() >= 8 {
+            let obs_s: Vec<blawpy.map_control.Observer> = []
+            let obs_e: Vec<blawpy.map_control.Observer> = []
+            for k in 0..by_tick_obs[i].len() {
+                obs_s.push(by_tick_obs[i][k])
+                obs_e.push(by_tick_obs[i][k])
+            }
+            let occs: Vec<blawpy.map_control.Occluder> = []
+            occs.push(smoke_occ[0])
+            sample_inputs_smoke.push(blawpy.map_control.TickControlInput { observers: move obs_s, occluders: move occs })
+            sample_inputs_empty.push(blawpy.map_control.TickControlInput { observers: move obs_e, occluders: [] })
+            if sample_inputs_smoke.len() >= 100 { break }
+        }
+    }
+
+    // 2. find_area over all snapshot positions
+    let fa0 = std.perf.now_ns()
+    let found_cnt: u64 = 0
+    let pview = pts.view_of()
+    for i in 0..pview.len() {
+        if nav.find_area(pview[i]).is_some() { found_cnt += 1 }
+    }
+    let fa1 = std.perf.now_ns()
+    std.sys.Stdio.write_out("nav_find_area_all_snaps: ${fmt_ms(fa1 - fa0)} ms (found=${found_cnt}/${pview.len()})\n")?
+
+    // 3. find_path 500 pairs (1-thread reusable scratch + parallel)
+    let n_areas = nav.area_count()
+    let path_pairs: Vec<(u32, u32)> = Vec.with_capacity(500)
+    for i in 0..500 {
+        let a = nav.areas[(i * 37) % n_areas].area_id
+        let b = nav.areas[(i * 113 + 17) % n_areas].area_id
+        path_pairs.push((a, b))
+    }
+    let fp0 = std.perf.now_ns()
+    let sc = blawpy.nav.DijkstraScratch.new(n_areas)
+    let path_sum: u64 = 0
+    for i in 0..500 {
+        path_sum += nav.find_path_with(path_pairs[i].0, path_pairs[i].1, blawpy.nav.PathWeight.Distance, mut sc).len()
+    }
+    let fp1 = std.perf.now_ns()
+    let fpp0 = std.perf.now_ns()
+    let paths_par = nav.find_paths_par(path_pairs.view_of(), blawpy.nav.PathWeight.Distance)
+    let fpp1 = std.perf.now_ns()
+    let path_sum_par: u64 = 0
+    for i in 0..paths_par.len() { path_sum_par += paths_par[i].len() }
+    std.sys.Stdio.write_out("nav_find_path_500 (1t):  ${fmt_ms(fp1 - fp0)} ms (path_sum=${path_sum})\n")?
+    std.sys.Stdio.write_out("nav_find_path_500 (par): ${fmt_ms(fpp1 - fpp0)} ms (path_sum=${path_sum_par})\n")?
+
+    // 4. Visibility 100k rays (1-thread AND parallel)
+    let ra: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    let rb: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    for i in 0..100_000 {
+        let a = nav.areas[(i * 13) % n_areas].centroid
+        let b = nav.areas[(i * 71 + 5) % n_areas].centroid
+        ra.push([a[0], a[1], a[2] + 64.0])
+        rb.push([b[0], b[1], b[2] + 46.0])
+    }
+    let occ: Vec<bool> = Vec.with_capacity(100_000)
+    for _ in 0..100_000 { occ.push(false) }
+
+    let v0 = std.perf.now_ns()
+    vis.occluded_into(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+    let v1 = std.perf.now_ns()
+    let occ_1t: u64 = 0
+    for i in 0..100_000 { if occ[i] { occ_1t += 1 } }
+
+    let vp0 = std.perf.now_ns()
+    vis.occluded_into_par(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+    let vp1 = std.perf.now_ns()
+    let occ_par: u64 = 0
+    for i in 0..100_000 { if occ[i] { occ_par += 1 } }
+    std.sys.Stdio.write_out("vis_occluded_100k (1t):  ${fmt_ms(v1 - v0)} ms (occ=${occ_1t}/100000)\n")?
+    std.sys.Stdio.write_out("vis_occluded_100k (par): ${fmt_ms(vp1 - vp0)} ms (occ=${occ_par}/100000)\n")?
+
+    // 5. Map control 100 ticks (1t AND parallel, plus AllPairsDist)
+    let params = blawpy.map_control.Params.default()
+    let s_sm = sample_inputs_smoke.view_of()
+    let s_em = sample_inputs_empty.view_of()
+
+    let rc0 = std.perf.now_ns()
+    let rc_res = blawpy.map_control.raycast_control_batch(nav, vis, s_sm, params)
+    let rc1 = std.perf.now_ns()
+    let rc_sum: f64 = 0.0
+    for i in 0..rc_res.len() { rc_sum += rc_res[i].net_control.to_f64() }
+
+    let vc0 = std.perf.now_ns()
+    let vc_res = blawpy.map_control.vision_control_batch(nav, vis, s_sm, params)
+    let vc1 = std.perf.now_ns()
+    let vc_sum: f64 = 0.0
+    for i in 0..vc_res.len() { vc_sum += vc_res[i].net_control.to_f64() }
+
+    let rch0 = std.perf.now_ns()
+    let rch_res = blawpy.map_control.reachability_control_batch(nav, s_em, params)
+    let rch1 = std.perf.now_ns()
+    let rch_sum: f64 = 0.0
+    for i in 0..rch_res.len() { rch_sum += rch_res[i].net_control.to_f64() }
+
+    let apd0 = std.perf.now_ns()
+    let apd = blawpy.nav.AllPairsDist.build(nav)
+    let apd1 = std.perf.now_ns()
+
+    let rchf0 = std.perf.now_ns()
+    let rchf_res = blawpy.map_control.reachability_control_batch_fast(nav, apd, s_em, params)
+    let rchf1 = std.perf.now_ns()
+    let rchf_sum: f64 = 0.0
+    for i in 0..rchf_res.len() { rchf_sum += rchf_res[i].net_control.to_f64() }
+
+    std.sys.Stdio.write_out("map_control_raycast_100t (par):   ${fmt_ms(rc1 - rc0)} ms (rc=${rc_sum})\n")?
+    std.sys.Stdio.write_out("map_control_vision_100t (par):    ${fmt_ms(vc1 - vc0)} ms (vc=${vc_sum})\n")?
+    std.sys.Stdio.write_out("map_control_reach_100t (par):     ${fmt_ms(rch1 - rch0)} ms (rch=${rch_sum})\n")?
+    std.sys.Stdio.write_out("all_pairs_dist_build (par):       ${fmt_ms(apd1 - apd0)} ms\n")?
+    std.sys.Stdio.write_out("map_control_reach_100t (allpair): ${fmt_ms(rchf1 - rchf0)} ms (rch=${rchf_sum})\n")?
+}
+
+priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Each dataset benchmark includes full cold prepare_demo_par + single-dataset parse (same contract as awpy!)
+    let ev_mask = blawpy.datasets.DatasetMask.of(
+        blawpy.datasets.DS_ROUNDS
+            | blawpy.datasets.DS_KILLS
+            | blawpy.datasets.DS_DAMAGES
+            | blawpy.datasets.DS_BOMB
+            | blawpy.datasets.DS_BLINDS
+            | blawpy.datasets.DS_SHOTS
+    )
+    let pr_mask = blawpy.datasets.DatasetMask.of(
+        blawpy.datasets.DS_GRENADES | blawpy.datasets.DS_FIRES | blawpy.datasets.DS_SMOKES
+    )
+    let it_mask = blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_ITEM_EVENTS)
+    let sn_mask = blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_SNAPSHOTS)
+
+    if which == "all" || which == "events" {
+        let t0 = std.perf.now_ns()
+        let r_ev = try {
+            let p = blawpy.demo.prepare_demo_par(data)?
+            blawpy.demo.parse_match_with_workers(data, p, ev_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t1 = std.perf.now_ns()
+        match move r_ev {
+            .Ok(m) => std.sys.Stdio.write_out("single_event_datasets: ${fmt_ms(t1 - t0)} ms (kills=${m.kills.len()} damages=${m.damages.len()} shots=${m.shots.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_event_datasets failed"); return }
+        }
+    }
+
+    if which == "all" || which == "projectiles" {
+        let t2 = std.perf.now_ns()
+        let r_pr = try {
+            let p = blawpy.demo.prepare_demo_par(data)?
+            blawpy.demo.parse_match_with_workers(data, p, pr_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t3 = std.perf.now_ns()
+        match move r_pr {
+            .Ok(m) => std.sys.Stdio.write_out("single_projectiles:    ${fmt_ms(t3 - t2)} ms (grenades=${m.grenades.len()} fires=${m.fires.len()} smokes=${m.smokes.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_projectiles failed"); return }
+        }
+    }
+
+    if which == "all" || which == "items" {
+        let t4 = std.perf.now_ns()
+        let r_it = try {
+            let p = blawpy.demo.prepare_demo_par(data)?
+            blawpy.demo.parse_match_with_workers(data, p, it_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t5 = std.perf.now_ns()
+        match move r_it {
+            .Ok(m) => std.sys.Stdio.write_out("single_item_events:    ${fmt_ms(t5 - t4)} ms (items=${m.item_events.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_item_events failed"); return }
+        }
+    }
+
+    if which == "all" || which == "snapshots" {
+        let t6 = std.perf.now_ns()
+        let r_sn = try {
+            let p = blawpy.demo.prepare_demo_par(data)?
+            blawpy.demo.parse_match_with_workers(data, p, sn_mask, .Some(64), Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t7 = std.perf.now_ns()
+        match move r_sn {
+            .Ok(m) => std.sys.Stdio.write_out("single_snapshots_64:   ${fmt_ms(t7 - t6)} ms (snaps64=${m.snapshots.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_snapshots_64 failed"); return }
+        }
+    }
+}
+
+priv fn run_bench_single(path: str, which: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_bench_single_data(map.view_of(), which, workers)
+    let _ = try std.ReadMap.close(move map)
+    match res { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("usage: blawpy <bench|bench-single|dump|bench-spatial|bench-cache> <demo.dem> [args...]\n")?
+            return
+        }
+        let cmd = args[0]
+        let path = args[1]
+        let def_w = std.tasks.Tasks.width()
+        if cmd == "bench" {
+            let w: u64 = if args.len() >= 3 { try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w } } else { def_w }
+            let iters: u64 = if args.len() >= 4 { try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 } } else { 3 }
+            run_bench(path, w, iters)?
+        } else if cmd == "bench-single" {
+            let which = "all"
+            let w: u64 = def_w
+            if args.len() >= 3 {
+                let a2 = args[2]
+                if a2 == "all" || a2 == "events" || a2 == "projectiles" || a2 == "items" || a2 == "snapshots" {
+                    which = a2
+                    if args.len() >= 4 {
+                        w = try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w }
+                    }
+                } else {
+                    w = try { std.num.parse_u64(a2)? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w }
+                }
+            }
+            run_bench_single(path, which, w)?
+        } else if cmd == "dump" {
+            let out_dir = if args.len() >= 3 { args[2] } else { "/tmp/blawpy-dump" }
+            let w: u64 = if args.len() >= 4 { try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w } } else { def_w }
+            run_dump(path, out_dir, w)?
+        } else if cmd == "bench-spatial" {
+            if args.len() < 4 {
+                std.sys.Stdio.eprintln("usage: blawpy bench-spatial <demo.dem> <map.nav> <map.mesh>")
+                return
+            }
+            run_bench_spatial(path, args[2], args[3])?
+        } else if cmd == "bench-cache" {
+            let cache_path = if args.len() >= 3 { args[2] } else { "/tmp/blawpy_match.blwp" }
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+            let parsed_res = try {
+                let d = map.view_of()
+                let prep = blawpy.demo.prepare_demo_par(d)?
+                blawpy.demo.parse_match(d, prep, blawpy.datasets.DatasetMask.of(blawpy.datasets.DS_ALL), .Some(64))?
+            }
+            let _ = try std.ReadMap.close(move map)
+            match move parsed_res {
+                .Err(_) => { std.sys.Stdio.eprintln("parse failed"); return }
+                .Ok(m) => {
+                    let ts0 = std.perf.now_ns()
+                    blawpy.cache.save_file(cache_path, m)?
+                    let ts1 = std.perf.now_ns()
+                    let best_view: u64 = std.u64.MAX
+                    let best_load: u64 = std.u64.MAX
+                    let view_alive: u64 = 0
+                    let loaded_kills: u64 = 0
+                    let loaded_snaps: u64 = 0
+                    for _ in 0..10 {
+                        let tv0 = std.perf.now_ns()
+                        let vres = try blawpy.cache.CacheView.open(cache_path)
+                        match move vres {
+                            .Ok(v) => {
+                                let (alive, _acc) = v.sum_alive_positions()
+                                view_alive = alive
+                                let _ = try blawpy.cache.CacheView.close(move v)
+                                let tv1 = std.perf.now_ns()
+                                if tv1 - tv0 < best_view { best_view = tv1 - tv0 }
+                            }
+                            .Err(_) => { std.sys.Stdio.eprintln("cache view failed"); return }
+                        }
+                    }
+                    for _ in 0..5 {
+                        let tl0 = std.perf.now_ns()
+                        let lm = try blawpy.cache.load_file(cache_path)
+                        let tl1 = std.perf.now_ns()
+                        match move lm {
+                            .Ok(md) => {
+                                loaded_kills = md.kills.len()
+                                loaded_snaps = md.snapshots.len()
+                                if tl1 - tl0 < best_load { best_load = tl1 - tl0 }
+                            }
+                            .Err(_) => { std.sys.Stdio.eprintln("cache load failed"); return }
+                        }
+                    }
+                    std.sys.Stdio.write_out("cache_save: ${fmt_ms(ts1 - ts0)} ms | cache_view_scan_best: ${fmt_ms(best_view)} ms (alive_snaps=${view_alive}) | cache_load_full_best: ${fmt_ms(best_load)} ms (kills=${loaded_kills}, snaps64=${loaded_snaps})\n")?
+                }
+            }
+        } else {
+            std.sys.Stdio.eprintln("unknown command: ${cmd}")
+        }
+    }
+}

@@ -1,0 +1,575 @@
+namespace blawpy.wire
+
+// Zero-copy protobuf wire scanner and CS2 demo command/message decoders.
+// Returns borrowed `[u8]` slices into the caller's input buffer via ByteCursor.read_span
+// so hot loops perform zero allocations and zero payload copies.
+
+pub const DEM_STOP: i32 = 0
+pub const DEM_FILE_HEADER: i32 = 1
+pub const DEM_FILE_INFO: i32 = 2
+pub const DEM_SYNC_TICK: i32 = 3
+pub const DEM_SEND_TABLES: i32 = 4
+pub const DEM_CLASS_INFO: i32 = 5
+pub const DEM_STRING_TABLES: i32 = 6
+pub const DEM_PACKET: i32 = 7
+pub const DEM_SIGNON_PACKET: i32 = 8
+pub const DEM_FULL_PACKET: i32 = 13
+pub const DEM_IS_COMPRESSED: u32 = 64
+
+pub const NET_SET_CON_VAR: u32 = 6
+pub const SVC_SERVER_INFO: u32 = 40
+pub const SVC_CREATE_STRING_TABLE: u32 = 44
+pub const SVC_UPDATE_STRING_TABLE: u32 = 45
+pub const SVC_PACKET_ENTITIES: u32 = 55
+pub const SVC_USER_MESSAGE: u32 = 72
+pub const GE_LEGACY_GAME_EVENT_LIST: u32 = 205
+pub const GE_LEGACY_GAME_EVENT: u32 = 207
+
+/// Skip one protobuf field value given its 3-bit wire type.
+@inline(always)
+pub fn skip_field(mut cur: blawpy.bits.ByteCursor, wire_type: u64) fails { blawpy.error.Error } {
+    match wire_type {
+        0 => { let _ = cur.read_uvarint64()? }
+        1 => { cur.skip(8)? }
+        2 => {
+            let len = cur.read_uvarint64()?
+            cur.skip(len)?
+        }
+        5 => { cur.skip(4)? }
+        _ => { fail blawpy.error.parse_err("unsupported protobuf wire type ${wire_type}") }
+    }
+}
+
+/// Decompress a demo command body into reusable `out` without reallocating.
+/// Returns the byte length written into `out` when compressed, or `0` when uncompressed
+/// (callers slice `raw` directly if `!compressed`, or `out.view_of()[0..len]` if `compressed`).
+@inline(always)
+pub fn decompress_cmd_body_into(
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { blawpy.error.Error } {
+    let ulen = try {
+        snappy.uncompressed_length(raw)?
+    } catch {
+        _ => fail blawpy.error.Error.Decompress { detail: "snappy uncompressed_length failed" }
+    }
+    if out.len() < ulen {
+        out.resize(ulen, 0)
+    }
+    try {
+        snappy.decompress_slice(raw, mut out.slice_mut(0, ulen))?
+    } catch {
+        _ => fail blawpy.error.Error.Decompress { detail: "snappy decompress failed" }
+    }
+}
+
+/// Outer command header in the `PBDEMS2` stream.
+@derive(Copy)
+pub struct CmdHeader {
+    pub cmd: i32
+    pub tick: i32
+    pub compressed: bool
+    pub body_size: u32
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_cmd_header(mut cur: blawpy.bits.ByteCursor) -> CmdHeader fails { blawpy.error.Error } {
+    let raw_cmd = cur.read_uvarint32()?
+    let tick = cur.read_uvarint32()?.to_i32()
+    let body_size = cur.read_uvarint32()?
+    CmdHeader {
+        cmd: (raw_cmd & (~DEM_IS_COMPRESSED)).to_i32(),
+        tick,
+        compressed: (raw_cmd & DEM_IS_COMPRESSED) != 0,
+        body_size,
+    }
+}
+
+pub struct DemoFileHeader {
+    pub demo_file_stamp: str
+    pub server_name: str
+    pub client_name: str
+    pub map_name: str
+    pub game_directory: str
+    pub fullpackets_version: i32
+    pub build_num: i32
+    pub game: str
+    pub server_start_tick: i32
+}
+
+pub fn decode_file_header(body: [u8]) -> DemoFileHeader fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let h = DemoFileHeader {
+        demo_file_stamp: "",
+        server_name: "",
+        client_name: "",
+        map_name: "",
+        game_directory: "",
+        fullpackets_version: 0,
+        build_num: 0,
+        game: "",
+        server_start_tick: 0,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.demo_file_stamp = std.text.from_utf8_lossy(body[a..b]) }
+            3 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.server_name = std.text.from_utf8_lossy(body[a..b]) }
+            4 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.client_name = std.text.from_utf8_lossy(body[a..b]) }
+            5 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.map_name = std.text.from_utf8_lossy(body[a..b]) }
+            6 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.game_directory = std.text.from_utf8_lossy(body[a..b]) }
+            7 if wt == 0 => { h.fullpackets_version = cur.read_uvarint64()?.to_i32() }
+            13 if wt == 0 => { h.build_num = cur.read_uvarint64()?.to_i32() }
+            14 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; h.game = std.text.from_utf8_lossy(body[a..b]) }
+            15 if wt == 0 => { h.server_start_tick = cur.read_uvarint64()?.to_i32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    h
+}
+
+@derive(Copy)
+pub struct DemoFileInfo {
+    pub playback_time: f32
+    pub playback_ticks: i32
+    pub playback_frames: i32
+    pub has_time: bool
+    pub has_ticks: bool
+}
+
+pub fn decode_file_info(body: [u8]) -> DemoFileInfo fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let info = DemoFileInfo {
+        playback_time: 0.0,
+        playback_ticks: 0,
+        playback_frames: 0,
+        has_time: false,
+        has_ticks: false,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 5 => { info.playback_time = cur.read_f32_le()?; info.has_time = true }
+            2 if wt == 0 => { info.playback_ticks = cur.read_uvarint64()?.to_i32(); info.has_ticks = true }
+            3 if wt == 0 => { info.playback_frames = cur.read_uvarint64()?.to_i32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    info
+}
+
+/// Zero-copy extract of `CDemoPacket.data` (tag 3, bytes).
+@inline(always)
+pub fn decode_packet_data(body: [u8]) -> [u8] fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 3 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            return body[a..b]
+        }
+        skip_field(mut cur, wt)?
+    }
+    body[0..0]
+}
+
+/// Zero-copy extract of `CDemoFullPacket`: `(string_table_bytes, packet_data_bytes)`.
+@derive(Copy)
+pub struct FullPacketSlice {
+    pub string_tables: [u8]
+    pub packet_data: [u8]
+}
+
+@inline(always)
+pub fn decode_full_packet(body: [u8]) -> FullPacketSlice fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let st: [u8] = body[0..0]
+    let pkt: [u8] = body[0..0]
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            st = body[a..b]
+        } else if field == 2 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            pkt = decode_packet_data(body[a..b])?
+        } else {
+            skip_field(mut cur, wt)?
+        }
+    }
+    FullPacketSlice { string_tables: st, packet_data: pkt }
+}
+
+/// Zero-copy extract of `CDemoSendTables.data` (tag 1, bytes), stripping leading varint length.
+pub fn decode_send_tables_slice(body: [u8]) -> [u8] fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            let inner = body[a..b]
+            let icur = blawpy.bits.ByteCursor.new(inner)
+            let _ = icur.read_uvarint64()?
+            let off = a + icur.pos
+            return body[off..b]
+        }
+        skip_field(mut cur, wt)?
+    }
+    body[0..0]
+}
+
+/// Zero-copy `CsvcMsgPacketEntities` view.
+@derive(Copy)
+pub struct PacketEntitiesSlice {
+    pub updated_entries: i32
+    pub entity_data: [u8]
+    pub serialized_entities: [u8]
+    pub has_pvs_vis_bits: u32
+}
+
+@inline(always)
+pub fn decode_packet_entities(body: [u8]) -> PacketEntitiesSlice fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let res = PacketEntitiesSlice {
+        updated_entries: 0,
+        entity_data: body[0..0],
+        serialized_entities: body[0..0],
+        has_pvs_vis_bits: 0,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            2 if wt == 0 => { res.updated_entries = cur.read_uvarint64()?.to_i32() }
+            7 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; res.entity_data = body[a..b] }
+            13 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; res.serialized_entities = body[a..b] }
+            16 if wt == 0 => { res.has_pvs_vis_bits = cur.read_uvarint64()?.to_u32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Zero-copy `CsvcMsgCreateStringTable` view.
+@derive(Copy)
+pub struct CreateStringTableSlice {
+    pub name: [u8]
+    pub num_entries: i32
+    pub user_data_fixed_size: bool
+    pub user_data_size: i32
+    pub user_data_size_bits: i32
+    pub flags: i32
+    pub string_data: [u8]
+    pub data_compressed: bool
+    pub using_varint_bitcounts: bool
+}
+
+pub fn decode_create_string_table(body: [u8]) -> CreateStringTableSlice fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let res = CreateStringTableSlice {
+        name: body[0..0],
+        num_entries: 0,
+        user_data_fixed_size: false,
+        user_data_size: 0,
+        user_data_size_bits: 0,
+        flags: 0,
+        string_data: body[0..0],
+        data_compressed: false,
+        using_varint_bitcounts: false,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; res.name = body[a..b] }
+            2 if wt == 0 => { res.num_entries = cur.read_uvarint64()?.to_i32() }
+            3 if wt == 0 => { res.user_data_fixed_size = cur.read_uvarint64()? != 0 }
+            4 if wt == 0 => { res.user_data_size = cur.read_uvarint64()?.to_i32() }
+            5 if wt == 0 => { res.user_data_size_bits = cur.read_uvarint64()?.to_i32() }
+            6 if wt == 0 => { res.flags = cur.read_uvarint64()?.to_i32() }
+            7 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; res.string_data = body[a..b] }
+            9 if wt == 0 => { res.data_compressed = cur.read_uvarint64()? != 0 }
+            10 if wt == 0 => { res.using_varint_bitcounts = cur.read_uvarint64()? != 0 }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+@derive(Copy)
+pub struct UpdateStringTableSlice {
+    pub table_id: i32
+    pub num_changed_entries: i32
+    pub string_data: [u8]
+}
+
+pub fn decode_update_string_table(body: [u8]) -> UpdateStringTableSlice fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let res = UpdateStringTableSlice {
+        table_id: 0,
+        num_changed_entries: 0,
+        string_data: body[0..0],
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 0 => { res.table_id = cur.read_uvarint64()?.to_i32() }
+            2 if wt == 0 => { res.num_changed_entries = cur.read_uvarint64()?.to_i32() }
+            3 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; res.string_data = body[a..b] }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+pub fn decode_server_info_tick_interval(body: [u8]) -> Option<f32> fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 13 && wt == 5 {
+            return .Some(cur.read_f32_le()?)
+        }
+        skip_field(mut cur, wt)?
+    }
+    .None
+}
+
+/// Zero-copy `CsvcMsgUserMessage`.
+@derive(Copy)
+pub struct UserMessageSlice {
+    pub msg_type: i32
+    pub msg_data: [u8]
+}
+
+pub fn decode_user_message_slice(body: [u8]) -> UserMessageSlice fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let res = UserMessageSlice { msg_type: 0, msg_data: body[0..0] }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 0 {
+            res.msg_type = cur.read_uvarint64()?.to_i32()
+        } else if field == 2 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            res.msg_data = body[a..b]
+        } else {
+            skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Zero-copy identity peek for `CMsgSource1LegacyGameEvent` (reads only event_name / eventid).
+@derive(Copy)
+pub struct LegacyEventHead {
+    pub event_id: i32
+    pub has_event_id: bool
+    pub event_name: [u8]
+}
+
+@inline(always)
+pub fn peek_legacy_event_head(body: [u8]) -> LegacyEventHead fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let head = LegacyEventHead { event_id: 0, has_event_id: false, event_name: body[0..0] }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            head.event_name = body[a..b]
+        } else if field == 2 && wt == 0 {
+            head.event_id = cur.read_uvarint64()?.to_i32()
+            head.has_event_id = true
+        } else if field == 3 && head.has_event_id {
+            return head
+        } else {
+            skip_field(mut cur, wt)?
+        }
+    }
+    head
+}
+
+/// One typed key value inside `CMsgSource1LegacyGameEvent` — zero heap allocations!
+@derive(Copy)
+pub struct EventKeyVal {
+    pub kind: u8      // 0=empty, 1=str, 2=f32, 3=i32, 4=bool, 5=u64
+    pub str_bytes: [u8]
+    pub f32_val: f32
+    pub i64_val: i64
+    pub u64_val: u64
+    pub bool_val: bool
+}
+
+@inline(always)
+pub fn EventKeyVal.empty(empty_slice: [u8]) -> EventKeyVal {
+    EventKeyVal { kind: 0, str_bytes: empty_slice, f32_val: 0.0, i64_val: 0, u64_val: 0, bool_val: false }
+}
+
+@inline(always)
+pub fn EventKeyVal.as_i32(v: EventKeyVal) -> i32 {
+    match v.kind {
+        3 => v.i64_val.to_i32()
+        5 => v.u64_val.to_i32()
+        _ => 0
+    }
+}
+
+@inline(always)
+pub fn EventKeyVal.as_i64(v: EventKeyVal) -> i64 {
+    match v.kind {
+        3 => v.i64_val
+        5 => v.u64_val.to_i64()
+        _ => 0
+    }
+}
+
+@inline(always)
+pub fn EventKeyVal.as_f32(v: EventKeyVal) -> Option<f32> {
+    if v.kind == 2 { .Some(v.f32_val) } else { .None }
+}
+
+@inline(always)
+pub fn EventKeyVal.as_bool(v: EventKeyVal) -> bool {
+    if v.kind == 4 { v.bool_val } else if v.kind == 3 { v.i64_val != 0 } else { false }
+}
+
+pub fn EventKeyVal.as_str_owned(v: EventKeyVal) -> str {
+    if v.kind == 1 {
+        std.text.from_utf8_lossy(v.str_bytes)
+    } else {
+        ""
+    }
+}
+
+pub fn EventKeyVal.format_text(v: EventKeyVal) -> str {
+    match v.kind {
+        1 => std.text.from_utf8_lossy(v.str_bytes)
+        2 => "${v.f32_val}"
+        3 => "${v.i64_val}"
+        4 => if v.bool_val { "true" } else { "false" }
+        5 => "${v.u64_val}"
+        _ => ""
+    }
+}
+
+/// Decode one `CMsgSource1LegacyGameEvent.KeyT` submessage directly into `EventKeyVal`.
+@inline(always)
+pub fn decode_event_key_val(sub: [u8]) -> EventKeyVal fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(sub)
+    let v = EventKeyVal.empty(sub[0..0])
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            2 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                if v.kind == 0 { v.kind = 1; v.str_bytes = sub[a..b] }
+            }
+            3 if wt == 5 => {
+                let f = cur.read_f32_le()?
+                if v.kind == 0 { v.kind = 2; v.f32_val = f }
+            }
+            4 | 5 | 6 if wt == 0 => {
+                let x = cur.read_uvarint64()?.to_i32().to_i64()
+                if v.kind == 0 { v.kind = 3; v.i64_val = x }
+            }
+            7 if wt == 0 => {
+                let b = cur.read_uvarint64()? != 0
+                if v.kind == 0 { v.kind = 4; v.bool_val = b }
+            }
+            8 if wt == 0 => {
+                let u = cur.read_uvarint64()?
+                if v.kind == 0 { v.kind = 5; v.u64_val = u }
+            }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    v
+}
+
+/// Decode all `keys` of a `CMsgSource1LegacyGameEvent` into a caller-reused array.
+@inline(always)
+pub fn decode_legacy_event_keys(
+    body: [u8],
+    mut out: [EventKeyVal],
+) -> (i32, [u8], u64) fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let event_id: i32 = 0
+    let event_name: [u8] = body[0..0]
+    let count: u64 = 0
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            event_name = body[a..b]
+        } else if field == 2 && wt == 0 {
+            event_id = cur.read_uvarint64()?.to_i32()
+        } else if field == 3 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            if count < out.len() {
+                out[count] = decode_event_key_val(body[a..b])?
+                count += 1
+            }
+        } else {
+            skip_field(mut cur, wt)?
+        }
+    }
+    (event_id, event_name, count)
+}
+
+/// Decoded `CMsgPlayerInfo` from `userinfo` string table.
+@derive(Copy)
+pub struct PlayerInfoWire {
+    pub has_userid: bool
+    pub userid: i32
+    pub steamid: u64
+    pub xuid: u64
+}
+
+pub fn decode_player_info(body: [u8]) -> PlayerInfoWire fails { blawpy.error.Error } {
+    let cur = blawpy.bits.ByteCursor.new(body)
+    let p = PlayerInfoWire { has_userid: false, userid: 0, steamid: 0, xuid: 0 }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            2 if wt == 1 => { p.xuid = cur.read_u64_le()? }
+            3 if wt == 0 => { p.userid = cur.read_uvarint64()?.to_i32(); p.has_userid = true }
+            4 if wt == 1 => { p.steamid = cur.read_u64_le()? }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    p
+}

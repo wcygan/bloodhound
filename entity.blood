@@ -1,0 +1,2106 @@
+namespace blawpy.entity
+
+// Schema-compiled direct-slot entity world for CS2 demos.
+// Eliminates per-entity FxHashMap, FieldValue boxing, and per-read hash lookups.
+// Each watched CS2 class decodes directly into a dense flat struct array, while
+// unwatched classes skip in O(1) using `serialized_entities` wire bit lengths.
+
+pub const MAX_ENTITIES: u64 = 16384
+pub const ENTITY_HANDLE_INDEX_MASK: u32 = 0x3FFF
+pub const INVALID_HANDLE: u32 = 0x00FF_FFFF
+pub const NUM_SERIAL_NUM_BITS: u32 = 17
+
+// Class category tags
+pub const CLS_IGNORE: u8 = 0
+pub const CLS_PAWN: u8 = 1
+pub const CLS_CONTROLLER: u8 = 2
+pub const CLS_GAME_RULES: u8 = 3
+pub const CLS_TEAM: u8 = 4
+pub const CLS_PLANTED_C4: u8 = 5
+pub const CLS_WEAPON: u8 = 6
+pub const CLS_PROJECTILE: u8 = 7
+
+// Bitmask flags for selecting which class categories to materialize in a pass.
+pub const MASK_PAWN: u8 = 1
+pub const MASK_CONTROLLER: u8 = 2
+pub const MASK_GAME_RULES: u8 = 4
+pub const MASK_TEAM: u8 = 8
+pub const MASK_PLANTED_C4: u8 = 16
+pub const MASK_WEAPON: u8 = 32
+pub const MASK_PROJECTILE: u8 = 64
+pub const MASK_ALL: u8 = 127
+
+// Fine-grained per-dataset field-group flags so single-dataset parses watch ONLY
+// the entity fields they actually consume and skip all other fields in O(1) bits.
+pub const FG_PAWN_ANGLES_SCOPED: u32 = 1 << 0   // DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_PAWN_FLASH: u32 = 1 << 1           // DS_BLINDS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_PAWN_ACTIVE_WPN: u32 = 1 << 2      // DS_DAMAGES | DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_PAWN_MY_WEAPONS: u32 = 1 << 3      // DS_ITEM_EVENTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_PAWN_SNAP_EXTRA: u32 = 1 << 4      // DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_WPN_SHOT: u32 = 1 << 5             // DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_WPN_SNAP: u32 = 1 << 6             // DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_WPN_ITEM: u32 = 1 << 7             // DS_ITEM_EVENTS
+pub const FG_CTRL_MONEY: u32 = 1 << 8           // DS_ITEM_EVENTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_ALL: u32 = 0x1FF
+
+// Watched field slot IDs (unique per class category, 0 = unwatched)
+// GameRules:
+const GR_WARMUP: u16 = 1
+const GR_FREEZE: u16 = 2
+const GR_TOTAL_ROUNDS: u16 = 3
+const GR_WIN_STATUS: u16 = 4
+const GR_WIN_REASON: u16 = 5
+
+// Team:
+const TM_NUM: u16 = 1
+const TM_CLAN: u16 = 2
+
+// PlantedC4:
+const C4_SITE: u16 = 1
+
+// Controller:
+const CT_STEAMID: u16 = 1
+const CT_NAME: u16 = 2
+const CT_MONEY: u16 = 3
+const CT_PAWN: u16 = 4
+const CT_TEAM: u16 = 5
+
+// Pawn:
+const PW_TEAM: u16 = 1
+const PW_CTRL: u16 = 2
+const PW_ORIG_CTRL: u16 = 3
+const PW_CELL_X: u16 = 4
+const PW_CELL_Y: u16 = 5
+const PW_CELL_Z: u16 = 6
+const PW_OFF_X: u16 = 7
+const PW_OFF_Y: u16 = 8
+const PW_OFF_Z: u16 = 9
+const PW_VX: u16 = 10
+const PW_VY: u16 = 11
+const PW_VZ: u16 = 12
+const PW_ANGLES: u16 = 13
+const PW_HEALTH: u16 = 14
+const PW_ARMOR: u16 = 15
+const PW_EQUIP: u16 = 16
+const PW_EQUIP_RS: u16 = 17
+const PW_FLAGS: u16 = 18
+const PW_CROUCHED: u16 = 19
+const PW_WALKING: u16 = 20
+const PW_SCOPED: u16 = 21
+const PW_DEFUSING: u16 = 22
+const PW_FLASH_DUR: u16 = 23
+const PW_FLASHING: u16 = 24
+const PW_BOMB_ZONE: u16 = 25
+const PW_HELMET: u16 = 26
+const PW_DEFUSER: u16 = 27
+const PW_ACTIVE_WPN: u16 = 28
+const PW_WPN_COUNT: u16 = 29
+const PW_AMMO_BASE: u16 = 30   // 30..=34 for slots 13..=17
+const PW_WPN_BASE: u16 = 64    // 64..=127 for m_hMyWeapons.0..=63
+
+// Weapon:
+const WP_DEF_IDX: u16 = 1
+const WP_SUBCLASS: u16 = 2
+const WP_CLIP1: u16 = 3
+const WP_ACCURACY: u16 = 4
+const WP_IN_RELOAD: u16 = 5
+const WP_STEALTHY: u16 = 6
+const WP_OWNER: u16 = 7
+const WP_XUID_LO: u16 = 8
+const WP_XUID_HI: u16 = 9
+const WP_DROPPED_TIME: u16 = 10
+const WP_NEAR_BUY: u16 = 11
+
+// Projectile:
+const PR_CELL_X: u16 = 1
+const PR_CELL_Y: u16 = 2
+const PR_CELL_Z: u16 = 3
+const PR_OFF_X: u16 = 4
+const PR_OFF_Y: u16 = 5
+const PR_OFF_Z: u16 = 6
+const PR_THROWER: u16 = 7
+const PR_OWNER: u16 = 8
+
+@derive(Copy, Eq, Hash)
+pub struct EntityId {
+    pub index: i32
+    pub serial: u32
+}
+
+/// Convert a legacy game-event pawn handle (15-bit index, 10-bit serial)
+/// into the networked CHandle layout (14-bit index, serial >> 14).
+@inline(always)
+@overflow(wrap)
+pub fn event_entity_handle(value: i64) -> Option<u32> {
+    if value < -2_147_483_648 || value > 4_294_967_295 {
+        return .None
+    }
+    let raw: u32 = if value >= 0 { value.to_u32() } else { value.to_i32().to_u32() }
+    let index = raw & 0x7FFF
+    if index > ENTITY_HANDLE_INDEX_MASK {
+        return .None
+    }
+    let serial = (raw >> 15) & 0x3FF
+    .Some(index | (serial << 14))
+}
+
+/// Compact open-addressed u64 -> u16 table for watched field keys on a single class.
+@derive(Copy)
+pub struct WatchEntry {
+    pub key: u64    // u64::MAX means empty
+    pub slot: u16
+}
+
+pub struct WatchTable {
+    pub entries: Vec<WatchEntry>
+    pub mask: u64
+}
+
+pub fn WatchTable.empty() -> WatchTable {
+    WatchTable { entries: [], mask: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key(k: u64) -> u64 {
+    (k * 0x517C_C1B7_2722_0A95) >> 32
+}
+
+pub fn WatchTable.build(pairs: [(u64, u16)]) -> WatchTable {
+    if pairs.is_empty() {
+        return WatchTable.empty()
+    }
+    let cap: u64 = 16
+    while cap < pairs.len() * 3 {
+        cap <<= 1
+    }
+    let mask = cap - 1
+    let entries: Vec<WatchEntry> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        entries.push(WatchEntry { key: std.u64.MAX, slot: 0 })
+    }
+    for i in 0..pairs.len() {
+        let (k, s) = pairs[i]
+        let pos = hash_key(k) & mask
+        while entries[pos].key != std.u64.MAX && entries[pos].key != k {
+            pos = (pos + 1) & mask
+        }
+        entries[pos] = WatchEntry { key: k, slot: s }
+    }
+    WatchTable { entries, mask }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn WatchTable.get(t: WatchTable, key: u64) -> u16 {
+    if t.entries.is_empty() { return 0 }
+    let es = t.entries.view_of()
+    let pos = hash_key(key) & t.mask
+    loop {
+        let e = es[pos]
+        if e.key == key { return e.slot }
+        if e.key == std.u64.MAX { return 0 }
+        pos = (pos + 1) & t.mask
+    }
+}
+
+/// Compact 8-byte packed field descriptor + watched slot + constant skip width!
+/// Layout: [0..8] fixed_skip_bits | [8..18] slot | [18..23] kind | [23..28] inner_kind
+///       | [28..34] bit_count | [34..40] vec_count | [40..52] qf_idx | [52..64] fixed_len
+@derive(Copy)
+pub struct FastField {
+    pub raw: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ff_slot(ff: FastField) -> u16 {
+    ((ff.raw >> 8) & 0x3FF).to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ff_fixed_skip(ff: FastField) -> u8 {
+    (ff.raw & 0xFF).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ff_kind(ff: FastField) -> u8 {
+    ((ff.raw >> 18) & 0x1F).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ff_qf_idx(ff: FastField) -> u16 {
+    ((ff.raw >> 40) & 0xFFF).to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ff_to_spec(ff: FastField) -> blawpy.serializer.DecoderSpec {
+    let r = ff.raw
+    blawpy.serializer.DecoderSpec {
+        kind: ((r >> 18) & 0x1F).to_u8(),
+        inner_kind: ((r >> 23) & 0x1F).to_u8(),
+        bit_count: ((r >> 28) & 0x3F).to_u8(),
+        vec_count: ((r >> 34) & 0x3F).to_u8(),
+        special: blawpy.serializer.SPEC_NONE,
+        qf_idx: ((r >> 40) & 0xFFF).to_u16(),
+        fixed_len: ((r >> 52) & 0xFFF).to_u16(),
+    }
+}
+
+const FF_SENTINEL: u32 = 0xFFFF_FFFF
+const FF_DYN_FLAG: u32 = 0x8000_0000
+const FF_DYN_MASK: u32 = 0x7FFF_FFFF
+
+priv fn compute_fixed_skip_bits(
+    spec: blawpy.serializer.DecoderSpec,
+    qfs: [blawpy.quantized.QuantizedFloat],
+) -> u8 {
+    match spec.kind {
+        0 => 1
+        3 | 4 => 8
+        5 => 64
+        6 => 32
+        10 => {
+            let qi = spec.qf_idx.to_u64()
+            if qi < qfs.len() && (qfs[qi].encode_flags & 7) == 0 {
+                qfs[qi].bit_count
+            } else { 0 }
+        }
+        13 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 64 } else { 0 }
+        14 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 96 } else { 0 }
+        16 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 128 } else { 0 }
+        21 => {
+            let b = spec.bit_count.to_u32() * 3
+            if b > 0 && b <= 255 { b.to_u8() } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+@overflow(wrap)
+priv fn make_fast_field(
+    spec: blawpy.serializer.DecoderSpec,
+    slot: u16,
+    qfs: [blawpy.quantized.QuantizedFloat],
+) -> FastField {
+    let fb = compute_fixed_skip_bits(spec, qfs).to_u64()
+    let raw = fb
+        | ((slot.to_u64() & 0x3FF) << 8)
+        | ((spec.kind.to_u64() & 0x1F) << 18)
+        | ((spec.inner_kind.to_u64() & 0x1F) << 23)
+        | ((spec.bit_count.to_u64() & 0x3F) << 28)
+        | ((spec.vec_count.to_u64() & 0x3F) << 34)
+        | ((spec.qf_idx.to_u64() & 0xFFF) << 40)
+        | ((spec.fixed_len.to_u64() & 0xFFF) << 52)
+    FastField { raw }
+}
+
+/// Per-class compiled metadata built once at signon.
+pub struct ClassPlan {
+    pub kind: u8
+    pub ser_id: i32
+    pub base_wpn_id: u8
+    pub variant_family: u8
+    pub schema_has_reload: bool
+    pub schema_has_stealthy: bool
+    pub is_grenade: bool
+    pub is_fire: bool
+    pub is_smoke: bool
+    pub grenade_label: str
+    pub watch: WatchTable
+    pub d0: Vec<FastField>
+    pub d1_off: Vec<u32>
+    pub d1_len: Vec<u32>
+    pub d1: Vec<FastField>
+    pub d2_off: Vec<u32>
+    pub d2_len: Vec<u32>
+    pub d2: Vec<FastField>
+}
+
+pub struct CompiledPlan {
+    pub plans: Vec<ClassPlan>  // indexed by class_id
+}
+
+priv fn add_watch(
+    s: blawpy.serializer.Schema,
+    ser_name: str,
+    path: str,
+    slot: u16,
+    mut pairs: Vec<(u64, u16)>,
+) -> bool {
+    if s.resolve_field_key(ser_name, path) is .Some(k) {
+        pairs.push((k, slot))
+        true
+    } else {
+        false
+    }
+}
+
+pub fn CompiledPlan.build(s: blawpy.serializer.Schema, mask: u8) -> CompiledPlan {
+    CompiledPlan.build_filtered(s, mask, FG_ALL)
+}
+
+pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
+    let cap = (s.max_class_id + 1).to_u64()
+    let plans: Vec<ClassPlan> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        plans.push(ClassPlan {
+            kind: CLS_IGNORE,
+            ser_id: -1,
+            base_wpn_id: 0,
+            variant_family: 0,
+            schema_has_reload: false,
+            schema_has_stealthy: false,
+            is_grenade: false,
+            is_fire: false,
+            is_smoke: false,
+            grenade_label: "",
+            watch: WatchTable.empty(),
+            d0: [],
+            d1_off: [],
+            d1_len: [],
+            d1: [],
+            d2_off: [],
+            d2_len: [],
+            d2: [],
+        })
+    }
+
+    for i in 0..s.classes.len() {
+        let cid = s.classes[i].class_id
+        if cid < 0 || cid.to_u64() >= cap { continue }
+        let ucid = cid.to_u64()
+        let name = s.classes[i].network_name
+        let sid = s.class_to_ser[ucid]
+        plans[ucid].ser_id = sid
+
+        if name == "CCSGameRulesProxy" && (mask & MASK_GAME_RULES) != 0 {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_pGameRules.m_bWarmupPeriod", GR_WARMUP, mut pairs)
+            let _ = add_watch(s, name, "m_pGameRules.m_bFreezePeriod", GR_FREEZE, mut pairs)
+            let _ = add_watch(s, name, "m_pGameRules.m_totalRoundsPlayed", GR_TOTAL_ROUNDS, mut pairs)
+            let _ = add_watch(s, name, "m_pGameRules.m_iRoundWinStatus", GR_WIN_STATUS, mut pairs)
+            let _ = add_watch(s, name, "m_pGameRules.m_eRoundWinReason", GR_WIN_REASON, mut pairs)
+            plans[ucid].kind = CLS_GAME_RULES
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if name == "CCSTeam" && (mask & MASK_TEAM) != 0 {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_iTeamNum", TM_NUM, mut pairs)
+            let _ = add_watch(s, name, "m_szClanTeamname", TM_CLAN, mut pairs)
+            plans[ucid].kind = CLS_TEAM
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if name == "CPlantedC4" && (mask & MASK_PLANTED_C4) != 0 {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_nBombSite", C4_SITE, mut pairs)
+            plans[ucid].kind = CLS_PLANTED_C4
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if name == "CCSPlayerController" && (mask & MASK_CONTROLLER) != 0 {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_steamID", CT_STEAMID, mut pairs)
+            let _ = add_watch(s, name, "m_iszPlayerName", CT_NAME, mut pairs)
+            if (field_groups & FG_CTRL_MONEY) != 0 {
+                let _ = add_watch(s, name, "m_pInGameMoneyServices.m_iAccount", CT_MONEY, mut pairs)
+            }
+            let _ = add_watch(s, name, "m_hPlayerPawn", CT_PAWN, mut pairs)
+            let _ = add_watch(s, name, "m_iTeamNum", CT_TEAM, mut pairs)
+            plans[ucid].kind = CLS_CONTROLLER
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if name == "CCSPlayerPawn" && (mask & MASK_PAWN) != 0 {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_iTeamNum", PW_TEAM, mut pairs)
+            let _ = add_watch(s, name, "m_hController", PW_CTRL, mut pairs)
+            let _ = add_watch(s, name, "m_hOriginalController", PW_ORIG_CTRL, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellX", PW_CELL_X, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellY", PW_CELL_Y, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellZ", PW_CELL_Z, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecX", PW_OFF_X, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecY", PW_OFF_Y, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", PW_OFF_Z, mut pairs)
+            if (field_groups & FG_PAWN_ANGLES_SCOPED) != 0 {
+                let _ = add_watch(s, name, "m_angEyeAngles", PW_ANGLES, mut pairs)
+                let _ = add_watch(s, name, "m_bIsScoped", PW_SCOPED, mut pairs)
+            }
+            if (field_groups & FG_PAWN_FLASH) != 0 {
+                let _ = add_watch(s, name, "m_flFlashDuration", PW_FLASH_DUR, mut pairs)
+                let _ = add_watch(s, name, "m_bFlashing", PW_FLASHING, mut pairs)
+            }
+            if (field_groups & FG_PAWN_ACTIVE_WPN) != 0 {
+                let _ = add_watch(s, name, "m_pWeaponServices.m_hActiveWeapon", PW_ACTIVE_WPN, mut pairs)
+            }
+            if (field_groups & FG_PAWN_SNAP_EXTRA) != 0 {
+                let _ = add_watch(s, name, "m_vecVelocity.m_vecX", PW_VX, mut pairs)
+                let _ = add_watch(s, name, "m_vecVelocity.m_vecY", PW_VY, mut pairs)
+                let _ = add_watch(s, name, "m_vecVelocity.m_vecZ", PW_VZ, mut pairs)
+                let _ = add_watch(s, name, "m_iHealth", PW_HEALTH, mut pairs)
+                let _ = add_watch(s, name, "m_ArmorValue", PW_ARMOR, mut pairs)
+                let _ = add_watch(s, name, "m_unCurrentEquipmentValue", PW_EQUIP, mut pairs)
+                let _ = add_watch(s, name, "m_unRoundStartEquipmentValue", PW_EQUIP_RS, mut pairs)
+                let _ = add_watch(s, name, "m_fFlags", PW_FLAGS, mut pairs)
+                let _ = add_watch(s, name, "m_pMovementServices.m_bDucked", PW_CROUCHED, mut pairs)
+                let _ = add_watch(s, name, "m_bIsWalking", PW_WALKING, mut pairs)
+                let _ = add_watch(s, name, "m_bIsDefusing", PW_DEFUSING, mut pairs)
+                let _ = add_watch(s, name, "m_bInBombZone", PW_BOMB_ZONE, mut pairs)
+                let _ = add_watch(s, name, "m_pItemServices.m_bHasHelmet", PW_HELMET, mut pairs)
+                let _ = add_watch(s, name, "m_pItemServices.m_bHasDefuser", PW_DEFUSER, mut pairs)
+                let ammo_slots: [u16; 5] = [13, 14, 15, 16, 17]
+                for ai in 0..5 {
+                    let slot_num = ammo_slots[ai]
+                    let _ = add_watch(s, name, "m_pWeaponServices.m_iAmmo.${slot_num}", PW_AMMO_BASE + ai.to_u16(), mut pairs)
+                }
+            }
+            if (field_groups & FG_PAWN_MY_WEAPONS) != 0 {
+                let _ = add_watch(s, name, "m_pWeaponServices.m_hMyWeapons", PW_WPN_COUNT, mut pairs)
+                for wi in 0..64 {
+                    let _ = add_watch(s, name, "m_pWeaponServices.m_hMyWeapons.${wi}", PW_WPN_BASE + wi.to_u16(), mut pairs)
+                }
+            }
+            plans[ucid].kind = CLS_PAWN
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if (mask & MASK_PROJECTILE) != 0 && (name == "CInferno" || blawpy.tables.grenade_type_for_class(name).is_some()) {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellX", PR_CELL_X, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellY", PR_CELL_Y, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellZ", PR_CELL_Z, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecX", PR_OFF_X, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecY", PR_OFF_Y, mut pairs)
+            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", PR_OFF_Z, mut pairs)
+            let _ = add_watch(s, name, "m_hThrower", PR_THROWER, mut pairs)
+            let _ = add_watch(s, name, "m_hOwnerEntity", PR_OWNER, mut pairs)
+            plans[ucid].kind = CLS_PROJECTILE
+            plans[ucid].is_fire = name == "CInferno"
+            plans[ucid].is_smoke = name == "CSmokeGrenadeProjectile"
+            if blawpy.tables.grenade_type_for_class(name) is .Some(lbl) {
+                plans[ucid].is_grenade = true
+                plans[ucid].grenade_label = lbl
+            } else {
+                plans[ucid].grenade_label = "grenade"
+            }
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        } else if (mask & MASK_WEAPON) != 0 && blawpy.tables.weapon_id_for_class(name) is .Some(wid) {
+            let pairs: Vec<(u64, u16)> = []
+            let _ = add_watch(s, name, "m_AttributeManager.m_Item.m_iItemDefinitionIndex", WP_DEF_IDX, mut pairs)
+            let _ = add_watch(s, name, "m_nSubclassID", WP_SUBCLASS, mut pairs)
+            if (field_groups & FG_WPN_SHOT) != 0 {
+                let _ = add_watch(s, name, "m_iClip1", WP_CLIP1, mut pairs)
+                let _ = add_watch(s, name, "m_fAccuracyPenalty", WP_ACCURACY, mut pairs)
+            }
+            let has_rel = if (field_groups & FG_WPN_SNAP) != 0 {
+                add_watch(s, name, "m_bInReload", WP_IN_RELOAD, mut pairs)
+            } else { false }
+            let has_stl = if (field_groups & FG_WPN_SNAP) != 0 {
+                add_watch(s, name, "m_bStealthy", WP_STEALTHY, mut pairs)
+            } else { false }
+            if (field_groups & FG_WPN_ITEM) != 0 {
+                let _ = add_watch(s, name, "m_hOwnerEntity", WP_OWNER, mut pairs)
+                let _ = add_watch(s, name, "m_OriginalOwnerXuidLow", WP_XUID_LO, mut pairs)
+                let _ = add_watch(s, name, "m_OriginalOwnerXuidHigh", WP_XUID_HI, mut pairs)
+                let _ = add_watch(s, name, "m_flDroppedAtTime", WP_DROPPED_TIME, mut pairs)
+                let _ = add_watch(s, name, "m_bDroppedNearBuyZone", WP_NEAR_BUY, mut pairs)
+            }
+            plans[ucid].kind = CLS_WEAPON
+            plans[ucid].base_wpn_id = wid
+            plans[ucid].variant_family = blawpy.tables.weapon_variant_family(name)
+            plans[ucid].schema_has_reload = has_rel
+            plans[ucid].schema_has_stealthy = has_stl
+            plans[ucid].watch = WatchTable.build(pairs.view_of())
+        }
+    }
+    let qfs = s.qfloats.view_of()
+    for ucid in 0..cap {
+        let sid = plans[ucid].ser_id
+        if plans[ucid].kind != CLS_IGNORE && sid >= 0 && sid.to_u64() < s.serializers.len() {
+            let fields = s.serializers[sid.to_u64()].fields.view_of()
+            let nf = fields.len()
+            let d0: Vec<FastField> = Vec.with_capacity(nf)
+            let d1o: Vec<u32> = Vec.with_capacity(nf)
+            let d1l: Vec<u32> = Vec.with_capacity(nf)
+            let d1: Vec<FastField> = []
+            let d2o: Vec<u32> = []
+            let d2l: Vec<u32> = []
+            let d2: Vec<FastField> = []
+            for fi in 0..nf {
+                let f = fields[fi]
+                let fp = blawpy.field_path.FieldPath.init()
+                fp.d0 = fi.to_i16()
+                d0.push(make_fast_field(f.spec, plans[ucid].watch.get(fp.pack()), qfs))
+                let cs = f.child_ser
+                let is_dyn0 = f.spec.special == blawpy.serializer.SPEC_DYN_ARRAY
+                    || f.spec.special == blawpy.serializer.SPEC_DYN_SER_ARRAY
+                if cs >= 0 && cs.to_u64() < s.serializers.len() {
+                    let cfields = s.serializers[cs.to_u64()].fields.view_of()
+                    if !is_dyn0 {
+                        d1o.push(d1.len().to_u32())
+                        d1l.push(cfields.len().to_u32())
+                        fp.last = 1
+                        for ci in 0..cfields.len() {
+                            let cf = cfields[ci]
+                            fp.d1 = ci.to_i16()
+                            fp.d2 = 0
+                            fp.last = 1
+                            d1.push(make_fast_field(cf.spec, plans[ucid].watch.get(fp.pack()), qfs))
+                            let cs2 = cf.child_ser
+                            let is_dyn1 = cf.spec.special == blawpy.serializer.SPEC_DYN_ARRAY
+                                || cf.spec.special == blawpy.serializer.SPEC_DYN_SER_ARRAY
+                            if cs2 >= 0 && cs2.to_u64() < s.serializers.len() {
+                                let gfields = s.serializers[cs2.to_u64()].fields.view_of()
+                                if !is_dyn1 {
+                                    d2o.push(d2.len().to_u32())
+                                    d2l.push(gfields.len().to_u32())
+                                    fp.last = 2
+                                    for gi in 0..gfields.len() {
+                                        fp.d2 = gi.to_i16()
+                                        d2.push(make_fast_field(gfields[gi].spec, plans[ucid].watch.get(fp.pack()), qfs))
+                                    }
+                                } else if !gfields.is_empty() && gfields[0].child_ser < 0 {
+                                    // Dynamic array of scalars/handles (e.g. m_hMyWeapons[0..63], m_iAmmo[0..31])!
+                                    let any_watched = false
+                                    fp.last = 2
+                                    for gi in 0..64 {
+                                        fp.d2 = gi.to_i16()
+                                        if plans[ucid].watch.get(fp.pack()) != 0 { any_watched = true; break }
+                                    }
+                                    if any_watched {
+                                        d2o.push(d2.len().to_u32())
+                                        d2l.push(64)
+                                        for gi in 0..64 {
+                                            fp.d2 = gi.to_i16()
+                                            d2.push(make_fast_field(gfields[0].spec, plans[ucid].watch.get(fp.pack()), qfs))
+                                        }
+                                    } else {
+                                        let pos = d2.len().to_u32()
+                                        d2.push(make_fast_field(gfields[0].spec, 0, qfs))
+                                        d2o.push(FF_DYN_FLAG | pos)
+                                        d2l.push(1)
+                                    }
+                                } else {
+                                    d2o.push(FF_SENTINEL)
+                                    d2l.push(0)
+                                }
+                            } else {
+                                d2o.push(FF_SENTINEL)
+                                d2l.push(0)
+                            }
+                        }
+                    } else if !cfields.is_empty() && cfields[0].child_ser < 0 {
+                        // Top-level dynamic array of scalars/handles!
+                        let any_watched = false
+                        fp.last = 1
+                        for ci in 0..64 {
+                            fp.d1 = ci.to_i16()
+                            if plans[ucid].watch.get(fp.pack()) != 0 { any_watched = true; break }
+                        }
+                        if !any_watched {
+                            let pos = d1.len().to_u32()
+                            d1.push(make_fast_field(cfields[0].spec, 0, qfs))
+                            d2o.push(FF_SENTINEL)
+                            d2l.push(0)
+                            d1o.push(FF_DYN_FLAG | pos)
+                            d1l.push(1)
+                        } else {
+                            d1o.push(d1.len().to_u32())
+                            d1l.push(64)
+                            for ci in 0..64 {
+                                fp.d1 = ci.to_i16()
+                                d1.push(make_fast_field(cfields[0].spec, plans[ucid].watch.get(fp.pack()), qfs))
+                                d2o.push(FF_SENTINEL)
+                                d2l.push(0)
+                            }
+                        }
+                    } else {
+                        d1o.push(FF_SENTINEL)
+                        d1l.push(0)
+                    }
+                } else {
+                    d1o.push(FF_SENTINEL)
+                    d1l.push(0)
+                }
+            }
+            plans[ucid].d0 = move d0
+            plans[ucid].d1_off = move d1o
+            plans[ucid].d1_len = move d1l
+            plans[ucid].d1 = move d1
+            plans[ucid].d2_off = move d2o
+            plans[ucid].d2_len = move d2l
+            plans[ucid].d2 = move d2
+        }
+    }
+    CompiledPlan { plans }
+}
+
+@cold
+priv fn slow_resolve_ff(
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    ser_id: i32,
+    fp: blawpy.field_path.FieldPath,
+) -> FastField fails { blawpy.error.Error } {
+    let spec = schema.resolve_spec(ser_id, fp)?
+    let slot = plan.watch.get(fp.pack())
+    make_fast_field(spec, slot, schema.qfloats.view_of())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_resolve_ff(
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    ser_id: i32,
+    fp: blawpy.field_path.FieldPath,
+) -> FastField fails { blawpy.error.Error } {
+    let idx0 = fp.d0.to_u64()
+    if fp.last == 0 {
+        let d0 = plan.d0.view_of()
+        if idx0 < d0.len() { return d0[idx0] }
+        return slow_resolve_ff(plan, schema, ser_id, fp)?
+    }
+    let d1o = plan.d1_off.view_of()
+    if idx0 < d1o.len() {
+        let b1 = d1o[idx0]
+        if b1 != FF_SENTINEL {
+            if fp.last == 1 {
+                if (b1 & FF_DYN_FLAG) != 0 {
+                    return plan.d1[(b1 & FF_DYN_MASK).to_u64()]
+                }
+                let idx1 = fp.d1.to_u64()
+                if idx1 < plan.d1_len[idx0].to_u64() {
+                    return plan.d1[b1.to_u64() + idx1]
+                }
+            } else if fp.last == 2 && (b1 & FF_DYN_FLAG) == 0 {
+                let idx1 = fp.d1.to_u64()
+                if idx1 < plan.d1_len[idx0].to_u64() {
+                    let d1_idx = b1.to_u64() + idx1
+                    let b2 = plan.d2_off[d1_idx]
+                    if b2 != FF_SENTINEL {
+                        if (b2 & FF_DYN_FLAG) != 0 {
+                            return plan.d2[(b2 & FF_DYN_MASK).to_u64()]
+                        }
+                        let idx2 = fp.d2.to_u64()
+                        if idx2 < plan.d2_len[d1_idx].to_u64() {
+                            return plan.d2[b2.to_u64() + idx2]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slow_resolve_ff(plan, schema, ser_id, fp)?
+}
+
+/// Fused Huffman field-path decode + O(1) d0/d1/d2 8-byte FastField resolution + inline `limit` tracking!
+/// Writes directly into pre-sized `out` without per-field `Vec.push` capacity checks; returns `(count, limit)`.
+@overflow(wrap)
+priv fn read_and_resolve_fields(
+    mut br: blawpy.bits.BitCursor,
+    fpt: blawpy.field_path.FieldPathTables,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    ser_id: i32,
+    mut out: Vec<FastField>,
+) -> (u64, u64) fails { blawpy.error.Error } {
+    let fp = blawpy.field_path.FieldPath.init()
+    let prefix = fpt.prefix.view_of()
+    if prefix.len() < 4096 {
+        fail blawpy.error.parse_err("field_path prefix table truncated")
+    }
+    let p4096 = prefix[0..4096]
+    let d0 = plan.d0.view_of()
+    let d1o = plan.d1_off.view_of()
+    let d1l = plan.d1_len.view_of()
+    let d1 = plan.d1.view_of()
+    let count: u64 = 0
+    let limit: u64 = 0
+
+    loop {
+        if br.avail < 12 {
+            br.refill()
+        }
+        let op: u32 = if br.avail >= 12 {
+            let entry = p4096[br.buf & 4095]
+            if entry.bits != 0 {
+                br.consume_unchecked(entry.bits.to_u32())
+                entry.op.to_u32()
+            } else {
+                blawpy.field_path.read_op_tree(mut br, fpt)?
+            }
+        } else {
+            blawpy.field_path.read_op_tree(mut br, fpt)?
+        }
+
+        if op == 39 {
+            return (count, limit)
+        }
+
+        let ff = FastField { raw: 0 }
+        if op == 0 {
+            if fp.last == 0 {
+                fp.d0 += 1
+                let idx0 = fp.d0.to_u64()
+                ff = if idx0 < d0.len() { d0[idx0] } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
+            } else if fp.last == 1 {
+                fp.d1 += 1
+                let idx0 = fp.d0.to_u64()
+                ff = if idx0 < d1o.len() && d1o[idx0] != FF_SENTINEL {
+                    let b1 = d1o[idx0]
+                    if (b1 & FF_DYN_FLAG) != 0 {
+                        d1[(b1 & FF_DYN_MASK).to_u64()]
+                    } else if fp.d1.to_u64() < d1l[idx0].to_u64() {
+                        d1[b1.to_u64() + fp.d1.to_u64()]
+                    } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
+                } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
+            } else {
+                fp.inc_last(1)?
+                ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+            }
+        } else {
+            if op <= 3 {
+                if fp.last == 0 {
+                    fp.d0 += (op + 1).to_i16()
+                } else if fp.last == 1 {
+                    fp.d1 += (op + 1).to_i16()
+                } else {
+                    fp.inc_last((op + 1).to_i32())?
+                }
+            } else if op == 4 {
+                let delta = br.read_ubitvarfp()?.to_i32() + 5
+                if fp.last == 0 {
+                    fp.d0 += delta.to_i16()
+                } else if fp.last == 1 {
+                    fp.d1 += delta.to_i16()
+                } else {
+                    fp.inc_last(delta)?
+                }
+            } else if op == 11 && fp.last == 0 {
+                if br.avail < 6 { br.refill() }
+                if br.avail >= 6 {
+                    let raw = br.buf & 63
+                    br.consume_unchecked(6)
+                    fp.d0 += (raw & 7).to_i16() + 2
+                    fp.d1 = ((raw >> 3) & 7).to_i16() + 1
+                    fp.last = 1
+                } else {
+                    fp.inc_last(br.read_bits(3)?.to_i32() + 2)?
+                    fp.push(br.read_bits(3)?.to_i32() + 1)?
+                }
+            } else {
+                blawpy.field_path.apply_rare_op(op, mut fp, mut br)?
+            }
+            ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+        }
+
+        if count < out.len() {
+            out[count] = ff
+        } else {
+            out.push(ff)
+        }
+        count += 1
+        if (ff.raw & 0x3FF00) != 0 { limit = count }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_u64(
+    ff: FastField,
+    qfs: [blawpy.quantized.QuantizedFloat],
+    mut br: blawpy.bits.BitCursor,
+) -> u64 fails { blawpy.error.Error } {
+    let k = ff_kind(ff)
+    if k == 2 { return br.read_uvarint64()? }
+    if k == 1 { return br.read_varint64()?.to_u64() }
+    blawpy.serializer.decode_u64_field(ff_to_spec(ff), qfs, mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_i32(
+    ff: FastField,
+    qfs: [blawpy.quantized.QuantizedFloat],
+    mut br: blawpy.bits.BitCursor,
+) -> i32 fails { blawpy.error.Error } {
+    let k = ff_kind(ff)
+    if k == 2 { return br.read_uvarint64()?.to_i32() }
+    if k == 1 { return br.read_varint64()?.to_i32() }
+    blawpy.serializer.decode_i64_field(ff_to_spec(ff), qfs, mut br)?.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_f32(
+    ff: FastField,
+    qfs: [blawpy.quantized.QuantizedFloat],
+    tick_interval: f32,
+    mut br: blawpy.bits.BitCursor,
+) -> f32 fails { blawpy.error.Error } {
+    let k = ff_kind(ff)
+    if k == 10 { return qfs[ff_qf_idx(ff).to_u64()].decode(mut br)? }
+    if k == 6 { return br.read_f32()? }
+    blawpy.serializer.decode_f32_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_bool(
+    ff: FastField,
+    qfs: [blawpy.quantized.QuantizedFloat],
+    mut br: blawpy.bits.BitCursor,
+) -> bool fails { blawpy.error.Error } {
+    if ff_kind(ff) == 0 { return br.read_bool()? }
+    blawpy.serializer.decode_bool_field(ff_to_spec(ff), qfs, mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_fast_field(
+    ff: FastField,
+    qfs: [blawpy.quantized.QuantizedFloat],
+    mut br: blawpy.bits.BitCursor,
+) fails { blawpy.error.Error } {
+    let fb = ff_fixed_skip(ff)
+    if fb != 0 {
+        br.skip_bits(fb.to_u64())?
+    } else {
+        let k = ff_kind(ff)
+        if k == blawpy.serializer.DEC_I64 || k == blawpy.serializer.DEC_U64 {
+            br.skip_varint()?
+        } else {
+            blawpy.serializer.skip_field_value(ff_to_spec(ff), qfs, mut br)?
+        }
+    }
+}
+
+// ── Dense direct-slot entity structs ──
+
+@derive(Copy)
+pub struct GameRulesState {
+    pub present: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub warmup: bool
+    pub freeze: bool
+    pub total_rounds: i32
+    pub win_status: i32
+    pub win_reason: i32
+}
+
+pub fn GameRulesState.empty() -> GameRulesState {
+    GameRulesState {
+        present: false, active: false, entity_idx: -1, serial: 0,
+        warmup: false, freeze: false, total_rounds: 0, win_status: 0, win_reason: 0,
+    }
+}
+
+pub struct TeamState {
+    pub occupied: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub team_num: i32
+    pub clan_name: str
+}
+
+pub fn TeamState.empty() -> TeamState {
+    TeamState { occupied: false, active: false, entity_idx: -1, serial: 0, team_num: 0, clan_name: "" }
+}
+
+@derive(Copy)
+pub struct PlantedC4State {
+    pub present: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub bomb_site: i32
+    pub has_bomb_site: bool
+}
+
+pub fn PlantedC4State.empty() -> PlantedC4State {
+    PlantedC4State { present: false, active: false, entity_idx: -1, serial: 0, bomb_site: 0, has_bomb_site: false }
+}
+
+pub struct ControllerState {
+    pub occupied: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub steamid: u64
+    pub has_steamid: bool
+    pub name: str
+    pub has_name: bool
+    pub money: i32
+    pub has_money: bool
+    pub money_dirty: bool
+    pub player_pawn: u32
+    pub has_player_pawn: bool
+    pub team: i32
+    pub player_dirty: bool
+}
+
+pub fn ControllerState.empty() -> ControllerState {
+    ControllerState {
+        occupied: false, active: false, entity_idx: -1, serial: 0,
+        steamid: 0, has_steamid: false, name: "", has_name: false,
+        money: 0, has_money: false, money_dirty: false, player_pawn: INVALID_HANDLE, has_player_pawn: false, team: 0,
+        player_dirty: false,
+    }
+}
+
+@derive(Copy)
+pub struct PawnState {
+    pub occupied: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub team: i32
+    pub controller: u32
+    pub has_controller: bool
+    pub orig_controller: u32
+    pub has_orig_controller: bool
+    pub cell_x: i32
+    pub cell_y: i32
+    pub cell_z: i32
+    pub off_x: f32
+    pub off_y: f32
+    pub off_z: f32
+    pub has_origin: bool
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub has_vx: bool
+    pub has_vy: bool
+    pub has_vz: bool
+    pub pitch: f32
+    pub yaw: f32
+    pub has_angles: bool
+    pub health: i32
+    pub armor: i32
+    pub equip: i32
+    pub equip_round_start: i32
+    pub flags: u64
+    pub has_flags: bool
+    pub crouched: bool
+    pub walking: bool
+    pub scoped: bool
+    pub defusing: bool
+    pub flash_duration: f32
+    pub flashing: bool
+    pub in_bomb_zone: bool
+    pub has_helmet: bool
+    pub has_defuser: bool
+    pub active_weapon: u32
+    pub has_active_weapon: bool
+    pub weapon_count: i32
+    pub weapons: [u32; 64]
+    pub weapons_dirty: bool
+    pub flash_dirty: bool
+    pub grenade_ammo: [i32; 5]
+    pub has_grenade_ammo: [bool; 5]
+}
+
+pub fn PawnState.empty() -> PawnState {
+    PawnState {
+        occupied: false, active: false, entity_idx: -1, serial: 0,
+        team: 0, controller: INVALID_HANDLE, has_controller: false,
+        orig_controller: INVALID_HANDLE, has_orig_controller: false,
+        cell_x: 0, cell_y: 0, cell_z: 0, off_x: 0.0, off_y: 0.0, off_z: 0.0, has_origin: false,
+        vx: 0.0, vy: 0.0, vz: 0.0, has_vx: false, has_vy: false, has_vz: false,
+        pitch: 0.0, yaw: 0.0, has_angles: false,
+        health: 0, armor: 0, equip: 0, equip_round_start: 0,
+        flags: 0, has_flags: false, crouched: false, walking: false, scoped: false, defusing: false,
+        flash_duration: 0.0, flashing: false, in_bomb_zone: false, has_helmet: false, has_defuser: false,
+        active_weapon: INVALID_HANDLE, has_active_weapon: false, weapon_count: 0,
+        weapons: [INVALID_HANDLE; 64], weapons_dirty: true, flash_dirty: true, grenade_ammo: [0; 5], has_grenade_ammo: [false; 5],
+    }
+}
+
+@inline(always)
+pub fn PawnState.world_pos(p: PawnState) -> Option<(f32, f32, f32)> {
+    if !p.has_origin { return .None }
+    .Some((
+        blawpy.tables.cell_to_world(p.cell_x, p.off_x),
+        blawpy.tables.cell_to_world(p.cell_y, p.off_y),
+        blawpy.tables.cell_to_world(p.cell_z, p.off_z),
+    ))
+}
+
+@derive(Copy)
+pub struct WeaponState {
+    pub occupied: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub class_id: i32
+    pub base_wpn_id: u8
+    pub variant_family: u8
+    pub schema_has_reload: bool
+    pub schema_has_stealthy: bool
+    pub def_idx: u64
+    pub subclass: u64
+    pub clip1: i32
+    pub has_clip1: bool
+    pub accuracy_penalty: f32
+    pub in_reload: bool
+    pub stealthy: bool
+    pub owner: u32
+    pub has_owner: bool
+    pub xuid_low: u32
+    pub xuid_high: u32
+    pub dropped_time: f32
+    pub near_buy_zone: bool
+}
+
+pub fn WeaponState.empty() -> WeaponState {
+    WeaponState {
+        occupied: false, active: false, entity_idx: -1, serial: 0, class_id: -1,
+        base_wpn_id: 0, variant_family: 0, schema_has_reload: false, schema_has_stealthy: false,
+        def_idx: 0, subclass: 0, clip1: 0, has_clip1: false, accuracy_penalty: 0.0,
+        in_reload: false, stealthy: false, owner: INVALID_HANDLE, has_owner: false,
+        xuid_low: 0, xuid_high: 0, dropped_time: 0.0, near_buy_zone: false,
+    }
+}
+
+@inline(always)
+pub fn WeaponState.resolved_id(w: WeaponState) -> u8 {
+    blawpy.tables.resolve_weapon_variant(w.variant_family, w.base_wpn_id, w.def_idx, w.subclass)
+}
+
+@inline(always)
+pub fn WeaponState.original_owner(w: WeaponState) -> Option<u64> {
+    let id = (w.xuid_high.to_u64() << 32) | w.xuid_low.to_u64()
+    if id > 0 { .Some(id) } else { .None }
+}
+
+pub struct ProjectileState {
+    pub occupied: bool
+    pub active: bool
+    pub entity_idx: i32
+    pub serial: u32
+    pub class_id: i32
+    pub is_grenade: bool
+    pub is_fire: bool
+    pub is_smoke: bool
+    pub grenade_label: str
+    pub cell_x: i32
+    pub cell_y: i32
+    pub cell_z: i32
+    pub off_x: f32
+    pub off_y: f32
+    pub off_z: f32
+    pub has_origin: bool
+    pub thrower: u32
+    pub has_thrower: bool
+    pub owner: u32
+    pub has_owner: bool
+}
+
+pub fn ProjectileState.empty() -> ProjectileState {
+    ProjectileState {
+        occupied: false, active: false, entity_idx: -1, serial: 0, class_id: -1,
+        is_grenade: false, is_fire: false, is_smoke: false, grenade_label: "",
+        cell_x: 0, cell_y: 0, cell_z: 0, off_x: 0.0, off_y: 0.0, off_z: 0.0, has_origin: false,
+        thrower: INVALID_HANDLE, has_thrower: false, owner: INVALID_HANDLE, has_owner: false,
+    }
+}
+
+@inline(always)
+pub fn ProjectileState.world_pos(p: ProjectileState) -> Option<(f32, f32, f32)> {
+    if !p.has_origin { return .None }
+    .Some((
+        blawpy.tables.cell_to_world(p.cell_x, p.off_x),
+        blawpy.tables.cell_to_world(p.cell_y, p.off_y),
+        blawpy.tables.cell_to_world(p.cell_z, p.off_z),
+    ))
+}
+
+/// The complete live entity world for one playback worker.
+pub struct EntityWorld {
+    // 16384-slot dense entity index tables
+    pub slot_kind: Vec<u8>
+    pub slot_pool: Vec<i16>
+    pub slot_class: Vec<i32>
+    pub slot_serial: Vec<u32>
+    pub slot_active: Vec<bool>
+
+    // Dense typed pools
+    pub game_rules: GameRulesState
+    pub planted_c4: PlantedC4State
+    pub teams: Vec<TeamState>
+    pub controllers: Vec<ControllerState>
+    pub pawns: Vec<PawnState>
+    pub weapons: Vec<WeaponState>
+    pub projectiles: Vec<ProjectileState>
+
+    // Per-tick change lists & dirty flags
+    pub updated_pawns: Vec<i16>
+    pub updated_ctrls: Vec<i16>
+    pub updated_teams: Vec<i16>
+    pub deleted_pawns: Vec<EntityId>
+    pub game_rules_dirty: bool
+    pub pawns_flash_dirty: bool
+    pub pawns_item_dirty: bool
+    pub ctrls_money_dirty: bool
+    pub active_proj_count: i32
+
+    // Cached decoded class baselines (invalidated when string_tables.baseline_rev changes)
+    pub cached_baseline_rev: u64
+    pub base_pawn_valid: bool
+    pub base_pawn: PawnState
+    pub base_ctrl_valid: bool
+    pub base_ctrl: ControllerState
+    pub base_gr_valid: bool
+    pub base_gr: GameRulesState
+    pub base_c4_valid: bool
+    pub base_c4: PlantedC4State
+    pub base_team_valid: bool
+    pub base_team: TeamState
+    pub base_wpn_valid: Vec<bool>
+    pub base_wpn: Vec<WeaponState>
+    pub base_proj_valid: Vec<bool>
+    pub base_proj: Vec<ProjectileState>
+
+    // Reusable per-packet scratch (zero alloc in hot loop)
+    pub fp_buf: Vec<blawpy.field_path.FieldPath>
+    pub ff_buf: Vec<FastField>
+    pub str_scratch: std.bytes.Bytes
+    pub tick_interval: f32
+}
+
+const INIT_ENTITY_SLOTS: u64 = 1024
+
+pub fn EntityWorld.new(tick_interval: f32) -> EntityWorld {
+    let slot_kind: Vec<u8> = Vec.with_capacity(INIT_ENTITY_SLOTS)
+    let slot_pool: Vec<i16> = Vec.with_capacity(INIT_ENTITY_SLOTS)
+    let slot_class: Vec<i32> = Vec.with_capacity(INIT_ENTITY_SLOTS)
+    let slot_serial: Vec<u32> = Vec.with_capacity(INIT_ENTITY_SLOTS)
+    let slot_active: Vec<bool> = Vec.with_capacity(INIT_ENTITY_SLOTS)
+    for _ in 0..INIT_ENTITY_SLOTS {
+        slot_kind.push(CLS_IGNORE)
+        slot_pool.push(-1)
+        slot_class.push(-1)
+        slot_serial.push(0)
+        slot_active.push(false)
+    }
+    let ff_buf: Vec<FastField> = Vec.with_capacity(512)
+    for _ in 0..512 { ff_buf.push(FastField { raw: 0 }) }
+    EntityWorld {
+        slot_kind, slot_pool, slot_class, slot_serial, slot_active,
+        game_rules: GameRulesState.empty(),
+        planted_c4: PlantedC4State.empty(),
+        teams: Vec.with_capacity(8),
+        controllers: Vec.with_capacity(64),
+        pawns: Vec.with_capacity(64),
+        weapons: Vec.with_capacity(256),
+        projectiles: Vec.with_capacity(128),
+        updated_pawns: Vec.with_capacity(32),
+        updated_ctrls: Vec.with_capacity(32),
+        updated_teams: Vec.with_capacity(8),
+        deleted_pawns: Vec.with_capacity(8),
+        game_rules_dirty: false,
+        pawns_flash_dirty: false,
+        pawns_item_dirty: false,
+        ctrls_money_dirty: false,
+        active_proj_count: 0,
+        cached_baseline_rev: 0,
+        base_pawn_valid: false,
+        base_pawn: PawnState.empty(),
+        base_ctrl_valid: false,
+        base_ctrl: ControllerState.empty(),
+        base_gr_valid: false,
+        base_gr: GameRulesState.empty(),
+        base_c4_valid: false,
+        base_c4: PlantedC4State.empty(),
+        base_team_valid: false,
+        base_team: TeamState.empty(),
+        base_wpn_valid: [],
+        base_wpn: [],
+        base_proj_valid: [],
+        base_proj: [],
+        fp_buf: Vec.with_capacity(256),
+        ff_buf,
+        str_scratch: std.bytes.Bytes.with_capacity(256),
+        tick_interval,
+    }
+}
+
+pub fn EntityWorld.clear_tick_changes(mut w: EntityWorld) {
+    w.updated_pawns.clear()
+    w.updated_ctrls.clear()
+    w.updated_teams.clear()
+    w.deleted_pawns.clear()
+    w.game_rules_dirty = false
+    w.pawns_flash_dirty = false
+    w.pawns_item_dirty = false
+    w.ctrls_money_dirty = false
+}
+
+priv fn EntityWorld.invalidate_baselines_if_needed(mut w: EntityWorld, rev: u64) {
+    if w.cached_baseline_rev == rev { return }
+    w.cached_baseline_rev = rev
+    w.base_pawn_valid = false
+    w.base_ctrl_valid = false
+    w.base_gr_valid = false
+    w.base_c4_valid = false
+    w.base_team_valid = false
+    for i in 0..w.base_wpn_valid.len() { w.base_wpn_valid[i] = false }
+    for i in 0..w.base_proj_valid.len() { w.base_proj_valid[i] = false }
+}
+
+@cold
+priv fn EntityWorld.grow_slots(mut w: EntityWorld, need: u64) {
+    let cur = w.slot_kind.len()
+    let target = cur
+    while target <= need { target += 1024 }
+    if target > MAX_ENTITIES { target = MAX_ENTITIES }
+    let add = target - cur
+    w.slot_kind.reserve(add)
+    w.slot_pool.reserve(add)
+    w.slot_class.reserve(add)
+    w.slot_serial.reserve(add)
+    w.slot_active.reserve(add)
+    for _ in 0..add {
+        w.slot_kind.push(CLS_IGNORE)
+        w.slot_pool.push(-1)
+        w.slot_class.push(-1)
+        w.slot_serial.push(0)
+        w.slot_active.push(false)
+    }
+}
+
+/// Validate a networked CHandle (14-bit index + serial) and return its pool index if it matches `want_kind`.
+@inline(always)
+pub fn EntityWorld.handle_pool_idx(w: EntityWorld, handle: u32, want_kind: u8) -> i16 {
+    if handle == INVALID_HANDLE { return -1 }
+    let idx = (handle & ENTITY_HANDLE_INDEX_MASK).to_u64()
+    if idx >= w.slot_kind.len() { return -1 }
+    if w.slot_kind[idx] != want_kind { return -1 }
+    let serial = handle >> 14
+    if w.slot_serial[idx] != serial { return -1 }
+    w.slot_pool[idx]
+}
+
+@inline(always)
+pub fn EntityWorld.pawn_controller_idx(w: EntityWorld, pawn_pool: i16) -> i16 {
+    let p = w.pawns[pawn_pool.to_u64()]
+    if p.has_controller {
+        let ci = w.handle_pool_idx(p.controller, CLS_CONTROLLER)
+        if ci >= 0 { return ci }
+    }
+    if p.has_orig_controller {
+        let ci = w.handle_pool_idx(p.orig_controller, CLS_CONTROLLER)
+        if ci >= 0 { return ci }
+    }
+    -1
+}
+
+// ── Field application helpers (one per direct-slot category) ──
+
+priv fn apply_gr_fields(
+    mut gr: GameRulesState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    let n = fp_buf.len()
+    let qfs = schema.qfloats.view_of()
+    let limit = if bit_len.is_some() {
+        let last: u64 = 0
+        for i in 0..n {
+            if plan.watch.get(fp_buf[i].pack()) != 0 { last = i + 1 }
+        }
+        last
+    } else { n }
+
+    for i in 0..limit {
+        let fp = fp_buf[i]
+        let spec = schema.resolve_spec(ser_id, fp)?
+        let slot = plan.watch.get(fp.pack())
+        match slot {
+            0 => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+            1 => { gr.warmup = blawpy.serializer.decode_bool_field(spec, qfs, mut br)? }
+            2 => { gr.freeze = blawpy.serializer.decode_bool_field(spec, qfs, mut br)? }
+            3 => { gr.total_rounds = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            4 => { gr.win_status = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            5 => { gr.win_reason = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            _ => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_team_fields(
+    mut tm: TeamState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    mut str_scratch: std.bytes.Bytes,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    let n = fp_buf.len()
+    let qfs = schema.qfloats.view_of()
+    let limit = if bit_len.is_some() {
+        let last: u64 = 0
+        for i in 0..n {
+            if plan.watch.get(fp_buf[i].pack()) != 0 { last = i + 1 }
+        }
+        last
+    } else { n }
+
+    for i in 0..limit {
+        let fp = fp_buf[i]
+        let spec = schema.resolve_spec(ser_id, fp)?
+        let slot = plan.watch.get(fp.pack())
+        match slot {
+            0 => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+            1 => { tm.team_num = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            2 => { tm.clan_name = blawpy.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)? }
+            _ => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_c4_fields(
+    mut c4: PlantedC4State,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    let n = fp_buf.len()
+    let qfs = schema.qfloats.view_of()
+    let limit = if bit_len.is_some() {
+        let last: u64 = 0
+        for i in 0..n {
+            if plan.watch.get(fp_buf[i].pack()) != 0 { last = i + 1 }
+        }
+        last
+    } else { n }
+
+    for i in 0..limit {
+        let fp = fp_buf[i]
+        let spec = schema.resolve_spec(ser_id, fp)?
+        let slot = plan.watch.get(fp.pack())
+        if slot == C4_SITE {
+            c4.bomb_site = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32()
+            c4.has_bomb_site = true
+        } else {
+            blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_ctrl_fields(
+    mut ct: ControllerState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    mut ff_buf: Vec<FastField>,
+    mut str_scratch: std.bytes.Bytes,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let limit = if bit_len.is_some() { raw_limit } else { cnt }
+    if limit == 0 {
+        if bit_len is .Some(blen) {
+            let consumed = br.bit_pos() - start
+            if consumed < blen { br.skip_bits(blen - consumed)? }
+        }
+        return
+    }
+    let qfs = schema.qfloats.view_of()
+    let ffs = ff_buf.view_of()
+    for i in 0..limit {
+        let ff = ffs[i]
+        let slot = ff_slot(ff)
+        if slot == 0 {
+            skip_fast_field(ff, qfs, mut br)?
+            continue
+        }
+        let spec = ff_to_spec(ff)
+        match slot {
+            1 => { ct.steamid = blawpy.serializer.decode_u64_field(spec, qfs, mut br)?; ct.has_steamid = true; ct.player_dirty = true }
+            2 => { ct.name = blawpy.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)?; ct.has_name = true; ct.player_dirty = true }
+            3 => { ct.money = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.has_money = true; ct.money_dirty = true }
+            4 => { ct.player_pawn = blawpy.serializer.decode_u64_field(spec, qfs, mut br)?.to_u32(); ct.has_player_pawn = true }
+            5 => { ct.team = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.player_dirty = true }
+            _ => skip_fast_field(ff, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_pawn_fields(
+    mut pw: PawnState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    tick_interval: f32,
+    mut ff_buf: Vec<FastField>,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let limit = if bit_len.is_some() { raw_limit } else { cnt }
+    if limit == 0 {
+        if bit_len is .Some(blen) {
+            let consumed = br.bit_pos() - start
+            if consumed < blen { br.skip_bits(blen - consumed)? }
+        }
+        return
+    }
+    let qfs = schema.qfloats.view_of()
+    let ffs = ff_buf.view_of()
+    for i in 0..limit {
+        let ff = ffs[i]
+        let slot = ff_slot(ff)
+        if slot == 0 {
+            skip_fast_field(ff, qfs, mut br)?
+            continue
+        }
+        if slot >= PW_WPN_BASE && slot < PW_WPN_BASE + 64 {
+            let wi = (slot - PW_WPN_BASE).to_u64()
+            pw.weapons[wi] = fast_u64(ff, qfs, mut br)?.to_u32()
+            pw.weapons_dirty = true
+            continue
+        }
+        if slot >= PW_AMMO_BASE && slot < PW_AMMO_BASE + 5 {
+            let ai = (slot - PW_AMMO_BASE).to_u64()
+            pw.grenade_ammo[ai] = fast_u64(ff, qfs, mut br)?.to_i32()
+            pw.has_grenade_ammo[ai] = true
+            continue
+        }
+        match slot {
+            1 => { pw.team = fast_i32(ff, qfs, mut br)? }
+            2 => { pw.controller = fast_u64(ff, qfs, mut br)?.to_u32(); pw.has_controller = true }
+            3 => { pw.orig_controller = fast_u64(ff, qfs, mut br)?.to_u32(); pw.has_orig_controller = true }
+            4 => { pw.cell_x = fast_i32(ff, qfs, mut br)? }
+            5 => { pw.cell_y = fast_i32(ff, qfs, mut br)? }
+            6 => { pw.cell_z = fast_i32(ff, qfs, mut br)? }
+            7 => { pw.off_x = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_origin = true }
+            8 => { pw.off_y = fast_f32(ff, qfs, tick_interval, mut br)? }
+            9 => { pw.off_z = fast_f32(ff, qfs, tick_interval, mut br)? }
+            10 => { pw.vx = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_vx = true }
+            11 => { pw.vy = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_vy = true }
+            12 => { pw.vz = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_vz = true }
+            13 => {
+                let ang = blawpy.serializer.decode_qangle_field(ff_to_spec(ff), qfs, mut br)?
+                pw.pitch = ang[0]
+                pw.yaw = ang[1]
+                pw.has_angles = true
+            }
+            14 => { pw.health = fast_i32(ff, qfs, mut br)? }
+            15 => { pw.armor = fast_i32(ff, qfs, mut br)? }
+            16 => { pw.equip = fast_i32(ff, qfs, mut br)? }
+            17 => { pw.equip_round_start = fast_i32(ff, qfs, mut br)? }
+            18 => { pw.flags = fast_u64(ff, qfs, mut br)?; pw.has_flags = true }
+            19 => { pw.crouched = fast_bool(ff, qfs, mut br)? }
+            20 => { pw.walking = fast_bool(ff, qfs, mut br)? }
+            21 => { pw.scoped = fast_bool(ff, qfs, mut br)? }
+            22 => { pw.defusing = fast_bool(ff, qfs, mut br)? }
+            23 => { pw.flash_duration = fast_f32(ff, qfs, tick_interval, mut br)?; pw.flash_dirty = true }
+            24 => { pw.flashing = fast_bool(ff, qfs, mut br)? }
+            25 => { pw.in_bomb_zone = fast_bool(ff, qfs, mut br)? }
+            26 => { pw.has_helmet = fast_bool(ff, qfs, mut br)? }
+            27 => { pw.has_defuser = fast_bool(ff, qfs, mut br)? }
+            28 => { pw.active_weapon = fast_u64(ff, qfs, mut br)?.to_u32(); pw.has_active_weapon = true }
+            29 => {
+                let cnt = fast_i32(ff, qfs, mut br)?
+                let clamped = if cnt < 0 { 0 } else if cnt > 64 { 64 } else { cnt }
+                if clamped < pw.weapon_count {
+                    for wi in clamped.to_u64()..pw.weapon_count.to_u64() {
+                        pw.weapons[wi] = INVALID_HANDLE
+                    }
+                }
+                pw.weapon_count = clamped
+                pw.weapons_dirty = true
+            }
+            _ => skip_fast_field(ff, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_weapon_fields(
+    mut wp: WeaponState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    tick_interval: f32,
+    mut ff_buf: Vec<FastField>,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let limit = if bit_len.is_some() { raw_limit } else { cnt }
+    if limit == 0 {
+        if bit_len is .Some(blen) {
+            let consumed = br.bit_pos() - start
+            if consumed < blen { br.skip_bits(blen - consumed)? }
+        }
+        return
+    }
+    let qfs = schema.qfloats.view_of()
+    let ffs = ff_buf.view_of()
+    for i in 0..limit {
+        let ff = ffs[i]
+        let slot = ff_slot(ff)
+        if slot == 0 {
+            skip_fast_field(ff, qfs, mut br)?
+            continue
+        }
+        match slot {
+            1 => { wp.def_idx = fast_u64(ff, qfs, mut br)? }
+            2 => { wp.subclass = fast_u64(ff, qfs, mut br)? }
+            3 => { wp.clip1 = fast_i32(ff, qfs, mut br)?; wp.has_clip1 = true }
+            4 => { wp.accuracy_penalty = fast_f32(ff, qfs, tick_interval, mut br)? }
+            5 => { wp.in_reload = fast_bool(ff, qfs, mut br)? }
+            6 => { wp.stealthy = fast_bool(ff, qfs, mut br)? }
+            7 => { wp.owner = fast_u64(ff, qfs, mut br)?.to_u32(); wp.has_owner = true }
+            8 => { wp.xuid_low = fast_u64(ff, qfs, mut br)?.to_u32() }
+            9 => { wp.xuid_high = fast_u64(ff, qfs, mut br)?.to_u32() }
+            10 => { wp.dropped_time = fast_f32(ff, qfs, tick_interval, mut br)? }
+            11 => { wp.near_buy_zone = fast_bool(ff, qfs, mut br)? }
+            _ => skip_fast_field(ff, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn apply_proj_fields(
+    mut pr: ProjectileState,
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    plan: ClassPlan,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    tick_interval: f32,
+    mut ff_buf: Vec<FastField>,
+    bit_len: Option<u64>,
+) fails { blawpy.error.Error } {
+    let start = br.bit_pos()
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let limit = if bit_len.is_some() { raw_limit } else { cnt }
+    if limit == 0 {
+        if bit_len is .Some(blen) {
+            let consumed = br.bit_pos() - start
+            if consumed < blen { br.skip_bits(blen - consumed)? }
+        }
+        return
+    }
+    let qfs = schema.qfloats.view_of()
+    let ffs = ff_buf.view_of()
+    for i in 0..limit {
+        let ff = ffs[i]
+        let slot = ff_slot(ff)
+        if slot == 0 {
+            skip_fast_field(ff, qfs, mut br)?
+            continue
+        }
+        match slot {
+            1 => { pr.cell_x = fast_i32(ff, qfs, mut br)? }
+            2 => { pr.cell_y = fast_i32(ff, qfs, mut br)? }
+            3 => { pr.cell_z = fast_i32(ff, qfs, mut br)? }
+            4 => { pr.off_x = fast_f32(ff, qfs, tick_interval, mut br)?; pr.has_origin = true }
+            5 => { pr.off_y = fast_f32(ff, qfs, tick_interval, mut br)? }
+            6 => { pr.off_z = fast_f32(ff, qfs, tick_interval, mut br)? }
+            7 => { pr.thrower = fast_u64(ff, qfs, mut br)?.to_u32(); pr.has_thrower = true }
+            8 => { pr.owner = fast_u64(ff, qfs, mut br)?.to_u32(); pr.has_owner = true }
+            _ => skip_fast_field(ff, qfs, mut br)?
+        }
+    }
+    if bit_len is .Some(blen) {
+        let consumed = br.bit_pos() - start
+        if consumed < blen { br.skip_bits(blen - consumed)? }
+    }
+}
+
+priv fn skip_all_fields(
+    mut br: blawpy.bits.BitCursor,
+    ser_id: i32,
+    schema: blawpy.serializer.Schema,
+    fpt: blawpy.field_path.FieldPathTables,
+    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+) fails { blawpy.error.Error } {
+    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    let qfs = schema.qfloats.view_of()
+    for i in 0..fp_buf.len() {
+        let spec = schema.resolve_spec(ser_id, fp_buf[i])?
+        blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+    }
+}
+
+// ── Pool slot allocation & release ──
+
+priv fn alloc_pawn_slot(mut w: EntityWorld) -> i16 {
+    for i in 0..w.pawns.len() {
+        if !w.pawns[i].occupied { return i.to_i16() }
+    }
+    let idx = w.pawns.len().to_i16()
+    w.pawns.push(PawnState.empty())
+    idx
+}
+
+priv fn alloc_ctrl_slot(mut w: EntityWorld) -> i16 {
+    for i in 0..w.controllers.len() {
+        if !w.controllers[i].occupied { return i.to_i16() }
+    }
+    let idx = w.controllers.len().to_i16()
+    w.controllers.push(ControllerState.empty())
+    idx
+}
+
+priv fn alloc_team_slot(mut w: EntityWorld) -> i16 {
+    for i in 0..w.teams.len() {
+        if !w.teams[i].occupied { return i.to_i16() }
+    }
+    let idx = w.teams.len().to_i16()
+    w.teams.push(TeamState.empty())
+    idx
+}
+
+priv fn alloc_wpn_slot(mut w: EntityWorld) -> i16 {
+    for i in 0..w.weapons.len() {
+        if !w.weapons[i].occupied { return i.to_i16() }
+    }
+    let idx = w.weapons.len().to_i16()
+    w.weapons.push(WeaponState.empty())
+    idx
+}
+
+priv fn alloc_proj_slot(mut w: EntityWorld) -> i16 {
+    for i in 0..w.projectiles.len() {
+        if !w.projectiles[i].occupied { return i.to_i16() }
+    }
+    let idx = w.projectiles.len().to_i16()
+    w.projectiles.push(ProjectileState.empty())
+    idx
+}
+
+priv fn EntityWorld.delete_slot(mut w: EntityWorld, idx: u64) {
+    let k = w.slot_kind[idx]
+    let pi = w.slot_pool[idx]
+    if k == CLS_PAWN && pi >= 0 {
+        let upi = pi.to_u64()
+        w.deleted_pawns.push(EntityId { index: w.pawns[upi].entity_idx, serial: w.pawns[upi].serial })
+        w.pawns[upi].occupied = false
+        w.pawns[upi].active = false
+        w.pawns_item_dirty = true
+    } else if k == CLS_CONTROLLER && pi >= 0 {
+        w.controllers[pi.to_u64()].occupied = false
+        w.controllers[pi.to_u64()].active = false
+    } else if k == CLS_TEAM && pi >= 0 {
+        w.teams[pi.to_u64()].occupied = false
+        w.teams[pi.to_u64()].active = false
+    } else if k == CLS_GAME_RULES && w.game_rules.entity_idx == idx.to_i32() {
+        w.game_rules.present = false
+        w.game_rules.active = false
+        w.game_rules_dirty = true
+    } else if k == CLS_PLANTED_C4 && w.planted_c4.entity_idx == idx.to_i32() {
+        w.planted_c4.present = false
+        w.planted_c4.active = false
+    } else if k == CLS_WEAPON && pi >= 0 {
+        w.weapons[pi.to_u64()].occupied = false
+        w.weapons[pi.to_u64()].active = false
+    } else if k == CLS_PROJECTILE && pi >= 0 {
+        if w.projectiles[pi.to_u64()].active { w.active_proj_count -= 1 }
+        w.projectiles[pi.to_u64()].occupied = false
+        w.projectiles[pi.to_u64()].active = false
+    }
+    w.slot_kind[idx] = CLS_IGNORE
+    w.slot_pool[idx] = -1
+    w.slot_class[idx] = -1
+    w.slot_active[idx] = false
+}
+
+priv fn EntityWorld.leave_slot(mut w: EntityWorld, idx: u64) {
+    let k = w.slot_kind[idx]
+    let pi = w.slot_pool[idx]
+    w.slot_active[idx] = false
+    if k == CLS_PAWN && pi >= 0 {
+        w.pawns[pi.to_u64()].active = false
+    } else if k == CLS_CONTROLLER && pi >= 0 {
+        w.controllers[pi.to_u64()].active = false
+    } else if k == CLS_TEAM && pi >= 0 {
+        w.teams[pi.to_u64()].active = false
+    } else if k == CLS_GAME_RULES && w.game_rules.entity_idx == idx.to_i32() {
+        w.game_rules.active = false
+    } else if k == CLS_PLANTED_C4 && w.planted_c4.entity_idx == idx.to_i32() {
+        w.planted_c4.active = false
+    } else if k == CLS_WEAPON && pi >= 0 {
+        w.weapons[pi.to_u64()].active = false
+    } else if k == CLS_PROJECTILE && pi >= 0 {
+        if w.projectiles[pi.to_u64()].active { w.active_proj_count -= 1 }
+        w.projectiles[pi.to_u64()].active = false
+    }
+}
+
+/// Apply one `CsvcMsgPacketEntities` delta to `EntityWorld`.
+pub fn EntityWorld.apply_packet_entities(
+    mut w: EntityWorld,
+    pkt: blawpy.wire.PacketEntitiesSlice,
+    schema: blawpy.serializer.Schema,
+    compiled: CompiledPlan,
+    tables: blawpy.string_table.StringTables,
+    fpt: blawpy.field_path.FieldPathTables,
+) fails { blawpy.error.Error } {
+    if pkt.updated_entries <= 0 { return }
+    w.invalidate_baselines_if_needed(tables.baseline_rev)
+
+    let br = blawpy.bits.BitCursor.new(pkt.entity_data)
+    let has_lengths = !pkt.serialized_entities.is_empty()
+    let len_cur = blawpy.bits.ByteCursor.new(pkt.serialized_entities)
+    let plans = compiled.plans.view_of()
+    let class_bits = schema.class_id_bits
+    let entity_index: i32 = -1
+
+    for _ in 0..pkt.updated_entries.to_u64() {
+        let delta = br.read_ubitvar()?.to_i32()
+        entity_index += delta + 1
+        if entity_index < 0 || entity_index.to_u64() >= MAX_ENTITIES {
+            fail blawpy.error.parse_err("entity index ${entity_index} out of range")
+        }
+        let uidx = entity_index.to_u64()
+        if uidx >= w.slot_kind.len() {
+            w.grow_slots(uidx)
+        }
+        let cmd = br.read_bits(2)?.to_u8()
+
+        if cmd == 0 {
+            // Update (0b00) — ~98% of all entries!
+            if pkt.has_pvs_vis_bits > 0 && (br.read_bits(2)? & 1) != 0 {
+                continue
+            }
+            let blen: Option<u64> = if has_lengths { .Some(len_cur.read_uvarint32()?.to_u64()) } else { .None }
+            let kind = w.slot_kind[uidx]
+            if kind == CLS_IGNORE {
+                if blen is .Some(n) {
+                    br.skip_bits(n)?
+                } else {
+                    let cid = w.slot_class[uidx]
+                    if cid < 0 || cid.to_u64() >= plans.len() {
+                        fail blawpy.error.parse_err("update for unknown skipped entity ${entity_index}")
+                    }
+                    skip_all_fields(mut br, plans[cid.to_u64()].ser_id, schema, fpt, mut w.fp_buf)?
+                }
+                continue
+            }
+
+            let cid = w.slot_class[uidx]
+            let ucid = cid.to_u64()
+            let ser_id = plans[ucid].ser_id
+            w.slot_active[uidx] = true
+            let pi = w.slot_pool[uidx]
+            match kind {
+                1 => {
+                    let upi = pi.to_u64()
+                    let was_active = w.pawns[upi].active
+                    w.pawns[upi].active = true
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    if !was_active {
+                        w.pawns[upi].flash_dirty = true
+                        w.pawns_item_dirty = true
+                    }
+                    if w.pawns[upi].flash_dirty { w.pawns_flash_dirty = true }
+                    if w.pawns[upi].weapons_dirty { w.pawns_item_dirty = true }
+                    w.updated_pawns.push(pi)
+                }
+                2 => {
+                    let upi = pi.to_u64()
+                    w.controllers[upi].active = true
+                    apply_ctrl_fields(mut w.controllers[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                    if w.controllers[upi].money_dirty { w.ctrls_money_dirty = true }
+                    w.updated_ctrls.push(pi)
+                }
+                3 => {
+                    w.game_rules.active = true
+                    apply_gr_fields(mut w.game_rules, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                    w.game_rules_dirty = true
+                }
+                4 => {
+                    let upi = pi.to_u64()
+                    w.teams[upi].active = true
+                    apply_team_fields(mut w.teams[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, blen)?
+                    w.updated_teams.push(pi)
+                }
+                5 => {
+                    w.planted_c4.active = true
+                    apply_c4_fields(mut w.planted_c4, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                }
+                6 => {
+                    let upi = pi.to_u64()
+                    w.weapons[upi].active = true
+                    apply_weapon_fields(mut w.weapons[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                }
+                7 => {
+                    let upi = pi.to_u64()
+                    if !w.projectiles[upi].active {
+                        w.projectiles[upi].active = true
+                        w.active_proj_count += 1
+                    }
+                    apply_proj_fields(mut w.projectiles[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                }
+                _ => {}
+            }
+            continue
+        }
+
+        if (cmd & 1) != 0 {
+            // Leave or Delete
+            if (cmd & 2) != 0 {
+                w.delete_slot(uidx)
+            } else {
+                w.leave_slot(uidx)
+            }
+            continue
+        }
+
+        // Create (0b10)
+            let blen: Option<u64> = if has_lengths { .Some(len_cur.read_uvarint32()?.to_u64()) } else { .None }
+            let cid = br.read_bits(class_bits)?.to_i32()
+            let serial = br.read_bits(NUM_SERIAL_NUM_BITS)?.to_u32()
+            let _ = br.read_uvarint32()? // unknown protocol varint
+
+            // Replace any prior occupant
+            if w.slot_kind[uidx] != CLS_IGNORE {
+                w.delete_slot(uidx)
+            }
+            w.slot_class[uidx] = cid
+            w.slot_serial[uidx] = serial
+            w.slot_active[uidx] = true
+
+            if cid < 0 || cid.to_u64() >= plans.len() {
+                fail blawpy.error.parse_err("invalid class id ${cid}")
+            }
+            let ucid = cid.to_u64()
+            let kind = plans[ucid].kind
+            let ser_id = plans[ucid].ser_id
+            if ser_id < 0 {
+                fail blawpy.error.parse_err("missing serializer for class id ${cid}")
+            }
+
+            if kind == CLS_IGNORE {
+                if blen is .Some(n) {
+                    br.skip_bits(n)?
+                } else {
+                    skip_all_fields(mut br, ser_id, schema, fpt, mut w.fp_buf)?
+                }
+                continue
+            }
+
+            w.slot_kind[uidx] = kind
+            match kind {
+                1 => {
+                    if !w.base_pawn_valid {
+                        let bp = PawnState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                        }
+                        w.base_pawn = bp
+                        w.base_pawn_valid = true
+                    }
+                    let pi = alloc_pawn_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let p = w.base_pawn
+                    p.occupied = true
+                    p.active = true
+                    p.entity_idx = entity_index
+                    p.serial = serial
+                    p.weapons_dirty = true
+                    p.flash_dirty = true
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    w.pawns[pi.to_u64()] = p
+                    w.updated_pawns.push(pi)
+                    w.pawns_flash_dirty = true
+                    w.pawns_item_dirty = true
+                }
+                2 => {
+                    if !w.base_ctrl_valid {
+                        let bc = ControllerState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_ctrl_fields(mut bc, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, .None)?
+                        }
+                        w.base_ctrl = move bc
+                        w.base_ctrl_valid = true
+                    }
+                    let pi = alloc_ctrl_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let ct = w.base_ctrl.clone()
+                    ct.occupied = true
+                    ct.active = true
+                    ct.entity_idx = entity_index
+                    ct.serial = serial
+                    ct.player_dirty = true
+                    ct.money_dirty = true
+                    apply_ctrl_fields(mut ct, mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                    w.controllers[pi.to_u64()] = move ct
+                    w.updated_ctrls.push(pi)
+                    w.ctrls_money_dirty = true
+                }
+                3 => {
+                    if !w.base_gr_valid {
+                        let bg = GameRulesState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_gr_fields(mut bg, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, .None)?
+                        }
+                        w.base_gr = bg
+                        w.base_gr_valid = true
+                    }
+                    let gr = w.base_gr
+                    gr.present = true
+                    gr.active = true
+                    gr.entity_idx = entity_index
+                    gr.serial = serial
+                    apply_gr_fields(mut gr, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                    w.game_rules = gr
+                    w.game_rules_dirty = true
+                }
+                4 => {
+                    if !w.base_team_valid {
+                        let bt = TeamState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_team_fields(mut bt, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, .None)?
+                        }
+                        w.base_team = move bt
+                        w.base_team_valid = true
+                    }
+                    let pi = alloc_team_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let tm = w.base_team.clone()
+                    tm.occupied = true
+                    tm.active = true
+                    tm.entity_idx = entity_index
+                    tm.serial = serial
+                    apply_team_fields(mut tm, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, blen)?
+                    w.teams[pi.to_u64()] = move tm
+                    w.updated_teams.push(pi)
+                }
+                5 => {
+                    if !w.base_c4_valid {
+                        let bc4 = PlantedC4State.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_c4_fields(mut bc4, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, .None)?
+                        }
+                        w.base_c4 = bc4
+                        w.base_c4_valid = true
+                    }
+                    let c4 = w.base_c4
+                    c4.present = true
+                    c4.active = true
+                    c4.entity_idx = entity_index
+                    c4.serial = serial
+                    apply_c4_fields(mut c4, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                    w.planted_c4 = c4
+                }
+                6 => {
+                    while w.base_wpn_valid.len() <= ucid {
+                        w.base_wpn_valid.push(false)
+                        w.base_wpn.push(WeaponState.empty())
+                    }
+                    if !w.base_wpn_valid[ucid] {
+                        let bw = WeaponState.empty()
+                        bw.class_id = cid
+                        bw.base_wpn_id = plans[ucid].base_wpn_id
+                        bw.variant_family = plans[ucid].variant_family
+                        bw.schema_has_reload = plans[ucid].schema_has_reload
+                        bw.schema_has_stealthy = plans[ucid].schema_has_stealthy
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_weapon_fields(mut bw, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                        }
+                        w.base_wpn[ucid] = bw
+                        w.base_wpn_valid[ucid] = true
+                    }
+                    let pi = alloc_wpn_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let wp = w.base_wpn[ucid]
+                    wp.occupied = true
+                    wp.active = true
+                    wp.entity_idx = entity_index
+                    wp.serial = serial
+                    apply_weapon_fields(mut wp, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    w.weapons[pi.to_u64()] = wp
+                }
+                7 => {
+                    while w.base_proj_valid.len() <= ucid {
+                        w.base_proj_valid.push(false)
+                        w.base_proj.push(ProjectileState.empty())
+                    }
+                    if !w.base_proj_valid[ucid] {
+                        let bpr = ProjectileState.empty()
+                        bpr.class_id = cid
+                        bpr.is_grenade = plans[ucid].is_grenade
+                        bpr.is_fire = plans[ucid].is_fire
+                        bpr.is_smoke = plans[ucid].is_smoke
+                        bpr.grenade_label = plans[ucid].grenade_label.clone()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            apply_proj_fields(mut bpr, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                        }
+                        w.base_proj[ucid] = move bpr
+                        w.base_proj_valid[ucid] = true
+                    }
+                    let pi = alloc_proj_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let pr = w.base_proj[ucid].clone()
+                    pr.occupied = true
+                    pr.active = true
+                    pr.entity_idx = entity_index
+                    pr.serial = serial
+                    apply_proj_fields(mut pr, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    w.projectiles[pi.to_u64()] = move pr
+                    w.active_proj_count += 1
+                }
+                _ => {}
+            }
+    }
+}

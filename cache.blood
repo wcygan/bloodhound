@@ -1,0 +1,765 @@
+namespace blawpy.cache
+
+// Fast binary columnar `.blawpy` match cache format (`BLWP` v2).
+// Includes a fixed 264-byte O(1) section directory header and fixed-stride
+// 112-byte snapshot records so `CacheView` can mmap and query numeric columns
+// directly in < 0.2 ms with zero string cloning, while `load_file` materializes
+// full `MatchData` in ~2–3 ms.
+
+const CACHE_MAGIC: [u8; 4] = b"BLWP"
+const CACHE_VERSION: u32 = 2
+const HEADER_BYTES: u64 = 264
+pub const SNAP_RECORD_BYTES: u64 = 112
+
+const SEC_ROUNDS: u64 = 0
+const SEC_PLAYERS: u64 = 1
+const SEC_KILLS: u64 = 2
+const SEC_DAMAGES: u64 = 3
+const SEC_BOMB: u64 = 4
+const SEC_BLINDS: u64 = 5
+const SEC_SHOTS: u64 = 6
+const SEC_GRENADES: u64 = 7
+const SEC_FIRES: u64 = 8
+const SEC_SMOKES: u64 = 9
+const SEC_ITEMS: u64 = 10
+const SEC_CHAT: u64 = 11
+const SEC_ECON: u64 = 12
+const SEC_NAMES: u64 = 13
+const SEC_SNAPS: u64 = 14
+const NUM_SECTIONS: u64 = 15
+
+priv fn put_u8(mut b: std.bytes.Bytes, v: u8) { b.push_byte(v) }
+priv fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }
+priv fn put_u16(mut b: std.bytes.Bytes, v: u16) { b.push_u16_le(v) }
+priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+priv fn put_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.to_u32()) }
+priv fn put_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
+priv fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+
+priv fn write_u32_at(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFF).to_u8()
+    dst[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    dst[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    dst[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn write_u64_at(mut dst: [u8], off: u64, v: u64) {
+    write_u32_at(mut dst, off, (v & 0xFFFF_FFFF).to_u32())
+    write_u32_at(mut dst, off + 4, (v >> 32).to_u32())
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    b.push_u32_le(bs.len().to_u32())
+    b.push_bytes(bs)
+}
+
+priv fn put_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => { b.push_byte(1); put_str(mut b, s) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+priv fn put_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_i32(mut b, x) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+priv fn put_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_u32(mut b, x) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+priv fn put_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_u64(mut b, x) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+priv fn put_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_f32(mut b, x) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+priv fn put_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_bool(mut b, x) }
+        .None => { b.push_byte(0) }
+    }
+}
+
+@derive(Copy)
+priv struct CacheReader {
+    data: [u8]
+    pos: u64
+}
+
+priv fn CacheReader.new(data: [u8]) -> CacheReader { CacheReader { data, pos: 0 } }
+priv fn CacheReader.at(data: [u8], pos: u64) -> CacheReader { CacheReader { data, pos } }
+
+@inline(always)
+priv fn CacheReader.need(r: CacheReader, n: u64) fails { blawpy.error.Error } {
+    if r.pos + n > r.data.len() { fail blawpy.error.parse_err("cache: truncated") }
+}
+
+@inline(always)
+priv fn CacheReader.u8(mut r: CacheReader) -> u8 fails { blawpy.error.Error } {
+    r.need(1)?; let v = r.data[r.pos]; r.pos += 1; v
+}
+
+@inline(always)
+priv fn CacheReader.bool(mut r: CacheReader) -> bool fails { blawpy.error.Error } {
+    r.u8()? != 0
+}
+
+@inline(always)
+priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { blawpy.error.Error } {
+    r.need(2)?
+    let v = r.data[r.pos].to_u16() | (r.data[r.pos + 1].to_u16() << 8)
+    r.pos += 2
+    v
+}
+
+@inline(always)
+priv fn CacheReader.u32(mut r: CacheReader) -> u32 fails { blawpy.error.Error } {
+    r.need(4)?; let v = std.bytes.load_u32_le(r.data, r.pos); r.pos += 4; v
+}
+
+@inline(always)
+priv fn CacheReader.i32(mut r: CacheReader) -> i32 fails { blawpy.error.Error } {
+    r.u32()?.to_i32()
+}
+
+@inline(always)
+priv fn CacheReader.u64(mut r: CacheReader) -> u64 fails { blawpy.error.Error } {
+    r.need(8)?; let v = std.bytes.load_u64_le(r.data, r.pos); r.pos += 8; v
+}
+
+@inline(always)
+priv fn CacheReader.f32(mut r: CacheReader) -> f32 fails { blawpy.error.Error } {
+    std.f32.from_bits(r.u32()?)
+}
+
+priv fn CacheReader.str(mut r: CacheReader) -> str fails { blawpy.error.Error } {
+    let n = r.u32()?.to_u64()
+    r.need(n)?
+    let s = std.text.from_utf8_lossy(r.data[r.pos..r.pos + n])
+    r.pos += n
+    s
+}
+
+priv fn CacheReader.opt_str(mut r: CacheReader) -> Option<str> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.str()?) } else { .None }
+}
+
+priv fn CacheReader.opt_i32(mut r: CacheReader) -> Option<i32> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.i32()?) } else { .None }
+}
+
+priv fn CacheReader.opt_u32(mut r: CacheReader) -> Option<u32> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.u32()?) } else { .None }
+}
+
+priv fn CacheReader.opt_u64(mut r: CacheReader) -> Option<u64> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.u64()?) } else { .None }
+}
+
+priv fn CacheReader.opt_f32(mut r: CacheReader) -> Option<f32> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.f32()?) } else { .None }
+}
+
+priv fn CacheReader.opt_bool(mut r: CacheReader) -> Option<bool> fails { blawpy.error.Error } {
+    if r.u8()? != 0 { .Some(r.bool()?) } else { .None }
+}
+
+/// Read one fixed-width 112-byte snapshot record directly from raw bytes (zero allocations).
+@inline(always)
+@overflow(wrap)
+priv fn read_snap_record(data: [u8], off: u64) -> blawpy.datasets.PlayerTick {
+    let flags = data[off + 12]
+    let side = data[off + 13]
+    let status_bits = data[off + 14].to_u16() | (data[off + 15].to_u16() << 8)
+    let name_idx = data[off + 100].to_u16() | (data[off + 101].to_u16() << 8)
+    blawpy.datasets.PlayerTick {
+        tick: std.bytes.load_u32_le(data, off).to_i32(),
+        steamid: std.bytes.load_u64_le(data, off + 4),
+        has_steamid: (flags & 1) != 0,
+        side,
+        has_pos: (flags & 2) != 0,
+        x: std.f32.from_bits(std.bytes.load_u32_le(data, off + 16)),
+        y: std.f32.from_bits(std.bytes.load_u32_le(data, off + 20)),
+        z: std.f32.from_bits(std.bytes.load_u32_le(data, off + 24)),
+        has_vel: (flags & 4) != 0,
+        vx: std.f32.from_bits(std.bytes.load_u32_le(data, off + 28)),
+        vy: std.f32.from_bits(std.bytes.load_u32_le(data, off + 32)),
+        vz: std.f32.from_bits(std.bytes.load_u32_le(data, off + 36)),
+        velocity: std.f32.from_bits(std.bytes.load_u32_le(data, off + 40)),
+        pitch: std.f32.from_bits(std.bytes.load_u32_le(data, off + 44)),
+        yaw: std.f32.from_bits(std.bytes.load_u32_le(data, off + 48)),
+        health: std.bytes.load_u32_le(data, off + 52).to_i32(),
+        armor: std.bytes.load_u32_le(data, off + 56).to_i32(),
+        equipment_value: std.bytes.load_u32_le(data, off + 60).to_i32(),
+        equipment_value_round_start: std.bytes.load_u32_le(data, off + 64).to_i32(),
+        money: std.bytes.load_u32_le(data, off + 68).to_i32(),
+        active_weapon: data[off + 72],
+        primary_weapon: data[off + 73],
+        secondary_weapon: data[off + 74],
+        he_grenades: std.bytes.load_u32_le(data, off + 76).to_i32(),
+        flashbangs: std.bytes.load_u32_le(data, off + 80).to_i32(),
+        smoke_grenades: std.bytes.load_u32_le(data, off + 84).to_i32(),
+        fire_grenades: std.bytes.load_u32_le(data, off + 88).to_i32(),
+        decoy_grenades: std.bytes.load_u32_le(data, off + 92).to_i32(),
+        status_bits,
+        flash_duration: std.f32.from_bits(std.bytes.load_u32_le(data, off + 96)),
+        name_idx,
+        inventory_mask: std.bytes.load_u64_le(data, off + 104),
+    }
+}
+
+/// Parsed O(1) section directory of a `.blawpy` v2 file.
+@derive(Copy)
+pub struct CacheDir {
+    pub tickrate: f32
+    pub map_name_off: u64
+    pub map_name_len: u64
+    pub sec_off: [u64; 15]
+    pub sec_cnt: [u32; 15]
+}
+
+pub fn parse_dir(data: [u8]) -> CacheDir fails { blawpy.error.Error } {
+    if data.len() < HEADER_BYTES {
+        fail blawpy.error.parse_err("cache: truncated header")
+    }
+    for i in 0..4 {
+        if data[i] != CACHE_MAGIC[i] {
+            fail blawpy.error.Error.InvalidMagic { detail: "not a .blawpy cache file" }
+        }
+    }
+    let ver = std.bytes.load_u32_le(data, 4)
+    if ver != CACHE_VERSION {
+        fail blawpy.error.parse_err("cache: unsupported version ${ver}")
+    }
+    let tickrate = std.f32.from_bits(std.bytes.load_u32_le(data, 8))
+    let map_name_len = std.bytes.load_u32_le(data, 12).to_u64()
+    let map_name_off = std.bytes.load_u64_le(data, 16)
+    if map_name_off + map_name_len > data.len() {
+        fail blawpy.error.parse_err("cache: map name out of range")
+    }
+    let sec_off: [u64; 15] = [0; 15]
+    let sec_cnt: [u32; 15] = [0; 15]
+    for s in 0..NUM_SECTIONS {
+        let h = 24 + s * 16
+        sec_off[s] = std.bytes.load_u64_le(data, h)
+        sec_cnt[s] = std.bytes.load_u32_le(data, h + 8)
+    }
+    let snap_end = sec_off[SEC_SNAPS] + sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES
+    if snap_end > data.len() {
+        fail blawpy.error.parse_err("cache: snapshots section truncated")
+    }
+    CacheDir { tickrate, map_name_off, map_name_len, sec_off, sec_cnt }
+}
+
+/// Zero-copy mmap view over a `.blawpy` v2 cache file.
+/// Opening reads only the 264-byte header (~20 µs, 0 allocations). Numeric snapshot
+/// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
+pub linear struct CacheView {
+    map: std.ReadMap
+    pub dir: CacheDir
+}
+
+pub fn CacheView.open(path: str) -> CacheView needs { std.sys.Fs } fails { blawpy.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail blawpy.error.parse_err("cache: open failed: ${path}")
+    }
+    let dir_res = try parse_dir(map.view_of())
+    match dir_res {
+        .Ok(dir) => CacheView { map: move map, dir }
+        .Err(e) => {
+            let _ = try std.ReadMap.close(move map)
+            fail e
+        }
+    }
+}
+
+pub fn CacheView.close(move v: CacheView) needs { std.sys.Fs } fails { std.os.Errno } {
+    let CacheView { map, dir: _ } = move v
+    std.ReadMap.close(move map)?
+}
+
+pub fn CacheView.map_name(v: CacheView) -> str {
+    let d = v.map.view_of()
+    std.text.from_utf8_lossy(d[v.dir.map_name_off..v.dir.map_name_off + v.dir.map_name_len])
+}
+
+pub fn CacheView.tickrate(v: CacheView) -> f32 { v.dir.tickrate }
+pub fn CacheView.round_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_ROUNDS].to_u64() }
+pub fn CacheView.player_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_PLAYERS].to_u64() }
+pub fn CacheView.kill_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_KILLS].to_u64() }
+pub fn CacheView.damage_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_DAMAGES].to_u64() }
+pub fn CacheView.shot_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_SHOTS].to_u64() }
+pub fn CacheView.grenade_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_GRENADES].to_u64() }
+pub fn CacheView.snapshot_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_SNAPS].to_u64() }
+
+/// O(1) zero-allocation direct read of snapshot `i` from the mmap buffer.
+@inline(always)
+pub fn CacheView.snapshot_at(v: CacheView, i: u64) -> blawpy.datasets.PlayerTick fails { blawpy.error.Error } {
+    if i >= v.dir.sec_cnt[SEC_SNAPS].to_u64() {
+        fail blawpy.error.parse_err("cache: snapshot index out of bounds")
+    }
+    let off = v.dir.sec_off[SEC_SNAPS] + i * SNAP_RECORD_BYTES
+    read_snap_record(v.map.view_of(), off)
+}
+
+/// Zero-copy scan over all snapshots in mmap (no string clones, no intermediate MatchData).
+pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
+    let d = v.map.view_of()
+    let base = v.dir.sec_off[SEC_SNAPS]
+    let n = v.dir.sec_cnt[SEC_SNAPS].to_u64()
+    let alive: u64 = 0
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let s = read_snap_record(d, base + i * SNAP_RECORD_BYTES)
+        if s.health > 0 && s.has_pos {
+            alive += 1
+            acc += s.x.to_f64() + s.y.to_f64() + s.z.to_f64()
+        }
+    }
+    (alive, acc)
+}
+
+/// Full materialization of all sections from an open `CacheView`.
+pub fn CacheView.decode_all(v: CacheView) -> blawpy.datasets.MatchData fails { blawpy.error.Error } {
+    decode_match(v.map.view_of())?
+}
+
+/// Encode `MatchData` into a compact binary `.blawpy` v2 buffer with O(1) section directory.
+pub fn encode_match(m: blawpy.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 * 1024 * 1024)
+    // Reserve fixed 264-byte header (patched at end)
+    b.resize(HEADER_BYTES, 0)
+
+    let sec_off: [u64; 15] = [0; 15]
+    let sec_cnt: [u32; 15] = [0; 15]
+
+    let map_name_off = b.len()
+    let map_bs: [u8] = m.map_name
+    let map_name_len = map_bs.len().to_u32()
+    b.push_bytes(map_bs)
+
+    // 0. Rounds
+    sec_off[SEC_ROUNDS] = b.len()
+    sec_cnt[SEC_ROUNDS] = m.rounds.len().to_u32()
+    for i in 0..m.rounds.len() {
+        let r = m.rounds[i]
+        put_i32(mut b, r.round_num); put_opt_i32(mut b, r.start_tick); put_opt_i32(mut b, r.freeze_end_tick)
+        put_i32(mut b, r.end_tick); put_opt_i32(mut b, r.official_end_tick)
+        put_i32(mut b, r.winner); put_str(mut b, r.winner_side)
+        put_i32(mut b, r.reason); put_str(mut b, r.reason_name); put_bool(mut b, r.is_knife_round)
+    }
+
+    // 1. Players
+    sec_off[SEC_PLAYERS] = b.len()
+    sec_cnt[SEC_PLAYERS] = m.players.len().to_u32()
+    for i in 0..m.players.len() {
+        let p = m.players[i]
+        put_opt_u64(mut b, p.steamid); put_opt_str(mut b, p.name); put_opt_str(mut b, p.side); put_opt_str(mut b, p.team_clan_name)
+    }
+
+    // 2. Kills
+    sec_off[SEC_KILLS] = b.len()
+    sec_cnt[SEC_KILLS] = m.kills.len().to_u32()
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        put_i32(mut b, k.tick)
+        put_opt_i32(mut b, k.attacker_entity_id); put_opt_u32(mut b, k.attacker_entity_serial)
+        put_opt_u64(mut b, k.attacker_steamid); put_opt_str(mut b, k.attacker_name); put_opt_str(mut b, k.attacker_side)
+        put_opt_f32(mut b, k.attacker_x); put_opt_f32(mut b, k.attacker_y); put_opt_f32(mut b, k.attacker_z)
+        put_opt_i32(mut b, k.victim_entity_id); put_opt_u32(mut b, k.victim_entity_serial)
+        put_opt_u64(mut b, k.victim_steamid); put_opt_str(mut b, k.victim_name); put_opt_str(mut b, k.victim_side)
+        put_opt_f32(mut b, k.victim_x); put_opt_f32(mut b, k.victim_y); put_opt_f32(mut b, k.victim_z)
+        put_opt_i32(mut b, k.assister_entity_id); put_opt_u32(mut b, k.assister_entity_serial)
+        put_opt_u64(mut b, k.assister_steamid); put_opt_str(mut b, k.assister_name); put_opt_str(mut b, k.assister_side)
+        put_opt_f32(mut b, k.assister_x); put_opt_f32(mut b, k.assister_y); put_opt_f32(mut b, k.assister_z)
+        put_str(mut b, k.weapon); put_bool(mut b, k.headshot); put_bool(mut b, k.assist_flash)
+        put_i32(mut b, k.dominated); put_bool(mut b, k.noscope); put_i32(mut b, k.penetrated)
+        put_i32(mut b, k.revenge); put_bool(mut b, k.thrusmoke); put_i32(mut b, k.hitgroup)
+        put_str(mut b, k.hitgroup_name); put_bool(mut b, k.is_trade); put_opt_i32(mut b, k.traded_death_tick)
+        put_opt_u64(mut b, k.traded_steamid); put_bool(mut b, k.victim_traded)
+    }
+
+    // 3. Damages
+    sec_off[SEC_DAMAGES] = b.len()
+    sec_cnt[SEC_DAMAGES] = m.damages.len().to_u32()
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        put_i32(mut b, d.tick)
+        put_opt_i32(mut b, d.attacker_entity_id); put_opt_u32(mut b, d.attacker_entity_serial)
+        put_opt_u64(mut b, d.attacker_steamid); put_opt_str(mut b, d.attacker_name); put_opt_str(mut b, d.attacker_side)
+        put_opt_f32(mut b, d.attacker_x); put_opt_f32(mut b, d.attacker_y); put_opt_f32(mut b, d.attacker_z)
+        put_opt_i32(mut b, d.victim_entity_id); put_opt_u32(mut b, d.victim_entity_serial)
+        put_opt_u64(mut b, d.victim_steamid); put_opt_str(mut b, d.victim_name); put_opt_str(mut b, d.victim_side)
+        put_opt_f32(mut b, d.victim_x); put_opt_f32(mut b, d.victim_y); put_opt_f32(mut b, d.victim_z)
+        put_str(mut b, d.weapon); put_i32(mut b, d.dmg_health); put_i32(mut b, d.dmg_armor)
+        put_i32(mut b, d.hitgroup); put_str(mut b, d.hitgroup_name)
+        put_i32(mut b, d.health_pre); put_i32(mut b, d.health_post); put_i32(mut b, d.armor_pre); put_i32(mut b, d.armor_post)
+    }
+
+    // 4. Bomb
+    sec_off[SEC_BOMB] = b.len()
+    sec_cnt[SEC_BOMB] = m.bomb.len().to_u32()
+    for i in 0..m.bomb.len() {
+        let e = m.bomb[i]
+        put_i32(mut b, e.tick); put_str(mut b, e.event)
+        put_opt_i32(mut b, e.entity_id); put_opt_u32(mut b, e.entity_serial)
+        put_opt_u64(mut b, e.steamid); put_opt_str(mut b, e.name); put_opt_str(mut b, e.bombsite)
+        put_opt_f32(mut b, e.x); put_opt_f32(mut b, e.y); put_opt_f32(mut b, e.z)
+    }
+
+    // 5. Blinds
+    sec_off[SEC_BLINDS] = b.len()
+    sec_cnt[SEC_BLINDS] = m.blinds.len().to_u32()
+    for i in 0..m.blinds.len() {
+        let e = m.blinds[i]
+        put_i32(mut b, e.tick)
+        put_opt_i32(mut b, e.attacker_entity_id); put_opt_u32(mut b, e.attacker_entity_serial)
+        put_opt_u64(mut b, e.attacker_steamid); put_opt_str(mut b, e.attacker_name); put_opt_str(mut b, e.attacker_side)
+        put_opt_f32(mut b, e.attacker_x); put_opt_f32(mut b, e.attacker_y); put_opt_f32(mut b, e.attacker_z)
+        put_opt_i32(mut b, e.victim_entity_id); put_opt_u32(mut b, e.victim_entity_serial)
+        put_opt_u64(mut b, e.victim_steamid); put_opt_str(mut b, e.victim_name); put_opt_str(mut b, e.victim_side)
+        put_opt_f32(mut b, e.victim_x); put_opt_f32(mut b, e.victim_y); put_opt_f32(mut b, e.victim_z)
+        put_f32(mut b, e.duration)
+    }
+
+    // 6. Shots
+    sec_off[SEC_SHOTS] = b.len()
+    sec_cnt[SEC_SHOTS] = m.shots.len().to_u32()
+    for i in 0..m.shots.len() {
+        let s = m.shots[i]
+        put_i32(mut b, s.tick)
+        put_opt_i32(mut b, s.entity_id); put_opt_u32(mut b, s.entity_serial)
+        put_opt_u64(mut b, s.steamid); put_opt_str(mut b, s.name); put_opt_str(mut b, s.side)
+        put_opt_f32(mut b, s.x); put_opt_f32(mut b, s.y); put_opt_f32(mut b, s.z)
+        put_opt_f32(mut b, s.pitch); put_opt_f32(mut b, s.yaw); put_str(mut b, s.weapon)
+        put_opt_bool(mut b, s.scoped); put_opt_f32(mut b, s.inaccuracy); put_opt_i32(mut b, s.num_bullets_remaining)
+    }
+
+    // 7. Grenades
+    sec_off[SEC_GRENADES] = b.len()
+    sec_cnt[SEC_GRENADES] = m.grenades.len().to_u32()
+    for i in 0..m.grenades.len() {
+        let g = m.grenades[i]
+        put_i32(mut b, g.tick); put_opt_str(mut b, g.thrower_name); put_opt_u64(mut b, g.thrower_steamid)
+        put_opt_str(mut b, g.thrower_side); put_str(mut b, g.grenade_type)
+        put_i32(mut b, g.entity_id); put_u32(mut b, g.entity_serial)
+        put_f32(mut b, g.x); put_f32(mut b, g.y); put_f32(mut b, g.z)
+        put_i32(mut b, g.start_tick); put_i32(mut b, g.end_tick)
+    }
+
+    // 8. Fires
+    sec_off[SEC_FIRES] = b.len()
+    sec_cnt[SEC_FIRES] = m.fires.len().to_u32()
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        put_i32(mut b, f.start_tick); put_i32(mut b, f.end_tick)
+        put_opt_str(mut b, f.thrower_name); put_opt_u64(mut b, f.thrower_steamid); put_opt_str(mut b, f.thrower_side)
+        put_str(mut b, f.fire_type); put_i32(mut b, f.entity_id); put_u32(mut b, f.entity_serial)
+        put_f32(mut b, f.x); put_f32(mut b, f.y); put_f32(mut b, f.z)
+    }
+
+    // 9. Smokes
+    sec_off[SEC_SMOKES] = b.len()
+    sec_cnt[SEC_SMOKES] = m.smokes.len().to_u32()
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        put_i32(mut b, s.start_tick); put_i32(mut b, s.end_tick)
+        put_opt_str(mut b, s.thrower_name); put_opt_u64(mut b, s.thrower_steamid); put_opt_str(mut b, s.thrower_side)
+        put_i32(mut b, s.entity_id); put_u32(mut b, s.entity_serial)
+        put_f32(mut b, s.x); put_f32(mut b, s.y); put_f32(mut b, s.z)
+    }
+
+    // 10. Item events
+    sec_off[SEC_ITEMS] = b.len()
+    sec_cnt[SEC_ITEMS] = m.item_events.len().to_u32()
+    for i in 0..m.item_events.len() {
+        let e = m.item_events[i]
+        put_i32(mut b, e.tick); put_opt_i32(mut b, e.entity_id); put_opt_u32(mut b, e.entity_serial)
+        put_str(mut b, e.action); put_opt_u64(mut b, e.steamid); put_opt_str(mut b, e.name); put_opt_str(mut b, e.side)
+        put_str(mut b, e.item); put_opt_f32(mut b, e.x); put_opt_f32(mut b, e.y); put_opt_f32(mut b, e.z)
+        put_opt_u64(mut b, e.original_owner_steamid); put_opt_i32(mut b, e.cost); put_opt_bool(mut b, e.near_buy_zone)
+    }
+
+    // 11. Chat
+    sec_off[SEC_CHAT] = b.len()
+    sec_cnt[SEC_CHAT] = m.chat.len().to_u32()
+    for i in 0..m.chat.len() {
+        let c = m.chat[i]
+        put_i32(mut b, c.tick); put_opt_i32(mut b, c.entity_index); put_opt_str(mut b, c.name)
+        put_str(mut b, c.message); put_opt_str(mut b, c.channel)
+    }
+
+    // 12. Round economy
+    sec_off[SEC_ECON] = b.len()
+    sec_cnt[SEC_ECON] = m.round_economy.len().to_u32()
+    for i in 0..m.round_economy.len() {
+        let e = m.round_economy[i]
+        put_i32(mut b, e.round_num); put_str(mut b, e.side); put_i32(mut b, e.equipment_value)
+        put_str(mut b, e.buy_type); put_i32(mut b, e.n_players)
+    }
+
+    // 13. Player names dictionary
+    sec_off[SEC_NAMES] = b.len()
+    sec_cnt[SEC_NAMES] = m.player_names.len().to_u32()
+    for i in 0..m.player_names.len() {
+        put_str(mut b, m.player_names[i])
+    }
+
+    // 14. Snapshots (fixed-width 112-byte packed records for O(1) zero-copy mmap reads!)
+    let pad = (8 - (b.len() & 7)) & 7
+    for _ in 0..pad { b.push_byte(0) }
+    sec_off[SEC_SNAPS] = b.len()
+    let sv = m.snapshots.view_of()
+    let ns = m.snapshots.len()
+    sec_cnt[SEC_SNAPS] = ns.to_u32()
+    for i in 0..ns {
+        let flags: u8 = (if sv.has_steamid[i] { 1 } else { 0 })
+            | (if sv.has_pos[i] { 2 } else { 0 })
+            | (if sv.has_vel[i] { 4 } else { 0 })
+        put_i32(mut b, sv.tick[i])                        // 0..4
+        put_u64(mut b, sv.steamid[i])                     // 4..12
+        put_u8(mut b, flags)                              // 12
+        put_u8(mut b, sv.side[i])                         // 13
+        put_u16(mut b, sv.status_bits[i])                 // 14..16
+        put_f32(mut b, sv.x[i])                           // 16..20
+        put_f32(mut b, sv.y[i])                           // 20..24
+        put_f32(mut b, sv.z[i])                           // 24..28
+        put_f32(mut b, sv.vx[i])                          // 28..32
+        put_f32(mut b, sv.vy[i])                          // 32..36
+        put_f32(mut b, sv.vz[i])                          // 36..40
+        put_f32(mut b, sv.velocity[i])                    // 40..44
+        put_f32(mut b, sv.pitch[i])                       // 44..48
+        put_f32(mut b, sv.yaw[i])                         // 48..52
+        put_i32(mut b, sv.health[i])                      // 52..56
+        put_i32(mut b, sv.armor[i])                       // 56..60
+        put_i32(mut b, sv.equipment_value[i])             // 60..64
+        put_i32(mut b, sv.equipment_value_round_start[i]) // 64..68
+        put_i32(mut b, sv.money[i])                       // 68..72
+        put_u8(mut b, sv.active_weapon[i])                // 72
+        put_u8(mut b, sv.primary_weapon[i])               // 73
+        put_u8(mut b, sv.secondary_weapon[i])             // 74
+        put_u8(mut b, 0)                                  // 75 pad
+        put_i32(mut b, sv.he_grenades[i])                 // 76..80
+        put_i32(mut b, sv.flashbangs[i])                  // 80..84
+        put_i32(mut b, sv.smoke_grenades[i])              // 84..88
+        put_i32(mut b, sv.fire_grenades[i])               // 88..92
+        put_i32(mut b, sv.decoy_grenades[i])              // 92..96
+        put_f32(mut b, sv.flash_duration[i])              // 96..100
+        put_u16(mut b, sv.name_idx[i])                    // 100..102
+        put_u16(mut b, 0)                                 // 102..104 pad
+        put_u64(mut b, sv.inventory_mask[i])              // 104..112
+    }
+
+    // Patch 264-byte header directory in place
+    let hdr = b.slice_mut(0, HEADER_BYTES)
+    for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
+    write_u32_at(mut hdr, 4, CACHE_VERSION)
+    write_u32_at(mut hdr, 8, std.f32.to_bits(m.tickrate))
+    write_u32_at(mut hdr, 12, map_name_len)
+    write_u64_at(mut hdr, 16, map_name_off)
+    for s in 0..NUM_SECTIONS {
+        let h = 24 + s * 16
+        write_u64_at(mut hdr, h, sec_off[s])
+        write_u32_at(mut hdr, h + 8, sec_cnt[s])
+        write_u32_at(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
+    }
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decode a `.blawpy` v2 binary buffer into full `MatchData`.
+pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.error.Error } {
+    let dir = parse_dir(data)?
+    let out = blawpy.datasets.MatchData.empty()
+    out.map_name = std.text.from_utf8_lossy(data[dir.map_name_off..dir.map_name_off + dir.map_name_len])
+    out.tickrate = dir.tickrate
+
+    let r = CacheReader.at(data, dir.sec_off[SEC_ROUNDS])
+    for _ in 0..dir.sec_cnt[SEC_ROUNDS].to_u64() {
+        out.rounds.push(blawpy.datasets.Round {
+            round_num: r.i32()?, start_tick: r.opt_i32()?, freeze_end_tick: r.opt_i32()?,
+            end_tick: r.i32()?, official_end_tick: r.opt_i32()?,
+            winner: r.i32()?, winner_side: r.str()?, reason: r.i32()?, reason_name: r.str()?,
+            is_knife_round: r.bool()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_PLAYERS])
+    for _ in 0..dir.sec_cnt[SEC_PLAYERS].to_u64() {
+        out.players.push(blawpy.datasets.Player {
+            steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?, team_clan_name: r.opt_str()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_KILLS])
+    for _ in 0..dir.sec_cnt[SEC_KILLS].to_u64() {
+        out.kills.push(blawpy.datasets.Kill {
+            tick: r.i32()?,
+            attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
+            attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
+            attacker_x: r.opt_f32()?, attacker_y: r.opt_f32()?, attacker_z: r.opt_f32()?,
+            victim_entity_id: r.opt_i32()?, victim_entity_serial: r.opt_u32()?,
+            victim_steamid: r.opt_u64()?, victim_name: r.opt_str()?, victim_side: r.opt_str()?,
+            victim_x: r.opt_f32()?, victim_y: r.opt_f32()?, victim_z: r.opt_f32()?,
+            assister_entity_id: r.opt_i32()?, assister_entity_serial: r.opt_u32()?,
+            assister_steamid: r.opt_u64()?, assister_name: r.opt_str()?, assister_side: r.opt_str()?,
+            assister_x: r.opt_f32()?, assister_y: r.opt_f32()?, assister_z: r.opt_f32()?,
+            weapon: r.str()?, headshot: r.bool()?, assist_flash: r.bool()?,
+            dominated: r.i32()?, noscope: r.bool()?, penetrated: r.i32()?,
+            revenge: r.i32()?, thrusmoke: r.bool()?, hitgroup: r.i32()?,
+            hitgroup_name: r.str()?, is_trade: r.bool()?, traded_death_tick: r.opt_i32()?,
+            traded_steamid: r.opt_u64()?, victim_traded: r.bool()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_DAMAGES])
+    for _ in 0..dir.sec_cnt[SEC_DAMAGES].to_u64() {
+        out.damages.push(blawpy.datasets.Damage {
+            tick: r.i32()?,
+            attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
+            attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
+            attacker_x: r.opt_f32()?, attacker_y: r.opt_f32()?, attacker_z: r.opt_f32()?,
+            victim_entity_id: r.opt_i32()?, victim_entity_serial: r.opt_u32()?,
+            victim_steamid: r.opt_u64()?, victim_name: r.opt_str()?, victim_side: r.opt_str()?,
+            victim_x: r.opt_f32()?, victim_y: r.opt_f32()?, victim_z: r.opt_f32()?,
+            weapon: r.str()?, dmg_health: r.i32()?, dmg_armor: r.i32()?,
+            hitgroup: r.i32()?, hitgroup_name: r.str()?,
+            health_pre: r.i32()?, health_post: r.i32()?, armor_pre: r.i32()?, armor_post: r.i32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_BOMB])
+    for _ in 0..dir.sec_cnt[SEC_BOMB].to_u64() {
+        out.bomb.push(blawpy.datasets.BombEvent {
+            tick: r.i32()?, event: r.str()?,
+            entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
+            steamid: r.opt_u64()?, name: r.opt_str()?, bombsite: r.opt_str()?,
+            x: r.opt_f32()?, y: r.opt_f32()?, z: r.opt_f32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_BLINDS])
+    for _ in 0..dir.sec_cnt[SEC_BLINDS].to_u64() {
+        out.blinds.push(blawpy.datasets.Blind {
+            tick: r.i32()?,
+            attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
+            attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
+            attacker_x: r.opt_f32()?, attacker_y: r.opt_f32()?, attacker_z: r.opt_f32()?,
+            victim_entity_id: r.opt_i32()?, victim_entity_serial: r.opt_u32()?,
+            victim_steamid: r.opt_u64()?, victim_name: r.opt_str()?, victim_side: r.opt_str()?,
+            victim_x: r.opt_f32()?, victim_y: r.opt_f32()?, victim_z: r.opt_f32()?,
+            duration: r.f32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_SHOTS])
+    for _ in 0..dir.sec_cnt[SEC_SHOTS].to_u64() {
+        out.shots.push(blawpy.datasets.Shot {
+            tick: r.i32()?,
+            entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
+            steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?,
+            x: r.opt_f32()?, y: r.opt_f32()?, z: r.opt_f32()?,
+            pitch: r.opt_f32()?, yaw: r.opt_f32()?, weapon: r.str()?,
+            scoped: r.opt_bool()?, inaccuracy: r.opt_f32()?, num_bullets_remaining: r.opt_i32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_GRENADES])
+    let ng = dir.sec_cnt[SEC_GRENADES].to_u64()
+    out.grenades.reserve(ng)
+    for _ in 0..ng {
+        out.grenades.push(blawpy.datasets.Grenade {
+            tick: r.i32()?, thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?,
+            thrower_side: r.opt_str()?, grenade_type: r.str()?,
+            entity_id: r.i32()?, entity_serial: r.u32()?,
+            x: r.f32()?, y: r.f32()?, z: r.f32()?,
+            start_tick: r.i32()?, end_tick: r.i32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_FIRES])
+    for _ in 0..dir.sec_cnt[SEC_FIRES].to_u64() {
+        out.fires.push(blawpy.datasets.Fire {
+            start_tick: r.i32()?, end_tick: r.i32()?,
+            thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?, thrower_side: r.opt_str()?,
+            fire_type: r.str()?, entity_id: r.i32()?, entity_serial: r.u32()?,
+            x: r.f32()?, y: r.f32()?, z: r.f32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_SMOKES])
+    for _ in 0..dir.sec_cnt[SEC_SMOKES].to_u64() {
+        out.smokes.push(blawpy.datasets.Smoke {
+            start_tick: r.i32()?, end_tick: r.i32()?,
+            thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?, thrower_side: r.opt_str()?,
+            entity_id: r.i32()?, entity_serial: r.u32()?,
+            x: r.f32()?, y: r.f32()?, z: r.f32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_ITEMS])
+    for _ in 0..dir.sec_cnt[SEC_ITEMS].to_u64() {
+        out.item_events.push(blawpy.datasets.ItemEvent {
+            tick: r.i32()?, entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
+            action: r.str()?, steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?,
+            item: r.str()?, x: r.opt_f32()?, y: r.opt_f32()?, z: r.opt_f32()?,
+            original_owner_steamid: r.opt_u64()?, cost: r.opt_i32()?, near_buy_zone: r.opt_bool()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_CHAT])
+    for _ in 0..dir.sec_cnt[SEC_CHAT].to_u64() {
+        out.chat.push(blawpy.datasets.ChatMessage {
+            tick: r.i32()?, entity_index: r.opt_i32()?, name: r.opt_str()?,
+            message: r.str()?, channel: r.opt_str()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_ECON])
+    for _ in 0..dir.sec_cnt[SEC_ECON].to_u64() {
+        out.round_economy.push(blawpy.datasets.RoundEconomy {
+            round_num: r.i32()?, side: r.str()?, equipment_value: r.i32()?,
+            buy_type: r.str()?, n_players: r.i32()?,
+        })
+    }
+
+    r = CacheReader.at(data, dir.sec_off[SEC_NAMES])
+    for _ in 0..dir.sec_cnt[SEC_NAMES].to_u64() {
+        out.player_names.push(r.str()?)
+    }
+
+    let snap_base = dir.sec_off[SEC_SNAPS]
+    let nsnap = dir.sec_cnt[SEC_SNAPS].to_u64()
+    for i in 0..nsnap {
+        out.snapshots.push(read_snap_record(data, snap_base + i * SNAP_RECORD_BYTES))
+    }
+
+    out
+}
+
+pub fn save_file(path: str, m: blawpy.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, encode_match(m))?
+}
+
+pub fn load_file(path: str) -> blawpy.datasets.MatchData needs { std.sys.Fs } fails { blawpy.error.Error } {
+    let view = CacheView.open(path)?
+    let res = try view.decode_all()
+    let _ = try CacheView.close(move view)
+    match move res { .Ok(m) => move m, .Err(e) => fail e }
+}

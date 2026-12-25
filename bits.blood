@@ -1,0 +1,740 @@
+namespace blawpy.bits
+
+// Fast 64-bit shift-register bit cursor and byte cursor for Source 2 streams.
+// Keeps up to 64 bits hot in a CPU register (`buf`), refilling via a single
+// unaligned 64-bit load (`std.bytes.load_u64_le`) rather than dividing by 8 on
+// every bit read.
+
+const COORD_INTEGER_BITS: u32 = 14
+const COORD_FRACTIONAL_BITS: u32 = 5
+const COORD_RESOLUTION: f32 = 1.0 / 32.0
+const NORMAL_FRACTIONAL_BITS: u32 = 11
+const NORMAL_RESOLUTION: f32 = 1.0 / 2047.0
+
+@derive(Copy)
+pub struct BitCursor {
+    pub data: [u8]
+    pub byte_pos: u64
+    pub buf: u64
+    pub avail: u32
+}
+
+@inline(always)
+pub fn BitCursor.new(data: [u8]) -> BitCursor {
+    let cur = BitCursor { data, byte_pos: 0, buf: 0, avail: 0 }
+    cur.refill()
+    cur
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.bit_pos(c: BitCursor) -> u64 {
+    (c.byte_pos << 3) - c.avail.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.bits_remaining(c: BitCursor) -> u64 {
+    ((c.data.len() - c.byte_pos) << 3) + c.avail.to_u64()
+}
+
+/// Refill the 64-bit register reservoir when fewer than 32 bits remain.
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.refill(mut c: BitCursor) {
+    if c.avail >= 32 { return }
+    if c.byte_pos + 8 <= c.data.len() {
+        let word = std.bytes.load_u64_le(c.data, c.byte_pos)
+        c.buf |= word << c.avail.to_u64()
+        let consumed_bytes = (63 - c.avail) >> 3
+        c.byte_pos += consumed_bytes.to_u64()
+        c.avail += consumed_bytes << 3
+    } else {
+        c.refill_tail()
+    }
+}
+
+@cold
+@overflow(wrap)
+pub fn BitCursor.refill_tail(mut c: BitCursor) {
+    while c.avail <= 56 && c.byte_pos < c.data.len() {
+        c.buf |= c.data[c.byte_pos].to_u64() << c.avail.to_u64()
+        c.byte_pos += 1
+        c.avail += 8
+    }
+}
+
+/// Force refill up to 56+ bits when a caller needs 33..=56 bits at once.
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.refill_wide(mut c: BitCursor) {
+    if c.byte_pos + 8 <= c.data.len() {
+        let word = std.bytes.load_u64_le(c.data, c.byte_pos)
+        c.buf |= word << c.avail.to_u64()
+        let consumed_bytes = (63 - c.avail) >> 3
+        c.byte_pos += consumed_bytes.to_u64()
+        c.avail += consumed_bytes << 3
+    } else {
+        c.refill_tail()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_bool(mut c: BitCursor) -> bool fails { blawpy.error.Error } {
+    if c.avail == 0 {
+        c.refill()
+        if c.avail == 0 {
+            fail blawpy.error.Error.Overflow { needed: 1, available: 0 }
+        }
+    }
+    let b = (c.buf & 1) != 0
+    c.buf >>= 1
+    c.avail -= 1
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_bits(mut c: BitCursor, n: u32) -> u64 fails { blawpy.error.Error } {
+    if n == 0 { return 0 }
+    if n <= 32 {
+        if c.avail < n {
+            c.refill()
+            if c.avail < n {
+                fail blawpy.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
+            }
+        }
+        let mask = (1u64 << n.to_u64()) - 1
+        let val = c.buf & mask
+        c.buf >>= n.to_u64()
+        c.avail -= n
+        return val
+    }
+    c.read_bits_wide(n)?
+}
+
+@cold
+@overflow(wrap)
+pub fn BitCursor.read_bits_wide(mut c: BitCursor, n: u32) -> u64 fails { blawpy.error.Error } {
+    if n > 64 {
+        fail blawpy.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
+    }
+    let lo = c.read_bits(32)?
+    let hi = c.read_bits(n - 32)?
+    lo | (hi << 32)
+}
+
+/// Peek up to 32 bits without advancing the cursor. Caller guarantees avail >= n or refill happens.
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.peek_bits_fast(mut c: BitCursor, n: u32) -> u64 {
+    if c.avail < n {
+        c.refill()
+    }
+    c.buf & ((1u64 << n.to_u64()) - 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.consume_unchecked(mut c: BitCursor, n: u32) {
+    c.buf >>= n.to_u64()
+    c.avail -= n
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.skip_bits(mut c: BitCursor, n: u64) fails { blawpy.error.Error } {
+    if n <= c.avail.to_u64() {
+        if n == 64 {
+            c.buf = 0
+            c.avail = 0
+        } else {
+            c.buf >>= n
+            c.avail -= n.to_u32()
+        }
+        return
+    }
+    c.skip_bits_slow(n)?
+}
+
+@cold
+@overflow(wrap)
+pub fn BitCursor.skip_bits_slow(mut c: BitCursor, n: u64) fails { blawpy.error.Error } {
+    let rem = c.bits_remaining()
+    if n > rem {
+        fail blawpy.error.Error.Overflow { needed: n, available: rem }
+    }
+    let next_bit = c.bit_pos() + n
+    c.byte_pos = next_bit >> 3
+    let bit_off = (next_bit & 7).to_u32()
+    c.buf = 0
+    c.avail = 0
+    c.refill()
+    if bit_off > 0 {
+        c.buf >>= bit_off.to_u64()
+        c.avail -= bit_off
+    }
+}
+
+@inline(always)
+pub fn BitCursor.read_u8(mut c: BitCursor) -> u8 fails { blawpy.error.Error } {
+    c.read_bits(8)?.to_u8()
+}
+
+@inline(always)
+pub fn BitCursor.read_u32(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+    c.read_bits(32)?.to_u32()
+}
+
+@inline(always)
+pub fn BitCursor.read_u64(mut c: BitCursor) -> u64 fails { blawpy.error.Error } {
+    c.read_bits(64)?
+}
+
+@inline(always)
+pub fn BitCursor.read_f32(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+    std.f32.from_bits(c.read_bits(32)?.to_u32())
+}
+
+/// Copy `dst.len()` bytes from the bitstream using 64-bit word loads/stores when unaligned.
+@overflow(wrap)
+pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { blawpy.error.Error } {
+    let len = dst.len()
+    if len == 0 { return }
+    let rem_bytes = c.bits_remaining() >> 3
+    if len > rem_bytes {
+        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+    }
+    let start_bit = c.bit_pos()
+    let byte_off = start_bit >> 3
+    let shift = (start_bit & 7).to_u32()
+    if shift == 0 {
+        let src = c.data[byte_off..byte_off + len]
+        let i: u64 = 0
+        while i + 8 <= len {
+            let w = std.bytes.load_u64_le(src, i)
+            dst[i] = w.to_u8()
+            dst[i + 1] = (w >> 8).to_u8()
+            dst[i + 2] = (w >> 16).to_u8()
+            dst[i + 3] = (w >> 24).to_u8()
+            dst[i + 4] = (w >> 32).to_u8()
+            dst[i + 5] = (w >> 40).to_u8()
+            dst[i + 6] = (w >> 48).to_u8()
+            dst[i + 7] = (w >> 56).to_u8()
+            i += 8
+        }
+        while i < len {
+            dst[i] = src[i]
+            i += 1
+        }
+    } else {
+        let src = c.data[byte_off..byte_off + len + 1]
+        let rshift = shift.to_u64()
+        let lshift = 64 - rshift
+        let i: u64 = 0
+        while i + 8 <= len {
+            let w0 = std.bytes.load_u64_le(src, i)
+            let next_b = src[i + 8].to_u64()
+            let w = (w0 >> rshift) | (next_b << lshift)
+            dst[i] = w.to_u8()
+            dst[i + 1] = (w >> 8).to_u8()
+            dst[i + 2] = (w >> 16).to_u8()
+            dst[i + 3] = (w >> 24).to_u8()
+            dst[i + 4] = (w >> 32).to_u8()
+            dst[i + 5] = (w >> 40).to_u8()
+            dst[i + 6] = (w >> 48).to_u8()
+            dst[i + 7] = (w >> 56).to_u8()
+            i += 8
+        }
+        let rs8 = shift.to_u8()
+        let ls8 = (8 - shift).to_u8()
+        while i < len {
+            dst[i] = (src[i] >> rs8) | (src[i + 1] << ls8)
+            i += 1
+        }
+    }
+    c.skip_bits(len << 3)?
+}
+
+/// Ultra-fast 64-bit word copy from bitstream into a `std.bytes.Bytes` scratch buffer.
+/// Uses `load_u64_le` + `put_u64_le` (1 load + 1 shift-extract + 1 64-bit store per 8 bytes!).
+@overflow(wrap)
+pub fn BitCursor.read_bytes_into_buf(mut c: BitCursor, len: u64, mut dst: std.bytes.Bytes) fails { blawpy.error.Error } {
+    if len == 0 { return }
+    let rem_bytes = c.bits_remaining() >> 3
+    if len > rem_bytes {
+        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+    }
+    if dst.len() < len {
+        dst.resize(len, 0)
+    }
+    let start_bit = c.bit_pos()
+    let byte_off = start_bit >> 3
+    let shift = (start_bit & 7).to_u32()
+    if shift == 0 {
+        dst.copy_from_slice(0, c.data, byte_off, len)
+    } else {
+        let src = c.data[byte_off..byte_off + len + 1]
+        let rshift = shift.to_u64()
+        let lshift = 64 - rshift
+        let i: u64 = 0
+        if len >= 16 {
+            let w0 = std.bytes.load_u64_le(src, 0)
+            while i + 16 <= len {
+                let w1 = std.bytes.load_u64_le(src, i + 8)
+                dst.put_u64_le(i, (w0 >> rshift) | (w1 << lshift))
+                w0 = w1
+                i += 8
+            }
+            let next_b = src[i + 8].to_u64()
+            dst.put_u64_le(i, (w0 >> rshift) | (next_b << lshift))
+            i += 8
+        } else if len >= 8 {
+            let w0 = std.bytes.load_u64_le(src, 0)
+            let next_b = src[8].to_u64()
+            dst.put_u64_le(0, (w0 >> rshift) | (next_b << lshift))
+            i = 8
+        }
+        if i < len {
+            let tail = dst.slice_mut(i, len)
+            let rs8 = shift.to_u8()
+            let ls8 = (8 - shift).to_u8()
+            let k: u64 = 0
+            while i < len {
+                tail[k] = (src[i] >> rs8) | (src[i + 1] << ls8)
+                i += 1
+                k += 1
+            }
+        }
+    }
+    c.skip_bits(len << 3)?
+}
+
+/// Zero-copy slice when byte-aligned; returns `.None` if unaligned.
+@inline(always)
+pub fn BitCursor.try_borrow_bytes(mut c: BitCursor, len: u64) -> Option<[u8]> fails { blawpy.error.Error } {
+    let start_bit = c.bit_pos()
+    if (start_bit & 7) != 0 { return .None }
+    let byte_off = start_bit >> 3
+    if byte_off + len > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+    }
+    c.skip_bits(len << 3)?
+    .Some(c.data[byte_off..byte_off + len])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_bits_to_bytes(mut c: BitCursor, mut dst: [u8], bits: u64) fails { blawpy.error.Error } {
+    let full = bits >> 3
+    let rem = (bits & 7).to_u32()
+    if full > 0 {
+        c.read_bytes_into(mut dst[0..full])?
+    }
+    if rem > 0 {
+        dst[full] = c.read_bits(rem)?.to_u8()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_uvarint32(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+    if c.avail < 40 {
+        c.refill_wide()
+    }
+    if c.avail >= 8 && (c.buf & 0x80) == 0 {
+        let v = (c.buf & 0x7F).to_u32()
+        c.buf >>= 8
+        c.avail -= 8
+        return v
+    }
+    if c.avail >= 16 && (c.buf & 0x8000) == 0 {
+        let v = ((c.buf & 0x7F) | (((c.buf >> 8) & 0x7F) << 7)).to_u32()
+        c.buf >>= 16
+        c.avail -= 16
+        return v
+    }
+    let res: u32 = 0
+    let shift: u32 = 0
+    for _ in 0..5 {
+        let b = c.read_u8()?.to_u32()
+        res |= (b & 0x7F) << shift
+        if (b & 0x80) == 0 { return res }
+        shift += 7
+    }
+    res
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_uvarint64(mut c: BitCursor) -> u64 fails { blawpy.error.Error } {
+    if c.avail < 40 {
+        c.refill_wide()
+    }
+    if c.avail >= 8 && (c.buf & 0x80) == 0 {
+        let v = c.buf & 0x7F
+        c.buf >>= 8
+        c.avail -= 8
+        return v
+    }
+    if c.avail >= 16 && (c.buf & 0x8000) == 0 {
+        let v = (c.buf & 0x7F) | (((c.buf >> 8) & 0x7F) << 7)
+        c.buf >>= 16
+        c.avail -= 16
+        return v
+    }
+    let res: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        let b = c.read_u8()?.to_u64()
+        res |= (b & 0x7F) << shift
+        if (b & 0x80) == 0 { return res }
+        shift += 7
+    }
+    res
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_varint32(mut c: BitCursor) -> i32 fails { blawpy.error.Error } {
+    let n = c.read_uvarint32()?
+    ((n >> 1).to_i32()) ^ (-((n & 1).to_i32()))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_varint64(mut c: BitCursor) -> i64 fails { blawpy.error.Error } {
+    let n = c.read_uvarint64()?
+    ((n >> 1).to_i64()) ^ (-((n & 1).to_i64()))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_ubitvar(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+    if c.avail < 34 {
+        c.refill_wide()
+    }
+    if c.avail >= 34 {
+        let b = c.buf
+        let ret = (b & 63).to_u32()
+        let tag = ret & 48
+        if tag == 0 {
+            c.buf = b >> 6
+            c.avail -= 6
+            return ret
+        }
+        if tag == 16 {
+            let v = (ret & 15) | (((b >> 6) & 15).to_u32() << 4)
+            c.buf = b >> 10
+            c.avail -= 10
+            return v
+        }
+        if tag == 32 {
+            let v = (ret & 15) | (((b >> 6) & 255).to_u32() << 4)
+            c.buf = b >> 14
+            c.avail -= 14
+            return v
+        }
+        let v = (ret & 15) | (((b >> 6) & 0x0FFF_FFFF).to_u32() << 4)
+        c.buf = b >> 34
+        c.avail -= 34
+        return v
+    }
+    let ret = c.read_bits(6)?.to_u32()
+    match ret & 48 {
+        16 => (ret & 15) | (c.read_bits(4)?.to_u32() << 4)
+        32 => (ret & 15) | (c.read_bits(8)?.to_u32() << 4)
+        48 => (ret & 15) | (c.read_bits(28)?.to_u32() << 4)
+        _ => ret
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.read_ubitvarfp(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+    if c.avail < 35 {
+        c.refill_wide()
+    }
+    if c.avail >= 35 {
+        let tz = std.u64.trailing_zeros(c.buf).to_u32()
+        let sel = if tz > 4 { 4 } else { tz }
+        let prefix = if sel < 4 { sel + 1 } else { 4 }
+        let payload: u32 = match sel {
+            0 => 2
+            1 => 4
+            2 => 10
+            3 => 17
+            _ => 31
+        }
+        let val = ((c.buf >> prefix.to_u64()) & ((1u64 << payload.to_u64()) - 1)).to_u32()
+        let total = prefix + payload
+        c.buf >>= total.to_u64()
+        c.avail -= total
+        return val
+    }
+    if c.read_bool()? { return c.read_bits(2)?.to_u32() }
+    if c.read_bool()? { return c.read_bits(4)?.to_u32() }
+    if c.read_bool()? { return c.read_bits(10)?.to_u32() }
+    if c.read_bool()? { return c.read_bits(17)?.to_u32() }
+    c.read_bits(31)?.to_u32()
+}
+
+@inline(always)
+pub fn BitCursor.read_bitcoord(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+    let has_int = c.read_bool()?
+    let has_frac = c.read_bool()?
+    if !has_int && !has_frac { return 0.0 }
+    let neg = c.read_bool()?
+    let val: f32 = 0.0
+    if has_int {
+        val += c.read_bits(COORD_INTEGER_BITS)?.to_f32() + 1.0
+    }
+    if has_frac {
+        val += c.read_bits(COORD_FRACTIONAL_BITS)?.to_f32() * COORD_RESOLUTION
+    }
+    if neg { -val } else { val }
+}
+
+@inline(always)
+pub fn BitCursor.read_bitnormal(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+    let neg = c.read_bool()?
+    let frac = c.read_bits(NORMAL_FRACTIONAL_BITS)?.to_f32()
+    let val = frac * NORMAL_RESOLUTION
+    if neg { -val } else { val }
+}
+
+pub fn BitCursor.read_bitvec3coord(mut c: BitCursor) -> [f32; 3] fails { blawpy.error.Error } {
+    let hx = c.read_bool()?
+    let hy = c.read_bool()?
+    let hz = c.read_bool()?
+    let x = if hx { c.read_bitcoord()? } else { 0.0 }
+    let y = if hy { c.read_bitcoord()? } else { 0.0 }
+    let z = if hz { c.read_bitcoord()? } else { 0.0 }
+    [x, y, z]
+}
+
+pub fn BitCursor.read_bitvec3normal(mut c: BitCursor) -> [f32; 3] fails { blawpy.error.Error } {
+    let hx = c.read_bool()?
+    let hy = c.read_bool()?
+    let x = if hx { c.read_bitnormal()? } else { 0.0 }
+    let y = if hy { c.read_bitnormal()? } else { 0.0 }
+    let z_sign = c.read_bool()?
+    let z_sq = 1.0 - x * x - y * y
+    let z_abs = if z_sq > 0.0 { std.f32.sqrt(z_sq) } else { 0.0 }
+    let z = if z_sign { -z_abs } else { z_abs }
+    [x, y, z]
+}
+
+@inline(always)
+pub fn BitCursor.read_bitangle(mut c: BitCursor, n: u32) -> f32 fails { blawpy.error.Error } {
+    let raw = c.read_bits(n)?.to_f32()
+    let shift = (1u64 << n.to_u64()).to_f32()
+    raw * 360.0 / shift
+}
+
+pub fn BitCursor.read_string_into_buf(mut c: BitCursor, mut out: [u8]) -> u64 fails { blawpy.error.Error } {
+    let i: u64 = 0
+    loop {
+        let b = c.read_u8()?
+        if b == 0 { break }
+        if i < out.len() {
+            out[i] = b
+            i += 1
+        }
+    }
+    i
+}
+
+pub fn BitCursor.read_string_into_bytes(mut c: BitCursor, mut out: std.bytes.Bytes) fails { blawpy.error.Error } {
+    out.clear()
+    loop {
+        let b = c.read_u8()?
+        if b == 0 { break }
+        out.push_byte(b)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitCursor.skip_varint(mut c: BitCursor) fails { blawpy.error.Error } {
+    if c.avail < 56 {
+        c.refill_wide()
+    }
+    if c.avail >= 56 {
+        let zeros = (~c.buf) & 0x0080_8080_8080_8080
+        if zeros != 0 {
+            let end_bit = std.u64.trailing_zeros(zeros) + 1
+            c.buf >>= end_bit
+            c.avail -= end_bit.to_u32()
+            return
+        }
+    }
+    for _ in 0..10 {
+        let b = c.read_u8()?
+        if (b & 0x80) == 0 { return }
+    }
+}
+
+@inline(always)
+pub fn BitCursor.skip_bitcoord(mut c: BitCursor) fails { blawpy.error.Error } {
+    let has_int = c.read_bool()?
+    let has_frac = c.read_bool()?
+    if !has_int && !has_frac { return }
+    let bits: u64 = 1
+    if has_int { bits += COORD_INTEGER_BITS.to_u64() }
+    if has_frac { bits += COORD_FRACTIONAL_BITS.to_u64() }
+    c.skip_bits(bits)?
+}
+
+@inline(always)
+pub fn BitCursor.skip_bitnormal(mut c: BitCursor) fails { blawpy.error.Error } {
+    c.skip_bits(1 + NORMAL_FRACTIONAL_BITS.to_u64())?
+}
+
+pub fn BitCursor.skip_bitvec3coord(mut c: BitCursor) fails { blawpy.error.Error } {
+    let hx = c.read_bool()?
+    let hy = c.read_bool()?
+    let hz = c.read_bool()?
+    if hx { c.skip_bitcoord()? }
+    if hy { c.skip_bitcoord()? }
+    if hz { c.skip_bitcoord()? }
+}
+
+pub fn BitCursor.skip_bitvec3normal(mut c: BitCursor) fails { blawpy.error.Error } {
+    let hx = c.read_bool()?
+    let hy = c.read_bool()?
+    if hx { c.skip_bitnormal()? }
+    if hy { c.skip_bitnormal()? }
+    c.skip_bits(1)?
+}
+
+@inline(always)
+pub fn BitCursor.skip_string(mut c: BitCursor) fails { blawpy.error.Error } {
+    loop {
+        let b = c.read_u8()?
+        if b == 0 { return }
+    }
+}
+
+/// Fast byte-level cursor over `[u8]` for outer demo commands and protobuf wire scanning.
+@derive(Copy)
+pub struct ByteCursor {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn ByteCursor.new(data: [u8]) -> ByteCursor {
+    ByteCursor { data, pos: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ByteCursor.remaining(c: ByteCursor) -> u64 {
+    c.data.len() - c.pos
+}
+
+@inline(always)
+pub fn ByteCursor.is_empty(c: ByteCursor) -> bool {
+    c.pos >= c.data.len()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ByteCursor.read_u8(mut c: ByteCursor) -> u8 fails { blawpy.error.Error } {
+    if c.pos >= c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: 8, available: 0 }
+    }
+    let b = c.data[c.pos]
+    c.pos += 1
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ByteCursor.read_u32_le(mut c: ByteCursor) -> u32 fails { blawpy.error.Error } {
+    if c.pos + 4 > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: 32, available: c.remaining() << 3 }
+    }
+    let v = std.bytes.load_u32_le(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ByteCursor.read_u64_le(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+    if c.pos + 8 > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: 64, available: c.remaining() << 3 }
+    }
+    let v = std.bytes.load_u64_le(c.data, c.pos)
+    c.pos += 8
+    v
+}
+
+@inline(always)
+pub fn ByteCursor.read_f32_le(mut c: ByteCursor) -> f32 fails { blawpy.error.Error } {
+    std.f32.from_bits(c.read_u32_le()?)
+}
+
+@inline(always)
+pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { blawpy.error.Error } {
+    if c.pos + n > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+    }
+    let out = c.data[c.pos..c.pos + n]
+    c.pos += n
+    out
+}
+
+@inline(always)
+pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { blawpy.error.Error } {
+    if c.pos + n > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+    }
+    let start = c.pos
+    c.pos += n
+    (start, start + n)
+}
+
+@inline(always)
+pub fn ByteCursor.skip(mut c: ByteCursor, n: u64) fails { blawpy.error.Error } {
+    if c.pos + n > c.data.len() {
+        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+    }
+    c.pos += n
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ByteCursor.read_uvarint64(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+    // Fast single-byte path covers >85% of protobuf tags & small ints.
+    if c.pos < c.data.len() {
+        let b0 = c.data[c.pos]
+        if (b0 & 0x80) == 0 {
+            c.pos += 1
+            return b0.to_u64()
+        }
+    }
+    c.read_uvarint64_slow()?
+}
+
+@cold
+@overflow(wrap)
+pub fn ByteCursor.read_uvarint64_slow(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+    let res: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        let b = c.read_u8()?.to_u64()
+        res |= (b & 0x7F) << shift
+        if (b & 0x80) == 0 { return res }
+        shift += 7
+    }
+    res
+}
+
+@inline(always)
+pub fn ByteCursor.read_uvarint32(mut c: ByteCursor) -> u32 fails { blawpy.error.Error } {
+    c.read_uvarint64()?.to_u32()
+}

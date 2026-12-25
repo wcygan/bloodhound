@@ -1,0 +1,36 @@
+namespace blawpy.bits
+
+test "bit cursor reads unaligned bit widths and varints" {
+    let data: [u8; 8] = [0b1011_0100, 0b1100_1010, 0xAC, 0x02, 0x01, 0xFF, 0x00, 0x55]
+    let br = BitCursor.new(data)
+    assert br.read_bits(4)? == 0b0100
+    assert br.read_bits(8)? == 0b1010_1011
+    assert br.read_bits(4)? == 0b1100
+    assert br.read_uvarint32()? == 300
+    assert br.read_varint32()? == -1
+    assert br.read_u8()? == 0xFF
+}
+
+test "bit cursor reads wide 64-bit unaligned value" {
+    let data: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let br = BitCursor.new(data)
+    br.skip_bits(3)?
+    let v = br.read_bits(61)?
+    let lo = std.bytes.load_u64_le(data, 0) >> 3
+    assert v == lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bit_loop(data: [u8]) -> u64 fails { blawpy.error.Error } {
+    let br = BitCursor.new(data)
+    let acc: u64 = 0
+    for _ in 0..16 {
+        acc += br.read_bits(4)?
+    }
+    acc
+}
+
+test "bit cursor hot loop has zero heap allocations" {
+    let data: [u8; 16] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert zero_alloc_bit_loop(data)? > 0
+}

@@ -1,0 +1,873 @@
+namespace blawpy.datasets
+
+// Structured CS2 datasets with full awpy 3.7.0 parity plus zero-alloc SoA snapshot columns.
+
+pub const NO_USER_ID: i32 = 65535
+pub const MAX_HEALTH: i32 = 100
+pub const MAX_ARMOR: i32 = 100
+pub const FL_ONGROUND: u64 = 1
+pub const BUY_ECO_MAX: i32 = 5000
+pub const BUY_FULL_MIN: i32 = 20000
+pub const MAX_PURCHASE_COST: i32 = 6500
+pub const FLASH_MIN_DURATION: f32 = 0.1
+pub const FLASH_EDGE_MARGIN: f32 = 0.05
+pub const TRADE_SECONDS: f32 = 5.25
+
+/// Bitmask selecting which datasets to collect in a single fused parallel pass.
+@derive(Copy, Eq)
+pub struct DatasetMask {
+    pub bits: u32
+}
+
+pub const DS_ROUNDS: u32 = 1 << 0
+pub const DS_PLAYERS: u32 = 1 << 1
+pub const DS_KILLS: u32 = 1 << 2
+pub const DS_DAMAGES: u32 = 1 << 3
+pub const DS_BOMB: u32 = 1 << 4
+pub const DS_BLINDS: u32 = 1 << 5
+pub const DS_SHOTS: u32 = 1 << 6
+pub const DS_SHOTS_LITE: u32 = 1 << 7   // shots for stats only (skip weapon clip/acc)
+pub const DS_GRENADES: u32 = 1 << 8
+pub const DS_FIRES: u32 = 1 << 9
+pub const DS_SMOKES: u32 = 1 << 10
+pub const DS_ITEM_EVENTS: u32 = 1 << 11
+pub const DS_CHAT: u32 = 1 << 12
+pub const DS_SNAPSHOTS: u32 = 1 << 13
+pub const DS_ECONOMY: u32 = 1 << 14
+
+pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
+pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
+pub const DS_ALL: u32 = DS_ROUNDS | DS_PLAYERS | DS_EVENT_DATASETS | DS_PROJECTILES | DS_ITEM_EVENTS | DS_CHAT | DS_SNAPSHOTS | DS_ECONOMY
+
+pub fn DatasetMask.of(bits: u32) -> DatasetMask { DatasetMask { bits } }
+pub fn DatasetMask.has(m: DatasetMask, flag: u32) -> bool { (m.bits & flag) != 0 }
+
+pub fn trade_ticks(tickrate: f32) -> i32 {
+    std.f32.round(TRADE_SECONDS * tickrate).to_i32()
+}
+
+pub fn buy_type(team_equipment: i32) -> str {
+    if team_equipment < BUY_ECO_MAX {
+        "eco"
+    } else if team_equipment < BUY_FULL_MIN {
+        "force"
+    } else {
+        "full"
+    }
+}
+
+pub struct Round {
+    pub round_num: i32
+    pub start_tick: Option<i32>
+    pub freeze_end_tick: Option<i32>
+    pub end_tick: i32
+    pub official_end_tick: Option<i32>
+    pub winner: i32
+    pub winner_side: str
+    pub reason: i32
+    pub reason_name: str
+    pub is_knife_round: bool
+}
+
+pub fn Round.live_start(r: Round) -> i32 {
+    match r.start_tick {
+        .Some(t) => t
+        .None => match r.freeze_end_tick {
+            .Some(t) => t
+            .None => r.end_tick
+        }
+    }
+}
+
+pub struct Kill {
+    pub tick: i32
+    pub attacker_entity_id: Option<i32>
+    pub attacker_entity_serial: Option<u32>
+    pub attacker_steamid: Option<u64>
+    pub attacker_name: Option<str>
+    pub attacker_side: Option<str>
+    pub attacker_x: Option<f32>
+    pub attacker_y: Option<f32>
+    pub attacker_z: Option<f32>
+
+    pub victim_entity_id: Option<i32>
+    pub victim_entity_serial: Option<u32>
+    pub victim_steamid: Option<u64>
+    pub victim_name: Option<str>
+    pub victim_side: Option<str>
+    pub victim_x: Option<f32>
+    pub victim_y: Option<f32>
+    pub victim_z: Option<f32>
+
+    pub assister_entity_id: Option<i32>
+    pub assister_entity_serial: Option<u32>
+    pub assister_steamid: Option<u64>
+    pub assister_name: Option<str>
+    pub assister_side: Option<str>
+    pub assister_x: Option<f32>
+    pub assister_y: Option<f32>
+    pub assister_z: Option<f32>
+
+    pub weapon: str
+    pub headshot: bool
+    pub assist_flash: bool
+    pub dominated: i32
+    pub noscope: bool
+    pub penetrated: i32
+    pub revenge: i32
+    pub thrusmoke: bool
+    pub hitgroup: i32
+    pub hitgroup_name: str
+
+    pub is_trade: bool
+    pub traded_death_tick: Option<i32>
+    pub traded_steamid: Option<u64>
+    pub victim_traded: bool
+}
+
+pub struct Damage {
+    pub tick: i32
+    pub attacker_entity_id: Option<i32>
+    pub attacker_entity_serial: Option<u32>
+    pub attacker_steamid: Option<u64>
+    pub attacker_name: Option<str>
+    pub attacker_side: Option<str>
+    pub attacker_x: Option<f32>
+    pub attacker_y: Option<f32>
+    pub attacker_z: Option<f32>
+
+    pub victim_entity_id: Option<i32>
+    pub victim_entity_serial: Option<u32>
+    pub victim_steamid: Option<u64>
+    pub victim_name: Option<str>
+    pub victim_side: Option<str>
+    pub victim_x: Option<f32>
+    pub victim_y: Option<f32>
+    pub victim_z: Option<f32>
+
+    pub weapon: str
+    pub dmg_health: i32
+    pub dmg_armor: i32
+    pub hitgroup: i32
+    pub hitgroup_name: str
+    pub health_pre: i32
+    pub health_post: i32
+    pub armor_pre: i32
+    pub armor_post: i32
+}
+
+pub struct BombEvent {
+    pub tick: i32
+    pub event: str
+    pub entity_id: Option<i32>
+    pub entity_serial: Option<u32>
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub bombsite: Option<str>
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+}
+
+pub struct Blind {
+    pub tick: i32
+    pub attacker_entity_id: Option<i32>
+    pub attacker_entity_serial: Option<u32>
+    pub attacker_steamid: Option<u64>
+    pub attacker_name: Option<str>
+    pub attacker_side: Option<str>
+    pub attacker_x: Option<f32>
+    pub attacker_y: Option<f32>
+    pub attacker_z: Option<f32>
+
+    pub victim_entity_id: Option<i32>
+    pub victim_entity_serial: Option<u32>
+    pub victim_steamid: Option<u64>
+    pub victim_name: Option<str>
+    pub victim_side: Option<str>
+    pub victim_x: Option<f32>
+    pub victim_y: Option<f32>
+    pub victim_z: Option<f32>
+
+    pub duration: f32
+}
+
+pub struct Shot {
+    pub tick: i32
+    pub entity_id: Option<i32>
+    pub entity_serial: Option<u32>
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub pitch: Option<f32>
+    pub yaw: Option<f32>
+    pub weapon: str
+    pub scoped: Option<bool>
+    pub inaccuracy: Option<f32>
+    pub num_bullets_remaining: Option<i32>
+}
+
+pub struct Grenade {
+    pub tick: i32
+    pub thrower_name: Option<str>
+    pub thrower_steamid: Option<u64>
+    pub thrower_side: Option<str>
+    pub grenade_type: str
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub start_tick: i32
+    pub end_tick: i32
+}
+
+pub struct Fire {
+    pub start_tick: i32
+    pub end_tick: i32
+    pub thrower_name: Option<str>
+    pub thrower_steamid: Option<u64>
+    pub thrower_side: Option<str>
+    pub fire_type: str
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub struct Smoke {
+    pub start_tick: i32
+    pub end_tick: i32
+    pub thrower_name: Option<str>
+    pub thrower_steamid: Option<u64>
+    pub thrower_side: Option<str>
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub struct Player {
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub team_clan_name: Option<str>
+}
+
+pub struct RoundEconomy {
+    pub round_num: i32
+    pub side: str
+    pub equipment_value: i32
+    pub buy_type: str
+    pub n_players: i32
+}
+
+pub struct ChatMessage {
+    pub tick: i32
+    pub entity_index: Option<i32>
+    pub name: Option<str>
+    pub message: str
+    pub channel: Option<str>
+}
+
+pub struct ItemEvent {
+    pub tick: i32
+    pub entity_id: Option<i32>
+    pub entity_serial: Option<u32>
+    pub action: str
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub item: str
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub original_owner_steamid: Option<u64>
+    pub cost: Option<i32>
+    pub near_buy_zone: Option<bool>
+}
+
+pub struct EventPlayer {
+    pub role: str
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub pitch: Option<f32>
+    pub yaw: Option<f32>
+}
+
+pub struct PlayerEvent {
+    pub tick: i32
+    pub name: str
+    pub keys: Vec<(str, str)>
+    pub players: Vec<EventPlayer>
+}
+
+pub struct GameEvent {
+    pub tick: i32
+    pub name: str
+    pub msg_type: u32
+    pub keys: Vec<(str, str)>
+    pub payload: Vec<u8>
+}
+
+pub struct MessageInfo {
+    pub index: u64
+    pub cmd: i32
+    pub cmd_name: str
+    pub tick: i32
+    pub compressed: bool
+    pub body_size: u32
+    pub offset: u64
+}
+
+/// Compact Copy PlayerState stored in SoA columns (zero heap allocation per snapshot row!).
+@derive(Copy)
+pub struct PlayerTick {
+    pub tick: i32
+    pub steamid: u64
+    pub has_steamid: bool
+    pub side: u8                // 0=none, 1=spectator, 2=terrorist, 3=counter-terrorist
+    pub has_pos: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub has_vel: bool
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub velocity: f32
+    pub pitch: f32
+    pub yaw: f32
+    pub health: i32
+    pub armor: i32
+    pub equipment_value: i32
+    pub equipment_value_round_start: i32
+    pub money: i32
+    pub active_weapon: u8
+    pub primary_weapon: u8
+    pub secondary_weapon: u8
+    pub he_grenades: i32
+    pub flashbangs: i32
+    pub smoke_grenades: i32
+    pub fire_grenades: i32
+    pub decoy_grenades: i32
+    // Bitpacked status flags:
+    // 0: has_helmet, 1: has_defuser, 2: has_bomb, 3: is_crouched, 4: is_walking,
+    // 5: is_jumping, 6: is_in_bomb_zone, 7: is_scoped, 8: is_defusing, 9: is_blinded,
+    // 10: reload_known, 11: is_reloading, 12: silent_reload_known, 13: is_silent_reloading
+    pub status_bits: u16
+    pub flash_duration: f32
+    pub name_idx: u16           // index into MatchData.player_names (0xFFFF = none)
+    pub inventory_mask: u64     // bitmask of weapon IDs (1..=64)
+}
+
+/// Columnar SoA storage for `PlayerTick` with bulk column-wise `append_move_remapped` (32 memcpy calls!).
+pub struct PlayerTickSoA {
+    pub tick: Vec<i32>
+    pub steamid: Vec<u64>
+    pub has_steamid: Vec<bool>
+    pub side: Vec<u8>
+    pub has_pos: Vec<bool>
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub z: Vec<f32>
+    pub has_vel: Vec<bool>
+    pub vx: Vec<f32>
+    pub vy: Vec<f32>
+    pub vz: Vec<f32>
+    pub velocity: Vec<f32>
+    pub pitch: Vec<f32>
+    pub yaw: Vec<f32>
+    pub health: Vec<i32>
+    pub armor: Vec<i32>
+    pub equipment_value: Vec<i32>
+    pub equipment_value_round_start: Vec<i32>
+    pub money: Vec<i32>
+    pub active_weapon: Vec<u8>
+    pub primary_weapon: Vec<u8>
+    pub secondary_weapon: Vec<u8>
+    pub he_grenades: Vec<i32>
+    pub flashbangs: Vec<i32>
+    pub smoke_grenades: Vec<i32>
+    pub fire_grenades: Vec<i32>
+    pub decoy_grenades: Vec<i32>
+    pub status_bits: Vec<u16>
+    pub flash_duration: Vec<f32>
+    pub name_idx: Vec<u16>
+    pub inventory_mask: Vec<u64>
+}
+
+pub struct PlayerTickSoAView {
+    pub tick: [i32]
+    pub steamid: [u64]
+    pub has_steamid: [bool]
+    pub side: [u8]
+    pub has_pos: [bool]
+    pub x: [f32]
+    pub y: [f32]
+    pub z: [f32]
+    pub has_vel: [bool]
+    pub vx: [f32]
+    pub vy: [f32]
+    pub vz: [f32]
+    pub velocity: [f32]
+    pub pitch: [f32]
+    pub yaw: [f32]
+    pub health: [i32]
+    pub armor: [i32]
+    pub equipment_value: [i32]
+    pub equipment_value_round_start: [i32]
+    pub money: [i32]
+    pub active_weapon: [u8]
+    pub primary_weapon: [u8]
+    pub secondary_weapon: [u8]
+    pub he_grenades: [i32]
+    pub flashbangs: [i32]
+    pub smoke_grenades: [i32]
+    pub fire_grenades: [i32]
+    pub decoy_grenades: [i32]
+    pub status_bits: [u16]
+    pub flash_duration: [f32]
+    pub name_idx: [u16]
+    pub inventory_mask: [u64]
+}
+
+pub fn PlayerTickSoA.new() -> PlayerTickSoA {
+    PlayerTickSoA {
+        tick: [], steamid: [], has_steamid: [], side: [], has_pos: [],
+        x: [], y: [], z: [], has_vel: [], vx: [], vy: [], vz: [], velocity: [],
+        pitch: [], yaw: [], health: [], armor: [],
+        equipment_value: [], equipment_value_round_start: [], money: [],
+        active_weapon: [], primary_weapon: [], secondary_weapon: [],
+        he_grenades: [], flashbangs: [], smoke_grenades: [], fire_grenades: [], decoy_grenades: [],
+        status_bits: [], flash_duration: [], name_idx: [], inventory_mask: [],
+    }
+}
+
+pub fn PlayerTickSoA.with_capacity(cap: u64) -> PlayerTickSoA {
+    PlayerTickSoA {
+        tick: Vec.with_capacity(cap), steamid: Vec.with_capacity(cap), has_steamid: Vec.with_capacity(cap),
+        side: Vec.with_capacity(cap), has_pos: Vec.with_capacity(cap),
+        x: Vec.with_capacity(cap), y: Vec.with_capacity(cap), z: Vec.with_capacity(cap),
+        has_vel: Vec.with_capacity(cap), vx: Vec.with_capacity(cap), vy: Vec.with_capacity(cap),
+        vz: Vec.with_capacity(cap), velocity: Vec.with_capacity(cap),
+        pitch: Vec.with_capacity(cap), yaw: Vec.with_capacity(cap),
+        health: Vec.with_capacity(cap), armor: Vec.with_capacity(cap),
+        equipment_value: Vec.with_capacity(cap), equipment_value_round_start: Vec.with_capacity(cap),
+        money: Vec.with_capacity(cap),
+        active_weapon: Vec.with_capacity(cap), primary_weapon: Vec.with_capacity(cap),
+        secondary_weapon: Vec.with_capacity(cap),
+        he_grenades: Vec.with_capacity(cap), flashbangs: Vec.with_capacity(cap),
+        smoke_grenades: Vec.with_capacity(cap), fire_grenades: Vec.with_capacity(cap),
+        decoy_grenades: Vec.with_capacity(cap),
+        status_bits: Vec.with_capacity(cap), flash_duration: Vec.with_capacity(cap),
+        name_idx: Vec.with_capacity(cap), inventory_mask: Vec.with_capacity(cap),
+    }
+}
+
+@inline(always)
+pub fn PlayerTickSoA.len(s: PlayerTickSoA) -> u64 { s.tick.len() }
+
+@inline(always)
+pub fn PlayerTickSoA.push(mut s: PlayerTickSoA, r: PlayerTick) {
+    s.tick.push(r.tick)
+    s.steamid.push(r.steamid)
+    s.has_steamid.push(r.has_steamid)
+    s.side.push(r.side)
+    s.has_pos.push(r.has_pos)
+    s.x.push(r.x); s.y.push(r.y); s.z.push(r.z)
+    s.has_vel.push(r.has_vel)
+    s.vx.push(r.vx); s.vy.push(r.vy); s.vz.push(r.vz); s.velocity.push(r.velocity)
+    s.pitch.push(r.pitch); s.yaw.push(r.yaw)
+    s.health.push(r.health); s.armor.push(r.armor)
+    s.equipment_value.push(r.equipment_value)
+    s.equipment_value_round_start.push(r.equipment_value_round_start)
+    s.money.push(r.money)
+    s.active_weapon.push(r.active_weapon)
+    s.primary_weapon.push(r.primary_weapon)
+    s.secondary_weapon.push(r.secondary_weapon)
+    s.he_grenades.push(r.he_grenades)
+    s.flashbangs.push(r.flashbangs)
+    s.smoke_grenades.push(r.smoke_grenades)
+    s.fire_grenades.push(r.fire_grenades)
+    s.decoy_grenades.push(r.decoy_grenades)
+    s.status_bits.push(r.status_bits)
+    s.flash_duration.push(r.flash_duration)
+    s.name_idx.push(r.name_idx)
+    s.inventory_mask.push(r.inventory_mask)
+}
+
+@inline(always)
+pub fn PlayerTickSoA.view_of(s: PlayerTickSoA) -> PlayerTickSoAView {
+    PlayerTickSoAView {
+        tick: s.tick.view_of(), steamid: s.steamid.view_of(), has_steamid: s.has_steamid.view_of(),
+        side: s.side.view_of(), has_pos: s.has_pos.view_of(),
+        x: s.x.view_of(), y: s.y.view_of(), z: s.z.view_of(),
+        has_vel: s.has_vel.view_of(), vx: s.vx.view_of(), vy: s.vy.view_of(),
+        vz: s.vz.view_of(), velocity: s.velocity.view_of(),
+        pitch: s.pitch.view_of(), yaw: s.yaw.view_of(),
+        health: s.health.view_of(), armor: s.armor.view_of(),
+        equipment_value: s.equipment_value.view_of(),
+        equipment_value_round_start: s.equipment_value_round_start.view_of(),
+        money: s.money.view_of(),
+        active_weapon: s.active_weapon.view_of(), primary_weapon: s.primary_weapon.view_of(),
+        secondary_weapon: s.secondary_weapon.view_of(),
+        he_grenades: s.he_grenades.view_of(), flashbangs: s.flashbangs.view_of(),
+        smoke_grenades: s.smoke_grenades.view_of(), fire_grenades: s.fire_grenades.view_of(),
+        decoy_grenades: s.decoy_grenades.view_of(),
+        status_bits: s.status_bits.view_of(), flash_duration: s.flash_duration.view_of(),
+        name_idx: s.name_idx.view_of(), inventory_mask: s.inventory_mask.view_of(),
+    }
+}
+
+/// Bulk column-wise append via 31 raw `append_move` memcpys + 1 tight `name_idx` remap!
+pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: PlayerTickSoA, name_remap: [u16]) {
+    if src.tick.is_empty() { return }
+    let is_ident = true
+    for i in 0..name_remap.len() {
+        if name_remap[i] != i.to_u16() { is_ident = false; break }
+    }
+    dst.tick.append_move(move src.tick)
+    dst.steamid.append_move(move src.steamid)
+    dst.has_steamid.append_move(move src.has_steamid)
+    dst.side.append_move(move src.side)
+    dst.has_pos.append_move(move src.has_pos)
+    dst.x.append_move(move src.x)
+    dst.y.append_move(move src.y)
+    dst.z.append_move(move src.z)
+    dst.has_vel.append_move(move src.has_vel)
+    dst.vx.append_move(move src.vx)
+    dst.vy.append_move(move src.vy)
+    dst.vz.append_move(move src.vz)
+    dst.velocity.append_move(move src.velocity)
+    dst.pitch.append_move(move src.pitch)
+    dst.yaw.append_move(move src.yaw)
+    dst.health.append_move(move src.health)
+    dst.armor.append_move(move src.armor)
+    dst.equipment_value.append_move(move src.equipment_value)
+    dst.equipment_value_round_start.append_move(move src.equipment_value_round_start)
+    dst.money.append_move(move src.money)
+    dst.active_weapon.append_move(move src.active_weapon)
+    dst.primary_weapon.append_move(move src.primary_weapon)
+    dst.secondary_weapon.append_move(move src.secondary_weapon)
+    dst.he_grenades.append_move(move src.he_grenades)
+    dst.flashbangs.append_move(move src.flashbangs)
+    dst.smoke_grenades.append_move(move src.smoke_grenades)
+    dst.fire_grenades.append_move(move src.fire_grenades)
+    dst.decoy_grenades.append_move(move src.decoy_grenades)
+    dst.status_bits.append_move(move src.status_bits)
+    dst.flash_duration.append_move(move src.flash_duration)
+    dst.inventory_mask.append_move(move src.inventory_mask)
+    if is_ident {
+        dst.name_idx.append_move(move src.name_idx)
+    } else {
+        let rlen = name_remap.len()
+        for i in 0..src.name_idx.len() {
+            let ni = src.name_idx[i]
+            if ni != 0xFFFF && ni.to_u64() < rlen {
+                src.name_idx[i] = name_remap[ni.to_u64()]
+            } else {
+                src.name_idx[i] = 0xFFFF
+            }
+        }
+        dst.name_idx.append_move(move src.name_idx)
+    }
+}
+
+/// Full awpy-compatible owned PlayerState view (materialized on demand).
+pub struct PlayerState {
+    pub tick: i32
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub velocity_x: Option<f32>
+    pub velocity_y: Option<f32>
+    pub velocity_z: Option<f32>
+    pub velocity: Option<f32>
+    pub pitch: f32
+    pub yaw: f32
+    pub health: i32
+    pub armor: i32
+    pub has_helmet: bool
+    pub has_defuser: bool
+    pub has_bomb: bool
+    pub active_weapon: Option<str>
+    pub primary_weapon: Option<str>
+    pub secondary_weapon: Option<str>
+    pub fire_grenades: i32
+    pub smoke_grenades: i32
+    pub he_grenades: i32
+    pub flashbangs: i32
+    pub decoy_grenades: i32
+    pub equipment_value: i32
+    pub equipment_value_round_start: i32
+    pub money: i32
+    pub is_crouched: bool
+    pub is_walking: bool
+    pub is_jumping: bool
+    pub is_in_bomb_zone: bool
+    pub is_scoped: bool
+    pub is_reloading: Option<bool>
+    pub is_silent_reloading: Option<bool>
+    pub is_defusing: bool
+    pub is_blinded: bool
+    pub flash_duration: f32
+    pub inventory: str
+}
+
+/// All datasets extracted from a single fused parallel pass over a `.dem` file.
+pub struct MatchData {
+    pub map_name: str
+    pub tickrate: f32
+    pub rounds: Vec<Round>
+    pub players: Vec<Player>
+    pub kills: Vec<Kill>
+    pub damages: Vec<Damage>
+    pub bomb: Vec<BombEvent>
+    pub blinds: Vec<Blind>
+    pub shots: Vec<Shot>
+    pub grenades: Vec<Grenade>
+    pub fires: Vec<Fire>
+    pub smokes: Vec<Smoke>
+    pub item_events: Vec<ItemEvent>
+    pub chat: Vec<ChatMessage>
+    pub round_economy: Vec<RoundEconomy>
+    pub snapshots: PlayerTickSoA
+    pub player_names: Vec<str>
+}
+
+pub fn MatchData.empty() -> MatchData {
+    MatchData {
+        map_name: "",
+        tickrate: 64.0,
+        rounds: [],
+        players: [],
+        kills: [],
+        damages: [],
+        bomb: [],
+        blinds: [],
+        shots: [],
+        grenades: [],
+        fires: [],
+        smokes: [],
+        item_events: [],
+        chat: [],
+        round_economy: [],
+        snapshots: PlayerTickSoA.new(),
+        player_names: [],
+    }
+}
+
+/// Binary search helper: first index where `xs[i] > val`.
+pub fn partition_point_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] <= val {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Flag knife rounds in place (identical to awpy 3.7.0).
+pub fn mark_knife_rounds(mut rounds: [Round], kills: [Kill]) {
+    if rounds.is_empty() { return }
+    let starts: Vec<i32> = Vec.with_capacity(rounds.len())
+    let knife_cnt: Vec<u32> = Vec.with_capacity(rounds.len())
+    let gun_cnt: Vec<u32> = Vec.with_capacity(rounds.len())
+    for i in 0..rounds.len() {
+        starts.push(rounds[i].live_start())
+        knife_cnt.push(0)
+        gun_cnt.push(0)
+    }
+    let sview = starts.view_of()
+    for i in 0..kills.len() {
+        let pp = partition_point_i32(sview, kills[i].tick)
+        if pp == 0 { continue }
+        let r = pp - 1
+        let w = kills[i].weapon
+        if w.contains("knife") || w.contains("bayonet") {
+            knife_cnt[r] += 1
+        } else if w != "world" && !w.is_empty() {
+            gun_cnt[r] += 1
+        }
+    }
+    for i in 0..rounds.len() {
+        rounds[i].is_knife_round = knife_cnt[i] > 0 && gun_cnt[i] == 0
+    }
+}
+
+/// Match traded deaths and revenge kills within `window_ticks` (exact awpy 3.7.0 algorithm).
+pub fn trade_pairs(kills: [Kill], window_ticks: i32) -> Vec<(u64, u64)> {
+    let n = kills.len()
+    let pairs: Vec<(u64, u64)> = []
+    if n < 2 { return pairs }
+    let used: Vec<bool> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        used.push(false)
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let ta = kills[a].tick
+        let tb = kills[b].tick
+        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+    }
+    for pos in 0..n {
+        let i = order[pos]
+        let .Some(killer) = kills[i].attacker_steamid else { continue }
+        let .Some(vside) = kills[i].victim_side else { continue }
+        let dtick = kills[i].tick
+        for pos2 in (pos + 1)..n {
+            let j = order[pos2]
+            let rtick = kills[j].tick
+            if rtick - dtick > window_ticks { break }
+            if !used[j] && rtick > dtick {
+                if kills[j].victim_steamid is .Some(rv) && rv == killer {
+                    if kills[j].attacker_side is .Some(ras) && ras == vside {
+                        used[j] = true
+                        pairs.push((i, j))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    pairs
+}
+
+pub fn apply_trade_flags(mut kills: [Kill], window_ticks: i32) {
+    let pairs = trade_pairs(kills, window_ticks)
+    for idx in 0..pairs.len() {
+        let (death, revenge) = pairs[idx]
+        kills[death].victim_traded = true
+        kills[revenge].is_trade = true
+        kills[revenge].traded_death_tick = .Some(kills[death].tick)
+        kills[revenge].traded_steamid = kills[death].victim_steamid
+    }
+}
+
+pub fn sides_flipped(prev: Map<u64, u8>, cur: Map<u64, u8>) -> bool {
+    let flipped: i32 = 0
+    let same: i32 = 0
+    let keys = cur.keys_view()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        let .Some(cs) = cur.lookup(sid) else { continue }
+        if prev.lookup(sid) is .Some(ps) {
+            if ps == cs { same += 1 } else { flipped += 1 }
+        }
+    }
+    flipped > same
+}
+
+/// Summarize per-round team economy from freeze-end snapshots (exact awpy 3.7.0 logic).
+pub fn summarize_round_economy(rounds: [Round], snaps: PlayerTickSoA) -> Vec<RoundEconomy> {
+    let tick_to_round: Map<i32, u64> = Map.new()
+    for i in 0..rounds.len() {
+        if rounds[i].is_knife_round { continue }
+        let t = match rounds[i].freeze_end_tick {
+            .Some(ft) => ft
+            .None => match rounds[i].start_tick {
+                .Some(st) => st
+                .None => rounds[i].end_tick
+            }
+        }
+        tick_to_round.insert(t, i)
+    }
+
+    // Per round: [T_equip, T_cnt, CT_equip, CT_cnt]
+    let nr = rounds.len()
+    let t_eq: Vec<i32> = Vec.with_capacity(nr)
+    let t_n: Vec<i32> = Vec.with_capacity(nr)
+    let ct_eq: Vec<i32> = Vec.with_capacity(nr)
+    let ct_n: Vec<i32> = Vec.with_capacity(nr)
+    let round_sides: Vec<Map<u64, u8>> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        t_eq.push(0)
+        t_n.push(0)
+        ct_eq.push(0)
+        ct_n.push(0)
+        round_sides.push(Map.new())
+    }
+
+    let n = snaps.len()
+    let v = snaps.view_of()
+    for i in 0..n {
+        let tick = v.tick[i]
+        let .Some(r) = tick_to_round.lookup(tick) else { continue }
+        let side = v.side[i]
+        if side != 2 && side != 3 { continue }
+        if side == 2 {
+            t_eq[r] += v.equipment_value[i]
+            t_n[r] += 1
+        } else {
+            ct_eq[r] += v.equipment_value[i]
+            ct_n[r] += 1
+        }
+        if v.has_steamid[i] {
+            round_sides[r].insert(v.steamid[i], side)
+        }
+    }
+
+    // Detect pistol rounds: first round + first halftime side flip
+    let ordered: Vec<u64> = []
+    for r in 0..nr {
+        if round_sides[r].len() > 0 { ordered.push(r) }
+    }
+    let is_pistol: Vec<bool> = Vec.with_capacity(nr)
+    for _ in 0..nr { is_pistol.push(false) }
+    if !ordered.is_empty() {
+        is_pistol[ordered[0]] = true
+        for k in 1..ordered.len() {
+            if sides_flipped(round_sides[ordered[k - 1]], round_sides[ordered[k]]) {
+                is_pistol[ordered[k]] = true
+                break
+            }
+        }
+    }
+
+    let out: Vec<RoundEconomy> = []
+    for r in 0..nr {
+        if ct_n[r] > 0 {
+            out.push(RoundEconomy {
+                round_num: rounds[r].round_num,
+                side: "counter-terrorist",
+                equipment_value: ct_eq[r],
+                buy_type: if is_pistol[r] { "pistol" } else { buy_type(ct_eq[r]) },
+                n_players: ct_n[r],
+            })
+        }
+        if t_n[r] > 0 {
+            out.push(RoundEconomy {
+                round_num: rounds[r].round_num,
+                side: "terrorist",
+                equipment_value: t_eq[r],
+                buy_type: if is_pistol[r] { "pistol" } else { buy_type(t_eq[r]) },
+                n_players: t_n[r],
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else { a.side.cmp(b.side) }
+    }
+    out
+}

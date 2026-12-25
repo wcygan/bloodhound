@@ -1,0 +1,177 @@
+namespace blawpy.quantized
+
+// Exact port of Valve's CQuantizedFloatDecoder (matches pbdems2 bit-for-bit).
+
+const QFE_ROUNDDOWN: i32 = 1
+const QFE_ROUNDUP: i32 = 2
+const QFE_ENCODE_ZERO_EXACTLY: i32 = 4
+const QFE_ENCODE_INTEGERS_EXACTLY: i32 = 8
+const EQUAL_EPSILON: f32 = 0.001
+
+@derive(Copy)
+pub struct QuantizedFloat {
+    pub bit_count: u8
+    pub encode_flags: u8
+    pub low_value: f32
+    pub high_value: f32
+    pub high_low_mul: f32
+    pub decode_mul: f32
+}
+
+priv fn close_enough(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= EQUAL_EPSILON
+}
+
+priv fn compute_encode_flags(encode_flags: i32, low_value: f32, high_value: f32) -> i32 {
+    let efs = encode_flags
+    if efs == 0 { return 0 }
+    if (low_value == 0.0 && (efs & QFE_ROUNDDOWN) != 0)
+        || (high_value == 0.0 && (efs & QFE_ROUNDUP) != 0)
+    {
+        efs = efs & (~QFE_ENCODE_ZERO_EXACTLY)
+    }
+    if low_value == 0.0 && (efs & QFE_ENCODE_ZERO_EXACTLY) != 0 {
+        efs = (efs | QFE_ROUNDDOWN) & (~QFE_ENCODE_ZERO_EXACTLY)
+    }
+    if high_value == 0.0 && (efs & QFE_ENCODE_ZERO_EXACTLY) != 0 {
+        efs = (efs | QFE_ROUNDUP) & (~QFE_ENCODE_ZERO_EXACTLY)
+    }
+    if !(low_value < 0.0 && high_value > 0.0) {
+        efs = efs & (~QFE_ENCODE_ZERO_EXACTLY)
+    }
+    if (efs & QFE_ENCODE_INTEGERS_EXACTLY) != 0 {
+        efs = efs & (~(QFE_ROUNDUP | QFE_ROUNDDOWN | QFE_ENCODE_ZERO_EXACTLY))
+    }
+    efs
+}
+
+priv fn assign_range_multiplier(bit_count: i32, range: f64) -> f32 {
+    let high_value: u32 = if bit_count == 32 {
+        0xFFFF_FFFE
+    } else {
+        (1u32 << bit_count.to_u32()) - 1
+    }
+    let hlm: f32 = if close_enough(range.to_f32(), 0.0) {
+        high_value.to_f32()
+    } else {
+        (high_value.to_f64() / range).to_f32()
+    }
+    let prod = hlm.to_f64() * range
+    if prod.to_u32() > high_value || prod > high_value.to_f64() {
+        let mults: [f32; 5] = [0.9999, 0.99, 0.9, 0.8, 0.7]
+        for i in 0..5 {
+            hlm = (high_value.to_f64() / range).to_f32() * mults[i]
+            let p2 = hlm.to_f64() * range
+            if !(p2.to_u32() > high_value || p2 > high_value.to_f64()) {
+                break
+            }
+        }
+    }
+    hlm
+}
+
+priv fn num_bits_for_count(n_max: i32) -> i32 {
+    let bits: i32 = 0
+    let n = n_max
+    while n > 0 {
+        bits += 1
+        n >>= 1
+    }
+    bits
+}
+
+priv fn quantize_sample(low: f32, high: f32, hlm: f32, dmul: f32, value: f32) -> f32 {
+    let v = if value < low { low } else if value > high { high } else { value }
+    let range = high - low
+    let i = ((v - low) * hlm).to_i32()
+    low + range * (i.to_f32() * dmul)
+}
+
+pub fn QuantizedFloat.build(
+    bit_count_in: i32,
+    encode_flags_in: i32,
+    low_in: f32,
+    high_in: f32,
+) -> Option<QuantizedFloat> {
+    if bit_count_in <= 0 || bit_count_in >= 32 {
+        return .None
+    }
+    let bc = bit_count_in
+    let efs = compute_encode_flags(encode_flags_in, low_in, high_in)
+    let low = low_in
+    let high = high_in
+    let steps: u32 = 1u32 << bc.to_u32()
+
+    let range0 = high - low
+    let offset0 = range0 / steps.to_f32()
+    if (efs & QFE_ROUNDDOWN) != 0 {
+        high -= offset0
+    } else if (efs & QFE_ROUNDUP) != 0 {
+        low += offset0
+    }
+
+    if (efs & QFE_ENCODE_INTEGERS_EXACTLY) != 0 {
+        let diff = low.to_i32() - high.to_i32()
+        let delta = if diff > 1 { diff } else { 1 }
+        let int_range: u32 = 1u32 << num_bits_for_count(delta).to_u32()
+        let nbc = bc
+        while (1u32 << nbc.to_u32()) < int_range {
+            nbc += 1
+        }
+        if nbc > bc {
+            bc = nbc
+            steps = 1u32 << bc.to_u32()
+        }
+        let off = int_range.to_f32() / steps.to_f32()
+        high = low + int_range.to_f32() - off
+    }
+
+    let range = high - low
+    let hlm = assign_range_multiplier(bc, range.to_f64())
+    let dmul = 1.0 / (steps - 1).to_f32()
+
+    if (efs & QFE_ROUNDDOWN) != 0 && quantize_sample(low, high, hlm, dmul, low) == low {
+        efs = efs & (~QFE_ROUNDDOWN)
+    }
+    if (efs & QFE_ROUNDUP) != 0 && quantize_sample(low, high, hlm, dmul, high) == high {
+        efs = efs & (~QFE_ROUNDUP)
+    }
+    if (efs & QFE_ENCODE_ZERO_EXACTLY) != 0 && quantize_sample(low, high, hlm, dmul, 0.0) == 0.0 {
+        efs = efs & (~QFE_ENCODE_ZERO_EXACTLY)
+    }
+
+    .Some(QuantizedFloat {
+        bit_count: bc.to_u8(),
+        encode_flags: efs.to_u8(),
+        low_value: low,
+        high_value: high,
+        high_low_mul: hlm,
+        decode_mul: dmul,
+    })
+}
+
+@inline(always)
+pub fn QuantizedFloat.decode(qf: QuantizedFloat, mut br: blawpy.bits.BitCursor) -> f32 fails { blawpy.error.Error } {
+    let efs = qf.encode_flags.to_i32()
+    if (efs & QFE_ROUNDDOWN) != 0 && br.read_bool()? {
+        return qf.low_value
+    }
+    if (efs & QFE_ROUNDUP) != 0 && br.read_bool()? {
+        return qf.high_value
+    }
+    if (efs & QFE_ENCODE_ZERO_EXACTLY) != 0 && br.read_bool()? {
+        return 0.0
+    }
+    let range = qf.high_value - qf.low_value
+    let value = br.read_bits(qf.bit_count.to_u32())?
+    qf.low_value + range * (value.to_f32() * qf.decode_mul)
+}
+
+@inline(always)
+pub fn QuantizedFloat.skip(qf: QuantizedFloat, mut br: blawpy.bits.BitCursor) fails { blawpy.error.Error } {
+    let efs = qf.encode_flags.to_i32()
+    if (efs & QFE_ROUNDDOWN) != 0 && br.read_bool()? { return }
+    if (efs & QFE_ROUNDUP) != 0 && br.read_bool()? { return }
+    if (efs & QFE_ENCODE_ZERO_EXACTLY) != 0 && br.read_bool()? { return }
+    br.skip_bits(qf.bit_count.to_u64())?
+}

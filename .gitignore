@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.profraw
+*.profdata
+*.blwp
+.DS_Store
+/blawpy
+/blawpy-*
+bench/awpy-oracle/target/
+bench/awpy-oracle/target-native/

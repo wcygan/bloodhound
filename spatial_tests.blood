@@ -1,0 +1,217 @@
+namespace blawpy.spatial_tests
+
+// Unit & zero-allocation budget tests for geometry, nav, map_control, and cache.
+
+priv fn make_wall(x0: f32) -> blawpy.geometry.Mesh {
+    let verts: Vec<[f32; 3]> = [
+        [x0, -100.0, -100.0],
+        [x0, 100.0, -100.0],
+        [x0, 100.0, 100.0],
+        [x0, -100.0, 100.0],
+    ]
+    let tris: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    blawpy.geometry.Mesh { vertices: move verts, triangles: move tris }
+}
+
+priv fn make_square_area(id: u32, x: f32, y: f32, z: f32, conns: [u32]) -> blawpy.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x, y, z],
+        [x + 50.0, y, z],
+        [x + 50.0, y + 50.0, z],
+        [x, y + 50.0, z],
+    ]
+    let cv: Vec<u32> = []
+    for i in 0..conns.len() { cv.push(conns[i]) }
+    blawpy.nav.NavArea.new(id, 0, 0, move corners, move cv, [], [])
+}
+
+test "geometry visibility wall occlusion and endpoint tolerance" {
+    let vis = blawpy.geometry.VisibilityMesh.build(make_wall(0.0))
+    assert vis.is_occluded([-10.0, 0.0, 0.0], [10.0, 0.0, 0.0])
+    assert !vis.is_visible([-10.0, 0.0, 0.0], [10.0, 0.0, 0.0])
+    assert vis.is_visible([-10.0, 0.0, 0.0], [-10.0, 50.0, 0.0])
+    // Endpoint resting on wall plane does not self-occlude
+    assert vis.is_visible([-10.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    // Ray passing outside wall extent is visible
+    assert vis.is_visible([-10.0, 200.0, 0.0], [10.0, 200.0, 0.0])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raycast_loop_zero_alloc(vis: blawpy.geometry.VisibilityMesh) -> u64 {
+    let hits: u64 = 0
+    for i in 0..100 {
+        let y = (i.to_f32() - 50.0) * 1.5
+        if vis.is_occluded([-10.0, y, 0.0], [10.0, y, 0.0]) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+test "geometry raycast hot loop has zero heap allocations" {
+    let vis = blawpy.geometry.VisibilityMesh.build(make_wall(0.0))
+    let hits = raycast_loop_zero_alloc(vis)
+    assert hits == 100
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_area_loop_zero_alloc(nav: blawpy.nav.Nav) -> u64 {
+    let found: u64 = 0
+    for i in 0..100 {
+        let x = (i % 3).to_f32() * 100.0 + 25.0
+        if nav.find_area([x, 25.0, 0.0]).is_some() {
+            found += 1
+        }
+    }
+    found
+}
+
+test "nav grid find_area, pathfinding, and zero heap allocations" {
+    let c1: [u32; 1] = [2]
+    let c2: [u32; 2] = [1, 3]
+    let c3: [u32; 1] = [2]
+    let areas: Vec<blawpy.nav.NavArea> = [
+        make_square_area(1, 0.0, 0.0, 0.0, c1),
+        make_square_area(2, 100.0, 0.0, 0.0, c2),
+        make_square_area(3, 200.0, 0.0, 0.0, c3),
+    ]
+    let nav = blawpy.nav.Nav.from_areas(move areas)
+    assert nav.find_area([25.0, 25.0, 0.0]) == .Some(1)
+    assert nav.find_area([125.0, 25.0, 0.0]) == .Some(2)
+    assert nav.find_area([225.0, 25.0, 0.0]) == .Some(3)
+    assert nav.find_area([500.0, 25.0, 0.0]) == .None
+    assert find_area_loop_zero_alloc(nav) == 100
+
+    let path = nav.find_path(1, 3, blawpy.nav.PathWeight.Distance)
+    assert path.len() == 3
+    assert path[0] == 1 && path[1] == 2 && path[2] == 3
+}
+
+test "map_control raycast, vision FOV, smoke occlusion, and reachability" {
+    let c1: [u32; 1] = [2]
+    let c2: [u32; 2] = [1, 3]
+    let c3: [u32; 1] = [2]
+    let areas: Vec<blawpy.nav.NavArea> = [
+        make_square_area(1, 0.0, 0.0, 0.0, c1),
+        make_square_area(2, 100.0, 0.0, 0.0, c2),
+        make_square_area(3, 200.0, 0.0, 0.0, c3),
+    ]
+    let nav = blawpy.nav.Nav.from_areas(move areas)
+    let vis = blawpy.geometry.VisibilityMesh.build(make_wall(75.0))
+    let params = blawpy.map_control.Params.default()
+    let obs: [blawpy.map_control.Observer; 2] = [
+        blawpy.map_control.Observer { pos: [25.0, 25.0, 0.0], team: blawpy.map_control.Team.Ct, crouched: false, blind: false, yaw: .Some(0.0) },
+        blawpy.map_control.Observer { pos: [225.0, 25.0, 0.0], team: blawpy.map_control.Team.T, crouched: false, blind: false, yaw: .Some(180.0) },
+    ]
+    let empty_occ: [blawpy.map_control.Occluder; 0] = []
+    let rc = blawpy.map_control.raycast_control(nav, vis, obs, empty_occ, params)
+    assert rc.areas[0].control == blawpy.map_control.Control.Ct
+    assert rc.areas[1].control == blawpy.map_control.Control.T
+    assert rc.areas[2].control == blawpy.map_control.Control.T
+
+    // Turning CT away (yaw 180) drops vision of areas ahead
+    let obs_away: [blawpy.map_control.Observer; 1] = [
+        blawpy.map_control.Observer { pos: [125.0, 25.0, 0.0], team: blawpy.map_control.Team.Ct, crouched: false, blind: false, yaw: .Some(180.0) },
+    ]
+    let open_vis = blawpy.geometry.VisibilityMesh.build(blawpy.geometry.Mesh.empty())
+    let vc = blawpy.map_control.vision_control(nav, open_vis, obs_away, empty_occ, params)
+    assert vc.areas[0].control == blawpy.map_control.Control.Ct
+    assert vc.areas[2].control == blawpy.map_control.Control.Neutral
+
+    // Reachability with contest_margin 50.0 awards 1->CT, 2->Contested, 3->T
+    let rparams = blawpy.map_control.Params.default()
+    rparams.contest_margin = 50.0
+    let rch = blawpy.map_control.reachability_control(nav, obs, empty_occ, rparams)
+    assert rch.areas[0].control == blawpy.map_control.Control.Ct
+    assert rch.areas[1].control == blawpy.map_control.Control.Contested
+    assert rch.areas[2].control == blawpy.map_control.Control.T
+}
+
+test "cache round-trip and zero-copy directory preserve match data" {
+    let m = blawpy.datasets.MatchData.empty()
+    m.map_name = "de_mirage"
+    m.tickrate = 64.0
+    m.rounds.push(blawpy.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 1000, official_end_tick: .Some(1100),
+        winner: 3, winner_side: "counter-terrorist", reason: 7, reason_name: "bomb_defused",
+        is_knife_round: false,
+    })
+    m.snapshots.push(blawpy.datasets.PlayerTick {
+        tick: 512, steamid: 76561198000000001, has_steamid: true,
+        side: 3, has_pos: true, x: 100.5, y: -250.25, z: 32.0,
+        has_vel: true, vx: 1.0, vy: 2.0, vz: 0.0, velocity: 2.236,
+        pitch: 1.5, yaw: -90.0, health: 100, armor: 100,
+        equipment_value: 4700, equipment_value_round_start: 4700, money: 16000,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 2,
+        he_grenades: 1, flashbangs: 2, smoke_grenades: 1, fire_grenades: 1, decoy_grenades: 0,
+        status_bits: 0x05, flash_duration: 0.0, name_idx: 0, inventory_mask: 0x1F,
+    })
+    let bytes = blawpy.cache.encode_match(m)
+    let dir = blawpy.cache.parse_dir(bytes.view_of())?
+    assert dir.sec_cnt[0] == 1
+    assert dir.sec_cnt[14] == 1
+    let dec = blawpy.cache.decode_match(bytes.view_of())?
+    assert dec.map_name == "de_mirage"
+    assert dec.rounds.len() == 1
+    assert dec.rounds[0].reason_name == "bomb_defused"
+    assert dec.snapshots.len() == 1
+    assert dec.snapshots.view_of().tick[0] == 512
+    assert dec.snapshots.view_of().health[0] == 100
+}
+
+priv fn pb_varint(mut b: std.bytes.Bytes, field: u64, val: u64) {
+    b.push_byte(((field << 3) | 0).to_u8())
+    let v = val
+    loop {
+        let lo = (v & 0x7F).to_u8()
+        v >>= 7
+        if v == 0 { b.push_byte(lo); break }
+        b.push_byte(lo | 0x80)
+    }
+}
+
+priv fn pb_str(mut b: std.bytes.Bytes, field: u64, s: str) {
+    b.push_byte(((field << 3) | 2).to_u8())
+    let bs: [u8] = s
+    b.push_byte(bs.len().to_u8())
+    b.push_bytes(bs)
+}
+
+test "chat protobuf decoding covers UM_SayText2, CS_UM_SayText2, UM_SayText, and CS_UM_SayText" {
+    // 1. UM_SayText2 (118) & CS_UM_SayText2 (306): entityindex=4, msg_name="#Cstrike_Chat_All", param1="b1t", param2="gg"
+    let p2 = std.bytes.Bytes.new()
+    pb_varint(mut p2, 1, 4)
+    pb_str(mut p2, 3, "#Cstrike_Chat_All")
+    pb_str(mut p2, 4, "b1t")
+    pb_str(mut p2, 5, "gg")
+    let raw2 = p2.view_of()
+
+    let .Some(m118) = blawpy.demo.decode_chat_raw(1234, 118, raw2) else { assert false; return }
+    assert m118.tick == 1234
+    assert m118.entity_index == .Some(4)
+    assert m118.channel == .Some("#Cstrike_Chat_All")
+    assert m118.name == .Some("b1t")
+    assert m118.message == "gg"
+
+    let .Some(m306) = blawpy.demo.decode_chat_raw(5678, 306, raw2) else { assert false; return }
+    assert m306.tick == 5678 && m306.name == .Some("b1t") && m306.message == "gg"
+
+    // 2. UM_SayText (117) & CS_UM_SayText (305): ent_idx=2, text="rush b"
+    let p1 = std.bytes.Bytes.new()
+    pb_varint(mut p1, 1, 2)
+    pb_str(mut p1, 2, "rush b")
+    let raw1 = p1.view_of()
+
+    let .Some(m117) = blawpy.demo.decode_chat_raw(999, 117, raw1) else { assert false; return }
+    assert m117.entity_index == .Some(2)
+    assert m117.name.is_none()
+    assert m117.channel.is_none()
+    assert m117.message == "rush b"
+
+    let .Some(m305) = blawpy.demo.decode_chat_raw(1000, 305, raw1) else { assert false; return }
+    assert m305.message == "rush b"
+
+    // 3. Unknown message type returns None
+    assert blawpy.demo.decode_chat_raw(1000, 999, raw1).is_none()
+}

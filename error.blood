@@ -1,0 +1,15 @@
+namespace blawpy.error
+
+/// Errors produced by demo, navigation, geometry, and map-control operations.
+@derive(Eq, Show)
+pub enum Error {
+    Parse { context: str }
+    Overflow { needed: u64, available: u64 }
+    InvalidMagic { detail: str }
+    Decompress { detail: str }
+    Io { detail: str }
+}
+
+pub fn parse_err(context: str) -> Error {
+    Error.Parse { context: context.clone() }
+}
