@@ -1,12 +1,12 @@
-# Reproducing `blawpy` vs `awpy 3.7.0` Benchmarks & Parity Checks
+# Reproducing `bloodhound` vs `awpy 3.7.0` Benchmarks & Parity Checks
 
 This directory contains a self-contained harness to verify **0-diff column-level parity** across all 15 datasets and run interleaved warm-cache benchmarks against pinned Rust `awpy = "=3.7.0"`.
 
 ## Contents
 
-- [`run.sh`](run.sh) — End-to-end harness: runs `blood check && blood test && blood lint`, builds both `blawpy` and `awpy-oracle`, runs the 15-dataset parity gate, and executes interleaved multi-trial benchmarks.
+- [`run.sh`](run.sh) — End-to-end harness: runs `blood check && blood test && blood lint`, builds both `bloodhound` and `awpy-oracle`, runs the 15-dataset parity gate, and executes interleaved multi-trial benchmarks.
 - [`awpy-oracle/`](awpy-oracle/) — Minimal Rust benchmark & TSV dumper pinned to `awpy = "=3.7.0"` (`Cargo.lock` committed).
-- [`verify_parity.py`](verify_parity.py) — Verifies byte-identical `1w == parallel` TSVs for `blawpy` and column-by-column equality across all 15 datasets against `awpy-oracle` (`AWPY_TICK_SEGMENTS=1`).
+- [`verify_parity.py`](verify_parity.py) — Verifies byte-identical `1w == parallel` TSVs for `bloodhound` and column-by-column equality across all 15 datasets against `awpy-oracle` (`AWPY_TICK_SEGMENTS=1`).
 
 ## Prerequisites
 
@@ -25,7 +25,7 @@ uvx awpy get tris
 
 ### 1. Symmetrical Non-PGO Benchmark (Default)
 
-Builds `blawpy` with `blood build --opt 3 --lto thin` and `awpy-oracle` with `cargo build --release`:
+Builds `bloodhound` with `blood build --opt 3 --lto thin` and `awpy-oracle` with `cargo build --release`:
 
 ```bash
 ./bench/run.sh /path/to/match.dem /path/to/de_mirage.nav /path/to/de_mirage.mesh 5
@@ -41,7 +41,7 @@ Enables `RUSTFLAGS="-C target-cpu=native"` when building `awpy-oracle` (into a s
 
 ### 3. Cross-Demo PGO (`--pgo-train`)
 
-Trains `blawpy` PGO strictly on a **different** demo and map (the script rejects identical SHA-256 hashes to prevent overfitting):
+Trains `bloodhound` PGO strictly on a **different** demo and map (the script rejects identical SHA-256 hashes to prevent overfitting):
 
 ```bash
 ./bench/run.sh \

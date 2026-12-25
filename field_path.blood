@@ -1,4 +1,4 @@
-namespace blawpy.field_path
+namespace bloodhound.field_path
 
 // Source 2 Huffman-coded FieldPath decoder with 12-bit prefix LUT (8 KiB)
 // and flat array Huffman tree (no Box pointers).
@@ -98,38 +98,38 @@ pub fn FieldPath.set(mut fp: FieldPath, i: u8, v: i16) {
 }
 
 @inline(always)
-pub fn FieldPath.inc_at(mut fp: FieldPath, i: u8, delta: i32) fails { blawpy.error.Error } {
+pub fn FieldPath.inc_at(mut fp: FieldPath, i: u8, delta: i32) fails { bloodhound.error.Error } {
     let val = fp.get(i).to_i32() + delta
     let max = COMPONENT_MASKS[i.to_u64()].to_i32()
     if val < 0 || val > max {
-        fail blawpy.error.parse_err("field path component out of range")
+        fail bloodhound.error.parse_err("field path component out of range")
     }
     fp.set(i, val.to_i16())
 }
 
 @inline(always)
-pub fn FieldPath.inc_last(mut fp: FieldPath, delta: i32) fails { blawpy.error.Error } {
+pub fn FieldPath.inc_last(mut fp: FieldPath, delta: i32) fails { bloodhound.error.Error } {
     fp.inc_at(fp.last, delta)?
 }
 
 @inline(always)
-pub fn FieldPath.push(mut fp: FieldPath, val: i32) fails { blawpy.error.Error } {
+pub fn FieldPath.push(mut fp: FieldPath, val: i32) fails { bloodhound.error.Error } {
     if fp.last >= 6 {
-        fail blawpy.error.parse_err("field path exceeds depth 7")
+        fail bloodhound.error.parse_err("field path exceeds depth 7")
     }
     let next = fp.last + 1
     let max = COMPONENT_MASKS[next.to_u64()].to_i32()
     if val < 0 || val > max {
-        fail blawpy.error.parse_err("field path pushed value out of range")
+        fail bloodhound.error.parse_err("field path pushed value out of range")
     }
     fp.set(next, val.to_i16())
     fp.last = next
 }
 
 @inline(always)
-pub fn FieldPath.pop(mut fp: FieldPath, n: u32) fails { blawpy.error.Error } {
+pub fn FieldPath.pop(mut fp: FieldPath, n: u32) fails { bloodhound.error.Error } {
     if n > fp.last.to_u32() {
-        fail blawpy.error.parse_err("cannot pop past root of field path")
+        fail bloodhound.error.parse_err("cannot pop past root of field path")
     }
     let new_last = (fp.last.to_u32() - n).to_u8()
     let i = new_last + 1
@@ -288,7 +288,7 @@ pub fn FieldPathTables.build() -> FieldPathTables {
 }
 
 @cold
-pub fn read_op_tree(mut br: blawpy.bits.BitCursor, tables: FieldPathTables) -> u32 fails { blawpy.error.Error } {
+pub fn read_op_tree(mut br: bloodhound.bits.BitCursor, tables: FieldPathTables) -> u32 fails { bloodhound.error.Error } {
     let cur = tables.root
     loop {
         let nd = tables.nodes[cur.to_u64()]
@@ -300,7 +300,7 @@ pub fn read_op_tree(mut br: blawpy.bits.BitCursor, tables: FieldPathTables) -> u
 }
 
 @cold
-pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: blawpy.bits.BitCursor) fails { blawpy.error.Error } {
+pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCursor) fails { bloodhound.error.Error } {
     match op {
         4 => { fp.inc_last(br.read_ubitvarfp()?.to_i32() + 5)? }
         5 => { fp.push(0)? }
@@ -431,7 +431,7 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: blawpy.bits.BitCursor) 
         }
         37 => {
             if fp.last == 0 {
-                fail blawpy.error.parse_err("field path has no parent")
+                fail bloodhound.error.parse_err("field path has no parent")
             }
             fp.inc_at(fp.last - 1, 1)?
         }
@@ -444,22 +444,22 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: blawpy.bits.BitCursor) 
                 i += 1
             }
         }
-        _ => { fail blawpy.error.parse_err("unknown field op ${op}") }
+        _ => { fail bloodhound.error.parse_err("unknown field op ${op}") }
     }
 }
 
 /// Decode all Huffman field paths for one entity delta into reusable `out`.
 @overflow(wrap)
 pub fn read_field_paths(
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     tables: FieldPathTables,
     mut out: Vec<FieldPath>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     out.clear()
     let fp = FieldPath.init()
     let prefix = tables.prefix.view_of()
     if prefix.len() < 4096 {
-        fail blawpy.error.parse_err("field_path prefix table truncated")
+        fail bloodhound.error.parse_err("field_path prefix table truncated")
     }
     let p4096 = prefix[0..4096]
 
@@ -549,7 +549,7 @@ pub fn read_field_paths(
         }
 
         if fp.d0 < 0 {
-            fail blawpy.error.parse_err("field path missing root component")
+            fail bloodhound.error.parse_err("field path missing root component")
         }
         out.push(fp)
     }

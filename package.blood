@@ -1,6 +1,6 @@
 Package {
-    name: "blawpy"
+    name: "bloodhound"
     version: "0.1.0"
-    entry: "blawpy.main"
+    entry: "bloodhound.main"
     deps: [Dep { name: "snappy", source: .Blood }]
 }

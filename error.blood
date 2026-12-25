@@ -1,4 +1,4 @@
-namespace blawpy.error
+namespace bloodhound.error
 
 /// Errors produced by demo, navigation, geometry, and map-control operations.
 @derive(Eq, Show)

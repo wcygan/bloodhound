@@ -1,4 +1,4 @@
-namespace blawpy.tables
+namespace bloodhound.tables
 
 // Source 2 world coordinate cell constants (identical to pbdems2 / awpy).
 pub const CELL_BITS: u32 = 9

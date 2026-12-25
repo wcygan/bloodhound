@@ -1,4 +1,4 @@
-namespace blawpy.datasets
+namespace bloodhound.datasets
 
 // Structured CS2 datasets with full awpy 3.7.0 parity plus zero-alloc SoA snapshot columns.
 

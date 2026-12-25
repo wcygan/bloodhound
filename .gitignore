@@ -8,8 +8,11 @@
 *.obj
 *.profraw
 *.profdata
+*.bhc
 *.blwp
 .DS_Store
+/bloodhound
+/bloodhound-*
 /blawpy
 /blawpy-*
 bench/awpy-oracle/target/

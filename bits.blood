@@ -1,4 +1,4 @@
-namespace blawpy.bits
+namespace bloodhound.bits
 
 // Fast 64-bit shift-register bit cursor and byte cursor for Source 2 streams.
 // Keeps up to 64 bits hot in a CPU register (`buf`), refilling via a single
@@ -81,11 +81,11 @@ pub fn BitCursor.refill_wide(mut c: BitCursor) {
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_bool(mut c: BitCursor) -> bool fails { blawpy.error.Error } {
+pub fn BitCursor.read_bool(mut c: BitCursor) -> bool fails { bloodhound.error.Error } {
     if c.avail == 0 {
         c.refill()
         if c.avail == 0 {
-            fail blawpy.error.Error.Overflow { needed: 1, available: 0 }
+            fail bloodhound.error.Error.Overflow { needed: 1, available: 0 }
         }
     }
     let b = (c.buf & 1) != 0
@@ -96,13 +96,13 @@ pub fn BitCursor.read_bool(mut c: BitCursor) -> bool fails { blawpy.error.Error 
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_bits(mut c: BitCursor, n: u32) -> u64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_bits(mut c: BitCursor, n: u32) -> u64 fails { bloodhound.error.Error } {
     if n == 0 { return 0 }
     if n <= 32 {
         if c.avail < n {
             c.refill()
             if c.avail < n {
-                fail blawpy.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
+                fail bloodhound.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
             }
         }
         let mask = (1u64 << n.to_u64()) - 1
@@ -116,9 +116,9 @@ pub fn BitCursor.read_bits(mut c: BitCursor, n: u32) -> u64 fails { blawpy.error
 
 @cold
 @overflow(wrap)
-pub fn BitCursor.read_bits_wide(mut c: BitCursor, n: u32) -> u64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_bits_wide(mut c: BitCursor, n: u32) -> u64 fails { bloodhound.error.Error } {
     if n > 64 {
-        fail blawpy.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
+        fail bloodhound.error.Error.Overflow { needed: n.to_u64(), available: c.bits_remaining() }
     }
     let lo = c.read_bits(32)?
     let hi = c.read_bits(n - 32)?
@@ -144,7 +144,7 @@ pub fn BitCursor.consume_unchecked(mut c: BitCursor, n: u32) {
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.skip_bits(mut c: BitCursor, n: u64) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bits(mut c: BitCursor, n: u64) fails { bloodhound.error.Error } {
     if n <= c.avail.to_u64() {
         if n == 64 {
             c.buf = 0
@@ -160,10 +160,10 @@ pub fn BitCursor.skip_bits(mut c: BitCursor, n: u64) fails { blawpy.error.Error 
 
 @cold
 @overflow(wrap)
-pub fn BitCursor.skip_bits_slow(mut c: BitCursor, n: u64) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bits_slow(mut c: BitCursor, n: u64) fails { bloodhound.error.Error } {
     let rem = c.bits_remaining()
     if n > rem {
-        fail blawpy.error.Error.Overflow { needed: n, available: rem }
+        fail bloodhound.error.Error.Overflow { needed: n, available: rem }
     }
     let next_bit = c.bit_pos() + n
     c.byte_pos = next_bit >> 3
@@ -178,33 +178,33 @@ pub fn BitCursor.skip_bits_slow(mut c: BitCursor, n: u64) fails { blawpy.error.E
 }
 
 @inline(always)
-pub fn BitCursor.read_u8(mut c: BitCursor) -> u8 fails { blawpy.error.Error } {
+pub fn BitCursor.read_u8(mut c: BitCursor) -> u8 fails { bloodhound.error.Error } {
     c.read_bits(8)?.to_u8()
 }
 
 @inline(always)
-pub fn BitCursor.read_u32(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_u32(mut c: BitCursor) -> u32 fails { bloodhound.error.Error } {
     c.read_bits(32)?.to_u32()
 }
 
 @inline(always)
-pub fn BitCursor.read_u64(mut c: BitCursor) -> u64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_u64(mut c: BitCursor) -> u64 fails { bloodhound.error.Error } {
     c.read_bits(64)?
 }
 
 @inline(always)
-pub fn BitCursor.read_f32(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_f32(mut c: BitCursor) -> f32 fails { bloodhound.error.Error } {
     std.f32.from_bits(c.read_bits(32)?.to_u32())
 }
 
 /// Copy `dst.len()` bytes from the bitstream using 64-bit word loads/stores when unaligned.
 @overflow(wrap)
-pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { blawpy.error.Error } {
+pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { bloodhound.error.Error } {
     let len = dst.len()
     if len == 0 { return }
     let rem_bytes = c.bits_remaining() >> 3
     if len > rem_bytes {
-        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+        fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
     }
     let start_bit = c.bit_pos()
     let byte_off = start_bit >> 3
@@ -260,11 +260,11 @@ pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { blawpy
 /// Ultra-fast 64-bit word copy from bitstream into a `std.bytes.Bytes` scratch buffer.
 /// Uses `load_u64_le` + `put_u64_le` (1 load + 1 shift-extract + 1 64-bit store per 8 bytes!).
 @overflow(wrap)
-pub fn BitCursor.read_bytes_into_buf(mut c: BitCursor, len: u64, mut dst: std.bytes.Bytes) fails { blawpy.error.Error } {
+pub fn BitCursor.read_bytes_into_buf(mut c: BitCursor, len: u64, mut dst: std.bytes.Bytes) fails { bloodhound.error.Error } {
     if len == 0 { return }
     let rem_bytes = c.bits_remaining() >> 3
     if len > rem_bytes {
-        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+        fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
     }
     if dst.len() < len {
         dst.resize(len, 0)
@@ -313,12 +313,12 @@ pub fn BitCursor.read_bytes_into_buf(mut c: BitCursor, len: u64, mut dst: std.by
 
 /// Zero-copy slice when byte-aligned; returns `.None` if unaligned.
 @inline(always)
-pub fn BitCursor.try_borrow_bytes(mut c: BitCursor, len: u64) -> Option<[u8]> fails { blawpy.error.Error } {
+pub fn BitCursor.try_borrow_bytes(mut c: BitCursor, len: u64) -> Option<[u8]> fails { bloodhound.error.Error } {
     let start_bit = c.bit_pos()
     if (start_bit & 7) != 0 { return .None }
     let byte_off = start_bit >> 3
     if byte_off + len > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+        fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
     }
     c.skip_bits(len << 3)?
     .Some(c.data[byte_off..byte_off + len])
@@ -326,7 +326,7 @@ pub fn BitCursor.try_borrow_bytes(mut c: BitCursor, len: u64) -> Option<[u8]> fa
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_bits_to_bytes(mut c: BitCursor, mut dst: [u8], bits: u64) fails { blawpy.error.Error } {
+pub fn BitCursor.read_bits_to_bytes(mut c: BitCursor, mut dst: [u8], bits: u64) fails { bloodhound.error.Error } {
     let full = bits >> 3
     let rem = (bits & 7).to_u32()
     if full > 0 {
@@ -339,7 +339,7 @@ pub fn BitCursor.read_bits_to_bytes(mut c: BitCursor, mut dst: [u8], bits: u64) 
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_uvarint32(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_uvarint32(mut c: BitCursor) -> u32 fails { bloodhound.error.Error } {
     if c.avail < 40 {
         c.refill_wide()
     }
@@ -368,7 +368,7 @@ pub fn BitCursor.read_uvarint32(mut c: BitCursor) -> u32 fails { blawpy.error.Er
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_uvarint64(mut c: BitCursor) -> u64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_uvarint64(mut c: BitCursor) -> u64 fails { bloodhound.error.Error } {
     if c.avail < 40 {
         c.refill_wide()
     }
@@ -397,21 +397,21 @@ pub fn BitCursor.read_uvarint64(mut c: BitCursor) -> u64 fails { blawpy.error.Er
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_varint32(mut c: BitCursor) -> i32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_varint32(mut c: BitCursor) -> i32 fails { bloodhound.error.Error } {
     let n = c.read_uvarint32()?
     ((n >> 1).to_i32()) ^ (-((n & 1).to_i32()))
 }
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_varint64(mut c: BitCursor) -> i64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_varint64(mut c: BitCursor) -> i64 fails { bloodhound.error.Error } {
     let n = c.read_uvarint64()?
     ((n >> 1).to_i64()) ^ (-((n & 1).to_i64()))
 }
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_ubitvar(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_ubitvar(mut c: BitCursor) -> u32 fails { bloodhound.error.Error } {
     if c.avail < 34 {
         c.refill_wide()
     }
@@ -452,7 +452,7 @@ pub fn BitCursor.read_ubitvar(mut c: BitCursor) -> u32 fails { blawpy.error.Erro
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.read_ubitvarfp(mut c: BitCursor) -> u32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_ubitvarfp(mut c: BitCursor) -> u32 fails { bloodhound.error.Error } {
     if c.avail < 35 {
         c.refill_wide()
     }
@@ -481,7 +481,7 @@ pub fn BitCursor.read_ubitvarfp(mut c: BitCursor) -> u32 fails { blawpy.error.Er
 }
 
 @inline(always)
-pub fn BitCursor.read_bitcoord(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_bitcoord(mut c: BitCursor) -> f32 fails { bloodhound.error.Error } {
     let has_int = c.read_bool()?
     let has_frac = c.read_bool()?
     if !has_int && !has_frac { return 0.0 }
@@ -497,14 +497,14 @@ pub fn BitCursor.read_bitcoord(mut c: BitCursor) -> f32 fails { blawpy.error.Err
 }
 
 @inline(always)
-pub fn BitCursor.read_bitnormal(mut c: BitCursor) -> f32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_bitnormal(mut c: BitCursor) -> f32 fails { bloodhound.error.Error } {
     let neg = c.read_bool()?
     let frac = c.read_bits(NORMAL_FRACTIONAL_BITS)?.to_f32()
     let val = frac * NORMAL_RESOLUTION
     if neg { -val } else { val }
 }
 
-pub fn BitCursor.read_bitvec3coord(mut c: BitCursor) -> [f32; 3] fails { blawpy.error.Error } {
+pub fn BitCursor.read_bitvec3coord(mut c: BitCursor) -> [f32; 3] fails { bloodhound.error.Error } {
     let hx = c.read_bool()?
     let hy = c.read_bool()?
     let hz = c.read_bool()?
@@ -514,7 +514,7 @@ pub fn BitCursor.read_bitvec3coord(mut c: BitCursor) -> [f32; 3] fails { blawpy.
     [x, y, z]
 }
 
-pub fn BitCursor.read_bitvec3normal(mut c: BitCursor) -> [f32; 3] fails { blawpy.error.Error } {
+pub fn BitCursor.read_bitvec3normal(mut c: BitCursor) -> [f32; 3] fails { bloodhound.error.Error } {
     let hx = c.read_bool()?
     let hy = c.read_bool()?
     let x = if hx { c.read_bitnormal()? } else { 0.0 }
@@ -527,13 +527,13 @@ pub fn BitCursor.read_bitvec3normal(mut c: BitCursor) -> [f32; 3] fails { blawpy
 }
 
 @inline(always)
-pub fn BitCursor.read_bitangle(mut c: BitCursor, n: u32) -> f32 fails { blawpy.error.Error } {
+pub fn BitCursor.read_bitangle(mut c: BitCursor, n: u32) -> f32 fails { bloodhound.error.Error } {
     let raw = c.read_bits(n)?.to_f32()
     let shift = (1u64 << n.to_u64()).to_f32()
     raw * 360.0 / shift
 }
 
-pub fn BitCursor.read_string_into_buf(mut c: BitCursor, mut out: [u8]) -> u64 fails { blawpy.error.Error } {
+pub fn BitCursor.read_string_into_buf(mut c: BitCursor, mut out: [u8]) -> u64 fails { bloodhound.error.Error } {
     let i: u64 = 0
     loop {
         let b = c.read_u8()?
@@ -546,7 +546,7 @@ pub fn BitCursor.read_string_into_buf(mut c: BitCursor, mut out: [u8]) -> u64 fa
     i
 }
 
-pub fn BitCursor.read_string_into_bytes(mut c: BitCursor, mut out: std.bytes.Bytes) fails { blawpy.error.Error } {
+pub fn BitCursor.read_string_into_bytes(mut c: BitCursor, mut out: std.bytes.Bytes) fails { bloodhound.error.Error } {
     out.clear()
     loop {
         let b = c.read_u8()?
@@ -557,7 +557,7 @@ pub fn BitCursor.read_string_into_bytes(mut c: BitCursor, mut out: std.bytes.Byt
 
 @inline(always)
 @overflow(wrap)
-pub fn BitCursor.skip_varint(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_varint(mut c: BitCursor) fails { bloodhound.error.Error } {
     if c.avail < 56 {
         c.refill_wide()
     }
@@ -577,7 +577,7 @@ pub fn BitCursor.skip_varint(mut c: BitCursor) fails { blawpy.error.Error } {
 }
 
 @inline(always)
-pub fn BitCursor.skip_bitcoord(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bitcoord(mut c: BitCursor) fails { bloodhound.error.Error } {
     let has_int = c.read_bool()?
     let has_frac = c.read_bool()?
     if !has_int && !has_frac { return }
@@ -588,11 +588,11 @@ pub fn BitCursor.skip_bitcoord(mut c: BitCursor) fails { blawpy.error.Error } {
 }
 
 @inline(always)
-pub fn BitCursor.skip_bitnormal(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bitnormal(mut c: BitCursor) fails { bloodhound.error.Error } {
     c.skip_bits(1 + NORMAL_FRACTIONAL_BITS.to_u64())?
 }
 
-pub fn BitCursor.skip_bitvec3coord(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bitvec3coord(mut c: BitCursor) fails { bloodhound.error.Error } {
     let hx = c.read_bool()?
     let hy = c.read_bool()?
     let hz = c.read_bool()?
@@ -601,7 +601,7 @@ pub fn BitCursor.skip_bitvec3coord(mut c: BitCursor) fails { blawpy.error.Error 
     if hz { c.skip_bitcoord()? }
 }
 
-pub fn BitCursor.skip_bitvec3normal(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_bitvec3normal(mut c: BitCursor) fails { bloodhound.error.Error } {
     let hx = c.read_bool()?
     let hy = c.read_bool()?
     if hx { c.skip_bitnormal()? }
@@ -610,7 +610,7 @@ pub fn BitCursor.skip_bitvec3normal(mut c: BitCursor) fails { blawpy.error.Error
 }
 
 @inline(always)
-pub fn BitCursor.skip_string(mut c: BitCursor) fails { blawpy.error.Error } {
+pub fn BitCursor.skip_string(mut c: BitCursor) fails { bloodhound.error.Error } {
     loop {
         let b = c.read_u8()?
         if b == 0 { return }
@@ -642,9 +642,9 @@ pub fn ByteCursor.is_empty(c: ByteCursor) -> bool {
 
 @inline(always)
 @overflow(wrap)
-pub fn ByteCursor.read_u8(mut c: ByteCursor) -> u8 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_u8(mut c: ByteCursor) -> u8 fails { bloodhound.error.Error } {
     if c.pos >= c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: 8, available: 0 }
+        fail bloodhound.error.Error.Overflow { needed: 8, available: 0 }
     }
     let b = c.data[c.pos]
     c.pos += 1
@@ -653,9 +653,9 @@ pub fn ByteCursor.read_u8(mut c: ByteCursor) -> u8 fails { blawpy.error.Error } 
 
 @inline(always)
 @overflow(wrap)
-pub fn ByteCursor.read_u32_le(mut c: ByteCursor) -> u32 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_u32_le(mut c: ByteCursor) -> u32 fails { bloodhound.error.Error } {
     if c.pos + 4 > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: 32, available: c.remaining() << 3 }
+        fail bloodhound.error.Error.Overflow { needed: 32, available: c.remaining() << 3 }
     }
     let v = std.bytes.load_u32_le(c.data, c.pos)
     c.pos += 4
@@ -664,9 +664,9 @@ pub fn ByteCursor.read_u32_le(mut c: ByteCursor) -> u32 fails { blawpy.error.Err
 
 @inline(always)
 @overflow(wrap)
-pub fn ByteCursor.read_u64_le(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_u64_le(mut c: ByteCursor) -> u64 fails { bloodhound.error.Error } {
     if c.pos + 8 > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: 64, available: c.remaining() << 3 }
+        fail bloodhound.error.Error.Overflow { needed: 64, available: c.remaining() << 3 }
     }
     let v = std.bytes.load_u64_le(c.data, c.pos)
     c.pos += 8
@@ -674,14 +674,14 @@ pub fn ByteCursor.read_u64_le(mut c: ByteCursor) -> u64 fails { blawpy.error.Err
 }
 
 @inline(always)
-pub fn ByteCursor.read_f32_le(mut c: ByteCursor) -> f32 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_f32_le(mut c: ByteCursor) -> f32 fails { bloodhound.error.Error } {
     std.f32.from_bits(c.read_u32_le()?)
 }
 
 @inline(always)
-pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { blawpy.error.Error } {
+pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { bloodhound.error.Error } {
     if c.pos + n > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+        fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
     }
     let out = c.data[c.pos..c.pos + n]
     c.pos += n
@@ -689,9 +689,9 @@ pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { blawpy.e
 }
 
 @inline(always)
-pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { blawpy.error.Error } {
+pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { bloodhound.error.Error } {
     if c.pos + n > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+        fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
     }
     let start = c.pos
     c.pos += n
@@ -699,16 +699,16 @@ pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { bla
 }
 
 @inline(always)
-pub fn ByteCursor.skip(mut c: ByteCursor, n: u64) fails { blawpy.error.Error } {
+pub fn ByteCursor.skip(mut c: ByteCursor, n: u64) fails { bloodhound.error.Error } {
     if c.pos + n > c.data.len() {
-        fail blawpy.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
+        fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
     }
     c.pos += n
 }
 
 @inline(always)
 @overflow(wrap)
-pub fn ByteCursor.read_uvarint64(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_uvarint64(mut c: ByteCursor) -> u64 fails { bloodhound.error.Error } {
     // Fast single-byte path covers >85% of protobuf tags & small ints.
     if c.pos < c.data.len() {
         let b0 = c.data[c.pos]
@@ -722,7 +722,7 @@ pub fn ByteCursor.read_uvarint64(mut c: ByteCursor) -> u64 fails { blawpy.error.
 
 @cold
 @overflow(wrap)
-pub fn ByteCursor.read_uvarint64_slow(mut c: ByteCursor) -> u64 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_uvarint64_slow(mut c: ByteCursor) -> u64 fails { bloodhound.error.Error } {
     let res: u64 = 0
     let shift: u64 = 0
     for _ in 0..10 {
@@ -735,6 +735,6 @@ pub fn ByteCursor.read_uvarint64_slow(mut c: ByteCursor) -> u64 fails { blawpy.e
 }
 
 @inline(always)
-pub fn ByteCursor.read_uvarint32(mut c: ByteCursor) -> u32 fails { blawpy.error.Error } {
+pub fn ByteCursor.read_uvarint32(mut c: ByteCursor) -> u32 fails { bloodhound.error.Error } {
     c.read_uvarint64()?.to_u32()
 }

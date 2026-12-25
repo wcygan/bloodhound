@@ -1,4 +1,4 @@
-namespace blawpy.nav
+namespace bloodhound.nav
 
 // Ultra-fast Source 2 CS2 navigation mesh (`.nav` v30-36):
 // - 2D Uniform Spatial Grid (128x128 CSR) for O(1) find_area (~500-1000x faster than awpy)
@@ -479,79 +479,79 @@ priv struct NavReader {
 
 priv fn NavReader.new(data: [u8]) -> NavReader { NavReader { data, pos: 0 } }
 
-priv fn NavReader.ensure(r: NavReader, n: u64) fails { blawpy.error.Error } {
+priv fn NavReader.ensure(r: NavReader, n: u64) fails { bloodhound.error.Error } {
     if r.pos + n > r.data.len() {
-        fail blawpy.error.parse_err("nav: unexpected EOF at ${r.pos}")
+        fail bloodhound.error.parse_err("nav: unexpected EOF at ${r.pos}")
     }
 }
 
-priv fn NavReader.skip(mut r: NavReader, n: u64) fails { blawpy.error.Error } {
+priv fn NavReader.skip(mut r: NavReader, n: u64) fails { bloodhound.error.Error } {
     r.ensure(n)?
     r.pos += n
 }
 
-priv fn NavReader.align8(mut r: NavReader) fails { blawpy.error.Error } {
+priv fn NavReader.align8(mut r: NavReader) fails { bloodhound.error.Error } {
     let rem = r.pos & 7
     if rem != 0 { r.skip(8 - rem)? }
 }
 
-priv fn NavReader.u8(mut r: NavReader) -> u8 fails { blawpy.error.Error } {
+priv fn NavReader.u8(mut r: NavReader) -> u8 fails { bloodhound.error.Error } {
     r.ensure(1)?
     let v = r.data[r.pos]
     r.pos += 1
     v
 }
 
-priv fn NavReader.u32(mut r: NavReader) -> u32 fails { blawpy.error.Error } {
+priv fn NavReader.u32(mut r: NavReader) -> u32 fails { bloodhound.error.Error } {
     r.ensure(4)?
     let v = std.bytes.load_u32_le(r.data, r.pos)
     r.pos += 4
     v
 }
 
-priv fn NavReader.i32(mut r: NavReader) -> i32 fails { blawpy.error.Error } {
+priv fn NavReader.i32(mut r: NavReader) -> i32 fails { bloodhound.error.Error } {
     r.u32()?.to_i32()
 }
 
-priv fn NavReader.i64(mut r: NavReader) -> i64 fails { blawpy.error.Error } {
+priv fn NavReader.i64(mut r: NavReader) -> i64 fails { bloodhound.error.Error } {
     r.ensure(8)?
     let v = std.bytes.load_u64_le(r.data, r.pos).to_i64()
     r.pos += 8
     v
 }
 
-priv fn NavReader.f32(mut r: NavReader) -> f32 fails { blawpy.error.Error } {
+priv fn NavReader.f32(mut r: NavReader) -> f32 fails { bloodhound.error.Error } {
     std.f32.from_bits(r.u32()?)
 }
 
-priv fn NavReader.vec3(mut r: NavReader) -> [f32; 3] fails { blawpy.error.Error } {
+priv fn NavReader.vec3(mut r: NavReader) -> [f32; 3] fails { bloodhound.error.Error } {
     let x = r.f32()?
     let y = r.f32()?
     let z = r.f32()?
     [x, y, z]
 }
 
-priv fn NavReader.skip_cstring(mut r: NavReader) fails { blawpy.error.Error } {
+priv fn NavReader.skip_cstring(mut r: NavReader) fails { bloodhound.error.Error } {
     while r.pos < r.data.len() {
         let b = r.data[r.pos]
         r.pos += 1
         if b == 0 { return }
     }
-    fail blawpy.error.parse_err("nav: unterminated cstring")
+    fail bloodhound.error.parse_err("nav: unterminated cstring")
 }
 
-priv fn skip_kv3(mut r: NavReader) fails { blawpy.error.Error } {
+priv fn skip_kv3(mut r: NavReader) fails { bloodhound.error.Error } {
     r.align8()?
     let magic = r.u32()?
     if magic == 0x0356_4B56 {
-        fail blawpy.error.parse_err("nav: KV3 v0 not supported")
+        fail bloodhound.error.parse_err("nav: KV3 v0 not supported")
     }
     let version = magic & 0xFF
     if (magic & 0xFFFF_FF00) != 0x4B56_3300 || version < 1 || version > 5 {
-        fail blawpy.error.parse_err("nav: unsupported KV3 signature ${magic}")
+        fail bloodhound.error.parse_err("nav: unsupported KV3 signature ${magic}")
     }
     if version == 1 {
-        fail blawpy.error.parse_err("nav: KV3 v1 not supported")
+        fail bloodhound.error.parse_err("nav: KV3 v1 not supported")
     }
     r.skip(16)? // format GUID
     let method = r.u32()?
@@ -580,15 +580,15 @@ priv fn skip_kv3(mut r: NavReader) fails { blawpy.error.Error } {
         r.skip(32)?
     }
     if method > 2 {
-        fail blawpy.error.parse_err("nav: unsupported KV3 compression ${method}")
+        fail bloodhound.error.parse_err("nav: unsupported KV3 compression ${method}")
     }
     if n_blocks != 0 || n_blobs != 0 {
-        fail blawpy.error.parse_err("nav: KV3 with blocks/blobs unsupported")
+        fail bloodhound.error.parse_err("nav: KV3 with blocks/blobs unsupported")
     }
     let d1: i64 = if method == 0 { unc1.to_i64() } else { cmp1.to_i64() }
     let d2: i64 = if method == 0 { unc2.to_i64() } else { cmp2.to_i64() }
     let body = d1 + d2 + size_block_cmp
-    if body < 0 { fail blawpy.error.parse_err("nav: negative KV3 body size") }
+    if body < 0 { fail bloodhound.error.parse_err("nav: negative KV3 body size") }
     r.skip(body.to_u64())?
 }
 
@@ -597,7 +597,7 @@ priv struct PolyPool {
     verts: Vec<[f32; 3]>
 }
 
-priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { blawpy.error.Error } {
+priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { bloodhound.error.Error } {
     let corner_count = r.u32()?.to_u64()
     let corners: Vec<[f32; 3]> = Vec.with_capacity(corner_count)
     for _ in 0..corner_count { corners.push(r.vec3()?) }
@@ -611,7 +611,7 @@ priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { blawpy
         let n = r.u8()?.to_u64()
         for _ in 0..n {
             let ci = r.u32()?.to_u64()
-            if ci >= cview.len() { fail blawpy.error.parse_err("nav: corner index ${ci} out of range") }
+            if ci >= cview.len() { fail bloodhound.error.parse_err("nav: corner index ${ci} out of range") }
             verts.push(cview[ci])
         }
         if version >= 35 { r.skip(4)? }
@@ -620,7 +620,7 @@ priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { blawpy
     PolyPool { off, verts }
 }
 
-priv fn read_ids(mut r: NavReader) -> Vec<u32> fails { blawpy.error.Error } {
+priv fn read_ids(mut r: NavReader) -> Vec<u32> fails { bloodhound.error.Error } {
     let cnt = r.u32()?.to_u64()
     if cnt == 0 { return [] }
     let ids: Vec<u32> = Vec.with_capacity(cnt)
@@ -628,13 +628,13 @@ priv fn read_ids(mut r: NavReader) -> Vec<u32> fails { blawpy.error.Error } {
     ids
 }
 
-priv fn read_area(mut r: NavReader, version: u32, has_polys: bool, pool: PolyPool) -> NavArea fails { blawpy.error.Error } {
+priv fn read_area(mut r: NavReader, version: u32, has_polys: bool, pool: PolyPool) -> NavArea fails { bloodhound.error.Error } {
     let area_id = r.u32()?
     let dyn_flags = r.i64()?
     let hull_index = r.u8()?
     let corners: Vec<[f32; 3]> = if has_polys && version >= 31 {
         let pi = r.u32()?.to_u64()
-        if pi + 1 >= pool.off.len() { fail blawpy.error.parse_err("nav: polygon index ${pi} out of range") }
+        if pi + 1 >= pool.off.len() { fail bloodhound.error.parse_err("nav: polygon index ${pi} out of range") }
         let lo = pool.off[pi].to_u64()
         let hi = pool.off[pi + 1].to_u64()
         let c: Vec<[f32; 3]> = Vec.with_capacity(hi - lo)
@@ -662,7 +662,7 @@ priv fn read_area(mut r: NavReader, version: u32, has_polys: bool, pool: PolyPoo
     NavArea.new(area_id, hull_index, dyn_flags, move corners, move conns, move ladders_above, move ladders_below)
 }
 
-priv fn read_ladders(mut r: NavReader, version: u32) -> Map<u32, LadderEnds> fails { blawpy.error.Error } {
+priv fn read_ladders(mut r: NavReader, version: u32) -> Map<u32, LadderEnds> fails { bloodhound.error.Error } {
     let cnt = r.u32()?.to_u64()
     let out: Map<u32, LadderEnds> = Map.new()
     for _ in 0..cnt {
@@ -806,15 +806,15 @@ pub fn Nav.from_areas(move areas: Vec<NavArea>) -> Nav {
     Nav.build(move areas, .None, 0, 0, false)
 }
 
-pub fn Nav.from_bytes(data: [u8]) -> Nav fails { blawpy.error.Error } {
+pub fn Nav.from_bytes(data: [u8]) -> Nav fails { bloodhound.error.Error } {
     let r = NavReader.new(data)
     let magic = r.u32()?
     if magic != NAV_MAGIC {
-        fail blawpy.error.parse_err("nav: bad magic")
+        fail bloodhound.error.parse_err("nav: bad magic")
     }
     let version = r.u32()?
     if version < MIN_VERSION || version > MAX_VERSION {
-        fail blawpy.error.parse_err("nav: unsupported version ${version}")
+        fail bloodhound.error.parse_err("nav: unsupported version ${version}")
     }
     let sub_version = r.u32()?
     let unk1 = r.u32()?
@@ -847,9 +847,9 @@ pub fn Nav.from_bytes(data: [u8]) -> Nav fails { blawpy.error.Error } {
     Nav.build(move areas, move ladders_opt, version, sub_version, is_analyzed)
 }
 
-pub fn Nav.from_file(path: str) -> Nav needs { std.sys.Fs } fails { blawpy.error.Error } {
+pub fn Nav.from_file(path: str) -> Nav needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
-        _ => fail blawpy.error.parse_err("nav: open failed: ${path}")
+        _ => fail bloodhound.error.parse_err("nav: open failed: ${path}")
     }
     let res = try Nav.from_bytes(map.view_of())
     let _ = try std.ReadMap.close(move map)
@@ -1292,7 +1292,7 @@ priv fn jcell(p: [f32; 3]) -> (i32, i32) {
     (std.f32.floor(p[0] / JUMP_CELL).to_i32(), std.f32.floor(p[1] / JUMP_CELL).to_i32())
 }
 
-priv fn collect_anchors(a: NavArea, idx: u64, world: blawpy.geometry.VisibilityMesh) -> Vec<JumpAnchor> {
+priv fn collect_anchors(a: NavArea, idx: u64, world: bloodhound.geometry.VisibilityMesh) -> Vec<JumpAnchor> {
     let center = a.centroid
     let out: Vec<JumpAnchor> = []
     let cs = a.corners.view_of()
@@ -1341,7 +1341,7 @@ priv fn flight_time(a: [f32; 3], b: [f32; 3], speed: f64) -> Option<f32> {
     if horiz > PLAYER_RADIUS && horiz.to_f64() <= speed * t.to_f64() { .Some(t) } else { .None }
 }
 
-priv fn needs_jump(a: [f32; 3], b: [f32; 3], world: blawpy.geometry.VisibilityMesh) -> bool {
+priv fn needs_jump(a: [f32; 3], b: [f32; 3], world: bloodhound.geometry.VisibilityMesh) -> bool {
     let dx = b[0] - a[0]
     let dy = b[1] - a[1]
     let steps = std.f32.ceil(std.f32.sqrt(dx * dx + dy * dy) / 12.0).to_u64()
@@ -1362,7 +1362,7 @@ priv fn needs_jump(a: [f32; 3], b: [f32; 3], world: blawpy.geometry.VisibilityMe
     std.f32.abs(z - b[2]) > STEP_HEIGHT
 }
 
-priv fn clear_arc(a: [f32; 3], b: [f32; 3], time: f32, world: blawpy.geometry.VisibilityMesh) -> bool {
+priv fn clear_arc(a: [f32; 3], b: [f32; 3], time: f32, world: bloodhound.geometry.VisibilityMesh) -> bool {
     let steps = std.f32.ceil(time * 32.0).to_u64()
     let prev = a
     let apex_t = IMPULSE / GRAVITY
@@ -1390,8 +1390,8 @@ priv fn clear_arc(a: [f32; 3], b: [f32; 3], time: f32, world: blawpy.geometry.Vi
     true
 }
 
-pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs } fails { blawpy.error.Error } {
-    let world = blawpy.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
+pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let world = bloodhound.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
     let all: Vec<JumpAnchor> = []
     let grid: Map<(i32, i32), Vec<JumpAnchor>> = Map.new()
     for i in 0..nav.areas.len() {

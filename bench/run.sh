@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible head-to-head parity & performance harness: blawpy vs Rust awpy 3.7.0.
+# Reproducible head-to-head parity & performance harness: bloodhound vs Rust awpy 3.7.0.
 #
 # Usage:
 #   ./bench/run.sh <demo.dem> <map.nav> <map.mesh> [trials=5] [--native] [--pgo-train <train.dem> <train.nav> <train.mesh>]
 #
 # Defaults:
 #   - Symmetrical non-PGO release builds:
-#       blawpy:      blood build --opt 3 --lto thin
+#       bloodhound:      blood build --opt 3 --lto thin
 #       awpy-oracle: cargo build --release
 #   - Pass --native to also enable RUSTFLAGS="-C target-cpu=native" for awpy-oracle.
 #   - Pass --pgo-train <other.dem> <other.nav> <other.mesh> to test cross-demo PGO
@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/blawpy-bench.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/bloodhound-bench.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 CORES="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
@@ -107,51 +107,51 @@ else
   AWPY_BIN="$ROOT/bench/awpy-oracle/target/release/awpy-oracle"
 fi
 
-BLAWPY_BIN="$WORK/blawpy"
+BLOODHOUND_BIN="$WORK/bloodhound"
 if [[ -n "$PGO_DEM" ]]; then
   mkdir -p "$WORK/pgo"
-  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/blawpy-gen")
-  "$WORK/pgo/blawpy-gen" bench "$PGO_DEM" "$CORES" 1 >/dev/null
-  "$WORK/pgo/blawpy-gen" bench-spatial "$PGO_DEM" "$PGO_NAV" "$PGO_MESH" >/dev/null
+  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/bloodhound-gen")
+  "$WORK/pgo/bloodhound-gen" bench "$PGO_DEM" "$CORES" 1 >/dev/null
+  "$WORK/pgo/bloodhound-gen" bench-spatial "$PGO_DEM" "$PGO_NAV" "$PGO_MESH" >/dev/null
   if command -v xcrun >/dev/null 2>&1; then
-    xcrun llvm-profdata merge -o "$WORK/pgo/blawpy.profdata" "$WORK/pgo"/*.profraw
+    xcrun llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
   else
-    llvm-profdata merge -o "$WORK/pgo/blawpy.profdata" "$WORK/pgo"/*.profraw
+    llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
   fi
-  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "use=$WORK/pgo/blawpy.profdata" -o "$BLAWPY_BIN")
+  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "use=$WORK/pgo/bloodhound.profdata" -o "$BLOODHOUND_BIN")
 else
-  (cd "$ROOT" && blood build --opt 3 --lto thin -o "$BLAWPY_BIN")
+  (cd "$ROOT" && blood build --opt 3 --lto thin -o "$BLOODHOUND_BIN")
 fi
-echo "Built: blawpy ($(ls -lh "$BLAWPY_BIN" | awk '{print $5}')) & awpy-oracle (native=$USE_NATIVE)"
+echo "Built: bloodhound ($(ls -lh "$BLOODHOUND_BIN" | awk '{print $5}')) & awpy-oracle (native=$USE_NATIVE)"
 echo
 
 echo "=== 2. Full 15-Dataset Oracle Parity Gate (AWPY_TICK_SEGMENTS=1 ground truth) ==="
 mkdir -p "$WORK/oracle" "$WORK/b1w" "$WORK/bpar"
 AWPY_TICK_SEGMENTS=1 "$AWPY_BIN" dump "$DEM" "$NAV" "$MESH" "$WORK/oracle" >/dev/null
-"$BLAWPY_BIN" dump "$DEM" "$WORK/b1w" 1 >/dev/null
-"$BLAWPY_BIN" dump "$DEM" "$WORK/bpar" "$CORES" >/dev/null
+"$BLOODHOUND_BIN" dump "$DEM" "$WORK/b1w" 1 >/dev/null
+"$BLOODHOUND_BIN" dump "$DEM" "$WORK/bpar" "$CORES" >/dev/null
 python3 "$ROOT/bench/verify_parity.py" "$WORK/oracle" "$WORK/b1w" "$WORK/bpar"
 echo
 
 echo "=== 3. Interleaved Warm-Cache Benchmarks ($TRIALS trials) ==="
 # Warm page cache
-"$BLAWPY_BIN" bench "$DEM" "$CORES" 1 >/dev/null
-"$BLAWPY_BIN" bench-spatial "$DEM" "$NAV" "$MESH" >/dev/null
+"$BLOODHOUND_BIN" bench "$DEM" "$CORES" 1 >/dev/null
+"$BLOODHOUND_BIN" bench-spatial "$DEM" "$NAV" "$MESH" >/dev/null
 
 mkdir -p "$WORK/runs"
 for t in $(seq 1 "$TRIALS"); do
   echo "  trial $t/$TRIALS..."
   "$AWPY_BIN" bench "$DEM" "$NAV" "$MESH" > "$WORK/runs/awpy_$t.txt"
-  "$BLAWPY_BIN" bench "$DEM" 1 1 > "$WORK/runs/b1w_$t.txt"
-  "$BLAWPY_BIN" bench "$DEM" "$CORES" 1 > "$WORK/runs/bpar_$t.txt"
+  "$BLOODHOUND_BIN" bench "$DEM" 1 1 > "$WORK/runs/b1w_$t.txt"
+  "$BLOODHOUND_BIN" bench "$DEM" "$CORES" 1 > "$WORK/runs/bpar_$t.txt"
   {
-    "$BLAWPY_BIN" bench-single "$DEM" events "$CORES"
-    "$BLAWPY_BIN" bench-single "$DEM" projectiles "$CORES"
-    "$BLAWPY_BIN" bench-single "$DEM" items "$CORES"
-    "$BLAWPY_BIN" bench-single "$DEM" snapshots "$CORES"
+    "$BLOODHOUND_BIN" bench-single "$DEM" events "$CORES"
+    "$BLOODHOUND_BIN" bench-single "$DEM" projectiles "$CORES"
+    "$BLOODHOUND_BIN" bench-single "$DEM" items "$CORES"
+    "$BLOODHOUND_BIN" bench-single "$DEM" snapshots "$CORES"
   } > "$WORK/runs/bsingle_$t.txt"
-  "$BLAWPY_BIN" bench-spatial "$DEM" "$NAV" "$MESH" > "$WORK/runs/bsp_$t.txt"
-  "$BLAWPY_BIN" bench-cache "$DEM" "$WORK/match.blwp" > "$WORK/runs/bcache_$t.txt"
+  "$BLOODHOUND_BIN" bench-spatial "$DEM" "$NAV" "$MESH" > "$WORK/runs/bsp_$t.txt"
+  "$BLOODHOUND_BIN" bench-cache "$DEM" "$WORK/match.bhc" > "$WORK/runs/bcache_$t.txt"
 done
 
 python3 - "$WORK/runs" "$TRIALS" "$CORES" <<'PY'
@@ -216,7 +216,7 @@ def row(name, a, b):
     print(f"| {name:<40s} | {astr:>11s} | {bstr:>11s} | {sp:>8s} |")
 
 print(f"\n### Interleaved Median Results ({trials} trials, {cores} cores)\n")
-print("| Benchmark | awpy 3.7.0 | blawpy | Speedup |")
+print("| Benchmark | awpy 3.7.0 | bloodhound | Speedup |")
 print("| --- | ---: | ---: | ---: |")
 row("FULL_MATCH_ALL (1 worker, cold)", aw_full, b1_tot)
 row(f"FULL_MATCH_ALL ({cores}w, cold: prep+parse)", aw_full, bp_tot)
@@ -237,5 +237,5 @@ row(f"map_control_raycast_100t ({cores}w par)", aw_rc, bs_rc)
 row(f"map_control_vision_100t ({cores}w par)", aw_vc, bs_vc)
 row(f"map_control_reach_100t ({cores}w par)", aw_rch, bs_rch)
 row(f"map_control_reach_100t (AllPairs)", aw_rch, bs_rcha)
-print(f"\nNotes: blawpy cold breakdown = prep {bp_prep:.2f} ms + parse {bp_parse:.2f} ms; cache_save = {bc_save:.2f} ms; AllPairsDist build = {bs_apd:.2f} ms (one-time per map).")
+print(f"\nNotes: bloodhound cold breakdown = prep {bp_prep:.2f} ms + parse {bp_parse:.2f} ms; cache_save = {bc_save:.2f} ms; AllPairsDist build = {bs_apd:.2f} ms (one-time per map).")
 PY

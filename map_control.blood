@@ -1,4 +1,4 @@
-namespace blawpy.map_control
+namespace bloodhound.map_control
 
 // High-speed CS2 map control engine (raycast, vision, reachability):
 // - Precomputed observer (cos_yaw, sin_yaw) once per observer (vs 2,544x trig calls in awpy!)
@@ -147,10 +147,10 @@ priv fn segment_hits_sphere(a: [f32; 3], b: [f32; 3], c: [f32; 3], r: f32) -> bo
 /// Mathematically 100% exact (zero false negatives, zero precomputation) with high L1/occluder cache hit rate.
 priv fn mark_team_visibility(
     eyes: [PreparedEye],
-    nav_areas: [blawpy.nav.NavArea],
+    nav_areas: [bloodhound.nav.NavArea],
     morton: [u32],
     th: f32,
-    mesh: blawpy.geometry.VisibilityMesh,
+    mesh: bloodhound.geometry.VisibilityMesh,
     smokes: [Occluder],
     has_max_dist: bool,
     max_dist2: f32,
@@ -162,7 +162,7 @@ priv fn mark_team_visibility(
     let n_smokes = smokes.len()
     for ei in 0..eyes.len() {
         let eye = eyes[ei]
-        let cache = blawpy.geometry.ShadowCache.empty()
+        let cache = bloodhound.geometry.ShadowCache.empty()
         for mi in 0..n {
             let idx = morton[mi].to_u64()
             if vis[idx] { continue }
@@ -190,8 +190,8 @@ priv fn mark_team_visibility(
 }
 
 priv fn los_control_impl(
-    nav: blawpy.nav.Nav,
-    mesh: blawpy.geometry.VisibilityMesh,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
     observers: [Observer],
     smokes: [Occluder],
     params: Params,
@@ -269,8 +269,8 @@ priv fn los_control_impl(
 }
 
 pub fn raycast_control(
-    nav: blawpy.nav.Nav,
-    mesh: blawpy.geometry.VisibilityMesh,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
     observers: [Observer],
     smokes: [Occluder],
     params: Params,
@@ -279,8 +279,8 @@ pub fn raycast_control(
 }
 
 pub fn vision_control(
-    nav: blawpy.nav.Nav,
-    mesh: blawpy.geometry.VisibilityMesh,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
     observers: [Observer],
     smokes: [Occluder],
     params: Params,
@@ -290,12 +290,12 @@ pub fn vision_control(
 
 /// Reachability control using zero-alloc dense CSR multi-source Dijkstra.
 pub fn reachability_control_with(
-    nav: blawpy.nav.Nav,
+    nav: bloodhound.nav.Nav,
     observers: [Observer],
     fires: [Occluder],
     params: Params,
-    mut sc_ct: blawpy.nav.DijkstraScratch,
-    mut sc_t: blawpy.nav.DijkstraScratch,
+    mut sc_ct: bloodhound.nav.DijkstraScratch,
+    mut sc_t: bloodhound.nav.DijkstraScratch,
 ) -> MapControl {
     let nav_areas = nav.areas.view_of()
     let n = nav_areas.len()
@@ -329,8 +329,8 @@ pub fn reachability_control_with(
     }
 
     let bview = blocked.view_of()
-    nav.multi_source_dense(ct_src.view_of(), blawpy.nav.PathWeight.Distance, bview, mut sc_ct)
-    nav.multi_source_dense(t_src.view_of(), blawpy.nav.PathWeight.Distance, bview, mut sc_t)
+    nav.multi_source_dense(ct_src.view_of(), bloodhound.nav.PathWeight.Distance, bview, mut sc_ct)
+    nav.multi_source_dense(t_src.view_of(), bloodhound.nav.PathWeight.Distance, bview, mut sc_t)
 
     let g_ct = sc_ct.gen
     let g_t = sc_t.gen
@@ -390,20 +390,20 @@ pub fn reachability_control_with(
 }
 
 pub fn reachability_control(
-    nav: blawpy.nav.Nav,
+    nav: bloodhound.nav.Nav,
     observers: [Observer],
     fires: [Occluder],
     params: Params,
 ) -> MapControl {
-    let sc_ct = blawpy.nav.DijkstraScratch.new(nav.areas.len())
-    let sc_t = blawpy.nav.DijkstraScratch.new(nav.areas.len())
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    let sc_t = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
     reachability_control_with(nav, observers, fires, params, mut sc_ct, mut sc_t)
 }
 
 /// Ultra-fast All-Pairs Reachability Control (O(N * #players), zero Dijkstra when `fires` is empty!).
 pub fn reachability_control_all_pairs(
-    nav: blawpy.nav.Nav,
-    apd: blawpy.nav.AllPairsDist,
+    nav: bloodhound.nav.Nav,
+    apd: bloodhound.nav.AllPairsDist,
     observers: [Observer],
     fires: [Occluder],
     params: Params,
@@ -494,8 +494,8 @@ pub struct TickControlInput {
 
 /// Parallel multi-core batch raycast map control across many ticks.
 pub fn raycast_control_batch(
-    nav: blawpy.nav.Nav,
-    mesh: blawpy.geometry.VisibilityMesh,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
     ticks: [TickControlInput],
     params: Params,
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {
@@ -506,8 +506,8 @@ pub fn raycast_control_batch(
 
 /// Parallel multi-core batch vision map control across many ticks.
 pub fn vision_control_batch(
-    nav: blawpy.nav.Nav,
-    mesh: blawpy.geometry.VisibilityMesh,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
     ticks: [TickControlInput],
     params: Params,
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {
@@ -518,7 +518,7 @@ pub fn vision_control_batch(
 
 /// Parallel multi-core batch reachability map control across many ticks.
 pub fn reachability_control_batch(
-    nav: blawpy.nav.Nav,
+    nav: bloodhound.nav.Nav,
     ticks: [TickControlInput],
     params: Params,
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {
@@ -529,8 +529,8 @@ pub fn reachability_control_batch(
 
 /// Parallel multi-core batch reachability control accelerated by precomputed `AllPairsDist`.
 pub fn reachability_control_batch_fast(
-    nav: blawpy.nav.Nav,
-    apd: blawpy.nav.AllPairsDist,
+    nav: bloodhound.nav.Nav,
+    apd: bloodhound.nav.AllPairsDist,
     ticks: [TickControlInput],
     params: Params,
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {

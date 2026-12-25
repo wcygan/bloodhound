@@ -1,12 +1,12 @@
-namespace blawpy.cache
+namespace bloodhound.cache
 
-// Fast binary columnar `.blawpy` match cache format (`BLWP` v2).
+// Fast binary columnar `.bhc` match cache format (`BHND` v2).
 // Includes a fixed 264-byte O(1) section directory header and fixed-stride
 // 112-byte snapshot records so `CacheView` can mmap and query numeric columns
 // directly in < 0.2 ms with zero string cloning, while `load_file` materializes
 // full `MatchData` in ~2–3 ms.
 
-const CACHE_MAGIC: [u8; 4] = b"BLWP"
+const CACHE_MAGIC: [u8; 4] = b"BHND"
 const CACHE_VERSION: u32 = 2
 const HEADER_BYTES: u64 = 264
 pub const SNAP_RECORD_BYTES: u64 = 112
@@ -106,22 +106,22 @@ priv fn CacheReader.new(data: [u8]) -> CacheReader { CacheReader { data, pos: 0 
 priv fn CacheReader.at(data: [u8], pos: u64) -> CacheReader { CacheReader { data, pos } }
 
 @inline(always)
-priv fn CacheReader.need(r: CacheReader, n: u64) fails { blawpy.error.Error } {
-    if r.pos + n > r.data.len() { fail blawpy.error.parse_err("cache: truncated") }
+priv fn CacheReader.need(r: CacheReader, n: u64) fails { bloodhound.error.Error } {
+    if r.pos + n > r.data.len() { fail bloodhound.error.parse_err("cache: truncated") }
 }
 
 @inline(always)
-priv fn CacheReader.u8(mut r: CacheReader) -> u8 fails { blawpy.error.Error } {
+priv fn CacheReader.u8(mut r: CacheReader) -> u8 fails { bloodhound.error.Error } {
     r.need(1)?; let v = r.data[r.pos]; r.pos += 1; v
 }
 
 @inline(always)
-priv fn CacheReader.bool(mut r: CacheReader) -> bool fails { blawpy.error.Error } {
+priv fn CacheReader.bool(mut r: CacheReader) -> bool fails { bloodhound.error.Error } {
     r.u8()? != 0
 }
 
 @inline(always)
-priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { blawpy.error.Error } {
+priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { bloodhound.error.Error } {
     r.need(2)?
     let v = r.data[r.pos].to_u16() | (r.data[r.pos + 1].to_u16() << 8)
     r.pos += 2
@@ -129,26 +129,26 @@ priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { blawpy.error.Error } 
 }
 
 @inline(always)
-priv fn CacheReader.u32(mut r: CacheReader) -> u32 fails { blawpy.error.Error } {
+priv fn CacheReader.u32(mut r: CacheReader) -> u32 fails { bloodhound.error.Error } {
     r.need(4)?; let v = std.bytes.load_u32_le(r.data, r.pos); r.pos += 4; v
 }
 
 @inline(always)
-priv fn CacheReader.i32(mut r: CacheReader) -> i32 fails { blawpy.error.Error } {
+priv fn CacheReader.i32(mut r: CacheReader) -> i32 fails { bloodhound.error.Error } {
     r.u32()?.to_i32()
 }
 
 @inline(always)
-priv fn CacheReader.u64(mut r: CacheReader) -> u64 fails { blawpy.error.Error } {
+priv fn CacheReader.u64(mut r: CacheReader) -> u64 fails { bloodhound.error.Error } {
     r.need(8)?; let v = std.bytes.load_u64_le(r.data, r.pos); r.pos += 8; v
 }
 
 @inline(always)
-priv fn CacheReader.f32(mut r: CacheReader) -> f32 fails { blawpy.error.Error } {
+priv fn CacheReader.f32(mut r: CacheReader) -> f32 fails { bloodhound.error.Error } {
     std.f32.from_bits(r.u32()?)
 }
 
-priv fn CacheReader.str(mut r: CacheReader) -> str fails { blawpy.error.Error } {
+priv fn CacheReader.str(mut r: CacheReader) -> str fails { bloodhound.error.Error } {
     let n = r.u32()?.to_u64()
     r.need(n)?
     let s = std.text.from_utf8_lossy(r.data[r.pos..r.pos + n])
@@ -156,39 +156,39 @@ priv fn CacheReader.str(mut r: CacheReader) -> str fails { blawpy.error.Error } 
     s
 }
 
-priv fn CacheReader.opt_str(mut r: CacheReader) -> Option<str> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_str(mut r: CacheReader) -> Option<str> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.str()?) } else { .None }
 }
 
-priv fn CacheReader.opt_i32(mut r: CacheReader) -> Option<i32> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_i32(mut r: CacheReader) -> Option<i32> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.i32()?) } else { .None }
 }
 
-priv fn CacheReader.opt_u32(mut r: CacheReader) -> Option<u32> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_u32(mut r: CacheReader) -> Option<u32> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.u32()?) } else { .None }
 }
 
-priv fn CacheReader.opt_u64(mut r: CacheReader) -> Option<u64> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_u64(mut r: CacheReader) -> Option<u64> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.u64()?) } else { .None }
 }
 
-priv fn CacheReader.opt_f32(mut r: CacheReader) -> Option<f32> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_f32(mut r: CacheReader) -> Option<f32> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.f32()?) } else { .None }
 }
 
-priv fn CacheReader.opt_bool(mut r: CacheReader) -> Option<bool> fails { blawpy.error.Error } {
+priv fn CacheReader.opt_bool(mut r: CacheReader) -> Option<bool> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.bool()?) } else { .None }
 }
 
 /// Read one fixed-width 112-byte snapshot record directly from raw bytes (zero allocations).
 @inline(always)
 @overflow(wrap)
-priv fn read_snap_record(data: [u8], off: u64) -> blawpy.datasets.PlayerTick {
+priv fn read_snap_record(data: [u8], off: u64) -> bloodhound.datasets.PlayerTick {
     let flags = data[off + 12]
     let side = data[off + 13]
     let status_bits = data[off + 14].to_u16() | (data[off + 15].to_u16() << 8)
     let name_idx = data[off + 100].to_u16() | (data[off + 101].to_u16() << 8)
-    blawpy.datasets.PlayerTick {
+    bloodhound.datasets.PlayerTick {
         tick: std.bytes.load_u32_le(data, off).to_i32(),
         steamid: std.bytes.load_u64_le(data, off + 4),
         has_steamid: (flags & 1) != 0,
@@ -224,7 +224,7 @@ priv fn read_snap_record(data: [u8], off: u64) -> blawpy.datasets.PlayerTick {
     }
 }
 
-/// Parsed O(1) section directory of a `.blawpy` v2 file.
+/// Parsed O(1) section directory of a `.bloodhound` v2 file.
 @derive(Copy)
 pub struct CacheDir {
     pub tickrate: f32
@@ -234,24 +234,24 @@ pub struct CacheDir {
     pub sec_cnt: [u32; 15]
 }
 
-pub fn parse_dir(data: [u8]) -> CacheDir fails { blawpy.error.Error } {
+pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
     if data.len() < HEADER_BYTES {
-        fail blawpy.error.parse_err("cache: truncated header")
+        fail bloodhound.error.parse_err("cache: truncated header")
     }
     for i in 0..4 {
         if data[i] != CACHE_MAGIC[i] {
-            fail blawpy.error.Error.InvalidMagic { detail: "not a .blawpy cache file" }
+            fail bloodhound.error.Error.InvalidMagic { detail: "not a .bloodhound cache file" }
         }
     }
     let ver = std.bytes.load_u32_le(data, 4)
     if ver != CACHE_VERSION {
-        fail blawpy.error.parse_err("cache: unsupported version ${ver}")
+        fail bloodhound.error.parse_err("cache: unsupported version ${ver}")
     }
     let tickrate = std.f32.from_bits(std.bytes.load_u32_le(data, 8))
     let map_name_len = std.bytes.load_u32_le(data, 12).to_u64()
     let map_name_off = std.bytes.load_u64_le(data, 16)
     if map_name_off + map_name_len > data.len() {
-        fail blawpy.error.parse_err("cache: map name out of range")
+        fail bloodhound.error.parse_err("cache: map name out of range")
     }
     let sec_off: [u64; 15] = [0; 15]
     let sec_cnt: [u32; 15] = [0; 15]
@@ -262,12 +262,12 @@ pub fn parse_dir(data: [u8]) -> CacheDir fails { blawpy.error.Error } {
     }
     let snap_end = sec_off[SEC_SNAPS] + sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES
     if snap_end > data.len() {
-        fail blawpy.error.parse_err("cache: snapshots section truncated")
+        fail bloodhound.error.parse_err("cache: snapshots section truncated")
     }
     CacheDir { tickrate, map_name_off, map_name_len, sec_off, sec_cnt }
 }
 
-/// Zero-copy mmap view over a `.blawpy` v2 cache file.
+/// Zero-copy mmap view over a `.bloodhound` v2 cache file.
 /// Opening reads only the 264-byte header (~20 µs, 0 allocations). Numeric snapshot
 /// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
 pub linear struct CacheView {
@@ -275,9 +275,9 @@ pub linear struct CacheView {
     pub dir: CacheDir
 }
 
-pub fn CacheView.open(path: str) -> CacheView needs { std.sys.Fs } fails { blawpy.error.Error } {
+pub fn CacheView.open(path: str) -> CacheView needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
-        _ => fail blawpy.error.parse_err("cache: open failed: ${path}")
+        _ => fail bloodhound.error.parse_err("cache: open failed: ${path}")
     }
     let dir_res = try parse_dir(map.view_of())
     match dir_res {
@@ -310,9 +310,9 @@ pub fn CacheView.snapshot_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_SNAPS].
 
 /// O(1) zero-allocation direct read of snapshot `i` from the mmap buffer.
 @inline(always)
-pub fn CacheView.snapshot_at(v: CacheView, i: u64) -> blawpy.datasets.PlayerTick fails { blawpy.error.Error } {
+pub fn CacheView.snapshot_at(v: CacheView, i: u64) -> bloodhound.datasets.PlayerTick fails { bloodhound.error.Error } {
     if i >= v.dir.sec_cnt[SEC_SNAPS].to_u64() {
-        fail blawpy.error.parse_err("cache: snapshot index out of bounds")
+        fail bloodhound.error.parse_err("cache: snapshot index out of bounds")
     }
     let off = v.dir.sec_off[SEC_SNAPS] + i * SNAP_RECORD_BYTES
     read_snap_record(v.map.view_of(), off)
@@ -336,12 +336,12 @@ pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
 }
 
 /// Full materialization of all sections from an open `CacheView`.
-pub fn CacheView.decode_all(v: CacheView) -> blawpy.datasets.MatchData fails { blawpy.error.Error } {
+pub fn CacheView.decode_all(v: CacheView) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     decode_match(v.map.view_of())?
 }
 
-/// Encode `MatchData` into a compact binary `.blawpy` v2 buffer with O(1) section directory.
-pub fn encode_match(m: blawpy.datasets.MatchData) -> Vec<u8> {
+/// Encode `MatchData` into a compact binary `.bloodhound` v2 buffer with O(1) section directory.
+pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(4 * 1024 * 1024)
     // Reserve fixed 264-byte header (patched at end)
     b.resize(HEADER_BYTES, 0)
@@ -583,16 +583,16 @@ pub fn encode_match(m: blawpy.datasets.MatchData) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Decode a `.blawpy` v2 binary buffer into full `MatchData`.
-pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.error.Error } {
+/// Decode a `.bloodhound` v2 binary buffer into full `MatchData`.
+pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     let dir = parse_dir(data)?
-    let out = blawpy.datasets.MatchData.empty()
+    let out = bloodhound.datasets.MatchData.empty()
     out.map_name = std.text.from_utf8_lossy(data[dir.map_name_off..dir.map_name_off + dir.map_name_len])
     out.tickrate = dir.tickrate
 
     let r = CacheReader.at(data, dir.sec_off[SEC_ROUNDS])
     for _ in 0..dir.sec_cnt[SEC_ROUNDS].to_u64() {
-        out.rounds.push(blawpy.datasets.Round {
+        out.rounds.push(bloodhound.datasets.Round {
             round_num: r.i32()?, start_tick: r.opt_i32()?, freeze_end_tick: r.opt_i32()?,
             end_tick: r.i32()?, official_end_tick: r.opt_i32()?,
             winner: r.i32()?, winner_side: r.str()?, reason: r.i32()?, reason_name: r.str()?,
@@ -602,14 +602,14 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_PLAYERS])
     for _ in 0..dir.sec_cnt[SEC_PLAYERS].to_u64() {
-        out.players.push(blawpy.datasets.Player {
+        out.players.push(bloodhound.datasets.Player {
             steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?, team_clan_name: r.opt_str()?,
         })
     }
 
     r = CacheReader.at(data, dir.sec_off[SEC_KILLS])
     for _ in 0..dir.sec_cnt[SEC_KILLS].to_u64() {
-        out.kills.push(blawpy.datasets.Kill {
+        out.kills.push(bloodhound.datasets.Kill {
             tick: r.i32()?,
             attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
             attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
@@ -630,7 +630,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_DAMAGES])
     for _ in 0..dir.sec_cnt[SEC_DAMAGES].to_u64() {
-        out.damages.push(blawpy.datasets.Damage {
+        out.damages.push(bloodhound.datasets.Damage {
             tick: r.i32()?,
             attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
             attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
@@ -646,7 +646,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_BOMB])
     for _ in 0..dir.sec_cnt[SEC_BOMB].to_u64() {
-        out.bomb.push(blawpy.datasets.BombEvent {
+        out.bomb.push(bloodhound.datasets.BombEvent {
             tick: r.i32()?, event: r.str()?,
             entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
             steamid: r.opt_u64()?, name: r.opt_str()?, bombsite: r.opt_str()?,
@@ -656,7 +656,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_BLINDS])
     for _ in 0..dir.sec_cnt[SEC_BLINDS].to_u64() {
-        out.blinds.push(blawpy.datasets.Blind {
+        out.blinds.push(bloodhound.datasets.Blind {
             tick: r.i32()?,
             attacker_entity_id: r.opt_i32()?, attacker_entity_serial: r.opt_u32()?,
             attacker_steamid: r.opt_u64()?, attacker_name: r.opt_str()?, attacker_side: r.opt_str()?,
@@ -670,7 +670,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_SHOTS])
     for _ in 0..dir.sec_cnt[SEC_SHOTS].to_u64() {
-        out.shots.push(blawpy.datasets.Shot {
+        out.shots.push(bloodhound.datasets.Shot {
             tick: r.i32()?,
             entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
             steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?,
@@ -684,7 +684,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
     let ng = dir.sec_cnt[SEC_GRENADES].to_u64()
     out.grenades.reserve(ng)
     for _ in 0..ng {
-        out.grenades.push(blawpy.datasets.Grenade {
+        out.grenades.push(bloodhound.datasets.Grenade {
             tick: r.i32()?, thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?,
             thrower_side: r.opt_str()?, grenade_type: r.str()?,
             entity_id: r.i32()?, entity_serial: r.u32()?,
@@ -695,7 +695,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_FIRES])
     for _ in 0..dir.sec_cnt[SEC_FIRES].to_u64() {
-        out.fires.push(blawpy.datasets.Fire {
+        out.fires.push(bloodhound.datasets.Fire {
             start_tick: r.i32()?, end_tick: r.i32()?,
             thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?, thrower_side: r.opt_str()?,
             fire_type: r.str()?, entity_id: r.i32()?, entity_serial: r.u32()?,
@@ -705,7 +705,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_SMOKES])
     for _ in 0..dir.sec_cnt[SEC_SMOKES].to_u64() {
-        out.smokes.push(blawpy.datasets.Smoke {
+        out.smokes.push(bloodhound.datasets.Smoke {
             start_tick: r.i32()?, end_tick: r.i32()?,
             thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?, thrower_side: r.opt_str()?,
             entity_id: r.i32()?, entity_serial: r.u32()?,
@@ -715,7 +715,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_ITEMS])
     for _ in 0..dir.sec_cnt[SEC_ITEMS].to_u64() {
-        out.item_events.push(blawpy.datasets.ItemEvent {
+        out.item_events.push(bloodhound.datasets.ItemEvent {
             tick: r.i32()?, entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
             action: r.str()?, steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?,
             item: r.str()?, x: r.opt_f32()?, y: r.opt_f32()?, z: r.opt_f32()?,
@@ -725,7 +725,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_CHAT])
     for _ in 0..dir.sec_cnt[SEC_CHAT].to_u64() {
-        out.chat.push(blawpy.datasets.ChatMessage {
+        out.chat.push(bloodhound.datasets.ChatMessage {
             tick: r.i32()?, entity_index: r.opt_i32()?, name: r.opt_str()?,
             message: r.str()?, channel: r.opt_str()?,
         })
@@ -733,7 +733,7 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
 
     r = CacheReader.at(data, dir.sec_off[SEC_ECON])
     for _ in 0..dir.sec_cnt[SEC_ECON].to_u64() {
-        out.round_economy.push(blawpy.datasets.RoundEconomy {
+        out.round_economy.push(bloodhound.datasets.RoundEconomy {
             round_num: r.i32()?, side: r.str()?, equipment_value: r.i32()?,
             buy_type: r.str()?, n_players: r.i32()?,
         })
@@ -753,11 +753,11 @@ pub fn decode_match(data: [u8]) -> blawpy.datasets.MatchData fails { blawpy.erro
     out
 }
 
-pub fn save_file(path: str, m: blawpy.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save_file(path: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, encode_match(m))?
 }
 
-pub fn load_file(path: str) -> blawpy.datasets.MatchData needs { std.sys.Fs } fails { blawpy.error.Error } {
+pub fn load_file(path: str) -> bloodhound.datasets.MatchData needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let view = CacheView.open(path)?
     let res = try view.decode_all()
     let _ = try CacheView.close(move view)

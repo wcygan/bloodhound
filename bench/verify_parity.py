@@ -77,7 +77,7 @@ def vals_eq(oval, bstr):
 
 def main():
     if len(sys.argv) < 4:
-        print("Usage: verify_parity.py <oracle_dir> <blawpy_1w_dir> <blawpy_par_dir>", file=sys.stderr)
+        print("Usage: verify_parity.py <oracle_dir> <bloodhound_1w_dir> <bloodhound_par_dir>", file=sys.stderr)
         sys.exit(2)
 
     oracle_dir, d1_dir, dpar_dir = sys.argv[1:4]
@@ -101,7 +101,7 @@ def main():
             lines = fh.read().splitlines()
         rows = [ln.split("\t") for ln in lines]
         if len(o) != len(rows):
-            print(f"  LEN MISMATCH {name}: oracle={len(o)} blawpy={len(rows)}")
+            print(f"  LEN MISMATCH {name}: oracle={len(o)} bloodhound={len(rows)}")
             grand_diffs += abs(len(o) - len(rows)) + 1
             continue
         diffs = 0
@@ -111,7 +111,7 @@ def main():
                 bv = brow[ci] if ci < len(brow) else ""
                 if not vals_eq(ov, bv):
                     if diffs < 5:
-                        print(f"  DIFF {name}[{i}].{col}: oracle={ov!r} blawpy={bv!r}")
+                        print(f"  DIFF {name}[{i}].{col}: oracle={ov!r} bloodhound={bv!r}")
                     diffs += 1
         print(f"  {name:16s}: rows={len(rows):6d}  cols={len(cols):2d}  diffs={diffs}")
         grand_diffs += diffs

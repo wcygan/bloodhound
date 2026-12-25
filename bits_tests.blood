@@ -1,4 +1,4 @@
-namespace blawpy.bits
+namespace bloodhound.bits
 
 test "bit cursor reads unaligned bit widths and varints" {
     let data: [u8; 8] = [0b1011_0100, 0b1100_1010, 0xAC, 0x02, 0x01, 0xFF, 0x00, 0x55]
@@ -21,7 +21,7 @@ test "bit cursor reads wide 64-bit unaligned value" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_bit_loop(data: [u8]) -> u64 fails { blawpy.error.Error } {
+priv fn zero_alloc_bit_loop(data: [u8]) -> u64 fails { bloodhound.error.Error } {
     let br = BitCursor.new(data)
     let acc: u64 = 0
     for _ in 0..16 {

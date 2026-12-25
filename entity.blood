@@ -1,4 +1,4 @@
-namespace blawpy.entity
+namespace bloodhound.entity
 
 // Schema-compiled direct-slot entity world for CS2 demos.
 // Eliminates per-entity FxHashMap, FieldValue boxing, and per-read hash lookups.
@@ -238,14 +238,14 @@ priv fn ff_qf_idx(ff: FastField) -> u16 {
 
 @inline(always)
 @overflow(wrap)
-priv fn ff_to_spec(ff: FastField) -> blawpy.serializer.DecoderSpec {
+priv fn ff_to_spec(ff: FastField) -> bloodhound.serializer.DecoderSpec {
     let r = ff.raw
-    blawpy.serializer.DecoderSpec {
+    bloodhound.serializer.DecoderSpec {
         kind: ((r >> 18) & 0x1F).to_u8(),
         inner_kind: ((r >> 23) & 0x1F).to_u8(),
         bit_count: ((r >> 28) & 0x3F).to_u8(),
         vec_count: ((r >> 34) & 0x3F).to_u8(),
-        special: blawpy.serializer.SPEC_NONE,
+        special: bloodhound.serializer.SPEC_NONE,
         qf_idx: ((r >> 40) & 0xFFF).to_u16(),
         fixed_len: ((r >> 52) & 0xFFF).to_u16(),
     }
@@ -256,8 +256,8 @@ const FF_DYN_FLAG: u32 = 0x8000_0000
 const FF_DYN_MASK: u32 = 0x7FFF_FFFF
 
 priv fn compute_fixed_skip_bits(
-    spec: blawpy.serializer.DecoderSpec,
-    qfs: [blawpy.quantized.QuantizedFloat],
+    spec: bloodhound.serializer.DecoderSpec,
+    qfs: [bloodhound.quantized.QuantizedFloat],
 ) -> u8 {
     match spec.kind {
         0 => 1
@@ -270,9 +270,9 @@ priv fn compute_fixed_skip_bits(
                 qfs[qi].bit_count
             } else { 0 }
         }
-        13 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 64 } else { 0 }
-        14 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 96 } else { 0 }
-        16 => if spec.inner_kind == blawpy.serializer.DEC_F32_NOSCALE { 128 } else { 0 }
+        13 => if spec.inner_kind == bloodhound.serializer.DEC_F32_NOSCALE { 64 } else { 0 }
+        14 => if spec.inner_kind == bloodhound.serializer.DEC_F32_NOSCALE { 96 } else { 0 }
+        16 => if spec.inner_kind == bloodhound.serializer.DEC_F32_NOSCALE { 128 } else { 0 }
         21 => {
             let b = spec.bit_count.to_u32() * 3
             if b > 0 && b <= 255 { b.to_u8() } else { 0 }
@@ -283,9 +283,9 @@ priv fn compute_fixed_skip_bits(
 
 @overflow(wrap)
 priv fn make_fast_field(
-    spec: blawpy.serializer.DecoderSpec,
+    spec: bloodhound.serializer.DecoderSpec,
     slot: u16,
-    qfs: [blawpy.quantized.QuantizedFloat],
+    qfs: [bloodhound.quantized.QuantizedFloat],
 ) -> FastField {
     let fb = compute_fixed_skip_bits(spec, qfs).to_u64()
     let raw = fb
@@ -326,7 +326,7 @@ pub struct CompiledPlan {
 }
 
 priv fn add_watch(
-    s: blawpy.serializer.Schema,
+    s: bloodhound.serializer.Schema,
     ser_name: str,
     path: str,
     slot: u16,
@@ -340,11 +340,11 @@ priv fn add_watch(
     }
 }
 
-pub fn CompiledPlan.build(s: blawpy.serializer.Schema, mask: u8) -> CompiledPlan {
+pub fn CompiledPlan.build(s: bloodhound.serializer.Schema, mask: u8) -> CompiledPlan {
     CompiledPlan.build_filtered(s, mask, FG_ALL)
 }
 
-pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
+pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
     let cap = (s.max_class_id + 1).to_u64()
     let plans: Vec<ClassPlan> = Vec.with_capacity(cap)
     for _ in 0..cap {
@@ -460,7 +460,7 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
             }
             plans[ucid].kind = CLS_PAWN
             plans[ucid].watch = WatchTable.build(pairs.view_of())
-        } else if (mask & MASK_PROJECTILE) != 0 && (name == "CInferno" || blawpy.tables.grenade_type_for_class(name).is_some()) {
+        } else if (mask & MASK_PROJECTILE) != 0 && (name == "CInferno" || bloodhound.tables.grenade_type_for_class(name).is_some()) {
             let pairs: Vec<(u64, u16)> = []
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellX", PR_CELL_X, mut pairs)
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellY", PR_CELL_Y, mut pairs)
@@ -473,14 +473,14 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
             plans[ucid].kind = CLS_PROJECTILE
             plans[ucid].is_fire = name == "CInferno"
             plans[ucid].is_smoke = name == "CSmokeGrenadeProjectile"
-            if blawpy.tables.grenade_type_for_class(name) is .Some(lbl) {
+            if bloodhound.tables.grenade_type_for_class(name) is .Some(lbl) {
                 plans[ucid].is_grenade = true
                 plans[ucid].grenade_label = lbl
             } else {
                 plans[ucid].grenade_label = "grenade"
             }
             plans[ucid].watch = WatchTable.build(pairs.view_of())
-        } else if (mask & MASK_WEAPON) != 0 && blawpy.tables.weapon_id_for_class(name) is .Some(wid) {
+        } else if (mask & MASK_WEAPON) != 0 && bloodhound.tables.weapon_id_for_class(name) is .Some(wid) {
             let pairs: Vec<(u64, u16)> = []
             let _ = add_watch(s, name, "m_AttributeManager.m_Item.m_iItemDefinitionIndex", WP_DEF_IDX, mut pairs)
             let _ = add_watch(s, name, "m_nSubclassID", WP_SUBCLASS, mut pairs)
@@ -503,7 +503,7 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
             }
             plans[ucid].kind = CLS_WEAPON
             plans[ucid].base_wpn_id = wid
-            plans[ucid].variant_family = blawpy.tables.weapon_variant_family(name)
+            plans[ucid].variant_family = bloodhound.tables.weapon_variant_family(name)
             plans[ucid].schema_has_reload = has_rel
             plans[ucid].schema_has_stealthy = has_stl
             plans[ucid].watch = WatchTable.build(pairs.view_of())
@@ -524,12 +524,12 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
             let d2: Vec<FastField> = []
             for fi in 0..nf {
                 let f = fields[fi]
-                let fp = blawpy.field_path.FieldPath.init()
+                let fp = bloodhound.field_path.FieldPath.init()
                 fp.d0 = fi.to_i16()
                 d0.push(make_fast_field(f.spec, plans[ucid].watch.get(fp.pack()), qfs))
                 let cs = f.child_ser
-                let is_dyn0 = f.spec.special == blawpy.serializer.SPEC_DYN_ARRAY
-                    || f.spec.special == blawpy.serializer.SPEC_DYN_SER_ARRAY
+                let is_dyn0 = f.spec.special == bloodhound.serializer.SPEC_DYN_ARRAY
+                    || f.spec.special == bloodhound.serializer.SPEC_DYN_SER_ARRAY
                 if cs >= 0 && cs.to_u64() < s.serializers.len() {
                     let cfields = s.serializers[cs.to_u64()].fields.view_of()
                     if !is_dyn0 {
@@ -543,8 +543,8 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
                             fp.last = 1
                             d1.push(make_fast_field(cf.spec, plans[ucid].watch.get(fp.pack()), qfs))
                             let cs2 = cf.child_ser
-                            let is_dyn1 = cf.spec.special == blawpy.serializer.SPEC_DYN_ARRAY
-                                || cf.spec.special == blawpy.serializer.SPEC_DYN_SER_ARRAY
+                            let is_dyn1 = cf.spec.special == bloodhound.serializer.SPEC_DYN_ARRAY
+                                || cf.spec.special == bloodhound.serializer.SPEC_DYN_SER_ARRAY
                             if cs2 >= 0 && cs2.to_u64() < s.serializers.len() {
                                 let gfields = s.serializers[cs2.to_u64()].fields.view_of()
                                 if !is_dyn1 {
@@ -634,10 +634,10 @@ pub fn CompiledPlan.build_filtered(s: blawpy.serializer.Schema, mask: u8, field_
 @cold
 priv fn slow_resolve_ff(
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
+    schema: bloodhound.serializer.Schema,
     ser_id: i32,
-    fp: blawpy.field_path.FieldPath,
-) -> FastField fails { blawpy.error.Error } {
+    fp: bloodhound.field_path.FieldPath,
+) -> FastField fails { bloodhound.error.Error } {
     let spec = schema.resolve_spec(ser_id, fp)?
     let slot = plan.watch.get(fp.pack())
     make_fast_field(spec, slot, schema.qfloats.view_of())
@@ -647,10 +647,10 @@ priv fn slow_resolve_ff(
 @overflow(wrap)
 priv fn fast_resolve_ff(
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
+    schema: bloodhound.serializer.Schema,
     ser_id: i32,
-    fp: blawpy.field_path.FieldPath,
-) -> FastField fails { blawpy.error.Error } {
+    fp: bloodhound.field_path.FieldPath,
+) -> FastField fails { bloodhound.error.Error } {
     let idx0 = fp.d0.to_u64()
     if fp.last == 0 {
         let d0 = plan.d0.view_of()
@@ -694,17 +694,17 @@ priv fn fast_resolve_ff(
 /// Writes directly into pre-sized `out` without per-field `Vec.push` capacity checks; returns `(count, limit)`.
 @overflow(wrap)
 priv fn read_and_resolve_fields(
-    mut br: blawpy.bits.BitCursor,
-    fpt: blawpy.field_path.FieldPathTables,
+    mut br: bloodhound.bits.BitCursor,
+    fpt: bloodhound.field_path.FieldPathTables,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
+    schema: bloodhound.serializer.Schema,
     ser_id: i32,
     mut out: Vec<FastField>,
-) -> (u64, u64) fails { blawpy.error.Error } {
-    let fp = blawpy.field_path.FieldPath.init()
+) -> (u64, u64) fails { bloodhound.error.Error } {
+    let fp = bloodhound.field_path.FieldPath.init()
     let prefix = fpt.prefix.view_of()
     if prefix.len() < 4096 {
-        fail blawpy.error.parse_err("field_path prefix table truncated")
+        fail bloodhound.error.parse_err("field_path prefix table truncated")
     }
     let p4096 = prefix[0..4096]
     let d0 = plan.d0.view_of()
@@ -724,10 +724,10 @@ priv fn read_and_resolve_fields(
                 br.consume_unchecked(entry.bits.to_u32())
                 entry.op.to_u32()
             } else {
-                blawpy.field_path.read_op_tree(mut br, fpt)?
+                bloodhound.field_path.read_op_tree(mut br, fpt)?
             }
         } else {
-            blawpy.field_path.read_op_tree(mut br, fpt)?
+            bloodhound.field_path.read_op_tree(mut br, fpt)?
         }
 
         if op == 39 {
@@ -786,7 +786,7 @@ priv fn read_and_resolve_fields(
                     fp.push(br.read_bits(3)?.to_i32() + 1)?
                 }
             } else {
-                blawpy.field_path.apply_rare_op(op, mut fp, mut br)?
+                bloodhound.field_path.apply_rare_op(op, mut fp, mut br)?
             }
             ff = fast_resolve_ff(plan, schema, ser_id, fp)?
         }
@@ -805,69 +805,69 @@ priv fn read_and_resolve_fields(
 @overflow(wrap)
 priv fn fast_u64(
     ff: FastField,
-    qfs: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> u64 fails { blawpy.error.Error } {
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> u64 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
     if k == 2 { return br.read_uvarint64()? }
     if k == 1 { return br.read_varint64()?.to_u64() }
-    blawpy.serializer.decode_u64_field(ff_to_spec(ff), qfs, mut br)?
+    bloodhound.serializer.decode_u64_field(ff_to_spec(ff), qfs, mut br)?
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn fast_i32(
     ff: FastField,
-    qfs: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> i32 fails { blawpy.error.Error } {
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> i32 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
     if k == 2 { return br.read_uvarint64()?.to_i32() }
     if k == 1 { return br.read_varint64()?.to_i32() }
-    blawpy.serializer.decode_i64_field(ff_to_spec(ff), qfs, mut br)?.to_i32()
+    bloodhound.serializer.decode_i64_field(ff_to_spec(ff), qfs, mut br)?.to_i32()
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn fast_f32(
     ff: FastField,
-    qfs: [blawpy.quantized.QuantizedFloat],
+    qfs: [bloodhound.quantized.QuantizedFloat],
     tick_interval: f32,
-    mut br: blawpy.bits.BitCursor,
-) -> f32 fails { blawpy.error.Error } {
+    mut br: bloodhound.bits.BitCursor,
+) -> f32 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
     if k == 10 { return qfs[ff_qf_idx(ff).to_u64()].decode(mut br)? }
     if k == 6 { return br.read_f32()? }
-    blawpy.serializer.decode_f32_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+    bloodhound.serializer.decode_f32_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn fast_bool(
     ff: FastField,
-    qfs: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> bool fails { blawpy.error.Error } {
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> bool fails { bloodhound.error.Error } {
     if ff_kind(ff) == 0 { return br.read_bool()? }
-    blawpy.serializer.decode_bool_field(ff_to_spec(ff), qfs, mut br)?
+    bloodhound.serializer.decode_bool_field(ff_to_spec(ff), qfs, mut br)?
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn skip_fast_field(
     ff: FastField,
-    qfs: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) fails { blawpy.error.Error } {
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) fails { bloodhound.error.Error } {
     let fb = ff_fixed_skip(ff)
     if fb != 0 {
         br.skip_bits(fb.to_u64())?
     } else {
         let k = ff_kind(ff)
-        if k == blawpy.serializer.DEC_I64 || k == blawpy.serializer.DEC_U64 {
+        if k == bloodhound.serializer.DEC_I64 || k == bloodhound.serializer.DEC_U64 {
             br.skip_varint()?
         } else {
-            blawpy.serializer.skip_field_value(ff_to_spec(ff), qfs, mut br)?
+            bloodhound.serializer.skip_field_value(ff_to_spec(ff), qfs, mut br)?
         }
     }
 }
@@ -1020,9 +1020,9 @@ pub fn PawnState.empty() -> PawnState {
 pub fn PawnState.world_pos(p: PawnState) -> Option<(f32, f32, f32)> {
     if !p.has_origin { return .None }
     .Some((
-        blawpy.tables.cell_to_world(p.cell_x, p.off_x),
-        blawpy.tables.cell_to_world(p.cell_y, p.off_y),
-        blawpy.tables.cell_to_world(p.cell_z, p.off_z),
+        bloodhound.tables.cell_to_world(p.cell_x, p.off_x),
+        bloodhound.tables.cell_to_world(p.cell_y, p.off_y),
+        bloodhound.tables.cell_to_world(p.cell_z, p.off_z),
     ))
 }
 
@@ -1064,7 +1064,7 @@ pub fn WeaponState.empty() -> WeaponState {
 
 @inline(always)
 pub fn WeaponState.resolved_id(w: WeaponState) -> u8 {
-    blawpy.tables.resolve_weapon_variant(w.variant_family, w.base_wpn_id, w.def_idx, w.subclass)
+    bloodhound.tables.resolve_weapon_variant(w.variant_family, w.base_wpn_id, w.def_idx, w.subclass)
 }
 
 @inline(always)
@@ -1109,9 +1109,9 @@ pub fn ProjectileState.empty() -> ProjectileState {
 pub fn ProjectileState.world_pos(p: ProjectileState) -> Option<(f32, f32, f32)> {
     if !p.has_origin { return .None }
     .Some((
-        blawpy.tables.cell_to_world(p.cell_x, p.off_x),
-        blawpy.tables.cell_to_world(p.cell_y, p.off_y),
-        blawpy.tables.cell_to_world(p.cell_z, p.off_z),
+        bloodhound.tables.cell_to_world(p.cell_x, p.off_x),
+        bloodhound.tables.cell_to_world(p.cell_y, p.off_y),
+        bloodhound.tables.cell_to_world(p.cell_z, p.off_z),
     ))
 }
 
@@ -1162,7 +1162,7 @@ pub struct EntityWorld {
     pub base_proj: Vec<ProjectileState>
 
     // Reusable per-packet scratch (zero alloc in hot loop)
-    pub fp_buf: Vec<blawpy.field_path.FieldPath>
+    pub fp_buf: Vec<bloodhound.field_path.FieldPath>
     pub ff_buf: Vec<FastField>
     pub str_scratch: std.bytes.Bytes
     pub tick_interval: f32
@@ -1299,16 +1299,16 @@ pub fn EntityWorld.pawn_controller_idx(w: EntityWorld, pawn_pool: i16) -> i16 {
 
 priv fn apply_gr_fields(
     mut gr: GameRulesState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
-    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
+    mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1324,13 +1324,13 @@ priv fn apply_gr_fields(
         let spec = schema.resolve_spec(ser_id, fp)?
         let slot = plan.watch.get(fp.pack())
         match slot {
-            0 => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
-            1 => { gr.warmup = blawpy.serializer.decode_bool_field(spec, qfs, mut br)? }
-            2 => { gr.freeze = blawpy.serializer.decode_bool_field(spec, qfs, mut br)? }
-            3 => { gr.total_rounds = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
-            4 => { gr.win_status = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
-            5 => { gr.win_reason = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
-            _ => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+            0 => bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
+            1 => { gr.warmup = bloodhound.serializer.decode_bool_field(spec, qfs, mut br)? }
+            2 => { gr.freeze = bloodhound.serializer.decode_bool_field(spec, qfs, mut br)? }
+            3 => { gr.total_rounds = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            4 => { gr.win_status = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            5 => { gr.win_reason = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            _ => bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
         }
     }
     if bit_len is .Some(blen) {
@@ -1341,17 +1341,17 @@ priv fn apply_gr_fields(
 
 priv fn apply_team_fields(
     mut tm: TeamState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
-    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
+    mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     mut str_scratch: std.bytes.Bytes,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1367,10 +1367,10 @@ priv fn apply_team_fields(
         let spec = schema.resolve_spec(ser_id, fp)?
         let slot = plan.watch.get(fp.pack())
         match slot {
-            0 => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
-            1 => { tm.team_num = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
-            2 => { tm.clan_name = blawpy.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)? }
-            _ => blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+            0 => bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
+            1 => { tm.team_num = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32() }
+            2 => { tm.clan_name = bloodhound.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)? }
+            _ => bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
         }
     }
     if bit_len is .Some(blen) {
@@ -1381,16 +1381,16 @@ priv fn apply_team_fields(
 
 priv fn apply_c4_fields(
     mut c4: PlantedC4State,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
-    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
+    mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1406,10 +1406,10 @@ priv fn apply_c4_fields(
         let spec = schema.resolve_spec(ser_id, fp)?
         let slot = plan.watch.get(fp.pack())
         if slot == C4_SITE {
-            c4.bomb_site = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32()
+            c4.bomb_site = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32()
             c4.has_bomb_site = true
         } else {
-            blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+            bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
         }
     }
     if bit_len is .Some(blen) {
@@ -1420,15 +1420,15 @@ priv fn apply_c4_fields(
 
 priv fn apply_ctrl_fields(
     mut ct: ControllerState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
     mut ff_buf: Vec<FastField>,
     mut str_scratch: std.bytes.Bytes,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
     let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
@@ -1450,11 +1450,11 @@ priv fn apply_ctrl_fields(
         }
         let spec = ff_to_spec(ff)
         match slot {
-            1 => { ct.steamid = blawpy.serializer.decode_u64_field(spec, qfs, mut br)?; ct.has_steamid = true; ct.player_dirty = true }
-            2 => { ct.name = blawpy.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)?; ct.has_name = true; ct.player_dirty = true }
-            3 => { ct.money = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.has_money = true; ct.money_dirty = true }
-            4 => { ct.player_pawn = blawpy.serializer.decode_u64_field(spec, qfs, mut br)?.to_u32(); ct.has_player_pawn = true }
-            5 => { ct.team = blawpy.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.player_dirty = true }
+            1 => { ct.steamid = bloodhound.serializer.decode_u64_field(spec, qfs, mut br)?; ct.has_steamid = true; ct.player_dirty = true }
+            2 => { ct.name = bloodhound.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)?; ct.has_name = true; ct.player_dirty = true }
+            3 => { ct.money = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.has_money = true; ct.money_dirty = true }
+            4 => { ct.player_pawn = bloodhound.serializer.decode_u64_field(spec, qfs, mut br)?.to_u32(); ct.has_player_pawn = true }
+            5 => { ct.team = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.player_dirty = true }
             _ => skip_fast_field(ff, qfs, mut br)?
         }
     }
@@ -1466,15 +1466,15 @@ priv fn apply_ctrl_fields(
 
 priv fn apply_pawn_fields(
     mut pw: PawnState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
     let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
@@ -1520,7 +1520,7 @@ priv fn apply_pawn_fields(
             11 => { pw.vy = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_vy = true }
             12 => { pw.vz = fast_f32(ff, qfs, tick_interval, mut br)?; pw.has_vz = true }
             13 => {
-                let ang = blawpy.serializer.decode_qangle_field(ff_to_spec(ff), qfs, mut br)?
+                let ang = bloodhound.serializer.decode_qangle_field(ff_to_spec(ff), qfs, mut br)?
                 pw.pitch = ang[0]
                 pw.yaw = ang[1]
                 pw.has_angles = true
@@ -1562,15 +1562,15 @@ priv fn apply_pawn_fields(
 
 priv fn apply_weapon_fields(
     mut wp: WeaponState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
     let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
@@ -1613,15 +1613,15 @@ priv fn apply_weapon_fields(
 
 priv fn apply_proj_fields(
     mut pr: ProjectileState,
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     plan: ClassPlan,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
     bit_len: Option<u64>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
     let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
@@ -1660,17 +1660,17 @@ priv fn apply_proj_fields(
 }
 
 priv fn skip_all_fields(
-    mut br: blawpy.bits.BitCursor,
+    mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
-    schema: blawpy.serializer.Schema,
-    fpt: blawpy.field_path.FieldPathTables,
-    mut fp_buf: Vec<blawpy.field_path.FieldPath>,
-) fails { blawpy.error.Error } {
-    blawpy.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathTables,
+    mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
+) fails { bloodhound.error.Error } {
+    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
     let qfs = schema.qfloats.view_of()
     for i in 0..fp_buf.len() {
         let spec = schema.resolve_spec(ser_id, fp_buf[i])?
-        blawpy.serializer.skip_field_value(spec, qfs, mut br)?
+        bloodhound.serializer.skip_field_value(spec, qfs, mut br)?
     }
 }
 
@@ -1782,18 +1782,18 @@ priv fn EntityWorld.leave_slot(mut w: EntityWorld, idx: u64) {
 /// Apply one `CsvcMsgPacketEntities` delta to `EntityWorld`.
 pub fn EntityWorld.apply_packet_entities(
     mut w: EntityWorld,
-    pkt: blawpy.wire.PacketEntitiesSlice,
-    schema: blawpy.serializer.Schema,
+    pkt: bloodhound.wire.PacketEntitiesSlice,
+    schema: bloodhound.serializer.Schema,
     compiled: CompiledPlan,
-    tables: blawpy.string_table.StringTables,
-    fpt: blawpy.field_path.FieldPathTables,
-) fails { blawpy.error.Error } {
+    tables: bloodhound.string_table.StringTables,
+    fpt: bloodhound.field_path.FieldPathTables,
+) fails { bloodhound.error.Error } {
     if pkt.updated_entries <= 0 { return }
     w.invalidate_baselines_if_needed(tables.baseline_rev)
 
-    let br = blawpy.bits.BitCursor.new(pkt.entity_data)
+    let br = bloodhound.bits.BitCursor.new(pkt.entity_data)
     let has_lengths = !pkt.serialized_entities.is_empty()
-    let len_cur = blawpy.bits.ByteCursor.new(pkt.serialized_entities)
+    let len_cur = bloodhound.bits.ByteCursor.new(pkt.serialized_entities)
     let plans = compiled.plans.view_of()
     let class_bits = schema.class_id_bits
     let entity_index: i32 = -1
@@ -1802,7 +1802,7 @@ pub fn EntityWorld.apply_packet_entities(
         let delta = br.read_ubitvar()?.to_i32()
         entity_index += delta + 1
         if entity_index < 0 || entity_index.to_u64() >= MAX_ENTITIES {
-            fail blawpy.error.parse_err("entity index ${entity_index} out of range")
+            fail bloodhound.error.parse_err("entity index ${entity_index} out of range")
         }
         let uidx = entity_index.to_u64()
         if uidx >= w.slot_kind.len() {
@@ -1823,7 +1823,7 @@ pub fn EntityWorld.apply_packet_entities(
                 } else {
                     let cid = w.slot_class[uidx]
                     if cid < 0 || cid.to_u64() >= plans.len() {
-                        fail blawpy.error.parse_err("update for unknown skipped entity ${entity_index}")
+                        fail bloodhound.error.parse_err("update for unknown skipped entity ${entity_index}")
                     }
                     skip_all_fields(mut br, plans[cid.to_u64()].ser_id, schema, fpt, mut w.fp_buf)?
                 }
@@ -1914,13 +1914,13 @@ pub fn EntityWorld.apply_packet_entities(
             w.slot_active[uidx] = true
 
             if cid < 0 || cid.to_u64() >= plans.len() {
-                fail blawpy.error.parse_err("invalid class id ${cid}")
+                fail bloodhound.error.parse_err("invalid class id ${cid}")
             }
             let ucid = cid.to_u64()
             let kind = plans[ucid].kind
             let ser_id = plans[ucid].ser_id
             if ser_id < 0 {
-                fail blawpy.error.parse_err("missing serializer for class id ${cid}")
+                fail bloodhound.error.parse_err("missing serializer for class id ${cid}")
             }
 
             if kind == CLS_IGNORE {
@@ -1938,7 +1938,7 @@ pub fn EntityWorld.apply_packet_entities(
                     if !w.base_pawn_valid {
                         let bp = PawnState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
                         }
                         w.base_pawn = bp
@@ -1963,7 +1963,7 @@ pub fn EntityWorld.apply_packet_entities(
                     if !w.base_ctrl_valid {
                         let bc = ControllerState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_ctrl_fields(mut bc, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, .None)?
                         }
                         w.base_ctrl = move bc
@@ -1987,7 +1987,7 @@ pub fn EntityWorld.apply_packet_entities(
                     if !w.base_gr_valid {
                         let bg = GameRulesState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_gr_fields(mut bg, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, .None)?
                         }
                         w.base_gr = bg
@@ -2006,7 +2006,7 @@ pub fn EntityWorld.apply_packet_entities(
                     if !w.base_team_valid {
                         let bt = TeamState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_team_fields(mut bt, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, .None)?
                         }
                         w.base_team = move bt
@@ -2027,7 +2027,7 @@ pub fn EntityWorld.apply_packet_entities(
                     if !w.base_c4_valid {
                         let bc4 = PlantedC4State.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_c4_fields(mut bc4, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, .None)?
                         }
                         w.base_c4 = bc4
@@ -2054,7 +2054,7 @@ pub fn EntityWorld.apply_packet_entities(
                         bw.schema_has_reload = plans[ucid].schema_has_reload
                         bw.schema_has_stealthy = plans[ucid].schema_has_stealthy
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_weapon_fields(mut bw, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
                         }
                         w.base_wpn[ucid] = bw
@@ -2083,7 +2083,7 @@ pub fn EntityWorld.apply_packet_entities(
                         bpr.is_smoke = plans[ucid].is_smoke
                         bpr.grenade_label = plans[ucid].grenade_label.clone()
                         if tables.baseline_for(cid) is .Some(bbytes) {
-                            let bbr = blawpy.bits.BitCursor.new(bbytes)
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
                             apply_proj_fields(mut bpr, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
                         }
                         w.base_proj[ucid] = move bpr

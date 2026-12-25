@@ -1,4 +1,4 @@
-namespace blawpy.string_table
+namespace bloodhound.string_table
 
 // Source 2 string tables (`instancebaseline`, `userinfo`, etc.) with
 // circular-buffer prefix history, Snappy decompression, and direct class_id -> baseline cache.
@@ -86,9 +86,9 @@ priv fn apply_table_bits(
     num_entries: i32,
     is_baseline: bool,
     mut out_baselines: Vec<(str, Vec<u8>)>,
-) fails { blawpy.error.Error } {
+) fails { bloodhound.error.Error } {
     if num_entries <= 0 { return }
-    let br = blawpy.bits.BitCursor.new(raw_bits)
+    let br = bloodhound.bits.BitCursor.new(raw_bits)
     let entry_index: i64 = -1
     let history: Vec<[u8; 32]> = Vec.with_capacity(HISTORY_SIZE)
     for _ in 0..HISTORY_SIZE {
@@ -103,7 +103,7 @@ priv fn apply_table_bits(
         let delta: i64 = if br.read_bool()? { 1 } else { br.read_uvarint32()?.to_i64() + 2 }
         entry_index += delta
         if entry_index < 0 {
-            fail blawpy.error.parse_err("negative string table index")
+            fail bloodhound.error.parse_err("negative string table index")
         }
         let idx = entry_index.to_u64()
 
@@ -141,7 +141,7 @@ priv fn apply_table_bits(
                 let req_bytes = (sz_bits + 7) >> 3
                 let need = if sz > req_bytes { sz } else { req_bytes }
                 if need > MAX_USERDATA_SIZE {
-                    fail blawpy.error.parse_err("fixed string table userdata too large")
+                    fail bloodhound.error.parse_err("fixed string table userdata too large")
                 }
                 if ud_scratch.len() < need { ud_scratch.resize(need, 0) }
                 br.read_bits_to_bytes(mut ud_scratch.slice_mut(0, need), sz_bits)?
@@ -154,12 +154,12 @@ priv fn apply_table_bits(
                     br.read_bits(MAX_USERDATA_BITS)?
                 }
                 if sz > MAX_USERDATA_SIZE {
-                    fail blawpy.error.parse_err("string table userdata too large")
+                    fail bloodhound.error.parse_err("string table userdata too large")
                 }
                 if ud_scratch.len() < sz { ud_scratch.resize(sz, 0) }
                 br.read_bytes_into(mut ud_scratch.slice_mut(0, sz))?
                 if is_comp {
-                    let ulen = blawpy.wire.decompress_cmd_body_into(ud_scratch.view_of()[0..sz], mut decomp_scratch)?
+                    let ulen = bloodhound.wire.decompress_cmd_body_into(ud_scratch.view_of()[0..sz], mut decomp_scratch)?
                     ud = slice_to_vec(decomp_scratch.view_of()[0..ulen])
                 } else {
                     ud = slice_to_vec(ud_scratch.view_of()[0..sz])
@@ -184,8 +184,8 @@ priv fn apply_table_bits(
     }
 }
 
-pub fn StringTables.handle_create(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
-    let msg = blawpy.wire.decode_create_string_table(body)?
+pub fn StringTables.handle_create(mut st: StringTables, body: [u8]) fails { bloodhound.error.Error } {
+    let msg = bloodhound.wire.decode_create_string_table(body)?
     let name = std.text.from_utf8_lossy(msg.name)
     let is_baseline = name == "instancebaseline"
     let tid = st.tables.len().to_i32()
@@ -206,7 +206,7 @@ pub fn StringTables.handle_create(mut st: StringTables, body: [u8]) fails { blaw
         let pending: Vec<(str, Vec<u8>)> = []
         if msg.data_compressed {
             let decomp = std.bytes.Bytes.new()
-            let ulen = blawpy.wire.decompress_cmd_body_into(msg.string_data, mut decomp)?
+            let ulen = bloodhound.wire.decompress_cmd_body_into(msg.string_data, mut decomp)?
             apply_table_bits(mut table, decomp.view_of()[0..ulen], msg.num_entries, true, mut pending)?
         } else {
             apply_table_bits(mut table, msg.string_data, msg.num_entries, true, mut pending)?
@@ -220,8 +220,8 @@ pub fn StringTables.handle_create(mut st: StringTables, body: [u8]) fails { blaw
     }
 }
 
-pub fn StringTables.handle_update(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
-    let msg = blawpy.wire.decode_update_string_table(body)?
+pub fn StringTables.handle_update(mut st: StringTables, body: [u8]) fails { bloodhound.error.Error } {
+    let msg = bloodhound.wire.decode_update_string_table(body)?
     if msg.table_id < 0 || msg.table_id != st.baseline_table_id || msg.table_id.to_u64() >= st.tables.len() { return }
     let tid = msg.table_id
     let pending: Vec<(str, Vec<u8>)> = []
@@ -233,8 +233,8 @@ pub fn StringTables.handle_update(mut st: StringTables, body: [u8]) fails { blaw
 
 /// Apply `CDemoStringTables` snapshot from a `DEM_FullPacket`.
 /// Only parses `instancebaseline` and `userinfo` (or existing tables) for speed!
-pub fn StringTables.apply_full_tables(mut st: StringTables, body: [u8]) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn StringTables.apply_full_tables(mut st: StringTables, body: [u8]) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
         let field = tag >> 3
@@ -245,13 +245,13 @@ pub fn StringTables.apply_full_tables(mut st: StringTables, body: [u8]) fails { 
             let tsub = body[a..b]
             st.apply_one_full_table(tsub)?
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
 }
 
-priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(sub)
+priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
     let tname: [u8] = sub[0..0]
     let item_spans: Vec<(u64, u64)> = []
     while !cur.is_empty() {
@@ -266,7 +266,7 @@ priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails
             let n = cur.read_uvarint64()?
             item_spans.push(cur.read_span(n)?)
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
     // Only instancebaseline is read during entity decoding
@@ -294,7 +294,7 @@ priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails
     for i in 0..item_spans.len() {
         let (ia, ib) = item_spans[i]
         let isub = sub[ia..ib]
-        let icur = blawpy.bits.ByteCursor.new(isub)
+        let icur = bloodhound.bits.ByteCursor.new(isub)
         let has_s = false
         let kstr: str = ""
         let has_d = false
@@ -316,7 +316,7 @@ priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails
                 da = a2
                 db = b2
             } else {
-                blawpy.wire.skip_field(mut icur, iwt)?
+                bloodhound.wire.skip_field(mut icur, iwt)?
             }
         }
         if i < st.tables[utid].entries.len() {

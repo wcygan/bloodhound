@@ -1,4 +1,4 @@
-namespace blawpy.geometry
+namespace bloodhound.geometry
 
 // High-speed CS2 map collision geometry & SIMD Wide BVH4 line-of-sight engine.
 // - Parses awpy `.mesh` (AWMH) and movement mesh (AWMV) binary formats
@@ -105,18 +105,18 @@ pub fn Mesh.empty() -> Mesh {
     Mesh { vertices: [], triangles: [] }
 }
 
-pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { blawpy.error.Error } {
+pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { bloodhound.error.Error } {
     if data.len() < 16 {
-        fail blawpy.error.parse_err("mesh: truncated header")
+        fail bloodhound.error.parse_err("mesh: truncated header")
     }
     for i in 0..4 {
         if data[i] != magic[i] {
-            fail blawpy.error.parse_err("mesh: bad magic")
+            fail bloodhound.error.parse_err("mesh: bad magic")
         }
     }
     let version = std.bytes.load_u32_le(data, 4)
     if version != FORMAT_VERSION {
-        fail blawpy.error.parse_err("mesh: unsupported version ${version}")
+        fail bloodhound.error.parse_err("mesh: unsupported version ${version}")
     }
     let n_verts = std.bytes.load_u32_le(data, 8).to_u64()
     let n_tris = std.bytes.load_u32_le(data, 12).to_u64()
@@ -124,13 +124,13 @@ pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { blawpy.error.
         return Mesh.empty()
     }
     if n_verts > 100_000_000 || n_tris > 100_000_000 {
-        fail blawpy.error.parse_err("mesh: counts out of range")
+        fail bloodhound.error.parse_err("mesh: counts out of range")
     }
     let verts_bytes = n_verts * 12
     let tris_bytes = n_tris * 12
     let total = 16 + verts_bytes + tris_bytes
     if data.len() < total {
-        fail blawpy.error.parse_err("mesh: truncated body")
+        fail bloodhound.error.parse_err("mesh: truncated body")
     }
 
     let vertices: Vec<[f32; 3]> = Vec.with_capacity(n_verts)
@@ -150,7 +150,7 @@ pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { blawpy.error.
         let i1 = std.bytes.load_u32_le(data, off + 4)
         let i2 = std.bytes.load_u32_le(data, off + 8)
         if i0 >= vcnt32 || i1 >= vcnt32 || i2 >= vcnt32 {
-            fail blawpy.error.parse_err("mesh: triangle index out of range")
+            fail bloodhound.error.parse_err("mesh: triangle index out of range")
         }
         triangles.push([i0, i1, i2])
         off += 12
@@ -159,12 +159,12 @@ pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { blawpy.error.
     Mesh { vertices: move vertices, triangles: move triangles }
 }
 
-pub fn Mesh.from_bytes(data: [u8]) -> Mesh fails { blawpy.error.Error } {
+pub fn Mesh.from_bytes(data: [u8]) -> Mesh fails { bloodhound.error.Error } {
     Mesh.parse_mesh(data, MAGIC_VIS)?
 }
 
-pub fn Mesh.from_file(path: str) -> Mesh needs { std.sys.Fs } fails { blawpy.error.Error } {
-    let raw = try { std.sys.Fs.read(path)? } catch { e => fail blawpy.error.parse_err("mesh: read failed: ${path}") }
+pub fn Mesh.from_file(path: str) -> Mesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail bloodhound.error.parse_err("mesh: read failed: ${path}") }
     Mesh.from_bytes(raw.view_of())?
 }
 
@@ -941,19 +941,19 @@ priv fn stitch_par_bvh4(
 
 /// Direct mmap + fully-parallel SAH BVH4 construction & SIMD TriQuad4 leaf packing from raw `.mesh` bytes!
 @overflow(wrap)
-pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMesh needs { std.tasks.Tasks } fails { blawpy.error.Error } {
-    if data.len() < 16 { fail blawpy.error.parse_err("mesh: truncated header") }
+pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMesh needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    if data.len() < 16 { fail bloodhound.error.parse_err("mesh: truncated header") }
     for i in 0..4 {
-        if data[i] != magic[i] { fail blawpy.error.parse_err("mesh: bad magic") }
+        if data[i] != magic[i] { fail bloodhound.error.parse_err("mesh: bad magic") }
     }
     let version = std.bytes.load_u32_le(data, 4)
-    if version != FORMAT_VERSION { fail blawpy.error.parse_err("mesh: unsupported version ${version}") }
+    if version != FORMAT_VERSION { fail bloodhound.error.parse_err("mesh: unsupported version ${version}") }
     let n_verts = std.bytes.load_u32_le(data, 8).to_u64()
     let n = std.bytes.load_u32_le(data, 12).to_u64()
-    if n_verts > 100_000_000 || n > 100_000_000 { fail blawpy.error.parse_err("mesh: counts out of range") }
+    if n_verts > 100_000_000 || n > 100_000_000 { fail bloodhound.error.parse_err("mesh: counts out of range") }
     let verts_bytes = n_verts * 12
     let tris_bytes = n * 12
-    if data.len() < 16 + verts_bytes + tris_bytes { fail blawpy.error.parse_err("mesh: truncated body") }
+    if data.len() < 16 + verts_bytes + tris_bytes { fail bloodhound.error.parse_err("mesh: truncated body") }
     if n == 0 {
         return VisibilityMesh {
             tri_count: 0, root_bounds: Aabb.empty(), root_ref: EMPTY_CHILD,
@@ -1021,7 +1021,7 @@ pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMe
     let root_cb = Aabb.empty()
     for part in move init_parts {
         let (ok, lbb, lcb, aa, cc) = move part
-        if !ok { fail blawpy.error.parse_err("mesh: triangle index out of range") }
+        if !ok { fail bloodhound.error.parse_err("mesh: triangle index out of range") }
         root_bounds.expand_box(lbb)
         root_cb.expand_box(lcb)
         tri_aabbs.append_move(move aa)
@@ -1066,22 +1066,22 @@ pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMe
     stitch_par_bvh4(n, root_bounds, mut bvh2, move sub_results)
 }
 
-pub fn VisibilityMesh.from_file(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { blawpy.error.Error } {
+pub fn VisibilityMesh.from_file(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let m = Mesh.from_file(path)?
     VisibilityMesh.build(m)
 }
 
-pub fn VisibilityMesh.from_file_par(path: str) -> VisibilityMesh needs { std.sys.Fs, std.tasks.Tasks } fails { blawpy.error.Error } {
+pub fn VisibilityMesh.from_file_par(path: str) -> VisibilityMesh needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
-        _ => fail blawpy.error.parse_err("mesh: open failed: ${path}")
+        _ => fail bloodhound.error.parse_err("mesh: open failed: ${path}")
     }
     let res = try VisibilityMesh.from_bytes_par(map.view_of(), MAGIC_VIS)
     let _ = try std.ReadMap.close(move map)
     match move res { .Ok(v) => move v, .Err(e) => fail e }
 }
 
-pub fn VisibilityMesh.from_movement_file(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { blawpy.error.Error } {
-    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail blawpy.error.parse_err("movement mesh: read failed: ${path}") }
+pub fn VisibilityMesh.from_movement_file(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail bloodhound.error.parse_err("movement mesh: read failed: ${path}") }
     let m = Mesh.parse_mesh(raw.view_of(), MAGIC_MOV)?
     VisibilityMesh.build(m)
 }

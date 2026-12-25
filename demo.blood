@@ -1,4 +1,4 @@
-namespace blawpy.demo
+namespace bloodhound.demo
 
 // Single-pass, 100%-parallel fused CS2 demo parser.
 // Partitions the demo into byte-balanced DEM_FullPacket segments, decodes directly
@@ -100,8 +100,8 @@ priv fn classify_event_name(name: str) -> u8 {
     }
 }
 
-pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
         let field = tag >> 3
@@ -110,7 +110,7 @@ pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bl
             let n = cur.read_uvarint64()?
             let (a, b) = cur.read_span(n)?
             let sub = body[a..b]
-            let scur = blawpy.bits.ByteCursor.new(sub)
+            let scur = bloodhound.bits.ByteCursor.new(sub)
             let eid: i32 = 0
             let ename: str = ""
             let fnames: Vec<str> = []
@@ -128,7 +128,7 @@ pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bl
                     let kn = scur.read_uvarint64()?
                     let (ka, kb) = scur.read_span(kn)?
                     let ksub = sub[ka..kb]
-                    let kcur = blawpy.bits.ByteCursor.new(ksub)
+                    let kcur = bloodhound.bits.ByteCursor.new(ksub)
                     let kname: str = ""
                     while !kcur.is_empty() {
                         let ktag = kcur.read_uvarint64()?
@@ -139,12 +139,12 @@ pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bl
                             let (na, nb) = kcur.read_span(nn)?
                             kname = std.text.from_utf8_lossy(ksub[na..nb])
                         } else {
-                            blawpy.wire.skip_field(mut kcur, kwt)?
+                            bloodhound.wire.skip_field(mut kcur, kwt)?
                         }
                     }
                     fnames.push(kname)
                 } else {
-                    blawpy.wire.skip_field(mut scur, swt)?
+                    bloodhound.wire.skip_field(mut scur, swt)?
                 }
             }
             let kind = classify_event_name(ename)
@@ -188,91 +188,91 @@ pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bl
             }
             reg.raw_by_id.insert(eid, RawEventDescriptor { name: ename, field_names: move fnames })
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
 }
 
 /// Verify `PBDEMS2\0` magic bytes.
-pub fn verify_magic(data: [u8]) fails { blawpy.error.Error } {
+pub fn verify_magic(data: [u8]) fails { bloodhound.error.Error } {
     if data.len() < HEADER_SIZE {
-        fail blawpy.error.parse_err("file too small for PBDEMS2 header")
+        fail bloodhound.error.parse_err("file too small for PBDEMS2 header")
     }
     let magic: [u8; 8] = b"PBDEMS2\x00"
     for i in 0..8 {
         if data[i] != magic[i] {
-            fail blawpy.error.Error.InvalidMagic { detail: "expected PBDEMS2\\0" }
+            fail bloodhound.error.Error.InvalidMagic { detail: "expected PBDEMS2\\0" }
         }
     }
 }
 
 /// Fast jump to `DEM_FileInfo` using the header offset at bytes 8..12.
-pub fn read_file_info(data: [u8]) -> blawpy.wire.DemoFileInfo fails { blawpy.error.Error } {
+pub fn read_file_info(data: [u8]) -> bloodhound.wire.DemoFileInfo fails { bloodhound.error.Error } {
     verify_magic(data)?
     let off = std.bytes.load_u32_le(data, 8).to_u64()
     if off < HEADER_SIZE || off >= data.len() {
-        fail blawpy.error.parse_err("invalid DEM_FileInfo offset")
+        fail bloodhound.error.parse_err("invalid DEM_FileInfo offset")
     }
-    let cur = blawpy.bits.ByteCursor.new(data[off..data.len()])
-    let hdr = blawpy.wire.read_cmd_header(mut cur)?
-    if hdr.cmd != blawpy.wire.DEM_FILE_INFO {
-        fail blawpy.error.parse_err("expected DEM_FileInfo at header offset")
+    let cur = bloodhound.bits.ByteCursor.new(data[off..data.len()])
+    let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+    if hdr.cmd != bloodhound.wire.DEM_FILE_INFO {
+        fail bloodhound.error.parse_err("expected DEM_FileInfo at header offset")
     }
     let (a, b) = cur.read_span(hdr.body_size.to_u64())?
     let raw = data[off + a..off + b]
     if hdr.compressed {
         let scratch = std.bytes.Bytes.new()
-        let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut scratch)?
-        blawpy.wire.decode_file_info(scratch.view_of()[0..ulen])?
+        let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut scratch)?
+        bloodhound.wire.decode_file_info(scratch.view_of()[0..ulen])?
     } else {
-        blawpy.wire.decode_file_info(raw)?
+        bloodhound.wire.decode_file_info(raw)?
     }
 }
 
-pub fn read_file_header(data: [u8]) -> blawpy.wire.DemoFileHeader fails { blawpy.error.Error } {
+pub fn read_file_header(data: [u8]) -> bloodhound.wire.DemoFileHeader fails { bloodhound.error.Error } {
     verify_magic(data)?
-    let cur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    let cur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
     let scratch = std.bytes.Bytes.new()
     while !cur.is_empty() {
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP { break }
-        if hdr.cmd == blawpy.wire.DEM_FILE_HEADER {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+        if hdr.cmd == bloodhound.wire.DEM_FILE_HEADER {
             let (a, b) = cur.read_span(hdr.body_size.to_u64())?
             let raw = data[HEADER_SIZE + a..HEADER_SIZE + b]
             if hdr.compressed {
-                let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut scratch)?
-                return blawpy.wire.decode_file_header(scratch.view_of()[0..ulen])?
+                let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut scratch)?
+                return bloodhound.wire.decode_file_header(scratch.view_of()[0..ulen])?
             }
-            return blawpy.wire.decode_file_header(raw)?
+            return bloodhound.wire.decode_file_header(raw)?
         }
         cur.skip(hdr.body_size.to_u64())?
     }
-    fail blawpy.error.parse_err("DEM_FileHeader not found")
+    fail bloodhound.error.parse_err("DEM_FileHeader not found")
 }
 
 /// Fast header-only enumeration of all outer demo commands.
-pub fn list_messages(data: [u8]) -> Vec<blawpy.datasets.MessageInfo> fails { blawpy.error.Error } {
+pub fn list_messages(data: [u8]) -> Vec<bloodhound.datasets.MessageInfo> fails { bloodhound.error.Error } {
     verify_magic(data)?
-    let cur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
-    let out: Vec<blawpy.datasets.MessageInfo> = Vec.with_capacity(131_072)
+    let cur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    let out: Vec<bloodhound.datasets.MessageInfo> = Vec.with_capacity(131_072)
     let index: u64 = 0
     while !cur.is_empty() {
         let offset = cur.pos + HEADER_SIZE
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        out.push(blawpy.datasets.MessageInfo {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        out.push(bloodhound.datasets.MessageInfo {
             index,
             cmd: hdr.cmd,
-            cmd_name: blawpy.tables.command_name(hdr.cmd),
+            cmd_name: bloodhound.tables.command_name(hdr.cmd),
             tick: hdr.tick,
             compressed: hdr.compressed,
             body_size: hdr.body_size,
             offset,
         })
-        if hdr.cmd == blawpy.wire.DEM_STOP {
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
             index += 1
             continue
         }
-        if hdr.cmd == blawpy.wire.DEM_FILE_INFO {
+        if hdr.cmd == bloodhound.wire.DEM_FILE_INFO {
             cur.skip(hdr.body_size.to_u64())?
             break
         }
@@ -291,16 +291,16 @@ pub struct KeyframePos {
 
 /// Prepared immutable signon state + header-only seek index (built once per demo).
 pub struct PreparedDemo {
-    pub header: blawpy.wire.DemoFileHeader
-    pub file_info: blawpy.wire.DemoFileInfo
+    pub header: bloodhound.wire.DemoFileHeader
+    pub file_info: bloodhound.wire.DemoFileInfo
     pub tickrate: f32
     pub tick_interval: f32
-    pub schema: blawpy.serializer.Schema
+    pub schema: bloodhound.serializer.Schema
     pub events: EventRegistry
-    pub fpt: blawpy.field_path.FieldPathTables
-    pub signon_tables: blawpy.string_table.StringTables
+    pub fpt: bloodhound.field_path.FieldPathTables
+    pub signon_tables: bloodhound.string_table.StringTables
     pub kf_string_tables: Vec<(u64, Vec<u8>)>  // (kf_offset, raw CDemoStringTables bytes) for non-empty KFs
-    pub kf_tables_pre: Vec<(u64, blawpy.string_table.StringTables)> // O(K) pre-merged baseline tables per KF
+    pub kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> // O(K) pre-merged baseline tables per KF
     pub signon_end_offset: u64
     pub stop_offset: u64
     pub keyframes: Vec<KeyframePos>
@@ -317,12 +317,12 @@ priv struct RawKfSpan {
 }
 
 priv struct SignonOut {
-    header: blawpy.wire.DemoFileHeader
+    header: bloodhound.wire.DemoFileHeader
     tick_interval: f32
-    schema: blawpy.serializer.Schema
+    schema: bloodhound.serializer.Schema
     events: EventRegistry
-    fpt: blawpy.field_path.FieldPathTables
-    signon_tables: blawpy.string_table.StringTables
+    fpt: bloodhound.field_path.FieldPathTables
+    signon_tables: bloodhound.string_table.StringTables
 }
 
 priv struct IndexScanOut {
@@ -334,8 +334,8 @@ priv struct IndexScanOut {
 }
 
 priv enum PrepPart {
-    Signon { res: Result<SignonOut, blawpy.error.Error> }
-    Scan { res: Result<IndexScanOut, blawpy.error.Error> }
+    Signon { res: Result<SignonOut, bloodhound.error.Error> }
+    Scan { res: Result<IndexScanOut, bloodhound.error.Error> }
 }
 
 @inline(always)
@@ -360,7 +360,7 @@ priv fn read_uvar32_fast(data: [u8], pos: u64) -> (u32, u64) {
 priv fn decompress_kf_tables_par(
     data: [u8],
     raw_kfs: [RawKfSpan],
-) -> Vec<(u64, Vec<u8>)> needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+) -> Vec<(u64, Vec<u8>)> needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let nkfs = raw_kfs.len()
     let kf_string_tables: Vec<(u64, Vec<u8>)> = []
     if nkfs == 0 { return kf_string_tables }
@@ -376,10 +376,10 @@ priv fn decompress_kf_tables_par(
                 let sp = raw_kfs[k]
                 let raw = data[sp.raw_a..sp.raw_b]
                 let body: [u8] = if sp.compressed {
-                    let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut scratch)?
+                    let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut scratch)?
                     scratch.view_of()[0..ulen]
                 } else { raw }
-                let fp = blawpy.wire.decode_full_packet(body)?
+                let fp = bloodhound.wire.decode_full_packet(body)?
                 if !fp.string_tables.is_empty() {
                     let sb = std.bytes.Bytes.with_capacity(fp.string_tables.len())
                     sb.push_bytes(fp.string_tables)
@@ -399,7 +399,7 @@ priv fn decompress_kf_tables_par(
 }
 
 @overflow(wrap)
-priv fn scan_demo_index_seq(data: [u8], signon_end_offset: u64) -> IndexScanOut needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+priv fn scan_demo_index_seq(data: [u8], signon_end_offset: u64) -> IndexScanOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let n = data.len()
     let pos = signon_end_offset
     let keyframes: Vec<KeyframePos> = Vec.with_capacity(64)
@@ -424,15 +424,15 @@ priv fn scan_demo_index_seq(data: [u8], signon_end_offset: u64) -> IndexScanOut 
             body_size = bs
             pos = p3
         } else {
-            let cur = blawpy.bits.ByteCursor.new(data[pos..n])
-            let hdr = blawpy.wire.read_cmd_header(mut cur)?
-            raw_cmd = hdr.cmd.to_u32() | (if hdr.compressed { blawpy.wire.DEM_IS_COMPRESSED } else { 0 })
+            let cur = bloodhound.bits.ByteCursor.new(data[pos..n])
+            let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+            raw_cmd = hdr.cmd.to_u32() | (if hdr.compressed { bloodhound.wire.DEM_IS_COMPRESSED } else { 0 })
             tick = hdr.tick
             body_size = hdr.body_size
             pos += cur.pos
         }
-        let cmd = (raw_cmd & (~blawpy.wire.DEM_IS_COMPRESSED)).to_i32()
-        if cmd == blawpy.wire.DEM_STOP {
+        let cmd = (raw_cmd & (~bloodhound.wire.DEM_IS_COMPRESSED)).to_i32()
+        if cmd == bloodhound.wire.DEM_STOP {
             stop_offset = abs_off
             break
         }
@@ -444,9 +444,9 @@ priv fn scan_demo_index_seq(data: [u8], signon_end_offset: u64) -> IndexScanOut 
         let bsz = body_size.to_u64()
         let next_pos = pos + bsz
         if next_pos > n {
-            fail blawpy.error.Error.Overflow { needed: bsz << 3, available: (n - pos) << 3 }
+            fail bloodhound.error.Error.Overflow { needed: bsz << 3, available: (n - pos) << 3 }
         }
-        if cmd == blawpy.wire.DEM_FULL_PACKET {
+        if cmd == bloodhound.wire.DEM_FULL_PACKET {
             keyframes.push(KeyframePos {
                 offset: abs_off,
                 pre_tick_offset: cur_tick_start_off,
@@ -456,9 +456,9 @@ priv fn scan_demo_index_seq(data: [u8], signon_end_offset: u64) -> IndexScanOut 
                 abs_off,
                 raw_a: pos,
                 raw_b: next_pos,
-                compressed: (raw_cmd & blawpy.wire.DEM_IS_COMPRESSED) != 0,
+                compressed: (raw_cmd & bloodhound.wire.DEM_IS_COMPRESSED) != 0,
             })
-        } else if cmd == blawpy.wire.DEM_SEND_TABLES || cmd == blawpy.wire.DEM_CLASS_INFO {
+        } else if cmd == bloodhound.wire.DEM_SEND_TABLES || cmd == bloodhound.wire.DEM_CLASS_INFO {
             has_schema_changes = true
         }
         pos = next_pos
@@ -551,11 +551,11 @@ priv fn scan_chunk_range(data: [u8], lo: u64, hi: u64) -> ChunkScanOut {
             body_size = bs
             pos = p3
         } else {
-            let cur = blawpy.bits.ByteCursor.new(data[pos..n])
-            let hres = try blawpy.wire.read_cmd_header(mut cur)
+            let cur = bloodhound.bits.ByteCursor.new(data[pos..n])
+            let hres = try bloodhound.wire.read_cmd_header(mut cur)
             match hres {
                 .Ok(hdr) => {
-                    raw_cmd = hdr.cmd.to_u32() | (if hdr.compressed { blawpy.wire.DEM_IS_COMPRESSED } else { 0 })
+                    raw_cmd = hdr.cmd.to_u32() | (if hdr.compressed { bloodhound.wire.DEM_IS_COMPRESSED } else { 0 })
                     tick = hdr.tick
                     body_size = hdr.body_size
                     pos += cur.pos
@@ -570,8 +570,8 @@ priv fn scan_chunk_range(data: [u8], lo: u64, hi: u64) -> ChunkScanOut {
                 }
             }
         }
-        let cmd = (raw_cmd & (~blawpy.wire.DEM_IS_COMPRESSED)).to_i32()
-        if cmd == blawpy.wire.DEM_STOP {
+        let cmd = (raw_cmd & (~bloodhound.wire.DEM_IS_COMPRESSED)).to_i32()
+        if cmd == bloodhound.wire.DEM_STOP {
             hit_stop = true
             stop_offset = abs_off
             break
@@ -598,7 +598,7 @@ priv fn scan_chunk_range(data: [u8], lo: u64, hi: u64) -> ChunkScanOut {
                 all_same_tick, has_any_cmd,
             }
         }
-        if cmd == blawpy.wire.DEM_FULL_PACKET {
+        if cmd == bloodhound.wire.DEM_FULL_PACKET {
             keyframes.push(KeyframePos {
                 offset: abs_off,
                 pre_tick_offset: cur_tick_start_off,
@@ -608,9 +608,9 @@ priv fn scan_chunk_range(data: [u8], lo: u64, hi: u64) -> ChunkScanOut {
                 abs_off,
                 raw_a: pos,
                 raw_b: next_pos,
-                compressed: (raw_cmd & blawpy.wire.DEM_IS_COMPRESSED) != 0,
+                compressed: (raw_cmd & bloodhound.wire.DEM_IS_COMPRESSED) != 0,
             })
-        } else if cmd == blawpy.wire.DEM_SEND_TABLES || cmd == blawpy.wire.DEM_CLASS_INFO {
+        } else if cmd == bloodhound.wire.DEM_SEND_TABLES || cmd == bloodhound.wire.DEM_CLASS_INFO {
             has_schema_changes = true
         }
         pos = next_pos
@@ -631,7 +631,7 @@ priv fn scan_demo_index_fast(
     data: [u8],
     signon_end_offset: u64,
     playback_ticks: i32,
-) -> IndexScanOut needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+) -> IndexScanOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let n = data.len()
     let nw = std.tasks.Tasks.width()
     if nw <= 1 || n <= signon_end_offset + 4_000_000 {
@@ -739,46 +739,46 @@ priv fn scan_demo_index_fast(
     IndexScanOut { keyframes, kf_string_tables, distinct_ticks, has_schema_changes, stop_offset }
 }
 
-priv fn parse_signon_range(data: [u8], signon_end_offset: u64) -> SignonOut fails { blawpy.error.Error } {
-    let schema = blawpy.serializer.Schema.empty()
+priv fn parse_signon_range(data: [u8], signon_end_offset: u64) -> SignonOut fails { bloodhound.error.Error } {
+    let schema = bloodhound.serializer.Schema.empty()
     let events = EventRegistry.new()
-    let fpt = blawpy.field_path.FieldPathTables.build()
-    let signon_tables = blawpy.string_table.StringTables.new()
-    let header = blawpy.wire.DemoFileHeader {
+    let fpt = bloodhound.field_path.FieldPathTables.build()
+    let signon_tables = bloodhound.string_table.StringTables.new()
+    let header = bloodhound.wire.DemoFileHeader {
         demo_file_stamp: "", server_name: "", client_name: "", map_name: "",
         game_directory: "", fullpackets_version: 0, build_num: 0, game: "", server_start_tick: 0,
     }
     let tick_interval: f32 = DEFAULT_TICK_INTERVAL
 
-    let cur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..signon_end_offset])
+    let cur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..signon_end_offset])
     let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
 
     while !cur.is_empty() {
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP || hdr.cmd == blawpy.wire.DEM_SYNC_TICK {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
             cur.skip(hdr.body_size.to_u64())?
             break
         }
         let (a, b) = cur.read_span(hdr.body_size.to_u64())?
         let raw = data[HEADER_SIZE + a..HEADER_SIZE + b]
         let body: [u8] = if hdr.compressed {
-            let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
             cmd_scratch.view_of()[0..ulen]
         } else {
             raw
         }
 
-        if hdr.cmd == blawpy.wire.DEM_FILE_HEADER {
-            header = blawpy.wire.decode_file_header(body)?
-        } else if hdr.cmd == blawpy.wire.DEM_SEND_TABLES {
-            let st_bytes = blawpy.wire.decode_send_tables_slice(body)?
+        if hdr.cmd == bloodhound.wire.DEM_FILE_HEADER {
+            header = bloodhound.wire.decode_file_header(body)?
+        } else if hdr.cmd == bloodhound.wire.DEM_SEND_TABLES {
+            let st_bytes = bloodhound.wire.decode_send_tables_slice(body)?
             schema.install_send_tables(st_bytes)?
-        } else if hdr.cmd == blawpy.wire.DEM_CLASS_INFO {
+        } else if hdr.cmd == bloodhound.wire.DEM_CLASS_INFO {
             schema.install_class_info(body)?
-        } else if hdr.cmd == blawpy.wire.DEM_SIGNON_PACKET || hdr.cmd == blawpy.wire.DEM_PACKET {
-            let pdata = blawpy.wire.decode_packet_data(body)?
-            let br = blawpy.bits.BitCursor.new(pdata)
+        } else if hdr.cmd == bloodhound.wire.DEM_SIGNON_PACKET || hdr.cmd == bloodhound.wire.DEM_PACKET {
+            let pdata = bloodhound.wire.decode_packet_data(body)?
+            let br = bloodhound.bits.BitCursor.new(pdata)
             while br.bits_remaining() > 8 {
                 let mt = br.read_ubitvar()?
                 let sz = br.read_uvarint32()?.to_u64()
@@ -790,15 +790,15 @@ priv fn parse_signon_range(data: [u8], signon_end_offset: u64) -> SignonOut fail
                     br.read_bytes_into_buf(sz, mut pkt_scratch)?
                     pkt_scratch.view_of()[0..sz]
                 }
-                if mt == blawpy.wire.SVC_CREATE_STRING_TABLE {
+                if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
                     signon_tables.handle_create(payload)?
-                } else if mt == blawpy.wire.SVC_UPDATE_STRING_TABLE {
+                } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
                     signon_tables.handle_update(payload)?
-                } else if mt == blawpy.wire.SVC_SERVER_INFO {
-                    if blawpy.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
+                } else if mt == bloodhound.wire.SVC_SERVER_INFO {
+                    if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
                         tick_interval = ti
                     }
-                } else if mt == blawpy.wire.GE_LEGACY_GAME_EVENT_LIST {
+                } else if mt == bloodhound.wire.GE_LEGACY_GAME_EVENT_LIST {
                     events.install_list(payload)?
                 }
             }
@@ -809,12 +809,12 @@ priv fn parse_signon_range(data: [u8], signon_end_offset: u64) -> SignonOut fail
 }
 
 /// Parallel signon + header-only seek index (overlapped!) + parallel DEM_FullPacket string table scan.
-pub fn prepare_demo_par(data: [u8]) -> PreparedDemo needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+pub fn prepare_demo_par(data: [u8]) -> PreparedDemo needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     verify_magic(data)?
     let finfo_res = try read_file_info(data)
     let finfo = match finfo_res {
         .Ok(v) => v
-        .Err(_) => blawpy.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
     }
     let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
         let r = finfo.playback_ticks.to_f32() / finfo.playback_time
@@ -823,15 +823,15 @@ pub fn prepare_demo_par(data: [u8]) -> PreparedDemo needs { std.tasks.Tasks } fa
 
     // Locate DEM_SYNC_TICK via headers only (~8 commands, <0.01 ms)
     let signon_end_offset: u64 = data.len()
-    let scur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    let scur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
     while !scur.is_empty() {
-        let hdr = blawpy.wire.read_cmd_header(mut scur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP {
+        let hdr = bloodhound.wire.read_cmd_header(mut scur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
             signon_end_offset = HEADER_SIZE + scur.pos
             break
         }
         scur.skip(hdr.body_size.to_u64())?
-        if hdr.cmd == blawpy.wire.DEM_SYNC_TICK {
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
             signon_end_offset = HEADER_SIZE + scur.pos
             break
         }
@@ -846,20 +846,20 @@ pub fn prepare_demo_par(data: [u8]) -> PreparedDemo needs { std.tasks.Tasks } fa
             PrepPart.Scan { res: try scan_demo_index_fast(data, signon_end_offset, pb_ticks) }
         }
     })
-    let .Ok(p_scan) = try parts.pop() else { fail blawpy.error.parse_err("missing prep scan worker") }
-    let .Ok(p_signon) = try parts.pop() else { fail blawpy.error.parse_err("missing prep signon worker") }
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
     let scan_part = match move p_scan {
         .Scan { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
-        _ => fail blawpy.error.parse_err("unexpected prep worker order")
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
     }
     let signon_part = match move p_signon {
         .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
-        _ => fail blawpy.error.parse_err("unexpected prep worker order")
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
     }
 
     // O(K) pre-merge of instancebaseline tables across keyframes (eliminates O(K^2) replay per worker!)
     let running_tables = signon_part.signon_tables.clone()
-    let kf_tables_pre: Vec<(u64, blawpy.string_table.StringTables)> = Vec.with_capacity(scan_part.kf_string_tables.len())
+    let kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> = Vec.with_capacity(scan_part.kf_string_tables.len())
     for ki in 0..scan_part.kf_string_tables.len() {
         let off = scan_part.kf_string_tables[ki].0
         running_tables.apply_full_tables(scan_part.kf_string_tables[ki].1.view_of())?
@@ -886,29 +886,29 @@ pub fn prepare_demo_par(data: [u8]) -> PreparedDemo needs { std.tasks.Tasks } fa
 }
 
 /// Parse signon (through first `DEM_SyncTick`) + header-only index scan of full packets & ticks.
-pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
+pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { bloodhound.error.Error } {
     verify_magic(data)?
     let finfo_res = try read_file_info(data)
     let finfo = match finfo_res {
         .Ok(v) => v
-        .Err(_) => blawpy.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
     }
     let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
         let r = finfo.playback_ticks.to_f32() / finfo.playback_time
         if std.f32.is_finite(r) && r > 0.0 { r } else { DEFAULT_TICKRATE }
     } else { DEFAULT_TICKRATE }
 
-    let schema = blawpy.serializer.Schema.empty()
+    let schema = bloodhound.serializer.Schema.empty()
     let events = EventRegistry.new()
-    let fpt = blawpy.field_path.FieldPathTables.build()
-    let signon_tables = blawpy.string_table.StringTables.new()
-    let header = blawpy.wire.DemoFileHeader {
+    let fpt = bloodhound.field_path.FieldPathTables.build()
+    let signon_tables = bloodhound.string_table.StringTables.new()
+    let header = bloodhound.wire.DemoFileHeader {
         demo_file_stamp: "", server_name: "", client_name: "", map_name: "",
         game_directory: "", fullpackets_version: 0, build_num: 0, game: "", server_start_tick: 0,
     }
     let tick_interval: f32 = DEFAULT_TICK_INTERVAL
 
-    let cur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    let cur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
     let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
     let signon_done = false
@@ -916,9 +916,9 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
 
     // Phase 1: Signon commands up to first DEM_SyncTick
     while !cur.is_empty() && !signon_done {
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP { break }
-        if hdr.cmd == blawpy.wire.DEM_SYNC_TICK {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
             cur.skip(hdr.body_size.to_u64())?
             signon_end_offset = HEADER_SIZE + cur.pos
             signon_done = true
@@ -927,22 +927,22 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
         let (a, b) = cur.read_span(hdr.body_size.to_u64())?
         let raw = data[HEADER_SIZE + a..HEADER_SIZE + b]
         let body: [u8] = if hdr.compressed {
-            let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
             cmd_scratch.view_of()[0..ulen]
         } else {
             raw
         }
 
-        if hdr.cmd == blawpy.wire.DEM_FILE_HEADER {
-            header = blawpy.wire.decode_file_header(body)?
-        } else if hdr.cmd == blawpy.wire.DEM_SEND_TABLES {
-            let st_bytes = blawpy.wire.decode_send_tables_slice(body)?
+        if hdr.cmd == bloodhound.wire.DEM_FILE_HEADER {
+            header = bloodhound.wire.decode_file_header(body)?
+        } else if hdr.cmd == bloodhound.wire.DEM_SEND_TABLES {
+            let st_bytes = bloodhound.wire.decode_send_tables_slice(body)?
             schema.install_send_tables(st_bytes)?
-        } else if hdr.cmd == blawpy.wire.DEM_CLASS_INFO {
+        } else if hdr.cmd == bloodhound.wire.DEM_CLASS_INFO {
             schema.install_class_info(body)?
-        } else if hdr.cmd == blawpy.wire.DEM_SIGNON_PACKET || hdr.cmd == blawpy.wire.DEM_PACKET {
-            let pdata = blawpy.wire.decode_packet_data(body)?
-            let br = blawpy.bits.BitCursor.new(pdata)
+        } else if hdr.cmd == bloodhound.wire.DEM_SIGNON_PACKET || hdr.cmd == bloodhound.wire.DEM_PACKET {
+            let pdata = bloodhound.wire.decode_packet_data(body)?
+            let br = bloodhound.bits.BitCursor.new(pdata)
             while br.bits_remaining() > 8 {
                 let mt = br.read_ubitvar()?
                 let sz = br.read_uvarint32()?.to_u64()
@@ -954,15 +954,15 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
                     br.read_bytes_into_buf(sz, mut pkt_scratch)?
                     pkt_scratch.view_of()[0..sz]
                 }
-                if mt == blawpy.wire.SVC_CREATE_STRING_TABLE {
+                if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
                     signon_tables.handle_create(payload)?
-                } else if mt == blawpy.wire.SVC_UPDATE_STRING_TABLE {
+                } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
                     signon_tables.handle_update(payload)?
-                } else if mt == blawpy.wire.SVC_SERVER_INFO {
-                    if blawpy.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
+                } else if mt == bloodhound.wire.SVC_SERVER_INFO {
+                    if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
                         tick_interval = ti
                     }
-                } else if mt == blawpy.wire.GE_LEGACY_GAME_EVENT_LIST {
+                } else if mt == bloodhound.wire.GE_LEGACY_GAME_EVENT_LIST {
                     events.install_list(payload)?
                 }
             }
@@ -981,8 +981,8 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
 
     while !cur.is_empty() {
         let abs_off = HEADER_SIZE + cur.pos
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
             stop_offset = abs_off
             break
         }
@@ -993,7 +993,7 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
             last_tick = hdr.tick
             cur_tick_start_off = abs_off
         }
-        if hdr.cmd == blawpy.wire.DEM_FULL_PACKET {
+        if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
             keyframes.push(KeyframePos {
                 offset: abs_off,
                 pre_tick_offset: cur_tick_start_off,
@@ -1002,19 +1002,19 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
             let (a, b) = cur.read_span(hdr.body_size.to_u64())?
             let raw = data[HEADER_SIZE + a..HEADER_SIZE + b]
             let body: [u8] = if hdr.compressed {
-                let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+                let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
                 cmd_scratch.view_of()[0..ulen]
             } else {
                 raw
             }
-            let fp = blawpy.wire.decode_full_packet(body)?
+            let fp = bloodhound.wire.decode_full_packet(body)?
             if !fp.string_tables.is_empty() {
                 let sb = std.bytes.Bytes.with_capacity(fp.string_tables.len())
                 sb.push_bytes(fp.string_tables)
                 kf_string_tables.push((abs_off, std.bytes.Bytes.into_vec(move sb)))
             }
         } else {
-            if hdr.cmd == blawpy.wire.DEM_SEND_TABLES || hdr.cmd == blawpy.wire.DEM_CLASS_INFO {
+            if hdr.cmd == bloodhound.wire.DEM_SEND_TABLES || hdr.cmd == bloodhound.wire.DEM_CLASS_INFO {
                 has_schema_changes = true
             }
             cur.skip(hdr.body_size.to_u64())?
@@ -1022,7 +1022,7 @@ pub fn prepare_demo(data: [u8]) -> PreparedDemo fails { blawpy.error.Error } {
     }
 
     let running_tables = signon_tables.clone()
-    let kf_tables_pre: Vec<(u64, blawpy.string_table.StringTables)> = Vec.with_capacity(kf_string_tables.len())
+    let kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> = Vec.with_capacity(kf_string_tables.len())
     for ki in 0..kf_string_tables.len() {
         let off = kf_string_tables[ki].0
         running_tables.apply_full_tables(kf_string_tables[ki].1.view_of())?
@@ -1120,14 +1120,14 @@ priv fn ResolvedPlayer.none() -> ResolvedPlayer {
     }
 }
 
-priv fn resolve_from_pawn_idx(w: blawpy.entity.EntityWorld, pi: i16) -> ResolvedPlayer {
+priv fn resolve_from_pawn_idx(w: bloodhound.entity.EntityWorld, pi: i16) -> ResolvedPlayer {
     let p = w.pawns[pi.to_u64()]
     let r = ResolvedPlayer {
         entity_id: .Some(p.entity_idx),
         entity_serial: .Some(p.serial),
         steamid: .None,
         name: .None,
-        side: .Some(blawpy.tables.team_name(p.team.to_i64())),
+        side: .Some(bloodhound.tables.team_name(p.team.to_i64())),
         x: .None, y: .None, z: .None,
     }
     if p.world_pos() is .Some((px, py, pz)) {
@@ -1145,45 +1145,45 @@ priv fn resolve_from_pawn_idx(w: blawpy.entity.EntityWorld, pi: i16) -> Resolved
 }
 
 priv fn resolve_event_player(
-    w: blawpy.entity.EntityWorld,
+    w: bloodhound.entity.EntityWorld,
     user_id: i32,
     pawn_handle_raw: i64,
 ) -> ResolvedPlayer {
-    if user_id == blawpy.datasets.NO_USER_ID {
+    if user_id == bloodhound.datasets.NO_USER_ID {
         return ResolvedPlayer.none()
     }
-    let .Some(h) = blawpy.entity.event_entity_handle(pawn_handle_raw) else {
+    let .Some(h) = bloodhound.entity.event_entity_handle(pawn_handle_raw) else {
         return ResolvedPlayer.none()
     }
-    let pi = w.handle_pool_idx(h, blawpy.entity.CLS_PAWN)
+    let pi = w.handle_pool_idx(h, bloodhound.entity.CLS_PAWN)
     if pi < 0 { return ResolvedPlayer.none() }
     resolve_from_pawn_idx(w, pi)
 }
 
-priv fn get_ev_i32(keys: [blawpy.wire.EventKeyVal], idx: i8) -> i32 {
+priv fn get_ev_i32(keys: [bloodhound.wire.EventKeyVal], idx: i8) -> i32 {
     if idx < 0 || idx.to_u64() >= keys.len() { 0 } else { keys[idx.to_u64()].as_i32() }
 }
 
-priv fn get_ev_i64(keys: [blawpy.wire.EventKeyVal], idx: i8) -> i64 {
+priv fn get_ev_i64(keys: [bloodhound.wire.EventKeyVal], idx: i8) -> i64 {
     if idx < 0 || idx.to_u64() >= keys.len() { 0 } else { keys[idx.to_u64()].as_i64() }
 }
 
-priv fn get_ev_f32(keys: [blawpy.wire.EventKeyVal], idx: i8) -> Option<f32> {
+priv fn get_ev_f32(keys: [bloodhound.wire.EventKeyVal], idx: i8) -> Option<f32> {
     if idx < 0 || idx.to_u64() >= keys.len() { .None } else { keys[idx.to_u64()].as_f32() }
 }
 
-priv fn get_ev_bool(keys: [blawpy.wire.EventKeyVal], idx: i8) -> bool {
+priv fn get_ev_bool(keys: [bloodhound.wire.EventKeyVal], idx: i8) -> bool {
     if idx < 0 || idx.to_u64() >= keys.len() { false } else { keys[idx.to_u64()].as_bool() }
 }
 
-priv fn get_ev_str(keys: [blawpy.wire.EventKeyVal], idx: i8) -> str {
+priv fn get_ev_str(keys: [bloodhound.wire.EventKeyVal], idx: i8) -> str {
     if idx < 0 || idx.to_u64() >= keys.len() { "" } else { keys[idx.to_u64()].as_str_owned() }
 }
 
-priv fn get_ev_pawn_handle(keys: [blawpy.wire.EventKeyVal], u_idx: i8, p_idx: i8) -> Option<u32> {
-    if get_ev_i32(keys, u_idx) == blawpy.datasets.NO_USER_ID { return .None }
+priv fn get_ev_pawn_handle(keys: [bloodhound.wire.EventKeyVal], u_idx: i8, p_idx: i8) -> Option<u32> {
+    if get_ev_i32(keys, u_idx) == bloodhound.datasets.NO_USER_ID { return .None }
     if p_idx < 0 || p_idx.to_u64() >= keys.len() { return .None }
-    blawpy.entity.event_entity_handle(keys[p_idx.to_u64()].as_i64())
+    bloodhound.entity.event_entity_handle(keys[p_idx.to_u64()].as_i64())
 }
 
 @derive(Copy)
@@ -1205,10 +1205,10 @@ priv struct BufferedEvent {
     end: u64
 }
 
-pub fn decode_chat_raw(tick: i32, msg_type: u32, payload: [u8]) -> Option<blawpy.datasets.ChatMessage> {
+pub fn decode_chat_raw(tick: i32, msg_type: u32, payload: [u8]) -> Option<bloodhound.datasets.ChatMessage> {
     // 118 = UM_SayText2, 306 = CS_UM_SayText2
     if msg_type == 118 || msg_type == 306 {
-        let cur = blawpy.bits.ByteCursor.new(payload)
+        let cur = bloodhound.bits.ByteCursor.new(payload)
         let eidx: Option<i32> = .None
         let chan: Option<str> = .None
         let p1: Option<str> = .None
@@ -1235,17 +1235,17 @@ pub fn decode_chat_raw(tick: i32, msg_type: u32, payload: [u8]) -> Option<blawpy
                         let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
                         p2 = std.text.from_utf8_lossy(payload[a..b])
                     }
-                    _ => blawpy.wire.skip_field(mut cur, wt)?
+                    _ => bloodhound.wire.skip_field(mut cur, wt)?
                 }
             }
             true
-        } catch { blawpy.error.Error.Parse { .. } | blawpy.error.Error.Overflow { .. } | blawpy.error.Error.InvalidMagic { .. } | blawpy.error.Error.Decompress { .. } | blawpy.error.Error.Io { .. } => false }
+        } catch { bloodhound.error.Error.Parse { .. } | bloodhound.error.Error.Overflow { .. } | bloodhound.error.Error.InvalidMagic { .. } | bloodhound.error.Error.Decompress { .. } | bloodhound.error.Error.Io { .. } => false }
         if !ok { return .None }
-        return .Some(blawpy.datasets.ChatMessage { tick, entity_index: eidx, name: p1, message: p2, channel: chan })
+        return .Some(bloodhound.datasets.ChatMessage { tick, entity_index: eidx, name: p1, message: p2, channel: chan })
     }
     // 117 = UM_SayText, 305 = CS_UM_SayText
     if msg_type == 117 || msg_type == 305 {
-        let cur = blawpy.bits.ByteCursor.new(payload)
+        let cur = bloodhound.bits.ByteCursor.new(payload)
         let eidx: Option<i32> = .None
         let text: str = ""
         let ok = try {
@@ -1260,17 +1260,17 @@ pub fn decode_chat_raw(tick: i32, msg_type: u32, payload: [u8]) -> Option<blawpy
                     let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
                     text = std.text.from_utf8_lossy(payload[a..b])
                 } else {
-                    blawpy.wire.skip_field(mut cur, wt)?
+                    bloodhound.wire.skip_field(mut cur, wt)?
                 }
             }
             true
-        } catch { blawpy.error.Error.Parse { .. } | blawpy.error.Error.Overflow { .. } | blawpy.error.Error.InvalidMagic { .. } | blawpy.error.Error.Decompress { .. } | blawpy.error.Error.Io { .. } => false }
+        } catch { bloodhound.error.Error.Parse { .. } | bloodhound.error.Error.Overflow { .. } | bloodhound.error.Error.InvalidMagic { .. } | bloodhound.error.Error.Decompress { .. } | bloodhound.error.Error.Io { .. } => false }
         if !ok { return .None }
-        return .Some(blawpy.datasets.ChatMessage { tick, entity_index: eidx, name: .None, message: text, channel: .None })
+        return .Some(bloodhound.datasets.ChatMessage { tick, entity_index: eidx, name: .None, message: text, channel: .None })
     }
     // 119 = UM_SayTextChannel
     if msg_type == 119 {
-        let cur = blawpy.bits.ByteCursor.new(payload)
+        let cur = bloodhound.bits.ByteCursor.new(payload)
         let eidx: Option<i32> = .None
         let chan: Option<str> = .None
         let text: str = ""
@@ -1289,13 +1289,13 @@ pub fn decode_chat_raw(tick: i32, msg_type: u32, payload: [u8]) -> Option<blawpy
                     let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
                     text = std.text.from_utf8_lossy(payload[a..b])
                 } else {
-                    blawpy.wire.skip_field(mut cur, wt)?
+                    bloodhound.wire.skip_field(mut cur, wt)?
                 }
             }
             true
-        } catch { blawpy.error.Error.Parse { .. } | blawpy.error.Error.Overflow { .. } | blawpy.error.Error.InvalidMagic { .. } | blawpy.error.Error.Decompress { .. } | blawpy.error.Error.Io { .. } => false }
+        } catch { bloodhound.error.Error.Parse { .. } | bloodhound.error.Error.Overflow { .. } | bloodhound.error.Error.InvalidMagic { .. } | bloodhound.error.Error.Decompress { .. } | bloodhound.error.Error.Io { .. } => false }
         if !ok { return .None }
-        return .Some(blawpy.datasets.ChatMessage { tick, entity_index: eidx, name: .None, message: text, channel: chan })
+        return .Some(bloodhound.datasets.ChatMessage { tick, entity_index: eidx, name: .None, message: text, channel: chan })
     }
     .None
 }
@@ -1308,7 +1308,7 @@ priv struct RoundBoundary {
     initial_warmup: bool
     first_freeze_start: Option<i32>
     first_freeze_end: Option<i32>
-    rounds: Vec<blawpy.datasets.Round>
+    rounds: Vec<bloodhound.datasets.Round>
     trailing_start: Option<i32>
     trailing_freeze_end: Option<i32>
     final_freeze: bool
@@ -1327,7 +1327,7 @@ priv struct ProjWindowEvent {
 
 @derive(Copy)
 priv struct ActiveProjSample {
-    entity: blawpy.entity.EntityId
+    entity: bloodhound.entity.EntityId
     start_tick: i32
     end_tick: i32
     last_x: f32
@@ -1336,7 +1336,7 @@ priv struct ActiveProjSample {
 }
 
 priv struct OrphanProjInfo {
-    entity: blawpy.entity.EntityId
+    entity: bloodhound.entity.EntityId
     is_smoke: bool
     last_tick: i32
     thrower: ResolvedPlayer
@@ -1374,12 +1374,12 @@ priv fn PawnInv.contains(inv: PawnInv, h: u32) -> bool {
     false
 }
 
-priv fn PawnInv.from_pawn(pw: blawpy.entity.PawnState) -> PawnInv {
+priv fn PawnInv.from_pawn(pw: bloodhound.entity.PawnState) -> PawnInv {
     let out = PawnInv.empty()
     let wcnt = pw.weapon_count.to_u64()
     for k in 0..wcnt {
         let h = pw.weapons[k]
-        if h != blawpy.entity.INVALID_HANDLE && !out.contains(h) {
+        if h != bloodhound.entity.INVALID_HANDLE && !out.contains(h) {
             out.handles[out.len.to_u64()] = h
             out.len += 1
         }
@@ -1388,7 +1388,7 @@ priv fn PawnInv.from_pawn(pw: blawpy.entity.PawnState) -> PawnInv {
 }
 
 priv struct BoundaryPawnItems {
-    pid: blawpy.entity.EntityId
+    pid: bloodhound.entity.EntityId
     actor: ResolvedPlayer
     acct: Option<i32>
     current: Vec<u32>
@@ -1399,22 +1399,22 @@ priv struct SegmentOut {
     first_tick: Option<i32>
     last_tick: Option<i32>
     rounds_seg: RoundBoundary
-    player_obs: Vec<(blawpy.entity.EntityId, blawpy.datasets.Player)>
-    kills: Vec<blawpy.datasets.Kill>
-    damages: Vec<blawpy.datasets.Damage>
-    bomb: Vec<blawpy.datasets.BombEvent>
-    blinds: Vec<blawpy.datasets.Blind>
-    shots: Vec<blawpy.datasets.Shot>
-    grenades: Vec<blawpy.datasets.Grenade>
-    fires: Vec<blawpy.datasets.Fire>
-    smokes: Vec<blawpy.datasets.Smoke>
-    item_events: Vec<blawpy.datasets.ItemEvent>
-    chat: Vec<blawpy.datasets.ChatMessage>
-    snapshots: blawpy.datasets.PlayerTickSoA
-    econ_snaps: blawpy.datasets.PlayerTickSoA
+    player_obs: Vec<(bloodhound.entity.EntityId, bloodhound.datasets.Player)>
+    kills: Vec<bloodhound.datasets.Kill>
+    damages: Vec<bloodhound.datasets.Damage>
+    bomb: Vec<bloodhound.datasets.BombEvent>
+    blinds: Vec<bloodhound.datasets.Blind>
+    shots: Vec<bloodhound.datasets.Shot>
+    grenades: Vec<bloodhound.datasets.Grenade>
+    fires: Vec<bloodhound.datasets.Fire>
+    smokes: Vec<bloodhound.datasets.Smoke>
+    item_events: Vec<bloodhound.datasets.ItemEvent>
+    chat: Vec<bloodhound.datasets.ChatMessage>
+    snapshots: bloodhound.datasets.PlayerTickSoA
+    econ_snaps: bloodhound.datasets.PlayerTickSoA
     player_names: Vec<str>
     // Cross-boundary stitching state
-    last_flash: Map<blawpy.entity.EntityId, f32>
+    last_flash: Map<bloodhound.entity.EntityId, f32>
     last_weapon: Map<u32, u8>
     pending_damage_weapons: Vec<(u64, u32)>
     // Projectile stitching
@@ -1430,9 +1430,9 @@ priv struct SegmentOut {
 }
 
 priv fn emit_player_tick(
-    w: blawpy.entity.EntityWorld,
+    w: bloodhound.entity.EntityWorld,
     tick: i32,
-    mut out: blawpy.datasets.PlayerTickSoA,
+    mut out: bloodhound.datasets.PlayerTickSoA,
     mut name_map: Map<str, u16>,
     mut names: Vec<str>,
 ) {
@@ -1466,14 +1466,14 @@ priv fn emit_player_tick(
 
         // Resolve controller: current -> original (if points back) -> reverse scan
         let ci: i16 = if p.has_controller {
-            w.handle_pool_idx(p.controller, blawpy.entity.CLS_CONTROLLER)
+            w.handle_pool_idx(p.controller, bloodhound.entity.CLS_CONTROLLER)
         } else { -1 }
         if ci < 0 && p.has_orig_controller {
-            let oci = w.handle_pool_idx(p.orig_controller, blawpy.entity.CLS_CONTROLLER)
+            let oci = w.handle_pool_idx(p.orig_controller, bloodhound.entity.CLS_CONTROLLER)
             if oci >= 0 {
                 let oc = ctrls[oci.to_u64()]
                 if oc.active && oc.has_player_pawn {
-                    let back = w.handle_pool_idx(oc.player_pawn, blawpy.entity.CLS_PAWN)
+                    let back = w.handle_pool_idx(oc.player_pawn, bloodhound.entity.CLS_PAWN)
                     if back == pi.to_i16() { ci = oci }
                 }
             }
@@ -1482,7 +1482,7 @@ priv fn emit_player_tick(
             for k in 0..ctrls.len() {
                 let c = ctrls[k]
                 if c.occupied && c.active && c.has_player_pawn {
-                    if w.handle_pool_idx(c.player_pawn, blawpy.entity.CLS_PAWN) == pi.to_i16() {
+                    if w.handle_pool_idx(c.player_pawn, bloodhound.entity.CLS_PAWN) == pi.to_i16() {
                         ci = k.to_i16()
                         break
                     }
@@ -1506,9 +1506,9 @@ priv fn emit_player_tick(
         }
 
         let has_pos = p.has_origin
-        let px: f32 = if has_pos { blawpy.tables.cell_to_world(p.cell_x, p.off_x) } else { 0.0 }
-        let py: f32 = if has_pos { blawpy.tables.cell_to_world(p.cell_y, p.off_y) } else { 0.0 }
-        let pz: f32 = if has_pos { blawpy.tables.cell_to_world(p.cell_z, p.off_z) } else { 0.0 }
+        let px: f32 = if has_pos { bloodhound.tables.cell_to_world(p.cell_x, p.off_x) } else { 0.0 }
+        let py: f32 = if has_pos { bloodhound.tables.cell_to_world(p.cell_y, p.off_y) } else { 0.0 }
+        let pz: f32 = if has_pos { bloodhound.tables.cell_to_world(p.cell_z, p.off_z) } else { 0.0 }
 
         let has_vel = p.has_vx && p.has_vy && p.has_vz
         let vel: f32 = if has_vel { std.f32.sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz) } else { 0.0 }
@@ -1519,7 +1519,7 @@ priv fn emit_player_tick(
         let silent_known = true
         let is_silent = false
         if p.has_active_weapon {
-            let wi = w.handle_pool_idx(p.active_weapon, blawpy.entity.CLS_WEAPON)
+            let wi = w.handle_pool_idx(p.active_weapon, bloodhound.entity.CLS_WEAPON)
             if wi >= 0 {
                 let wp = w.weapons[wi.to_u64()]
                 active_wpn = wp.resolved_id()
@@ -1547,20 +1547,20 @@ priv fn emit_player_tick(
         let wcnt = p.weapon_count.to_u64()
         for k in 0..wcnt {
             let wh = p.weapons[k]
-            let wi = w.handle_pool_idx(wh, blawpy.entity.CLS_WEAPON)
+            let wi = w.handle_pool_idx(wh, bloodhound.entity.CLS_WEAPON)
             if wi < 0 { continue }
             let wid = w.weapons[wi.to_u64()].resolved_id()
             if wid == 0 { continue }
             if wid <= 64 { inv_mask |= 1u64 << (wid - 1).to_u64() }
-            match blawpy.tables.weapon_slot_by_id(wid) {
+            match bloodhound.tables.weapon_slot_by_id(wid) {
                 .Primary => { primary_wpn = wid }
                 .Secondary => { secondary_wpn = wid }
                 .Grenade => {
-                    if wid == blawpy.tables.WPN_HEGRENADE { he_g += 1 }
-                    else if wid == blawpy.tables.WPN_FLASHBANG { fl_g += 1 }
-                    else if wid == blawpy.tables.WPN_SMOKEGRENADE { sm_g += 1 }
-                    else if wid == blawpy.tables.WPN_MOLOTOV || wid == blawpy.tables.WPN_INCENDIARY { fi_g += 1 }
-                    else if wid == blawpy.tables.WPN_DECOY { dc_g += 1 }
+                    if wid == bloodhound.tables.WPN_HEGRENADE { he_g += 1 }
+                    else if wid == bloodhound.tables.WPN_FLASHBANG { fl_g += 1 }
+                    else if wid == bloodhound.tables.WPN_SMOKEGRENADE { sm_g += 1 }
+                    else if wid == bloodhound.tables.WPN_MOLOTOV || wid == bloodhound.tables.WPN_INCENDIARY { fi_g += 1 }
+                    else if wid == bloodhound.tables.WPN_DECOY { dc_g += 1 }
                 }
                 .C4 => { has_bomb = true }
                 _ => {}
@@ -1572,7 +1572,7 @@ priv fn emit_player_tick(
         if p.has_grenade_ammo[3] { fi_g = p.grenade_ammo[3] }
         if p.has_grenade_ammo[4] { dc_g = p.grenade_ammo[4] }
 
-        let is_jumping = p.has_flags && ((p.flags & blawpy.datasets.FL_ONGROUND) == 0)
+        let is_jumping = p.has_flags && ((p.flags & bloodhound.datasets.FL_ONGROUND) == 0)
         let sbits: u16 = 0
         if p.has_helmet { sbits |= 1 << 0 }
         if p.has_defuser { sbits |= 1 << 1 }
@@ -1589,7 +1589,7 @@ priv fn emit_player_tick(
         if silent_known { sbits |= 1 << 12 }
         if is_silent { sbits |= 1 << 13 }
 
-        out.push(blawpy.datasets.PlayerTick {
+        out.push(bloodhound.datasets.PlayerTick {
             tick,
             steamid,
             has_steamid,
@@ -1616,15 +1616,15 @@ priv fn emit_player_tick(
     }
 }
 
-priv fn want_event_kind(kind: u8, mask: blawpy.datasets.DatasetMask) -> bool {
+priv fn want_event_kind(kind: u8, mask: bloodhound.datasets.DatasetMask) -> bool {
     match kind {
-        1 => mask.has(blawpy.datasets.DS_KILLS) || mask.has(blawpy.datasets.DS_ROUNDS)
-        2 => mask.has(blawpy.datasets.DS_DAMAGES)
-        3 => mask.has(blawpy.datasets.DS_SHOTS) || mask.has(blawpy.datasets.DS_SHOTS_LITE) || mask.has(blawpy.datasets.DS_DAMAGES)
-        4 => mask.has(blawpy.datasets.DS_BLINDS)
-        5 | 6 | 7 | 8 | 9 | 10 => mask.has(blawpy.datasets.DS_BOMB)
-        11 | 12 => mask.has(blawpy.datasets.DS_FIRES)
-        13 | 14 => mask.has(blawpy.datasets.DS_SMOKES)
+        1 => mask.has(bloodhound.datasets.DS_KILLS) || mask.has(bloodhound.datasets.DS_ROUNDS)
+        2 => mask.has(bloodhound.datasets.DS_DAMAGES)
+        3 => mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE) || mask.has(bloodhound.datasets.DS_DAMAGES)
+        4 => mask.has(bloodhound.datasets.DS_BLINDS)
+        5 | 6 | 7 | 8 | 9 | 10 => mask.has(bloodhound.datasets.DS_BOMB)
+        11 | 12 => mask.has(bloodhound.datasets.DS_FIRES)
+        13 | 14 => mask.has(bloodhound.datasets.DS_SMOKES)
         _ => false
     }
 }
@@ -1661,7 +1661,7 @@ priv struct SegState {
     want_econ: bool
     need_knife_kills: bool
 
-    world: blawpy.entity.EntityWorld
+    world: bloodhound.entity.EntityWorld
     first_tick: Option<i32>
     last_tick: Option<i32>
 
@@ -1673,31 +1673,31 @@ priv struct SegState {
     gr_seen: bool
 
     clans: Map<i32, str>
-    seen_players: Map<blawpy.entity.EntityId, blawpy.datasets.Player>
+    seen_players: Map<bloodhound.entity.EntityId, bloodhound.datasets.Player>
     player_init: bool
 
-    kills: Vec<blawpy.datasets.Kill>
-    damages: Vec<blawpy.datasets.Damage>
-    bomb: Vec<blawpy.datasets.BombEvent>
-    blinds: Vec<blawpy.datasets.Blind>
-    shots: Vec<blawpy.datasets.Shot>
-    grenades: Vec<blawpy.datasets.Grenade>
-    fires: Vec<blawpy.datasets.Fire>
-    smokes: Vec<blawpy.datasets.Smoke>
-    item_events: Vec<blawpy.datasets.ItemEvent>
-    chat: Vec<blawpy.datasets.ChatMessage>
-    snapshots: blawpy.datasets.PlayerTickSoA
-    econ_snaps: blawpy.datasets.PlayerTickSoA
+    kills: Vec<bloodhound.datasets.Kill>
+    damages: Vec<bloodhound.datasets.Damage>
+    bomb: Vec<bloodhound.datasets.BombEvent>
+    blinds: Vec<bloodhound.datasets.Blind>
+    shots: Vec<bloodhound.datasets.Shot>
+    grenades: Vec<bloodhound.datasets.Grenade>
+    fires: Vec<bloodhound.datasets.Fire>
+    smokes: Vec<bloodhound.datasets.Smoke>
+    item_events: Vec<bloodhound.datasets.ItemEvent>
+    chat: Vec<bloodhound.datasets.ChatMessage>
+    snapshots: bloodhound.datasets.PlayerTickSoA
+    econ_snaps: bloodhound.datasets.PlayerTickSoA
     name_map: Map<str, u16>
     player_names: Vec<str>
 
-    prev_flash: Map<blawpy.entity.EntityId, f32>
+    prev_flash: Map<bloodhound.entity.EntityId, f32>
     last_weapon: Map<u32, u8>
     pending_damage_weapons: Vec<(u64, u32)>
 
-    proj_throwers: Map<blawpy.entity.EntityId, ResolvedPlayer>
-    active_traj: Map<blawpy.entity.EntityId, ActiveProjSample>
-    traj_ends: Map<(blawpy.entity.EntityId, i32), i32>
+    proj_throwers: Map<bloodhound.entity.EntityId, ResolvedPlayer>
+    active_traj: Map<bloodhound.entity.EntityId, ActiveProjSample>
+    traj_ends: Map<(bloodhound.entity.EntityId, i32), i32>
     proj_events: Vec<ProjWindowEvent>
     active_fire_windows: Map<i32, i32>
     active_smoke_windows: Map<i32, i32>
@@ -1707,10 +1707,10 @@ priv struct SegState {
     seen_smoke_start: Set<i32>
     seen_fire_expire: Set<i32>
     seen_smoke_expire: Set<i32>
-    orphan_projs: Map<(blawpy.entity.EntityId, bool), OrphanProjInfo>
+    orphan_projs: Map<(bloodhound.entity.EntityId, bool), OrphanProjInfo>
     active_grenades_at_start: Vec<ActiveProjSample>
 
-    inventories: Map<blawpy.entity.EntityId, PawnInv>
+    inventories: Map<bloodhound.entity.EntityId, PawnInv>
     prev_money: Map<u64, i32>
     initial_pawn_items: Vec<BoundaryPawnItems>
 
@@ -1723,15 +1723,15 @@ priv fn visit_ctrl_player(mut s: SegState, ci: u64) {
     if !s.world.controllers[ci].occupied || !s.world.controllers[ci].active { return }
     s.world.controllers[ci].player_dirty = false
     let ct = s.world.controllers[ci]
-    let eid = blawpy.entity.EntityId { index: ct.entity_idx, serial: ct.serial }
-    let pl: blawpy.datasets.Player = match s.seen_players.remove(eid) {
+    let eid = bloodhound.entity.EntityId { index: ct.entity_idx, serial: ct.serial }
+    let pl: bloodhound.datasets.Player = match s.seen_players.remove(eid) {
         .Some(prev) => move prev
-        .None => blawpy.datasets.Player { steamid: .None, name: .None, side: .None, team_clan_name: .None }
+        .None => bloodhound.datasets.Player { steamid: .None, name: .None, side: .None, team_clan_name: .None }
     }
     if ct.has_steamid { pl.steamid = .Some(ct.steamid) }
     if ct.has_name { pl.name = .Some(ct.name.clone()) }
     if ct.team > 0 {
-        pl.side = .Some(blawpy.tables.team_name(ct.team.to_i64()))
+        pl.side = .Some(bloodhound.tables.team_name(ct.team.to_i64()))
         if s.clans.get_view(ct.team) is .Some(cn) {
             pl.team_clan_name = .Some(cn.to_owned())
         }
@@ -1782,16 +1782,16 @@ priv fn flush_tick(
             if s.want_econ && s.gr_freeze_end.is_none() && s.gr_start.is_none() {
                 emit_player_tick(s.world, tick, mut s.econ_snaps, mut s.name_map, mut s.player_names)
             }
-            s.rb.rounds.push(blawpy.datasets.Round {
+            s.rb.rounds.push(bloodhound.datasets.Round {
                 round_num: total,
                 start_tick: s.gr_start,
                 freeze_end_tick: s.gr_freeze_end,
                 end_tick: tick,
                 official_end_tick: .None,
                 winner: gr.win_status,
-                winner_side: blawpy.tables.team_name(gr.win_status.to_i64()),
+                winner_side: bloodhound.tables.team_name(gr.win_status.to_i64()),
                 reason: gr.win_reason,
-                reason_name: blawpy.tables.round_end_reason_name(gr.win_reason.to_i64()),
+                reason_name: bloodhound.tables.round_end_reason_name(gr.win_reason.to_i64()),
                 is_knife_round: false,
             })
             s.gr_start = .None
@@ -1866,18 +1866,18 @@ priv fn flush_tick(
     let closing_smokes: Vec<(i32, i32)> = []
 
     if !s.tick_events.is_empty() {
-    let key_buf: [blawpy.wire.EventKeyVal; 32] = [blawpy.wire.EventKeyVal.empty(empty_slice); 32]
+    let key_buf: [bloodhound.wire.EventKeyVal; 32] = [bloodhound.wire.EventKeyVal.empty(empty_slice); 32]
     let ev_view = s.ev_arena.view_of()
     for ei in 0..s.tick_events.len() {
         let ev = s.tick_events[ei]
         let es = ev.schema
-        let dk_res = try blawpy.wire.decode_legacy_event_keys(ev_view[ev.off..ev.end], mut key_buf)
+        let dk_res = try bloodhound.wire.decode_legacy_event_keys(ev_view[ev.off..ev.end], mut key_buf)
         let (_, _, kcnt) = match dk_res { .Ok(v) => v, .Err(_) => (0i32, empty_slice, 0u64) }
         let ks = key_buf[0..kcnt]
 
         if s.want_damages && ev.kind == EV_FIRE {
             let fired = get_ev_str(ks, es.k_weapon)
-            let vid = blawpy.tables.variant_id_from_event_name(fired)
+            let vid = bloodhound.tables.variant_id_from_event_name(fired)
             if vid != 0 {
                 if get_ev_pawn_handle(ks, es.k_userid, es.k_userid_pawn) is .Some(ph) {
                     s.last_weapon.insert(ph, vid)
@@ -1898,7 +1898,7 @@ priv fn flush_tick(
                     let ass = if s.want_kills {
                         resolve_event_player(s.world, get_ev_i32(ks, es.k_assister), get_ev_i64(ks, es.k_assister_pawn))
                     } else { ResolvedPlayer.none() }
-                    s.kills.push(blawpy.datasets.Kill {
+                    s.kills.push(bloodhound.datasets.Kill {
                         tick,
                         attacker_entity_id: att.entity_id, attacker_entity_serial: att.entity_serial,
                         attacker_steamid: att.steamid, attacker_name: att.name, attacker_side: att.side,
@@ -1918,7 +1918,7 @@ priv fn flush_tick(
                         revenge: get_ev_i32(ks, es.k_revenge),
                         thrusmoke: get_ev_bool(ks, es.k_thrusmoke),
                         hitgroup: hg,
-                        hitgroup_name: blawpy.tables.hitgroup_name(hg.to_i64()),
+                        hitgroup_name: bloodhound.tables.hitgroup_name(hg.to_i64()),
                         is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
                     })
                 }
@@ -1935,21 +1935,21 @@ priv fn flush_tick(
                 let vic = resolve_event_player(s.world, get_ev_i32(ks, es.k_userid), get_ev_i64(ks, es.k_userid_pawn))
                 let wpn = get_ev_str(ks, es.k_weapon)
                 if get_ev_pawn_handle(ks, es.k_attacker, es.k_attacker_pawn) is .Some(aph) {
-                    let api = s.world.handle_pool_idx(aph, blawpy.entity.CLS_PAWN)
+                    let api = s.world.handle_pool_idx(aph, bloodhound.entity.CLS_PAWN)
                     if api >= 0 && s.world.pawns[api.to_u64()].has_active_weapon {
-                        let wi = s.world.handle_pool_idx(s.world.pawns[api.to_u64()].active_weapon, blawpy.entity.CLS_WEAPON)
+                        let wi = s.world.handle_pool_idx(s.world.pawns[api.to_u64()].active_weapon, bloodhound.entity.CLS_WEAPON)
                         if wi >= 0 {
                             let wid = s.world.weapons[wi.to_u64()].resolved_id()
                             if wid != 0 { s.last_weapon.insert(aph, wid) }
                         }
                     }
                     if s.last_weapon.lookup(aph) is .Some(obs_id) {
-                        wpn = blawpy.tables.refine_damage_weapon(wpn, obs_id)
+                        wpn = bloodhound.tables.refine_damage_weapon(wpn, obs_id)
                     } else if has_prior && (wpn == "deagle" || wpn == "m4a1" || wpn == "hkp2000") {
                         s.pending_damage_weapons.push((s.damages.len(), aph))
                     }
                 }
-                s.damages.push(blawpy.datasets.Damage {
+                s.damages.push(bloodhound.datasets.Damage {
                     tick,
                     attacker_entity_id: att.entity_id, attacker_entity_serial: att.entity_serial,
                     attacker_steamid: att.steamid, attacker_name: att.name, attacker_side: att.side,
@@ -1958,7 +1958,7 @@ priv fn flush_tick(
                     victim_steamid: vic.steamid, victim_name: vic.name, victim_side: vic.side,
                     victim_x: vic.x, victim_y: vic.y, victim_z: vic.z,
                     weapon: wpn, dmg_health: dh, dmg_armor: da,
-                    hitgroup: hg, hitgroup_name: blawpy.tables.hitgroup_name(hg.to_i64()),
+                    hitgroup: hg, hitgroup_name: bloodhound.tables.hitgroup_name(hg.to_i64()),
                     health_pre: hpre, health_post: hp, armor_pre: apre, armor_post: ap,
                 })
             }
@@ -1970,15 +1970,15 @@ priv fn flush_tick(
                 let inacc: Option<f32> = .None
                 let bullets: Option<i32> = .None
                 if s.full_shots {
-                    if blawpy.entity.event_entity_handle(get_ev_i64(ks, es.k_userid_pawn)) is .Some(ph) {
-                        let pi = s.world.handle_pool_idx(ph, blawpy.entity.CLS_PAWN)
+                    if bloodhound.entity.event_entity_handle(get_ev_i64(ks, es.k_userid_pawn)) is .Some(ph) {
+                        let pi = s.world.handle_pool_idx(ph, bloodhound.entity.CLS_PAWN)
                         if pi >= 0 {
                             let pw = s.world.pawns[pi.to_u64()]
                             pitch = .Some(pw.pitch)
                             yaw = .Some(pw.yaw)
                             scoped = .Some(pw.scoped)
                             if pw.has_active_weapon {
-                                let wi = s.world.handle_pool_idx(pw.active_weapon, blawpy.entity.CLS_WEAPON)
+                                let wi = s.world.handle_pool_idx(pw.active_weapon, bloodhound.entity.CLS_WEAPON)
                                 if wi >= 0 {
                                     let wp = s.world.weapons[wi.to_u64()]
                                     bullets = .Some(wp.clip1)
@@ -1988,7 +1988,7 @@ priv fn flush_tick(
                         }
                     }
                 }
-                s.shots.push(blawpy.datasets.Shot {
+                s.shots.push(bloodhound.datasets.Shot {
                     tick,
                     entity_id: p.entity_id, entity_serial: p.entity_serial,
                     steamid: p.steamid, name: p.name, side: p.side,
@@ -2016,7 +2016,7 @@ priv fn flush_tick(
                     else if s.world.planted_c4.bomb_site == 1 { .Some("B") }
                     else { .None }
                 } else { .None }
-                s.bomb.push(blawpy.datasets.BombEvent {
+                s.bomb.push(bloodhound.datasets.BombEvent {
                     tick, event: bomb_event_label(ev.kind),
                     entity_id: p.entity_id, entity_serial: p.entity_serial,
                     steamid: p.steamid, name: p.name, bombsite: site,
@@ -2073,11 +2073,11 @@ priv fn flush_tick(
             s.world.pawns[upi].flash_dirty = false
             let pw = s.world.pawns[upi]
             if !pw.occupied || !pw.active { continue }
-            let eid = blawpy.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
+            let eid = bloodhound.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
             let cur_f = pw.flash_duration
             let prev_f = s.prev_flash.lookup(eid) ?? 0.0
             s.prev_flash.insert(eid, cur_f)
-            if cur_f <= blawpy.datasets.FLASH_MIN_DURATION || cur_f <= prev_f + blawpy.datasets.FLASH_EDGE_MARGIN {
+            if cur_f <= bloodhound.datasets.FLASH_MIN_DURATION || cur_f <= prev_f + bloodhound.datasets.FLASH_EDGE_MARGIN {
                 continue
             }
             if s.tick_dets.is_empty() { continue }
@@ -2098,7 +2098,7 @@ priv fn flush_tick(
                 }
             }
             let att = resolve_event_player(s.world, chosen_det.thrower_uid, chosen_det.thrower_pawn)
-            s.blinds.push(blawpy.datasets.Blind {
+            s.blinds.push(bloodhound.datasets.Blind {
                 tick,
                 attacker_entity_id: att.entity_id, attacker_entity_serial: att.entity_serial,
                 attacker_steamid: att.steamid, attacker_name: att.name, attacker_side: att.side,
@@ -2135,15 +2135,15 @@ priv fn flush_tick(
             let pri = pr_ord[oi].to_u64()
             let pr = s.world.projectiles[pri]
             let .Some((px, py, pz)) = pr.world_pos() else { continue }
-            let eid = blawpy.entity.EntityId { index: pr.entity_idx, serial: pr.serial }
+            let eid = bloodhound.entity.EntityId { index: pr.entity_idx, serial: pr.serial }
             let th: ResolvedPlayer = match s.proj_throwers.get_view(eid) {
                 .Some(existing) if existing.steamid.is_some() || existing.name.is_some() => existing.to_owned()
                 _ => {
                     let tpi: i16 = if pr.has_thrower {
-                        s.world.handle_pool_idx(pr.thrower, blawpy.entity.CLS_PAWN)
+                        s.world.handle_pool_idx(pr.thrower, bloodhound.entity.CLS_PAWN)
                     } else { -1 }
                     if tpi < 0 && pr.has_owner {
-                        tpi = s.world.handle_pool_idx(pr.owner, blawpy.entity.CLS_PAWN)
+                        tpi = s.world.handle_pool_idx(pr.owner, bloodhound.entity.CLS_PAWN)
                     }
                     let r = if tpi >= 0 { resolve_from_pawn_idx(s.world, tpi) } else { ResolvedPlayer.none() }
                     s.proj_throwers.insert(eid, r.clone())
@@ -2172,7 +2172,7 @@ priv fn flush_tick(
                 }
                 s.traj_ends.insert((eid, start_t), tick)
                 if emit {
-                    s.grenades.push(blawpy.datasets.Grenade {
+                    s.grenades.push(bloodhound.datasets.Grenade {
                         tick,
                         thrower_name: th.name.clone(),
                         thrower_steamid: th.steamid,
@@ -2202,7 +2202,7 @@ priv fn flush_tick(
                         }
                     } else {
                         s.fire_rows_by_key.insert((pr.entity_idx, st), s.fires.len())
-                        s.fires.push(blawpy.datasets.Fire {
+                        s.fires.push(bloodhound.datasets.Fire {
                             start_tick: st, end_tick: tick,
                             thrower_name: th.name.clone(), thrower_steamid: th.steamid, thrower_side: th.side.clone(),
                             fire_type: "inferno", entity_id: pr.entity_idx, entity_serial: pr.serial,
@@ -2232,7 +2232,7 @@ priv fn flush_tick(
                         }
                     } else {
                         s.smoke_rows_by_key.insert((pr.entity_idx, st), s.smokes.len())
-                        s.smokes.push(blawpy.datasets.Smoke {
+                        s.smokes.push(bloodhound.datasets.Smoke {
                             start_tick: st, end_tick: tick,
                             thrower_name: th.name.clone(), thrower_steamid: th.steamid, thrower_side: th.side.clone(),
                             entity_id: pr.entity_idx, entity_serial: pr.serial,
@@ -2259,7 +2259,7 @@ priv fn flush_tick(
         }
         if s.want_grenades && s.active_traj.len() > 0 {
             let tkeys = s.active_traj.keys_view()
-            let to_drop: Vec<blawpy.entity.EntityId> = []
+            let to_drop: Vec<bloodhound.entity.EntityId> = []
             for ki in 0..tkeys.len() {
                 let k = tkeys[ki]
                 if s.active_traj.get_view(k) is .Some(tr) && tr.end_tick != tick {
@@ -2279,18 +2279,18 @@ priv fn flush_tick(
             for pi in 0..s.world.pawns.len() {
                 let pw = s.world.pawns[pi]
                 if !pw.occupied || !pw.active { continue }
-                let pid = blawpy.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
+                let pid = bloodhound.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
                 let wcnt = pw.weapon_count.to_u64()
                 let current: Vec<u32> = Vec.with_capacity(wcnt)
                 let winfo: Vec<BoundaryWeaponInfo> = Vec.with_capacity(wcnt)
                 for k in 0..wcnt {
                     let h = pw.weapons[k]
-                    if h != blawpy.entity.INVALID_HANDLE && !current.contains(h) {
+                    if h != bloodhound.entity.INVALID_HANDLE && !current.contains(h) {
                         current.push(h)
-                        let wi = s.world.handle_pool_idx(h, blawpy.entity.CLS_WEAPON)
+                        let wi = s.world.handle_pool_idx(h, bloodhound.entity.CLS_WEAPON)
                         if wi >= 0 {
                             let wp = s.world.weapons[wi.to_u64()]
-                            let still_held = wp.has_owner && s.world.handle_pool_idx(wp.owner, blawpy.entity.CLS_PAWN) >= 0
+                            let still_held = wp.has_owner && s.world.handle_pool_idx(wp.owner, bloodhound.entity.CLS_PAWN) >= 0
                             winfo.push(BoundaryWeaponInfo {
                                 handle: h,
                                 wid: wp.resolved_id(),
@@ -2304,7 +2304,7 @@ priv fn flush_tick(
                 }
                 let actor = resolve_from_pawn_idx(s.world, pi.to_i16())
                 let acct: Option<i32> = if pw.has_controller {
-                    let ci = s.world.handle_pool_idx(pw.controller, blawpy.entity.CLS_CONTROLLER)
+                    let ci = s.world.handle_pool_idx(pw.controller, bloodhound.entity.CLS_CONTROLLER)
                     if ci >= 0 { .Some(s.world.controllers[ci.to_u64()].money) } else { .None }
                 } else { .None }
                 if actor.steamid is .Some(sid) && acct is .Some(a) {
@@ -2326,7 +2326,7 @@ priv fn flush_tick(
                 for pi in 0..s.world.pawns.len() {
                     let pw = s.world.pawns[pi]
                     if !pw.occupied || !pw.active || !pw.has_controller { continue }
-                    let ci = s.world.handle_pool_idx(pw.controller, blawpy.entity.CLS_CONTROLLER)
+                    let ci = s.world.handle_pool_idx(pw.controller, bloodhound.entity.CLS_CONTROLLER)
                     if ci >= 0 {
                         let uci = ci.to_u64()
                         if s.world.controllers[uci].money_dirty {
@@ -2344,11 +2344,11 @@ priv fn flush_tick(
             for pi in 0..s.world.pawns.len() {
                 let pw = s.world.pawns[pi]
                 if !pw.occupied || !pw.active { continue }
-                let pid = blawpy.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
+                let pid = bloodhound.entity.EntityId { index: pw.entity_idx, serial: pw.serial }
                 // Ultra-fast zero-alloc skip when pawn's weapons did not change this tick!
                 if !pw.weapons_dirty && s.inventories.contains(pid) {
                     if pw.has_controller {
-                        let ci = s.world.handle_pool_idx(pw.controller, blawpy.entity.CLS_CONTROLLER)
+                        let ci = s.world.handle_pool_idx(pw.controller, bloodhound.entity.CLS_CONTROLLER)
                         if ci >= 0 {
                             let ct = s.world.controllers[ci.to_u64()]
                             if ct.has_steamid { s.prev_money.insert(ct.steamid, ct.money) }
@@ -2366,7 +2366,7 @@ priv fn flush_tick(
                 if ci >= 0 && s.world.controllers[ci.to_u64()].has_steamid {
                     let sid = s.world.controllers[ci.to_u64()].steamid
                     let acct: Option<i32> = if pw.has_controller {
-                        let c2 = s.world.handle_pool_idx(pw.controller, blawpy.entity.CLS_CONTROLLER)
+                        let c2 = s.world.handle_pool_idx(pw.controller, bloodhound.entity.CLS_CONTROLLER)
                         if c2 >= 0 { .Some(s.world.controllers[c2.to_u64()].money) } else { .None }
                     } else { .None }
                     let delta: i32 = match (acct, s.prev_money.lookup(sid)) {
@@ -2388,28 +2388,28 @@ priv fn flush_tick(
                     for k in 0..current.len.to_u64() {
                         let h = current.handles[k]
                         if previous.contains(h) { continue }
-                        let wi = s.world.handle_pool_idx(h, blawpy.entity.CLS_WEAPON)
+                        let wi = s.world.handle_pool_idx(h, bloodhound.entity.CLS_WEAPON)
                         if wi < 0 { continue }
                         let wp = s.world.weapons[wi.to_u64()]
                         let wid = wp.resolved_id()
-                        if wid == 0 || blawpy.tables.weapon_slot_by_id(wid) is .Melee { continue }
+                        if wid == 0 || bloodhound.tables.weapon_slot_by_id(wid) is .Melee { continue }
                         let orig = wp.original_owner()
-                        let buyable = !blawpy.tables.is_free_default_weapon(wid)
-                        if buyable && delta < 0 && (-delta) <= blawpy.datasets.MAX_PURCHASE_COST {
-                            s.item_events.push(blawpy.datasets.ItemEvent {
+                        let buyable = !bloodhound.tables.is_free_default_weapon(wid)
+                        if buyable && delta < 0 && (-delta) <= bloodhound.datasets.MAX_PURCHASE_COST {
+                            s.item_events.push(bloodhound.datasets.ItemEvent {
                                 tick, entity_id: .Some(pid.index), entity_serial: .Some(pid.serial),
                                 action: "purchase", steamid: .Some(sid),
                                 name: actor.name.clone(), side: actor.side.clone(),
-                                item: blawpy.tables.weapon_name_by_id(wid),
+                                item: bloodhound.tables.weapon_name_by_id(wid),
                                 x: actor.x, y: actor.y, z: actor.z,
                                 original_owner_steamid: orig, cost: .Some(-delta), near_buy_zone: .None,
                             })
                         } else if orig != .Some(sid) || wp.dropped_time > 0.0 {
-                            s.item_events.push(blawpy.datasets.ItemEvent {
+                            s.item_events.push(bloodhound.datasets.ItemEvent {
                                 tick, entity_id: .Some(pid.index), entity_serial: .Some(pid.serial),
                                 action: "pickup", steamid: .Some(sid),
                                 name: actor.name.clone(), side: actor.side.clone(),
-                                item: blawpy.tables.weapon_name_by_id(wid),
+                                item: bloodhound.tables.weapon_name_by_id(wid),
                                 x: actor.x, y: actor.y, z: actor.z,
                                 original_owner_steamid: orig, cost: .None, near_buy_zone: .None,
                             })
@@ -2419,18 +2419,18 @@ priv fn flush_tick(
                     for k in 0..previous.len.to_u64() {
                         let h = previous.handles[k]
                         if current.contains(h) { continue }
-                        let wi = s.world.handle_pool_idx(h, blawpy.entity.CLS_WEAPON)
+                        let wi = s.world.handle_pool_idx(h, bloodhound.entity.CLS_WEAPON)
                         if wi < 0 { continue }
                         let wp = s.world.weapons[wi.to_u64()]
                         let wid = wp.resolved_id()
-                        if wid == 0 || blawpy.tables.weapon_slot_by_id(wid) is .Melee { continue }
-                        let still_held = wp.has_owner && s.world.handle_pool_idx(wp.owner, blawpy.entity.CLS_PAWN) >= 0
+                        if wid == 0 || bloodhound.tables.weapon_slot_by_id(wid) is .Melee { continue }
+                        let still_held = wp.has_owner && s.world.handle_pool_idx(wp.owner, bloodhound.entity.CLS_PAWN) >= 0
                         if still_held { continue }
-                        s.item_events.push(blawpy.datasets.ItemEvent {
+                        s.item_events.push(bloodhound.datasets.ItemEvent {
                             tick, entity_id: .Some(pid.index), entity_serial: .Some(pid.serial),
                             action: "drop", steamid: .Some(sid),
                             name: actor.name.clone(), side: actor.side.clone(),
-                            item: blawpy.tables.weapon_name_by_id(wid),
+                            item: bloodhound.tables.weapon_name_by_id(wid),
                             x: actor.x, y: actor.y, z: actor.z,
                             original_owner_steamid: wp.original_owner(), cost: .None,
                             near_buy_zone: .Some(wp.near_buy_zone),
@@ -2461,13 +2461,13 @@ priv fn decode_segment_worker(
     data: [u8],
     seg: SegmentPlan,
     prep: PreparedDemo,
-    compiled: blawpy.entity.CompiledPlan,
-    mask: blawpy.datasets.DatasetMask,
+    compiled: bloodhound.entity.CompiledPlan,
+    mask: bloodhound.datasets.DatasetMask,
     sampled_bits: [u64],
     snap_all_in_window: bool,
     snap_start: i32,
     snap_end: i32,
-) -> SegmentOut fails { blawpy.error.Error } {
+) -> SegmentOut fails { bloodhound.error.Error } {
     // O(1) baseline table lookup from pre-merged kf_tables_pre!
     let tables = if seg.is_first {
         prep.signon_tables.clone()
@@ -2488,29 +2488,29 @@ priv fn decode_segment_worker(
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
     let empty_slice = data[0..0]
 
-    let want_rounds = mask.has(blawpy.datasets.DS_ROUNDS) || mask.has(blawpy.datasets.DS_ECONOMY)
-    let want_kills = mask.has(blawpy.datasets.DS_KILLS)
+    let want_rounds = mask.has(bloodhound.datasets.DS_ROUNDS) || mask.has(bloodhound.datasets.DS_ECONOMY)
+    let want_kills = mask.has(bloodhound.datasets.DS_KILLS)
 
     let st = SegState {
         is_first: seg.is_first,
         want_rounds,
-        want_players: mask.has(blawpy.datasets.DS_PLAYERS),
+        want_players: mask.has(bloodhound.datasets.DS_PLAYERS),
         want_kills,
-        want_damages: mask.has(blawpy.datasets.DS_DAMAGES),
-        want_bomb: mask.has(blawpy.datasets.DS_BOMB),
-        want_blinds: mask.has(blawpy.datasets.DS_BLINDS),
-        want_shots: mask.has(blawpy.datasets.DS_SHOTS) || mask.has(blawpy.datasets.DS_SHOTS_LITE),
-        full_shots: mask.has(blawpy.datasets.DS_SHOTS),
-        want_grenades: mask.has(blawpy.datasets.DS_GRENADES),
-        want_fires: mask.has(blawpy.datasets.DS_FIRES),
-        want_smokes: mask.has(blawpy.datasets.DS_SMOKES),
-        want_items: mask.has(blawpy.datasets.DS_ITEM_EVENTS),
-        want_chat: mask.has(blawpy.datasets.DS_CHAT),
-        want_snaps: mask.has(blawpy.datasets.DS_SNAPSHOTS),
-        want_econ: mask.has(blawpy.datasets.DS_ECONOMY),
+        want_damages: mask.has(bloodhound.datasets.DS_DAMAGES),
+        want_bomb: mask.has(bloodhound.datasets.DS_BOMB),
+        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS),
+        want_shots: mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE),
+        full_shots: mask.has(bloodhound.datasets.DS_SHOTS),
+        want_grenades: mask.has(bloodhound.datasets.DS_GRENADES),
+        want_fires: mask.has(bloodhound.datasets.DS_FIRES),
+        want_smokes: mask.has(bloodhound.datasets.DS_SMOKES),
+        want_items: mask.has(bloodhound.datasets.DS_ITEM_EVENTS),
+        want_chat: mask.has(bloodhound.datasets.DS_CHAT),
+        want_snaps: mask.has(bloodhound.datasets.DS_SNAPSHOTS),
+        want_econ: mask.has(bloodhound.datasets.DS_ECONOMY),
         need_knife_kills: want_rounds && !want_kills,
 
-        world: blawpy.entity.EntityWorld.new(prep.tick_interval),
+        world: bloodhound.entity.EntityWorld.new(prep.tick_interval),
         first_tick: .None,
         last_tick: .None,
         rb: RoundBoundary {
@@ -2531,8 +2531,8 @@ priv fn decode_segment_worker(
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
-        snapshots: blawpy.datasets.PlayerTickSoA.new(),
-        econ_snaps: blawpy.datasets.PlayerTickSoA.new(),
+        snapshots: bloodhound.datasets.PlayerTickSoA.new(),
+        econ_snaps: bloodhound.datasets.PlayerTickSoA.new(),
         name_map: Map.new(),
         player_names: [],
 
@@ -2564,15 +2564,15 @@ priv fn decode_segment_worker(
         tick_dets: Vec.with_capacity(8),
     }
 
-    let cur = blawpy.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
+    let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
     let cur_tick: i32 = -1
     let have_tick = false
     let passed_kf = seg.is_first
 
     while !cur.is_empty() {
         let abs_off = seg.pre_tick_offset + cur.pos
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP { break }
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
 
         if have_tick && hdr.tick != cur_tick {
             flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
@@ -2580,7 +2580,7 @@ priv fn decode_segment_worker(
         cur_tick = hdr.tick
         have_tick = true
 
-        if hdr.cmd != blawpy.wire.DEM_PACKET && hdr.cmd != blawpy.wire.DEM_FULL_PACKET && hdr.cmd != blawpy.wire.DEM_SIGNON_PACKET {
+        if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
             cur.skip(hdr.body_size.to_u64())?
             continue
         }
@@ -2588,35 +2588,35 @@ priv fn decode_segment_worker(
         let (a, b) = cur.read_span(hdr.body_size.to_u64())?
         let raw = data[seg.pre_tick_offset + a..seg.pre_tick_offset + b]
         let body: [u8] = if hdr.compressed {
-            let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
             cmd_scratch.view_of()[0..ulen]
         } else {
             raw
         }
 
-        let pdata: [u8] = if hdr.cmd == blawpy.wire.DEM_FULL_PACKET {
+        let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
             passed_kf = true
-            let fp = blawpy.wire.decode_full_packet(body)?
+            let fp = bloodhound.wire.decode_full_packet(body)?
             if !fp.string_tables.is_empty() {
                 tables.apply_full_tables(fp.string_tables)?
             }
             fp.packet_data
         } else {
-            blawpy.wire.decode_packet_data(body)?
+            bloodhound.wire.decode_packet_data(body)?
         }
 
         let skip_entities_before_kf = !passed_kf && abs_off < seg.kf_offset
-        let br = blawpy.bits.BitCursor.new(pdata)
+        let br = bloodhound.bits.BitCursor.new(pdata)
         while br.bits_remaining() > 8 {
             let mt = br.read_ubitvar()?
             let sz = br.read_uvarint32()?.to_u64()
             // Fast-skip every ignored netmessage in O(1) bits BEFORE copying unaligned payload!
-            let want_msg = (mt == blawpy.wire.SVC_PACKET_ENTITIES && !skip_entities_before_kf)
-                || mt == blawpy.wire.GE_LEGACY_GAME_EVENT
-                || mt == blawpy.wire.SVC_CREATE_STRING_TABLE
-                || mt == blawpy.wire.SVC_UPDATE_STRING_TABLE
-                || mt == blawpy.wire.SVC_SERVER_INFO
-                || (st.want_chat && (mt == blawpy.wire.SVC_USER_MESSAGE || mt == 117 || mt == 118 || mt == 119 || mt == 305 || mt == 306))
+            let want_msg = (mt == bloodhound.wire.SVC_PACKET_ENTITIES && !skip_entities_before_kf)
+                || mt == bloodhound.wire.GE_LEGACY_GAME_EVENT
+                || mt == bloodhound.wire.SVC_CREATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_SERVER_INFO
+                || (st.want_chat && (mt == bloodhound.wire.SVC_USER_MESSAGE || mt == 117 || mt == 118 || mt == 119 || mt == 305 || mt == 306))
             if !want_msg {
                 if sz > 0 { br.skip_bits(sz << 3)? }
                 continue
@@ -2630,19 +2630,19 @@ priv fn decode_segment_worker(
                 pkt_scratch.view_of()[0..sz]
             }
 
-            if mt == blawpy.wire.SVC_PACKET_ENTITIES {
-                let pe = blawpy.wire.decode_packet_entities(payload)?
+            if mt == bloodhound.wire.SVC_PACKET_ENTITIES {
+                let pe = bloodhound.wire.decode_packet_entities(payload)?
                 st.world.apply_packet_entities(pe, prep.schema, compiled, tables, prep.fpt)?
-            } else if mt == blawpy.wire.SVC_CREATE_STRING_TABLE {
+            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
                 tables.handle_create(payload)?
-            } else if mt == blawpy.wire.SVC_UPDATE_STRING_TABLE {
+            } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
                 tables.handle_update(payload)?
-            } else if mt == blawpy.wire.SVC_SERVER_INFO {
-                if blawpy.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
+            } else if mt == bloodhound.wire.SVC_SERVER_INFO {
+                if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
                     st.world.tick_interval = ti
                 }
-            } else if mt == blawpy.wire.GE_LEGACY_GAME_EVENT {
-                let head = blawpy.wire.peek_legacy_event_head(payload)?
+            } else if mt == bloodhound.wire.GE_LEGACY_GAME_EVENT {
+                let head = bloodhound.wire.peek_legacy_event_head(payload)?
                 if head.has_event_id && head.event_id >= 0 && head.event_id.to_u64() < events_reg.len() {
                     let es = events_reg[head.event_id.to_u64()]
                     if es.kind != EV_IGNORE && want_event_kind(es.kind, mask) {
@@ -2658,8 +2658,8 @@ priv fn decode_segment_worker(
                         })
                     }
                 }
-            } else if st.want_chat && mt == blawpy.wire.SVC_USER_MESSAGE {
-                let um = blawpy.wire.decode_user_message_slice(payload)?
+            } else if st.want_chat && mt == bloodhound.wire.SVC_USER_MESSAGE {
+                let um = bloodhound.wire.decode_user_message_slice(payload)?
                 if decode_chat_raw(cur_tick, um.msg_type.to_u32(), um.msg_data) is .Some(cm) {
                     st.chat.push(move cm)
                 }
@@ -2678,7 +2678,7 @@ priv fn decode_segment_worker(
     // Finalize grenade end_ticks within this segment
     for i in 0..st.grenades.len() {
         let g = st.grenades[i]
-        let eid = blawpy.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
+        let eid = bloodhound.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
         if st.traj_ends.lookup((eid, g.start_tick)) is .Some(et) {
             st.grenades[i].end_tick = et
         }
@@ -2722,7 +2722,7 @@ priv fn decode_segment_worker(
     st.rb.final_freeze = st.gr_prev_freeze
     st.rb.final_total = st.gr_prev_total
 
-    let player_obs: Vec<(blawpy.entity.EntityId, blawpy.datasets.Player)> = []
+    let player_obs: Vec<(bloodhound.entity.EntityId, bloodhound.datasets.Player)> = []
     let pkeys = st.seen_players.keys_view()
     for i in 0..pkeys.len() {
         let k = pkeys[i]
@@ -2763,7 +2763,7 @@ priv fn decode_segment_worker(
     }
 }
 
-priv fn append_soa(mut dst: blawpy.datasets.PlayerTickSoA, move src: blawpy.datasets.PlayerTickSoA, name_remap: [u16]) {
+priv fn append_soa(mut dst: bloodhound.datasets.PlayerTickSoA, move src: bloodhound.datasets.PlayerTickSoA, name_remap: [u16]) {
     dst.append_move_remapped(move src, name_remap)
 }
 
@@ -2771,57 +2771,57 @@ priv fn append_soa(mut dst: blawpy.datasets.PlayerTickSoA, move src: blawpy.data
 pub fn parse_match_with_workers(
     data: [u8],
     prep: PreparedDemo,
-    mask: blawpy.datasets.DatasetMask,
+    mask: bloodhound.datasets.DatasetMask,
     snap_every: Option<i32>,
     snap_ticks: Set<i32>,
     snap_start: i32,
     snap_end: i32,
     max_workers: u64,
-) -> blawpy.datasets.MatchData needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let cls_mask: u8 = 0
-    if mask.has(blawpy.datasets.DS_ROUNDS) || mask.has(blawpy.datasets.DS_ECONOMY) {
-        cls_mask |= blawpy.entity.MASK_GAME_RULES
+    if mask.has(bloodhound.datasets.DS_ROUNDS) || mask.has(bloodhound.datasets.DS_ECONOMY) {
+        cls_mask |= bloodhound.entity.MASK_GAME_RULES
     }
-    if mask.has(blawpy.datasets.DS_PLAYERS) {
-        cls_mask |= blawpy.entity.MASK_CONTROLLER | blawpy.entity.MASK_TEAM
+    if mask.has(bloodhound.datasets.DS_PLAYERS) {
+        cls_mask |= bloodhound.entity.MASK_CONTROLLER | bloodhound.entity.MASK_TEAM
     }
-    if mask.has(blawpy.datasets.DS_KILLS)
-        || mask.has(blawpy.datasets.DS_DAMAGES)
-        || mask.has(blawpy.datasets.DS_BOMB)
-        || mask.has(blawpy.datasets.DS_BLINDS)
-        || mask.has(blawpy.datasets.DS_SHOTS)
-        || mask.has(blawpy.datasets.DS_SHOTS_LITE)
-        || mask.has(blawpy.datasets.DS_GRENADES)
-        || mask.has(blawpy.datasets.DS_FIRES)
-        || mask.has(blawpy.datasets.DS_SMOKES)
-        || mask.has(blawpy.datasets.DS_ITEM_EVENTS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_KILLS)
+        || mask.has(bloodhound.datasets.DS_DAMAGES)
+        || mask.has(bloodhound.datasets.DS_BOMB)
+        || mask.has(bloodhound.datasets.DS_BLINDS)
+        || mask.has(bloodhound.datasets.DS_SHOTS)
+        || mask.has(bloodhound.datasets.DS_SHOTS_LITE)
+        || mask.has(bloodhound.datasets.DS_GRENADES)
+        || mask.has(bloodhound.datasets.DS_FIRES)
+        || mask.has(bloodhound.datasets.DS_SMOKES)
+        || mask.has(bloodhound.datasets.DS_ITEM_EVENTS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        cls_mask |= blawpy.entity.MASK_PAWN | blawpy.entity.MASK_CONTROLLER
+        cls_mask |= bloodhound.entity.MASK_PAWN | bloodhound.entity.MASK_CONTROLLER
     }
-    if mask.has(blawpy.datasets.DS_BOMB) {
-        cls_mask |= blawpy.entity.MASK_PLANTED_C4
+    if mask.has(bloodhound.datasets.DS_BOMB) {
+        cls_mask |= bloodhound.entity.MASK_PLANTED_C4
     }
-    if mask.has(blawpy.datasets.DS_SHOTS)
-        || mask.has(blawpy.datasets.DS_DAMAGES)
-        || mask.has(blawpy.datasets.DS_ITEM_EVENTS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_SHOTS)
+        || mask.has(bloodhound.datasets.DS_DAMAGES)
+        || mask.has(bloodhound.datasets.DS_ITEM_EVENTS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        cls_mask |= blawpy.entity.MASK_WEAPON
+        cls_mask |= bloodhound.entity.MASK_WEAPON
     }
-    if mask.has(blawpy.datasets.DS_GRENADES)
-        || mask.has(blawpy.datasets.DS_FIRES)
-        || mask.has(blawpy.datasets.DS_SMOKES)
+    if mask.has(bloodhound.datasets.DS_GRENADES)
+        || mask.has(bloodhound.datasets.DS_FIRES)
+        || mask.has(bloodhound.datasets.DS_SMOKES)
     {
-        cls_mask |= blawpy.entity.MASK_PROJECTILE
+        cls_mask |= bloodhound.entity.MASK_PROJECTILE
     }
 
     // Build sampled tick bitset once up front (2-cycle L1 check in flush_tick!)
     let snap_all = snap_every.is_none() && snap_ticks.len() == 0
     let sampled_bits: Vec<u64> = []
-    if mask.has(blawpy.datasets.DS_SNAPSHOTS) && !snap_all {
+    if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && !snap_all {
         let max_t: i32 = 0
         let dt = prep.distinct_ticks.view_of()
         if !dt.is_empty() && dt[dt.len() - 1] > max_t { max_t = dt[dt.len() - 1] }
@@ -2860,47 +2860,47 @@ pub fn parse_match_with_workers(
     let sbits_view = sampled_bits.view_of()
 
     let fg: u32 = 0
-    if mask.has(blawpy.datasets.DS_SHOTS) {
-        fg |= blawpy.entity.FG_WPN_SHOT
+    if mask.has(bloodhound.datasets.DS_SHOTS) {
+        fg |= bloodhound.entity.FG_WPN_SHOT
     }
-    if mask.has(blawpy.datasets.DS_SHOTS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_SHOTS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        fg |= blawpy.entity.FG_PAWN_ANGLES_SCOPED
+        fg |= bloodhound.entity.FG_PAWN_ANGLES_SCOPED
     }
-    if mask.has(blawpy.datasets.DS_BLINDS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_BLINDS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        fg |= blawpy.entity.FG_PAWN_FLASH
+        fg |= bloodhound.entity.FG_PAWN_FLASH
     }
-    if mask.has(blawpy.datasets.DS_DAMAGES)
-        || mask.has(blawpy.datasets.DS_SHOTS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_DAMAGES)
+        || mask.has(bloodhound.datasets.DS_SHOTS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        fg |= blawpy.entity.FG_PAWN_ACTIVE_WPN
+        fg |= bloodhound.entity.FG_PAWN_ACTIVE_WPN
     }
-    if mask.has(blawpy.datasets.DS_ITEM_EVENTS)
-        || mask.has(blawpy.datasets.DS_SNAPSHOTS)
-        || mask.has(blawpy.datasets.DS_ECONOMY)
+    if mask.has(bloodhound.datasets.DS_ITEM_EVENTS)
+        || mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || mask.has(bloodhound.datasets.DS_ECONOMY)
     {
-        fg |= blawpy.entity.FG_PAWN_MY_WEAPONS | blawpy.entity.FG_CTRL_MONEY
+        fg |= bloodhound.entity.FG_PAWN_MY_WEAPONS | bloodhound.entity.FG_CTRL_MONEY
     }
-    if mask.has(blawpy.datasets.DS_SNAPSHOTS) || mask.has(blawpy.datasets.DS_ECONOMY) {
-        fg |= blawpy.entity.FG_PAWN_SNAP_EXTRA | blawpy.entity.FG_WPN_SNAP
+    if mask.has(bloodhound.datasets.DS_SNAPSHOTS) || mask.has(bloodhound.datasets.DS_ECONOMY) {
+        fg |= bloodhound.entity.FG_PAWN_SNAP_EXTRA | bloodhound.entity.FG_WPN_SNAP
     }
-    if mask.has(blawpy.datasets.DS_ITEM_EVENTS) {
-        fg |= blawpy.entity.FG_WPN_ITEM
+    if mask.has(bloodhound.datasets.DS_ITEM_EVENTS) {
+        fg |= bloodhound.entity.FG_WPN_ITEM
     }
 
-    let compiled = blawpy.entity.CompiledPlan.build_filtered(prep.schema, cls_mask, fg)
+    let compiled = bloodhound.entity.CompiledPlan.build_filtered(prep.schema, cls_mask, fg)
     let effective_workers: u64 = if max_workers <= 1 { 1 } else { max_workers }
     let plan = build_segment_plan(prep, effective_workers)
 
     let n_plan = plan.len()
-    let ordered: Vec<Option<Result<SegmentOut, blawpy.error.Error>>> = Vec.with_capacity(n_plan)
+    let ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
     for _ in 0..n_plan { ordered.push(.None) }
 
     if n_plan == 1 {
@@ -2943,20 +2943,20 @@ pub fn parse_match_with_workers(
             tot_damages += p.damages.len()
         }
     }
-    let out = blawpy.datasets.MatchData.empty()
+    let out = bloodhound.datasets.MatchData.empty()
     out.grenades = Vec.with_capacity(tot_grenades)
     out.shots = Vec.with_capacity(tot_shots)
     out.item_events = Vec.with_capacity(tot_items)
     out.damages = Vec.with_capacity(tot_damages)
-    out.snapshots = blawpy.datasets.PlayerTickSoA.with_capacity(tot_snaps)
+    out.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(tot_snaps)
     out.map_name = prep.header.map_name.clone()
     out.tickrate = prep.tickrate
 
-    let merged_flash: Map<blawpy.entity.EntityId, f32> = Map.new()
+    let merged_flash: Map<bloodhound.entity.EntityId, f32> = Map.new()
     let merged_weapon: Map<u32, u8> = Map.new()
-    let merged_players: Map<blawpy.entity.EntityId, blawpy.datasets.Player> = Map.new()
+    let merged_players: Map<bloodhound.entity.EntityId, bloodhound.datasets.Player> = Map.new()
     let global_name_map: Map<str, u16> = Map.new()
-    let all_econ_snaps = blawpy.datasets.PlayerTickSoA.with_capacity(tot_econ)
+    let all_econ_snaps = bloodhound.datasets.PlayerTickSoA.with_capacity(tot_econ)
 
     // Cross-segment boundary tracking
     let carry_start: Option<i32> = .None
@@ -2964,8 +2964,8 @@ pub fn parse_match_with_workers(
     let carry_total: i32 = 0
 
     // Grenade chain stitching: entity -> (true_start_tick, last_x, last_y, last_z)
-    let prev_active_grenades: Map<blawpy.entity.EntityId, (i32, f32, f32, f32)> = Map.new()
-    let stitched_grenade_ends: Map<(blawpy.entity.EntityId, i32), i32> = Map.new()
+    let prev_active_grenades: Map<bloodhound.entity.EntityId, (i32, f32, f32, f32)> = Map.new()
+    let stitched_grenade_ends: Map<(bloodhound.entity.EntityId, i32), i32> = Map.new()
     let any_grenade_stitched = false
 
     // Open fire/smoke windows across segment boundaries: entity_idx -> (start_tick, Option<global_row_idx>)
@@ -3046,8 +3046,8 @@ pub fn parse_match_with_workers(
                 let keep = if part.first_tick != .Some(b.tick) {
                     true
                 } else if b.victim_entity_id is .Some(vi) && b.victim_entity_serial is .Some(vs) {
-                    let prev = merged_flash.lookup(blawpy.entity.EntityId { index: vi, serial: vs }) ?? 0.0
-                    b.duration > prev + blawpy.datasets.FLASH_EDGE_MARGIN
+                    let prev = merged_flash.lookup(bloodhound.entity.EntityId { index: vi, serial: vs }) ?? 0.0
+                    b.duration > prev + bloodhound.datasets.FLASH_EDGE_MARGIN
                 } else {
                     true
                 }
@@ -3064,7 +3064,7 @@ pub fn parse_match_with_workers(
         for pi in 0..part.pending_damage_weapons.len() {
             let (row_idx, pawn_h) = part.pending_damage_weapons[pi]
             if merged_weapon.lookup(pawn_h) is .Some(wid) {
-                part.damages[row_idx].weapon = blawpy.tables.refine_damage_weapon(part.damages[row_idx].weapon, wid)
+                part.damages[row_idx].weapon = bloodhound.tables.refine_damage_weapon(part.damages[row_idx].weapon, wid)
             }
         }
         out.damages.append_move(move part.damages)
@@ -3075,13 +3075,13 @@ pub fn parse_match_with_workers(
         }
 
         // Stitch grenades across segment boundary (zero-clone move!)
-        let cur_remap_start: Map<blawpy.entity.EntityId, i32> = Map.new()
+        let cur_remap_start: Map<bloodhound.entity.EntityId, i32> = Map.new()
         if si == 0 || prev_active_grenades.is_empty() {
             out.grenades.append_move(move part.grenades)
         } else {
             let ft = part.first_tick ?? -1
             for g in move part.grenades {
-                let eid = blawpy.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
+                let eid = bloodhound.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
                 if g.start_tick == ft && prev_active_grenades.lookup(eid) is .Some((true_st, lx, ly, lz)) {
                     any_grenade_stitched = true
                     cur_remap_start.insert(eid, true_st)
@@ -3128,7 +3128,7 @@ pub fn parse_match_with_workers(
                             }
                             .None => {
                                 let ri = out.fires.len()
-                                out.fires.push(blawpy.datasets.Fire {
+                                out.fires.push(bloodhound.datasets.Fire {
                                     start_tick: st, end_tick: op.last_tick,
                                     thrower_name: op.thrower.name.clone(),
                                     thrower_steamid: op.thrower.steamid,
@@ -3156,7 +3156,7 @@ pub fn parse_match_with_workers(
                             }
                             .None => {
                                 let ri = out.smokes.len()
-                                out.smokes.push(blawpy.datasets.Smoke {
+                                out.smokes.push(bloodhound.datasets.Smoke {
                                     start_tick: st, end_tick: op.last_tick,
                                     thrower_name: op.thrower.name.clone(),
                                     thrower_steamid: op.thrower.steamid,
@@ -3206,7 +3206,7 @@ pub fn parse_match_with_workers(
         // Stitch item_events on segment i > 0 first tick:
         // On a DEM_FullPacket tick, Source 2 recreates all live pawns (emitting Deleted for the prior
         // occupant, which clears inventories[pid] in awpy), while prev_money persists across ticks.
-        if mask.has(blawpy.datasets.DS_ITEM_EVENTS) && si > 0 {
+        if mask.has(bloodhound.datasets.DS_ITEM_EVENTS) && si > 0 {
             let ft = part.first_tick ?? 0
             for pi in 0..part.initial_pawn_items.len() {
                 let bpi = part.initial_pawn_items[pi]
@@ -3217,23 +3217,23 @@ pub fn parse_match_with_workers(
                     }
                     for k in 0..bpi.weapon_info.len() {
                         let wi = bpi.weapon_info[k]
-                        if wi.wid == 0 || blawpy.tables.weapon_slot_by_id(wi.wid) is .Melee { continue }
-                        let buyable = !blawpy.tables.is_free_default_weapon(wi.wid)
-                        if buyable && delta < 0 && (-delta) <= blawpy.datasets.MAX_PURCHASE_COST {
-                            out.item_events.push(blawpy.datasets.ItemEvent {
+                        if wi.wid == 0 || bloodhound.tables.weapon_slot_by_id(wi.wid) is .Melee { continue }
+                        let buyable = !bloodhound.tables.is_free_default_weapon(wi.wid)
+                        if buyable && delta < 0 && (-delta) <= bloodhound.datasets.MAX_PURCHASE_COST {
+                            out.item_events.push(bloodhound.datasets.ItemEvent {
                                 tick: ft, entity_id: .Some(bpi.pid.index), entity_serial: .Some(bpi.pid.serial),
                                 action: "purchase", steamid: .Some(sid),
                                 name: bpi.actor.name.clone(), side: bpi.actor.side.clone(),
-                                item: blawpy.tables.weapon_name_by_id(wi.wid),
+                                item: bloodhound.tables.weapon_name_by_id(wi.wid),
                                 x: bpi.actor.x, y: bpi.actor.y, z: bpi.actor.z,
                                 original_owner_steamid: wi.orig, cost: .Some(-delta), near_buy_zone: .None,
                             })
                         } else if wi.orig != .Some(sid) || wi.dropped_time > 0.0 {
-                            out.item_events.push(blawpy.datasets.ItemEvent {
+                            out.item_events.push(bloodhound.datasets.ItemEvent {
                                 tick: ft, entity_id: .Some(bpi.pid.index), entity_serial: .Some(bpi.pid.serial),
                                 action: "pickup", steamid: .Some(sid),
                                 name: bpi.actor.name.clone(), side: bpi.actor.side.clone(),
-                                item: blawpy.tables.weapon_name_by_id(wi.wid),
+                                item: bloodhound.tables.weapon_name_by_id(wi.wid),
                                 x: bpi.actor.x, y: bpi.actor.y, z: bpi.actor.z,
                                 original_owner_steamid: wi.orig, cost: .None, near_buy_zone: .None,
                             })
@@ -3288,9 +3288,9 @@ pub fn parse_match_with_workers(
     }
 
     // Deduplicate players by (steamid, name) in entity-ID order (matching awpy BTreeMap)
-    if mask.has(blawpy.datasets.DS_PLAYERS) {
+    if mask.has(bloodhound.datasets.DS_PLAYERS) {
         let pkeys = merged_players.keys_view()
-        let ordered_keys: Vec<blawpy.entity.EntityId> = Vec.with_capacity(pkeys.len())
+        let ordered_keys: Vec<bloodhound.entity.EntityId> = Vec.with_capacity(pkeys.len())
         for i in 0..pkeys.len() { ordered_keys.push(pkeys[i]) }
         ordered_keys.sort_by { a, b =>
             if a.index < b.index { Ordering.Less }
@@ -3323,15 +3323,15 @@ pub fn parse_match_with_workers(
 
     // Post-merge knife round tagging and trade classification
     if !out.rounds.is_empty() && !out.kills.is_empty() {
-        blawpy.datasets.mark_knife_rounds(mut out.rounds.view_of_mut(), out.kills.view_of())
+        bloodhound.datasets.mark_knife_rounds(mut out.rounds.view_of_mut(), out.kills.view_of())
     }
-    if mask.has(blawpy.datasets.DS_KILLS) {
-        blawpy.datasets.apply_trade_flags(mut out.kills.view_of_mut(), blawpy.datasets.trade_ticks(out.tickrate))
+    if mask.has(bloodhound.datasets.DS_KILLS) {
+        bloodhound.datasets.apply_trade_flags(mut out.kills.view_of_mut(), bloodhound.datasets.trade_ticks(out.tickrate))
     } else {
         out.kills.clear()
     }
-    if mask.has(blawpy.datasets.DS_ECONOMY) {
-        out.round_economy = blawpy.datasets.summarize_round_economy(out.rounds.view_of(), all_econ_snaps)
+    if mask.has(bloodhound.datasets.DS_ECONOMY) {
+        out.round_economy = bloodhound.datasets.summarize_round_economy(out.rounds.view_of(), all_econ_snaps)
     }
 
     out
@@ -3341,9 +3341,9 @@ pub fn parse_match_with_workers(
 pub fn parse_match(
     data: [u8],
     prep: PreparedDemo,
-    mask: blawpy.datasets.DatasetMask,
+    mask: bloodhound.datasets.DatasetMask,
     snap_every: Option<i32>,
-) -> blawpy.datasets.MatchData needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let w = std.tasks.Tasks.width()
     parse_match_with_workers(data, prep, mask, snap_every, Set.new(), 0, 2_147_483_647, w)?
 }
@@ -3356,7 +3356,7 @@ pub struct RoundCoverage {
     pub has_warmup: bool
 }
 
-pub fn round_coverage(rounds: [blawpy.datasets.Round]) -> RoundCoverage {
+pub fn round_coverage(rounds: [bloodhound.datasets.Round]) -> RoundCoverage {
     if rounds.is_empty() {
         return RoundCoverage { round_count: 0, first_round_num: .None, last_round_num: .None, has_warmup: false }
     }
@@ -3369,31 +3369,31 @@ pub fn round_coverage(rounds: [blawpy.datasets.Round]) -> RoundCoverage {
 }
 
 /// Extract server convars (`CNETMsg_SetConVar`, message type 6) in one fast metadata pass.
-pub fn read_convars(data: [u8]) -> Map<str, str> fails { blawpy.error.Error } {
+pub fn read_convars(data: [u8]) -> Map<str, str> fails { bloodhound.error.Error } {
     verify_magic(data)?
     let out: Map<str, str> = Map.new()
-    let cur = blawpy.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    let cur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
     let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
     while !cur.is_empty() {
-        let hdr = blawpy.wire.read_cmd_header(mut cur)?
-        if hdr.cmd == blawpy.wire.DEM_STOP { break }
-        if hdr.cmd != blawpy.wire.DEM_SIGNON_PACKET && hdr.cmd != blawpy.wire.DEM_PACKET && hdr.cmd != blawpy.wire.DEM_FULL_PACKET {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+        if hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET && hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET {
             cur.skip(hdr.body_size.to_u64())?
             continue
         }
         let (a, b) = cur.read_span(hdr.body_size.to_u64())?
         let raw = data[HEADER_SIZE + a..HEADER_SIZE + b]
         let body: [u8] = if hdr.compressed {
-            let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
             cmd_scratch.view_of()[0..ulen]
         } else { raw }
-        let pdata: [u8] = if hdr.cmd == blawpy.wire.DEM_FULL_PACKET {
-            blawpy.wire.decode_full_packet(body)?.packet_data
+        let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
+            bloodhound.wire.decode_full_packet(body)?.packet_data
         } else {
-            blawpy.wire.decode_packet_data(body)?
+            bloodhound.wire.decode_packet_data(body)?
         }
-        let br = blawpy.bits.BitCursor.new(pdata)
+        let br = bloodhound.bits.BitCursor.new(pdata)
         while br.bits_remaining() > 8 {
             let mt = br.read_ubitvar()?
             let sz = br.read_uvarint32()?.to_u64()
@@ -3406,7 +3406,7 @@ pub fn read_convars(data: [u8]) -> Map<str, str> fails { blawpy.error.Error } {
                 pkt_scratch.view_of()[0..sz]
             }
             if mt == 6 { // net_SetConVar
-                let ccur = blawpy.bits.ByteCursor.new(payload)
+                let ccur = bloodhound.bits.ByteCursor.new(payload)
                 while !ccur.is_empty() {
                     let tag = ccur.read_uvarint64()?
                     let f = tag >> 3
@@ -3415,14 +3415,14 @@ pub fn read_convars(data: [u8]) -> Map<str, str> fails { blawpy.error.Error } {
                         let n = ccur.read_uvarint64()?
                         let (ca, cb) = ccur.read_span(n)?
                         let csub = payload[ca..cb]
-                        let cvcur = blawpy.bits.ByteCursor.new(csub)
+                        let cvcur = bloodhound.bits.ByteCursor.new(csub)
                         while !cvcur.is_empty() {
                             let ctag = cvcur.read_uvarint64()?
                             if (ctag >> 3) == 1 && (ctag & 7) == 2 {
                                 let cn = cvcur.read_uvarint64()?
                                 let (ea, eb) = cvcur.read_span(cn)?
                                 let esub = csub[ea..eb]
-                                let ecur = blawpy.bits.ByteCursor.new(esub)
+                                let ecur = bloodhound.bits.ByteCursor.new(esub)
                                 let k: str = ""
                                 let v: str = ""
                                 while !ecur.is_empty() {
@@ -3438,16 +3438,16 @@ pub fn read_convars(data: [u8]) -> Map<str, str> fails { blawpy.error.Error } {
                                         let (va, vb) = ecur.read_span(vn)?
                                         v = std.text.from_utf8_lossy(esub[va..vb])
                                     } else {
-                                        blawpy.wire.skip_field(mut ecur, ewt)?
+                                        bloodhound.wire.skip_field(mut ecur, ewt)?
                                     }
                                 }
                                 if !k.is_empty() { out.insert(move k, move v) }
                             } else {
-                                blawpy.wire.skip_field(mut cvcur, ctag & 7)?
+                                bloodhound.wire.skip_field(mut cvcur, ctag & 7)?
                             }
                         }
                     } else {
-                        blawpy.wire.skip_field(mut ccur, wt)?
+                        bloodhound.wire.skip_field(mut ccur, wt)?
                     }
                 }
             }
@@ -3469,7 +3469,7 @@ pub fn read_events(
     data: [u8],
     prep: PreparedDemo,
     filter: Set<str>,
-) -> Vec<RawGameEvent> needs { std.tasks.Tasks } fails { blawpy.error.Error } {
+) -> Vec<RawGameEvent> needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let want_all = filter.len() == 0
     let plan = build_segment_plan(prep, std.tasks.Tasks.width())
     let parts = std.tasks.par_map_dynamic(plan.view_of(), 1, { seg =>
@@ -3478,26 +3478,26 @@ pub fn read_events(
             let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
             let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
             let empty_slice = data[0..0]
-            let cur = blawpy.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
+            let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
             while !cur.is_empty() {
-                let hdr = blawpy.wire.read_cmd_header(mut cur)?
-                if hdr.cmd == blawpy.wire.DEM_STOP { break }
-                if hdr.cmd != blawpy.wire.DEM_PACKET && hdr.cmd != blawpy.wire.DEM_FULL_PACKET && hdr.cmd != blawpy.wire.DEM_SIGNON_PACKET {
+                let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+                if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+                if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
                     cur.skip(hdr.body_size.to_u64())?
                     continue
                 }
                 let (a, b) = cur.read_span(hdr.body_size.to_u64())?
                 let raw = data[seg.pre_tick_offset + a..seg.pre_tick_offset + b]
                 let body: [u8] = if hdr.compressed {
-                    let ulen = blawpy.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+                    let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
                     cmd_scratch.view_of()[0..ulen]
                 } else { raw }
-                let pdata: [u8] = if hdr.cmd == blawpy.wire.DEM_FULL_PACKET {
-                    blawpy.wire.decode_full_packet(body)?.packet_data
+                let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
+                    bloodhound.wire.decode_full_packet(body)?.packet_data
                 } else {
-                    blawpy.wire.decode_packet_data(body)?
+                    bloodhound.wire.decode_packet_data(body)?
                 }
-                let br = blawpy.bits.BitCursor.new(pdata)
+                let br = bloodhound.bits.BitCursor.new(pdata)
                 while br.bits_remaining() > 8 {
                     let mt = br.read_ubitvar()?
                     let sz = br.read_uvarint32()?.to_u64()
@@ -3510,13 +3510,13 @@ pub fn read_events(
                         br.read_bytes_into(mut pkt_scratch.slice_mut(0, sz))?
                         pkt_scratch.view_of()[0..sz]
                     }
-                    if mt == blawpy.wire.GE_LEGACY_GAME_EVENT {
-                        let head = blawpy.wire.peek_legacy_event_head(payload)?
+                    if mt == bloodhound.wire.GE_LEGACY_GAME_EVENT {
+                        let head = bloodhound.wire.peek_legacy_event_head(payload)?
                         if head.has_event_id {
                             if prep.events.raw_by_id.get_view(head.event_id) is .Some(desc) {
                                 if want_all || filter.contains(desc.name) {
-                                    let key_buf: [blawpy.wire.EventKeyVal; 32] = [blawpy.wire.EventKeyVal.empty(empty_slice); 32]
-                                    let dk_res = try blawpy.wire.decode_legacy_event_keys(payload, mut key_buf)
+                                    let key_buf: [bloodhound.wire.EventKeyVal; 32] = [bloodhound.wire.EventKeyVal.empty(empty_slice); 32]
+                                    let dk_res = try bloodhound.wire.decode_legacy_event_keys(payload, mut key_buf)
                                     let (_, _, kcnt) = match dk_res { .Ok(v) => v, .Err(_) => (0i32, empty_slice, 0u64) }
                                     let kv: Vec<(str, str)> = Vec.with_capacity(kcnt)
                                     for ki in 0..kcnt {

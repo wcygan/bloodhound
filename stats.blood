@@ -1,4 +1,4 @@
-namespace blawpy.stats
+namespace bloodhound.stats
 
 // Pure-function CS2 player statistics aggregator with 100% awpy 3.7.0 parity:
 // K/D/A, flash assists (recorded + inferred active blinds), HS%, opening K/D,
@@ -112,7 +112,7 @@ priv fn round_of(tick: i32, starts: [i32], windows: [(i32, i32)]) -> Option<u64>
     if starts.is_empty() || tick < starts[0] || in_freeze(tick, windows) {
         return .None
     }
-    let pp = blawpy.datasets.partition_point_i32(starts, tick)
+    let pp = bloodhound.datasets.partition_point_i32(starts, tick)
     if pp == 0 { .None } else { .Some(pp - 1) }
 }
 
@@ -155,11 +155,11 @@ priv fn is_utility_weapon(w: str) -> bool {
 
 /// Compute per-player match statistics with exact awpy 3.7.0 parity.
 pub fn player_stats(
-    kills: [blawpy.datasets.Kill],
-    damages: [blawpy.datasets.Damage],
-    blinds: [blawpy.datasets.Blind],
-    shots: [blawpy.datasets.Shot],
-    rounds: [blawpy.datasets.Round],
+    kills: [bloodhound.datasets.Kill],
+    damages: [bloodhound.datasets.Damage],
+    blinds: [bloodhound.datasets.Blind],
+    shots: [bloodhound.datasets.Shot],
+    rounds: [bloodhound.datasets.Round],
     trade_window: i32,
     exclude_knife_rounds: bool,
     tickrate_in: f32,
@@ -199,7 +199,7 @@ pub fn player_stats(
     // Trade flags
     let victim_traded: Vec<bool> = Vec.with_capacity(kills.len())
     for _ in 0..kills.len() { victim_traded.push(false) }
-    let tpairs = blawpy.datasets.trade_pairs(kills, trade_window)
+    let tpairs = bloodhound.datasets.trade_pairs(kills, trade_window)
     for i in 0..tpairs.len() {
         victim_traded[tpairs[i].0] = true
     }
@@ -421,11 +421,11 @@ priv fn record_obs(
 }
 
 priv fn compute_clutches(
-    kills: [blawpy.datasets.Kill],
-    damages: [blawpy.datasets.Damage],
-    blinds: [blawpy.datasets.Blind],
-    shots: [blawpy.datasets.Shot],
-    rounds: [blawpy.datasets.Round],
+    kills: [bloodhound.datasets.Kill],
+    damages: [bloodhound.datasets.Damage],
+    blinds: [bloodhound.datasets.Blind],
+    shots: [bloodhound.datasets.Shot],
+    rounds: [bloodhound.datasets.Round],
     sview: [i32],
     wview: [(i32, i32)],
     is_knife: [bool],
@@ -476,7 +476,7 @@ priv fn compute_clutches(
     let half: Vec<u64> = Vec.with_capacity(total_rounds)
     for _ in 0..total_rounds { half.push(0) }
     for r in 1..total_rounds {
-        let sw: u64 = if blawpy.datasets.sides_flipped(rdata[r - 1].obs, rdata[r].obs) { 1 } else { 0 }
+        let sw: u64 = if bloodhound.datasets.sides_flipped(rdata[r - 1].obs, rdata[r].obs) { 1 } else { 0 }
         half[r] = half[r - 1] + sw
     }
 
@@ -549,7 +549,7 @@ priv fn record_clutch(
 }
 
 priv fn eval_one_round(
-    kills: [blawpy.datasets.Kill],
+    kills: [bloodhound.datasets.Kill],
     winner_side: str,
     rt_items: [u64],
     rct_items: [u64],
@@ -591,8 +591,8 @@ priv fn eval_one_round(
 }
 
 priv fn eval_round_clutches(
-    kills: [blawpy.datasets.Kill],
-    rounds: [blawpy.datasets.Round],
+    kills: [bloodhound.datasets.Kill],
+    rounds: [bloodhound.datasets.Round],
     is_knife: [bool],
     rdata: Vec<RoundClutchData>,
     mut accs: Vec<Acc>,

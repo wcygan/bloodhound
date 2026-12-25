@@ -1,4 +1,4 @@
-namespace blawpy.wire
+namespace bloodhound.wire
 
 // Zero-copy protobuf wire scanner and CS2 demo command/message decoders.
 // Returns borrowed `[u8]` slices into the caller's input buffer via ByteCursor.read_span
@@ -27,7 +27,7 @@ pub const GE_LEGACY_GAME_EVENT: u32 = 207
 
 /// Skip one protobuf field value given its 3-bit wire type.
 @inline(always)
-pub fn skip_field(mut cur: blawpy.bits.ByteCursor, wire_type: u64) fails { blawpy.error.Error } {
+pub fn skip_field(mut cur: bloodhound.bits.ByteCursor, wire_type: u64) fails { bloodhound.error.Error } {
     match wire_type {
         0 => { let _ = cur.read_uvarint64()? }
         1 => { cur.skip(8)? }
@@ -36,7 +36,7 @@ pub fn skip_field(mut cur: blawpy.bits.ByteCursor, wire_type: u64) fails { blawp
             cur.skip(len)?
         }
         5 => { cur.skip(4)? }
-        _ => { fail blawpy.error.parse_err("unsupported protobuf wire type ${wire_type}") }
+        _ => { fail bloodhound.error.parse_err("unsupported protobuf wire type ${wire_type}") }
     }
 }
 
@@ -47,11 +47,11 @@ pub fn skip_field(mut cur: blawpy.bits.ByteCursor, wire_type: u64) fails { blawp
 pub fn decompress_cmd_body_into(
     raw: [u8],
     mut out: std.bytes.Bytes,
-) -> u64 fails { blawpy.error.Error } {
+) -> u64 fails { bloodhound.error.Error } {
     let ulen = try {
         snappy.uncompressed_length(raw)?
     } catch {
-        _ => fail blawpy.error.Error.Decompress { detail: "snappy uncompressed_length failed" }
+        _ => fail bloodhound.error.Error.Decompress { detail: "snappy uncompressed_length failed" }
     }
     if out.len() < ulen {
         out.resize(ulen, 0)
@@ -59,7 +59,7 @@ pub fn decompress_cmd_body_into(
     try {
         snappy.decompress_slice(raw, mut out.slice_mut(0, ulen))?
     } catch {
-        _ => fail blawpy.error.Error.Decompress { detail: "snappy decompress failed" }
+        _ => fail bloodhound.error.Error.Decompress { detail: "snappy decompress failed" }
     }
 }
 
@@ -74,7 +74,7 @@ pub struct CmdHeader {
 
 @inline(always)
 @overflow(wrap)
-pub fn read_cmd_header(mut cur: blawpy.bits.ByteCursor) -> CmdHeader fails { blawpy.error.Error } {
+pub fn read_cmd_header(mut cur: bloodhound.bits.ByteCursor) -> CmdHeader fails { bloodhound.error.Error } {
     let raw_cmd = cur.read_uvarint32()?
     let tick = cur.read_uvarint32()?.to_i32()
     let body_size = cur.read_uvarint32()?
@@ -98,8 +98,8 @@ pub struct DemoFileHeader {
     pub server_start_tick: i32
 }
 
-pub fn decode_file_header(body: [u8]) -> DemoFileHeader fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_file_header(body: [u8]) -> DemoFileHeader fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let h = DemoFileHeader {
         demo_file_stamp: "",
         server_name: "",
@@ -140,8 +140,8 @@ pub struct DemoFileInfo {
     pub has_ticks: bool
 }
 
-pub fn decode_file_info(body: [u8]) -> DemoFileInfo fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_file_info(body: [u8]) -> DemoFileInfo fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let info = DemoFileInfo {
         playback_time: 0.0,
         playback_ticks: 0,
@@ -165,8 +165,8 @@ pub fn decode_file_info(body: [u8]) -> DemoFileInfo fails { blawpy.error.Error }
 
 /// Zero-copy extract of `CDemoPacket.data` (tag 3, bytes).
 @inline(always)
-pub fn decode_packet_data(body: [u8]) -> [u8] fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_packet_data(body: [u8]) -> [u8] fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
         let field = tag >> 3
@@ -189,8 +189,8 @@ pub struct FullPacketSlice {
 }
 
 @inline(always)
-pub fn decode_full_packet(body: [u8]) -> FullPacketSlice fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_full_packet(body: [u8]) -> FullPacketSlice fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let st: [u8] = body[0..0]
     let pkt: [u8] = body[0..0]
     while !cur.is_empty() {
@@ -213,8 +213,8 @@ pub fn decode_full_packet(body: [u8]) -> FullPacketSlice fails { blawpy.error.Er
 }
 
 /// Zero-copy extract of `CDemoSendTables.data` (tag 1, bytes), stripping leading varint length.
-pub fn decode_send_tables_slice(body: [u8]) -> [u8] fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_send_tables_slice(body: [u8]) -> [u8] fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
         let field = tag >> 3
@@ -223,7 +223,7 @@ pub fn decode_send_tables_slice(body: [u8]) -> [u8] fails { blawpy.error.Error }
             let n = cur.read_uvarint64()?
             let (a, b) = cur.read_span(n)?
             let inner = body[a..b]
-            let icur = blawpy.bits.ByteCursor.new(inner)
+            let icur = bloodhound.bits.ByteCursor.new(inner)
             let _ = icur.read_uvarint64()?
             let off = a + icur.pos
             return body[off..b]
@@ -243,8 +243,8 @@ pub struct PacketEntitiesSlice {
 }
 
 @inline(always)
-pub fn decode_packet_entities(body: [u8]) -> PacketEntitiesSlice fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_packet_entities(body: [u8]) -> PacketEntitiesSlice fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let res = PacketEntitiesSlice {
         updated_entries: 0,
         entity_data: body[0..0],
@@ -280,8 +280,8 @@ pub struct CreateStringTableSlice {
     pub using_varint_bitcounts: bool
 }
 
-pub fn decode_create_string_table(body: [u8]) -> CreateStringTableSlice fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_create_string_table(body: [u8]) -> CreateStringTableSlice fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let res = CreateStringTableSlice {
         name: body[0..0],
         num_entries: 0,
@@ -320,8 +320,8 @@ pub struct UpdateStringTableSlice {
     pub string_data: [u8]
 }
 
-pub fn decode_update_string_table(body: [u8]) -> UpdateStringTableSlice fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_update_string_table(body: [u8]) -> UpdateStringTableSlice fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let res = UpdateStringTableSlice {
         table_id: 0,
         num_changed_entries: 0,
@@ -341,8 +341,8 @@ pub fn decode_update_string_table(body: [u8]) -> UpdateStringTableSlice fails { 
     res
 }
 
-pub fn decode_server_info_tick_interval(body: [u8]) -> Option<f32> fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_server_info_tick_interval(body: [u8]) -> Option<f32> fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
         let field = tag >> 3
@@ -362,8 +362,8 @@ pub struct UserMessageSlice {
     pub msg_data: [u8]
 }
 
-pub fn decode_user_message_slice(body: [u8]) -> UserMessageSlice fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_user_message_slice(body: [u8]) -> UserMessageSlice fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let res = UserMessageSlice { msg_type: 0, msg_data: body[0..0] }
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
@@ -391,8 +391,8 @@ pub struct LegacyEventHead {
 }
 
 @inline(always)
-pub fn peek_legacy_event_head(body: [u8]) -> LegacyEventHead fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn peek_legacy_event_head(body: [u8]) -> LegacyEventHead fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let head = LegacyEventHead { event_id: 0, has_event_id: false, event_name: body[0..0] }
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
@@ -479,8 +479,8 @@ pub fn EventKeyVal.format_text(v: EventKeyVal) -> str {
 
 /// Decode one `CMsgSource1LegacyGameEvent.KeyT` submessage directly into `EventKeyVal`.
 @inline(always)
-pub fn decode_event_key_val(sub: [u8]) -> EventKeyVal fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(sub)
+pub fn decode_event_key_val(sub: [u8]) -> EventKeyVal fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
     let v = EventKeyVal.empty(sub[0..0])
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
@@ -519,8 +519,8 @@ pub fn decode_event_key_val(sub: [u8]) -> EventKeyVal fails { blawpy.error.Error
 pub fn decode_legacy_event_keys(
     body: [u8],
     mut out: [EventKeyVal],
-) -> (i32, [u8], u64) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+) -> (i32, [u8], u64) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let event_id: i32 = 0
     let event_name: [u8] = body[0..0]
     let count: u64 = 0
@@ -557,8 +557,8 @@ pub struct PlayerInfoWire {
     pub xuid: u64
 }
 
-pub fn decode_player_info(body: [u8]) -> PlayerInfoWire fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn decode_player_info(body: [u8]) -> PlayerInfoWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let p = PlayerInfoWire { has_userid: false, userid: 0, steamid: 0, xuid: 0 }
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?

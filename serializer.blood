@@ -1,4 +1,4 @@
-namespace blawpy.serializer
+namespace bloodhound.serializer
 
 // Flat, integer-indexed Source 2 serializer representation and decoder dispatch.
 // No Arc, no Box<Decoder>, no per-delta HashMap lookups.
@@ -75,7 +75,7 @@ pub struct ClassEntry {
 pub struct Schema {
     pub serializers: Vec<Serializer>
     pub ser_by_name: Map<str, i32>
-    pub qfloats: Vec<blawpy.quantized.QuantizedFloat>
+    pub qfloats: Vec<bloodhound.quantized.QuantizedFloat>
     pub classes: Vec<ClassEntry>
     pub class_id_bits: u32
     pub max_class_id: i32
@@ -105,7 +105,7 @@ priv fn build_f32_spec(
     high: f32,
     encode_flags: i32,
     var_encoder: str,
-    mut qfloats: Vec<blawpy.quantized.QuantizedFloat>,
+    mut qfloats: Vec<bloodhound.quantized.QuantizedFloat>,
 ) -> DecoderSpec {
     if var_name == "m_flSimulationTime" || var_name == "m_flAnimTime" {
         return DecoderSpec.scalar(DEC_F32_SIMTIME)
@@ -119,7 +119,7 @@ priv fn build_f32_spec(
     if bit_count == 0 || bit_count == 32 {
         return DecoderSpec.scalar(DEC_F32_NOSCALE)
     }
-    if blawpy.quantized.QuantizedFloat.build(bit_count, encode_flags, low, high) is .Some(qf) {
+    if bloodhound.quantized.QuantizedFloat.build(bit_count, encode_flags, low, high) is .Some(qf) {
         let idx = qfloats.len().to_u16()
         qfloats.push(qf)
         return DecoderSpec {
@@ -183,7 +183,7 @@ priv fn classify_field(
     encode_flags: i32,
     var_encoder: str,
     has_field_ser: bool,
-    mut qfloats: Vec<blawpy.quantized.QuantizedFloat>,
+    mut qfloats: Vec<bloodhound.quantized.QuantizedFloat>,
 ) -> DecoderSpec {
     // CS2 DecodeProfile: m_iClip1 is transmitted as ammo + 1
     if var_name == "m_iClip1" {
@@ -401,8 +401,8 @@ priv struct RawFlatSer {
     field_indices: Vec<i32>
 }
 
-priv fn decode_raw_flat_field(sub: [u8]) -> RawFlatField fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(sub)
+priv fn decode_raw_flat_field(sub: [u8]) -> RawFlatField fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
     let f = RawFlatField {
         var_type_sym: -1,
         var_name_sym: -1,
@@ -434,14 +434,14 @@ priv fn decode_raw_flat_field(sub: [u8]) -> RawFlatField fails { blawpy.error.Er
                 let n = cur.read_uvarint64()?
                 cur.skip(n)?
             }
-            _ => blawpy.wire.skip_field(mut cur, wt)?
+            _ => bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
     f
 }
 
-priv fn decode_raw_flat_ser(sub: [u8]) -> RawFlatSer fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(sub)
+priv fn decode_raw_flat_ser(sub: [u8]) -> RawFlatSer fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
     let name_sym: i32 = 0
     let field_indices: Vec<i32> = []
     while !cur.is_empty() {
@@ -455,12 +455,12 @@ priv fn decode_raw_flat_ser(sub: [u8]) -> RawFlatSer fails { blawpy.error.Error 
         } else if field == 3 && wt == 2 {
             let n = cur.read_uvarint64()?
             let (a, b) = cur.read_span(n)?
-            let pcur = blawpy.bits.ByteCursor.new(sub[a..b])
+            let pcur = bloodhound.bits.ByteCursor.new(sub[a..b])
             while !pcur.is_empty() {
                 field_indices.push(pcur.read_uvarint64()?.to_i32())
             }
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
     RawFlatSer { name_sym, field_indices }
@@ -471,8 +471,8 @@ priv fn sym_str(symbols: [str], idx: i32) -> str {
 }
 
 /// Parse `CsvcMsgFlattenedSerializer` bytes and install serializers into `schema`.
-pub fn Schema.install_send_tables(mut s: Schema, body: [u8]) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn Schema.install_send_tables(mut s: Schema, body: [u8]) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     let raw_sers: Vec<RawFlatSer> = []
     let symbols: Vec<str> = []
     let raw_fields: Vec<RawFlatField> = []
@@ -494,7 +494,7 @@ pub fn Schema.install_send_tables(mut s: Schema, body: [u8]) fails { blawpy.erro
             let (a, b) = cur.read_span(n)?
             raw_fields.push(decode_raw_flat_field(body[a..b])?)
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
 
@@ -519,7 +519,7 @@ pub fn Schema.install_send_tables(mut s: Schema, body: [u8]) fails { blawpy.erro
         for fi in 0..f_indices.len() {
             let fidx = f_indices[fi]
             if fidx < 0 || fidx.to_u64() >= raw_fields.len() {
-                fail blawpy.error.parse_err("serializer field index out of range")
+                fail bloodhound.error.parse_err("serializer field index out of range")
             }
             let ufi = fidx.to_u64()
             if cached_done[ufi] {
@@ -610,8 +610,8 @@ pub fn Schema.install_send_tables(mut s: Schema, body: [u8]) fails { blawpy.erro
 }
 
 /// Parse `CDemoClassInfo` bytes and install class entries into `schema`.
-pub fn Schema.install_class_info(mut s: Schema, body: [u8]) fails { blawpy.error.Error } {
-    let cur = blawpy.bits.ByteCursor.new(body)
+pub fn Schema.install_class_info(mut s: Schema, body: [u8]) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
     s.classes.clear()
     let max_id: i32 = 0
     while !cur.is_empty() {
@@ -622,7 +622,7 @@ pub fn Schema.install_class_info(mut s: Schema, body: [u8]) fails { blawpy.error
             let n = cur.read_uvarint64()?
             let (a, b) = cur.read_span(n)?
             let sub = body[a..b]
-            let scur = blawpy.bits.ByteCursor.new(sub)
+            let scur = bloodhound.bits.ByteCursor.new(sub)
             let cid: i32 = 0
             let net_name: str = ""
             let tbl_name: str = ""
@@ -634,13 +634,13 @@ pub fn Schema.install_class_info(mut s: Schema, body: [u8]) fails { blawpy.error
                     1 if swt == 0 => { cid = scur.read_uvarint64()?.to_i32() }
                     2 if swt == 2 => { let sn = scur.read_uvarint64()?; let (sa, sb) = scur.read_span(sn)?; net_name = std.text.from_utf8_lossy(sub[sa..sb]) }
                     3 if swt == 2 => { let sn = scur.read_uvarint64()?; let (sa, sb) = scur.read_span(sn)?; tbl_name = std.text.from_utf8_lossy(sub[sa..sb]) }
-                    _ => blawpy.wire.skip_field(mut scur, swt)?
+                    _ => bloodhound.wire.skip_field(mut scur, swt)?
                 }
             }
             if cid > max_id { max_id = cid }
             s.classes.push(ClassEntry { class_id: cid, network_name: net_name, table_name: tbl_name })
         } else {
-            blawpy.wire.skip_field(mut cur, wt)?
+            bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
     s.max_class_id = max_id
@@ -689,14 +689,14 @@ pub fn Schema.class_id_of(s: Schema, name: str) -> i32 {
 pub fn Schema.resolve_spec(
     s: Schema,
     ser_id: i32,
-    fp: blawpy.field_path.FieldPath,
-) -> DecoderSpec fails { blawpy.error.Error } {
+    fp: bloodhound.field_path.FieldPath,
+) -> DecoderSpec fails { bloodhound.error.Error } {
     let sers = s.serializers.view_of()
     let cur_ser = ser_id
     let idx0 = fp.d0.to_u64()
     let fields = sers[cur_ser.to_u64()].fields.view_of()
     if idx0 >= fields.len() {
-        fail blawpy.error.parse_err("field path root out of range")
+        fail bloodhound.error.parse_err("field path root out of range")
     }
     let f_spec = fields[idx0].spec
     let child = fields[idx0].child_ser
@@ -709,14 +709,14 @@ pub fn Schema.resolve_spec(
         let cfields = sers[child.to_u64()].fields.view_of()
         if f_spec.special == SPEC_DYN_ARRAY || f_spec.special == SPEC_DYN_SER_ARRAY {
             if cfields.is_empty() {
-                fail blawpy.error.parse_err("empty dynamic array serializer")
+                fail bloodhound.error.parse_err("empty dynamic array serializer")
             }
             f_spec = cfields[0].spec
             child = cfields[0].child_ser
         } else {
             let idx = fp.get(level).to_u64()
             if idx >= cfields.len() {
-                fail blawpy.error.parse_err("nested field path out of range")
+                fail bloodhound.error.parse_err("nested field path out of range")
             }
             f_spec = cfields[idx].spec
             child = cfields[idx].child_ser
@@ -757,7 +757,7 @@ pub fn Schema.resolve_parts(s: Schema, ser_id: i32, parts: [str], depth: u8) -> 
         let f = fields[fi]
         let .Some(consumed) = match_field_prefix(f.send_node, f.var_name, parts) else { continue }
         if consumed == parts.len() {
-            let fp = blawpy.field_path.FieldPath.init()
+            let fp = bloodhound.field_path.FieldPath.init()
             fp.d0 = fi.to_i16()
             return .Some(fp.pack())
         }
@@ -770,7 +770,7 @@ pub fn Schema.resolve_parts(s: Schema, ser_id: i32, parts: [str], depth: u8) -> 
                 if elem_idx >= cfields.len() { continue }
                 let after = consumed + 1
                 if after == parts.len() {
-                    let fp = blawpy.field_path.FieldPath.init()
+                    let fp = bloodhound.field_path.FieldPath.init()
                     fp.d0 = fi.to_i16()
                     fp.d1 = arr_idx.to_i16()
                     fp.last = 1
@@ -779,8 +779,8 @@ pub fn Schema.resolve_parts(s: Schema, ser_id: i32, parts: [str], depth: u8) -> 
                 let inner_ser = cfields[elem_idx].child_ser
                 if inner_ser >= 0 {
                     if s.resolve_parts(inner_ser, parts[after..parts.len()], depth + 2) is .Some(sub_key) {
-                        let sub = blawpy.field_path.unpack_field_path(sub_key)
-                        let fp = blawpy.field_path.FieldPath.init()
+                        let sub = bloodhound.field_path.unpack_field_path(sub_key)
+                        let fp = bloodhound.field_path.FieldPath.init()
                         fp.d0 = fi.to_i16()
                         fp.d1 = arr_idx.to_i16()
                         fp.last = 2 + sub.last
@@ -797,8 +797,8 @@ pub fn Schema.resolve_parts(s: Schema, ser_id: i32, parts: [str], depth: u8) -> 
         }
         if f.child_ser >= 0 {
             if s.resolve_parts(f.child_ser, parts[consumed..parts.len()], depth + 1) is .Some(sub_key) {
-                let sub = blawpy.field_path.unpack_field_path(sub_key)
-                let fp = blawpy.field_path.FieldPath.init()
+                let sub = bloodhound.field_path.unpack_field_path(sub_key)
+                let fp = bloodhound.field_path.FieldPath.init()
                 fp.d0 = fi.to_i16()
                 fp.last = 1 + sub.last
                 let k: u8 = 0
@@ -817,9 +817,9 @@ pub fn Schema.resolve_parts(s: Schema, ser_id: i32, parts: [str], depth: u8) -> 
 pub fn skip_scalar_kind(
     kind: u8,
     qf_idx: u16,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) fails { bloodhound.error.Error } {
     match kind {
         0 => { br.skip_bits(1)? }
         1 | 2 => { br.skip_varint()? }
@@ -837,9 +837,9 @@ pub fn skip_scalar_kind(
 
 pub fn skip_field_value(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) fails { bloodhound.error.Error } {
     match spec.kind {
         0 => { br.skip_bits(1)? }
         1 | 2 => { br.skip_varint()? }
@@ -908,10 +908,10 @@ pub fn skip_field_value(
 pub fn decode_f32_scalar(
     kind: u8,
     qf_idx: u16,
-    qfloats: [blawpy.quantized.QuantizedFloat],
+    qfloats: [bloodhound.quantized.QuantizedFloat],
     tick_interval: f32,
-    mut br: blawpy.bits.BitCursor,
-) -> f32 fails { blawpy.error.Error } {
+    mut br: bloodhound.bits.BitCursor,
+) -> f32 fails { bloodhound.error.Error } {
     match kind {
         6 => br.read_f32()?
         7 => br.read_uvarint32()?.to_f32() * tick_interval
@@ -924,9 +924,9 @@ pub fn decode_f32_scalar(
 
 pub fn decode_i64_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> i64 fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> i64 fails { bloodhound.error.Error } {
     match spec.kind {
         0 => if br.read_bool()? { 1 } else { 0 }
         1 => br.read_varint64()?
@@ -947,9 +947,9 @@ pub fn decode_i64_field(
 
 pub fn decode_u64_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> u64 fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> u64 fails { bloodhound.error.Error } {
     match spec.kind {
         0 => if br.read_bool()? { 1 } else { 0 }
         1 => br.read_varint64()?.to_u64()
@@ -970,9 +970,9 @@ pub fn decode_u64_field(
 
 pub fn decode_bool_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> bool fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> bool fails { bloodhound.error.Error } {
     match spec.kind {
         0 => br.read_bool()?
         19 => {
@@ -989,10 +989,10 @@ pub fn decode_bool_field(
 
 pub fn decode_f32_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
+    qfloats: [bloodhound.quantized.QuantizedFloat],
     tick_interval: f32,
-    mut br: blawpy.bits.BitCursor,
-) -> f32 fails { blawpy.error.Error } {
+    mut br: bloodhound.bits.BitCursor,
+) -> f32 fails { bloodhound.error.Error } {
     match spec.kind {
         6 | 7 | 8 | 9 | 10 => decode_f32_scalar(spec.kind, spec.qf_idx, qfloats, tick_interval, mut br)?
         _ => {
@@ -1004,9 +1004,9 @@ pub fn decode_f32_field(
 
 pub fn decode_qangle_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
-) -> [f32; 3] fails { blawpy.error.Error } {
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> [f32; 3] fails { bloodhound.error.Error } {
     match spec.kind {
         20 => {
             let rx = br.read_bool()?
@@ -1034,10 +1034,10 @@ pub fn decode_qangle_field(
 
 pub fn decode_string_field(
     spec: DecoderSpec,
-    qfloats: [blawpy.quantized.QuantizedFloat],
-    mut br: blawpy.bits.BitCursor,
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
     mut scratch: std.bytes.Bytes,
-) -> str fails { blawpy.error.Error } {
+) -> str fails { bloodhound.error.Error } {
     if spec.kind == DEC_STRING {
         br.read_string_into_bytes(mut scratch)?
         return std.text.from_utf8_lossy(scratch.view_of())

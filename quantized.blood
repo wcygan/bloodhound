@@ -1,4 +1,4 @@
-namespace blawpy.quantized
+namespace bloodhound.quantized
 
 // Exact port of Valve's CQuantizedFloatDecoder (matches pbdems2 bit-for-bit).
 
@@ -151,7 +151,7 @@ pub fn QuantizedFloat.build(
 }
 
 @inline(always)
-pub fn QuantizedFloat.decode(qf: QuantizedFloat, mut br: blawpy.bits.BitCursor) -> f32 fails { blawpy.error.Error } {
+pub fn QuantizedFloat.decode(qf: QuantizedFloat, mut br: bloodhound.bits.BitCursor) -> f32 fails { bloodhound.error.Error } {
     let efs = qf.encode_flags.to_i32()
     if (efs & QFE_ROUNDDOWN) != 0 && br.read_bool()? {
         return qf.low_value
@@ -168,7 +168,7 @@ pub fn QuantizedFloat.decode(qf: QuantizedFloat, mut br: blawpy.bits.BitCursor) 
 }
 
 @inline(always)
-pub fn QuantizedFloat.skip(qf: QuantizedFloat, mut br: blawpy.bits.BitCursor) fails { blawpy.error.Error } {
+pub fn QuantizedFloat.skip(qf: QuantizedFloat, mut br: bloodhound.bits.BitCursor) fails { bloodhound.error.Error } {
     let efs = qf.encode_flags.to_i32()
     if (efs & QFE_ROUNDDOWN) != 0 && br.read_bool()? { return }
     if (efs & QFE_ROUNDUP) != 0 && br.read_bool()? { return }
