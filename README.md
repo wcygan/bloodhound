@@ -1,14 +1,17 @@
 <p align="center">
-  <img src="assets/brand/logo.png" alt="Bloodhound — CS2 demo parser &amp; spatial analytics in Blood" width="560" />
-</p>
-
-<p align="center">
-  <em>Every match leaves a trail.</em>
+  <img src="assets/brand/logo.png" alt="Bloodhound — CS2 demo parser &amp; spatial analytics in Blood" width="520" />
 </p>
 
 <p align="center">
   <strong>A ~100× faster Counter-Strike 2 demo parser &amp; spatial analytics engine, written from scratch in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong><br/>
   Full feature and column-level output parity with Rust <a href="https://docs.rs/awpy/3.7.0/awpy/"><code>awpy 3.7.0</code></a>.
+</p>
+
+<p align="center">
+  <a href="assets/bloodhound_intro.mp4">
+    <img src="assets/bloodhound_intro.gif" alt="Bloodhound vs awpy 3.7.0 — 98 full CS2 demos vs 1 demo in 2.82 seconds (1:1 real-time)" width="820" />
+  </a><br/>
+  <sub><a href="assets/bloodhound_intro.mp4">Watch 1080p60 with sound (MP4)</a> &nbsp;·&nbsp; 1:1 real-time on Apple M5 Max (18 cores)</sub>
 </p>
 
 <p align="center">
