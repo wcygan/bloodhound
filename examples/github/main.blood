@@ -1,0 +1,38 @@
+namespace consumer
+
+test "the fetched parser rejects a truncated demo" {
+    let result = try bloodhound.demo.verify_magic(b"PBDEMS2")
+    assert result.is_err()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: consumer <match.dem>")
+            return 2
+        }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+        let result = try {
+            let data = map.view_of()
+            let prep = bloodhound.demo.prepare_demo_par(data)?
+            let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+            bloodhound.demo.parse_match(data, prep, mask, .Some(4))?
+        }
+        let closed = try std.ReadMap.close(move map)
+        if closed.is_err() {
+            std.sys.Stdio.eprintln("could not close demo")
+            return 1
+        }
+        match move result {
+            .Err(_) => {
+                std.sys.Stdio.eprintln("could not parse demo")
+                1
+            }
+            .Ok(m) => {
+                std.sys.Stdio.write_out("rounds=${m.rounds.len()} kills=${m.kills.len()} rows=${m.snapshots.len()}\n")?
+                0
+            }
+        }
+    }
+}
