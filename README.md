@@ -99,11 +99,11 @@ Cross-platform checks run in GitHub Actions under [`.github/workflows/`](.github
 ## Use Bloodhound as a library
 
 ```sh
-blood pkg add github:wcygan/bloodhound@decbcf718b75e3dfe0e8890469e4c755e40cb3fa \
+blood pkg add github:wcygan/bloodhound@769d4b0ac7b00df7e699baffa32e90cd40a4740b \
   --path=lib --name=bloodhound --caps=Fs --caps=Scheduler
 ```
 
-- Keep `package.blood` and `package.lock` together (`snappy` resolves automatically). This pin predates the latest optimizations.
+- Keep `package.blood` and `package.lock` together (`snappy` resolves automatically).
 - See the [standalone example](examples/github/main.blood) (verified by [examples/README.md](examples/README.md)) or the local [CLI package](cli/package.blood).
 
 ## What you can query
