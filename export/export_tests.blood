@@ -1,0 +1,397 @@
+namespace bloodhound.export
+
+priv fn sample_match() -> (bloodhound.datasets.MatchData, Vec<bloodhound.stats.PlayerStats>, Vec<str>) {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_mirage"
+    m.tickrate = 64.0
+    m.player_names.push("alice")
+    m.player_names.push("bob\t\"the\"\nbot\\1,x")
+
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 1000, official_end_tick: .None,
+        winner: 3, winner_side: "counter-terrorist",
+        reason: 7, reason_name: "bomb_defused", is_knife_round: false,
+    })
+    m.players.push(bloodhound.datasets.Player {
+        steamid: .Some(76561198000000001u64), name: .Some("alice"),
+        side: .Some("counter-terrorist"), team_clan_name: .Some("Team \"A\", Inc."),
+    })
+    m.players.push(bloodhound.datasets.Player {
+        steamid: .None, name: .None, side: .None, team_clan_name: .None,
+    })
+    m.kills.push(bloodhound.datasets.Kill {
+        tick: 500,
+        attacker_entity_id: .Some(1), attacker_entity_serial: .Some(42u32),
+        attacker_steamid: .Some(76561198000000001u64), attacker_name: .Some("alice"),
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .Some(10.5), attacker_y: .Some(-20.25), attacker_z: .Some(64.0),
+        victim_entity_id: .Some(2), victim_entity_serial: .Some(77u32),
+        victim_steamid: .Some(76561198000000002u64), victim_name: .Some("bob\t\"the\"\nbot\\1,x"),
+        victim_side: .Some("terrorist"),
+        victim_x: .Some(100.0), victim_y: .Some(200.0), victim_z: .Some(64.0),
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: true, assist_flash: false,
+        dominated: 0, noscope: false, penetrated: 1, revenge: 0, thrusmoke: true,
+        hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    })
+    m.damages.push(bloodhound.datasets.Damage {
+        tick: 499,
+        attacker_entity_id: .Some(1), attacker_entity_serial: .Some(42u32),
+        attacker_steamid: .Some(76561198000000001u64), attacker_name: .Some("alice"),
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .Some(10.5), attacker_y: .Some(-20.25), attacker_z: .Some(64.0),
+        victim_entity_id: .Some(2), victim_entity_serial: .Some(77u32),
+        victim_steamid: .Some(76561198000000002u64), victim_name: .Some("bob"),
+        victim_side: .Some("terrorist"),
+        victim_x: .Some(100.0), victim_y: .Some(200.0), victim_z: .Some(64.0),
+        weapon: "ak47", dmg_health: 109, dmg_armor: 0,
+        hitgroup: 1, hitgroup_name: "head",
+        health_pre: 100, health_post: 0, armor_pre: 100, armor_post: 100,
+    })
+    m.bomb.push(bloodhound.datasets.BombEvent {
+        tick: 600, event: "finish_plant",
+        entity_id: .Some(2), entity_serial: .Some(77u32),
+        steamid: .Some(76561198000000002u64), name: .Some("bob"),
+        bombsite: .Some("A"), x: .Some(1.0), y: .Some(2.0), z: .Some(3.0),
+    })
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 450,
+        attacker_entity_id: .Some(1), attacker_entity_serial: .Some(42u32),
+        attacker_steamid: .Some(76561198000000001u64), attacker_name: .Some("alice"),
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .Some(2), victim_entity_serial: .Some(77u32),
+        victim_steamid: .Some(76561198000000002u64), victim_name: .Some("bob"),
+        victim_side: .Some("terrorist"),
+        victim_x: .Some(50.0), victim_y: .Some(60.0), victim_z: .Some(70.0),
+        duration: 1.75,
+    })
+    m.shots.push(bloodhound.datasets.Shot {
+        tick: 499, entity_id: .Some(1), entity_serial: .Some(42u32),
+        steamid: .Some(76561198000000001u64), name: .Some("alice"),
+        side: .Some("counter-terrorist"),
+        x: .Some(10.5), y: .Some(-20.25), z: .Some(64.0),
+        pitch: .Some(1.5), yaw: .Some(90.0),
+        weapon: "ak47", scoped: .Some(false),
+        inaccuracy: .Some(0.01), num_bullets_remaining: .Some(29),
+    })
+    m.grenades.push(bloodhound.datasets.Grenade {
+        tick: 400, thrower_name: .Some("alice"), thrower_steamid: .Some(76561198000000001u64),
+        thrower_side: .Some("counter-terrorist"), grenade_type: "smoke",
+        entity_id: 300, entity_serial: 9u32,
+        x: 5.0, y: 6.0, z: 7.0, start_tick: 380, end_tick: 440,
+    })
+    m.fires.push(bloodhound.datasets.Fire {
+        start_tick: 410, end_tick: 850,
+        thrower_name: .Some("bob"), thrower_steamid: .Some(76561198000000002u64),
+        thrower_side: .Some("terrorist"), fire_type: "molotov",
+        entity_id: 301, entity_serial: 10u32, x: 8.0, y: 9.0, z: 10.0,
+    })
+    m.smokes.push(bloodhound.datasets.Smoke {
+        start_tick: 441, end_tick: 1500,
+        thrower_name: .Some("alice"), thrower_steamid: .Some(76561198000000001u64),
+        thrower_side: .Some("counter-terrorist"),
+        entity_id: 300, entity_serial: 9u32, x: 5.0, y: 6.0, z: 7.0,
+    })
+    m.item_events.push(bloodhound.datasets.ItemEvent {
+        tick: 150, entity_id: .Some(1), entity_serial: .Some(42u32),
+        action: "purchase", steamid: .Some(76561198000000001u64),
+        name: .Some("alice"), side: .Some("counter-terrorist"), item: "ak47",
+        x: .Some(0.0), y: .Some(0.0), z: .Some(0.0),
+        original_owner_steamid: .Some(76561198000000001u64),
+        cost: .Some(2700), near_buy_zone: .None,
+    })
+    m.chat.push(bloodhound.datasets.ChatMessage {
+        tick: 250, entity_index: .Some(1), name: .Some("bob\t\"the\"\nbot\\1,x"),
+        message: "gl\thf\n\"quoted\"\\end,ok", channel: .Some("Cstrike_Chat_All"),
+    })
+    m.round_economy.push(bloodhound.datasets.RoundEconomy {
+        round_num: 1, side: "counter-terrorist", equipment_value: 4000, buy_type: "pistol", n_players: 5,
+    })
+
+    // Row 0: reload=Some(true), silent_reload=Some(false), pos/vel present, active=ak47
+    let bits0: u16 = (1u16 << 0) | (1u16 << 10) | (1u16 << 11) | (1u16 << 12)
+    m.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 256, steamid: 76561198000000001u64, has_steamid: true, side: 3u8,
+        has_pos: true, x: 1.0, y: 2.0, z: 3.0,
+        has_vel: true, vx: 4.0, vy: 5.0, vz: 0.0, velocity: 6.403124,
+        pitch: 0.5, yaw: -90.0, health: 100, armor: 100,
+        equipment_value: 4000, equipment_value_round_start: 4000, money: 800,
+        active_weapon: bloodhound.tables.WPN_AK47,
+        primary_weapon: bloodhound.tables.WPN_AK47,
+        secondary_weapon: bloodhound.tables.WPN_USP_SILENCER,
+        he_grenades: 1, flashbangs: 2, smoke_grenades: 1, fire_grenades: 1, decoy_grenades: 0,
+        status_bits: bits0, flash_duration: 0.0, name_idx: 0u16, inventory_mask: 0u64,
+    })
+    // Row 1: reload=None, silent_reload=Some(true), no steamid/pos/vel/weapons/name/side
+    let bits1: u16 = (1u16 << 12) | (1u16 << 13) | (1u16 << 9)
+    m.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 256, steamid: 0u64, has_steamid: false, side: 0u8,
+        has_pos: false, x: 0.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0, health: 0, armor: 0,
+        equipment_value: 0, equipment_value_round_start: 0, money: 0,
+        active_weapon: 0u8, primary_weapon: 0u8, secondary_weapon: 0u8,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: bits1, flash_duration: 2.25, name_idx: 0xFFFFu16, inventory_mask: 0u64,
+    })
+
+    let st: Vec<bloodhound.stats.PlayerStats> = [
+        bloodhound.stats.PlayerStats {
+            steamid: 76561198000000001u64, name: "alice", rounds_played: 1,
+            kills: 1, deaths: 0, assists: 0, flash_assists: 0,
+            headshot_kills: 1, headshot_pct: 100.0,
+            opening_kills: 1, opening_deaths: 0, traded_deaths: 0,
+            multikill_2k: 0, multikill_3k: 0, multikill_4k: 0, multikill_5k: 0,
+            kast: 100.0, adr: 100.0, clutches_played: 0, clutches_won: 0,
+            clutch_1v1: 0, clutch_1v2: 0, clutch_1v3: 0, clutch_1v4: 0, clutch_1v5: 0,
+            utility_damage: 0, flashes_thrown: 1, enemies_flashed: 1, flash_duration_dealt: 1.75,
+        }
+    ]
+    let invs: Vec<str> = [
+        "ak47,usp_silencer,knife,hegrenade,flashbang,flashbang",
+        "",
+    ]
+    (move m, move st, move invs)
+}
+
+test "all 15 datasets round-trip through Arrow IPC file format" {
+    let (m, st, invs) = sample_match()
+    let opts = arrow.IpcWriteOptions {}
+    let all = all_datasets()
+    for i in 0u64..15u64 {
+        let d = all[i]
+        let expected_schema = schema_for(d)
+        let bytes = try encode_dataset_ipc(d, m, st.view_of(), invs.view_of(), opts)
+        assert(bytes.is_ok())
+        let .Ok(raw) = bytes else { return }
+        let read_res = try arrow.read_file(raw.view_of())
+        assert(read_res.is_ok())
+        let .Ok((got_schema, batches)) = read_res else { return }
+        assert(got_schema == expected_schema)
+        assert(batches.len() == 1u64)
+        let expected_rows: u64 = if d is .Players | .Snapshots { 2u64 } else { 1u64 }
+        assert(batches[0u64].num_rows() == expected_rows)
+    }
+}
+
+test "empty match round-trips all 15 Arrow IPC schemas with zero rows" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let st: Vec<bloodhound.stats.PlayerStats> = []
+    let invs: Vec<str> = []
+    let opts = arrow.IpcWriteOptions {}
+    let all = all_datasets()
+    for i in 0u64..15u64 {
+        let d = all[i]
+        let raw = try encode_dataset_ipc(d, m, st.view_of(), invs.view_of(), opts)
+        let .Ok(bytes) = raw else { assert(false); return }
+        let .Ok((got_schema, batches)) = try arrow.read_file(bytes.view_of()) else {
+            assert(false)
+            return
+        }
+        assert(got_schema == schema_for(d))
+        assert(batches.len() == 1u64)
+        assert(batches[0u64].num_rows() == 0u64)
+    }
+}
+
+test "snapshots Arrow IPC preserves reload flags, nulls, and inventory" {
+    let (m, st, invs) = sample_match()
+    let .Ok(raw) = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), invs.view_of(), arrow.IpcWriteOptions {}) else {
+        assert(false)
+        return
+    }
+    let .Ok((_, batches)) = try arrow.read_file(raw.view_of()) else {
+        assert(false)
+        return
+    }
+    let b = batches[0u64]
+    let .Some(r_col) = b.column_by_name("is_reloading") else { assert(false); return }
+    let .Some(sr_col) = b.column_by_name("is_silent_reloading") else { assert(false); return }
+    let .Some(inv_col) = b.column_by_name("inventory") else { assert(false); return }
+    let .Some(side_col) = b.column_by_name("side") else { assert(false); return }
+    assert(r_col.null_count() == 1u64)
+    assert(r_col.is_valid(0u64) && r_col.is_null(1u64))
+    assert(sr_col.null_count() == 0u64)
+    assert(inv_col.null_count() == 0u64)
+    assert(side_col.null_count() == 1u64)
+
+    // Without inventories, inventory column is all null while schema stays 40 cols
+    let empty_inv: Vec<str> = []
+    let .Ok(raw2) = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), empty_inv.view_of(), arrow.IpcWriteOptions {}) else {
+        assert(false)
+        return
+    }
+    let .Ok((s2, b2)) = try arrow.read_file(raw2.view_of()) else { assert(false); return }
+    assert(s2.num_fields() == 40u64)
+    let .Some(inv_col2) = b2[0u64].column_by_name("inventory") else { assert(false); return }
+    assert(inv_col2.null_count() == 2u64)
+
+    // Mismatched inventory length fails closed
+    let short_inv: Vec<str> = ["ak47"]
+    let bad = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), short_inv.view_of(), arrow.IpcWriteOptions {})
+    assert(bad.is_err())
+}
+
+test "Arrow IPC stream format and LZ4 compression round-trip" {
+    let (m, st, invs) = sample_match()
+    let .Ok(stream_bytes) = try encode_dataset_stream_ipc(.Kills, m, st.view_of(), invs.view_of(), arrow.IpcWriteOptions {}) else {
+        assert(false)
+        return
+    }
+    let .Ok((schema, batches)) = try arrow.read_stream(stream_bytes.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(schema == kills_schema())
+    assert(batches.len() == 1u64 && batches[0u64].num_rows() == 1u64)
+
+    let lz4_opts = arrow.IpcWriteOptions { alignment: 64u64, compression: arrow.IpcCompression.Lz4Frame }
+    let .Ok(comp_bytes) = try encode_dataset_ipc(.Snapshots, m, st.view_of(), invs.view_of(), lz4_opts) else {
+        assert(false)
+        return
+    }
+    let .Ok((cs, cb)) = try arrow.read_file(comp_bytes.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(cs == snapshots_schema())
+    assert(cb[0u64].num_rows() == 2u64)
+}
+
+test "BHIP bundle packs multiple Arrow IPC tables with aligned offsets" {
+    let (m, st, invs) = sample_match()
+    let .Ok(bundle) = try encode_match_bundle_ipc(
+        m, st.view_of(), [.Rounds, .Chat, .Snapshots], invs.view_of(), arrow.IpcWriteOptions {},
+    ) else {
+        assert(false)
+        return
+    }
+    let bv = bundle.view_of()
+    assert(bv.len() > 16u64)
+    assert(bv[0u64] == 'B' && bv[1u64] == 'H' && bv[2u64] == 'I' && bv[3u64] == 'P')
+    assert(std.bytes.load_u32_le(bv, 4u64) == 1u32)
+    assert(std.bytes.load_u32_le(bv, 8u64) == 3u32)
+    // Verify first entry offset points to ARROW1 magic
+    let name_len = std.bytes.load_u32_le(bv, 16u64).to_u64()
+    let data_off = std.bytes.load_u64_le(bv, 20u64)
+    let data_len = std.bytes.load_u64_le(bv, 28u64)
+    assert(name_len == 6u64)
+    assert((data_off & 7u64) == 0u64)
+    let .Ok((_, batches)) = try arrow.read_file(bv[data_off..data_off + data_len]) else {
+        assert(false)
+        return
+    }
+    assert(batches[0u64].num_rows() == 1u64)
+}
+
+test "CSV, TSV, and JSONL properly escape tabs, newlines, quotes, backslashes, and commas" {
+    let (m, st, invs) = sample_match()
+    let csv_bytes = encode_dataset_csv(.Chat, m, st.view_of(), invs.view_of(), true)
+    let .Ok(csv_s) = try std.text.from_utf8(csv_bytes) else { assert(false); return }
+    assert(csv_s.starts_with("tick,entity_index,name,message,channel\n"))
+    assert(csv_s.contains("\"bob\t\"\"the\"\"\nbot\\1,x\""))
+    assert(csv_s.contains("\"gl\thf\n\"\"quoted\"\"\\end,ok\""))
+
+    let tsv_bytes = encode_dataset_tsv(.Chat, m, st.view_of(), invs.view_of(), true)
+    let .Ok(tsv_s) = try std.text.from_utf8(tsv_bytes) else { assert(false); return }
+    assert(tsv_s.starts_with("tick\tentity_index\tname\tmessage\tchannel\n"))
+    // Exactly 2 lines (header + 1 chat row) despite embedded newline in chat message!
+    let lines = tsv_s.lines()
+    assert(lines.len() == 2u64)
+    let cols = lines[1u64].split("\t")
+    assert(cols.len() == 5u64)
+    assert(cols[3u64] == "gl\\thf\\n\"quoted\"\\\\end,ok")
+
+    let jsonl_bytes = encode_dataset_jsonl(.Chat, m, st.view_of(), invs.view_of())
+    let .Ok(jsonl_s) = try std.text.from_utf8(jsonl_bytes) else { assert(false); return }
+    let jlines = jsonl_s.lines()
+    assert(jlines.len() == 1u64)
+    let jline_bytes = std.bytes.of_str(jlines[0u64])
+    let cur = std.json.Cursor.new(jline_bytes.view_of())
+    let .Ok(msg_cur) = try cur.field("message") else { assert(false); return }
+    assert((msg_cur.as_str() ?? "") == "gl\thf\n\"quoted\"\\end,ok")
+}
+
+test "JSONL emits null for non-finite floats" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 1,
+        attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .None,
+        attacker_name: .None, attacker_side: .None,
+        attacker_x: .Some(std.f32.NAN), attacker_y: .Some(std.f32.INFINITY), attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .None,
+        victim_name: .None, victim_side: .None,
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 1.0,
+    })
+    let st: Vec<bloodhound.stats.PlayerStats> = []
+    let invs: Vec<str> = []
+    let bytes = encode_dataset_jsonl(.Blinds, m, st.view_of(), invs.view_of())
+    let .Ok(s) = try std.text.from_utf8(bytes) else { assert(false); return }
+    assert(s.contains("\"attacker_x\":null"))
+    assert(s.contains("\"attacker_y\":null"))
+    assert(s.contains("\"duration\":1.0"))
+}
+
+test "grenades and fires Arrow schemas rename type column to match awpy 3.7.0" {
+    let gs = grenades_schema()
+    assert(gs.index_of("type").is_some())
+    assert(gs.index_of("grenade_type").is_none())
+    let fs = fires_schema()
+    assert(fs.index_of("type").is_some())
+    assert(fs.index_of("fire_type").is_none())
+}
+
+test "Dataset and ExportFormat parsing and mask computation" {
+    let all = all_datasets()
+    for i in 0u64..15u64 {
+        let d = all[i]
+        assert(Dataset.from_name(d.name()) == .Some(d))
+    }
+    assert(Dataset.from_name("unknown").is_none())
+    assert(ExportFormat.from_name("arrow") == .Some(.Arrow))
+    assert(ExportFormat.from_name("feather") == .Some(.Arrow))
+    assert(ExportFormat.from_name("ipc") == .Some(.Arrow))
+    assert(ExportFormat.from_name("csv") == .Some(.Csv))
+    assert(ExportFormat.from_name("tsv") == .Some(.Tsv))
+    assert(ExportFormat.from_name("jsonl") == .Some(.Jsonl))
+    assert(ExportFormat.from_name("parquet").is_none())
+    let empty_ds: Vec<Dataset> = []
+    assert(mask_for_datasets(empty_ds.view_of()).bits == bloodhound.datasets.DS_ALL)
+}
+
+test "write_match exports all 15 datasets in Arrow, CSV, TSV, and JSONL" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bh_export_") else { assert(false); return }
+        let (m, st, invs) = sample_match()
+        let base = tmp.path()
+
+        let formats: [ExportFormat; 4] = [.Arrow, .Csv, .Tsv, .Jsonl]
+        for fi in 0u64..4u64 {
+            let fmt = formats[fi]
+            let out_dir = std.path.join(base, fmt.extension())
+            let opts = ExportOptions { format: fmt }
+            let res = try write_match(out_dir, m, st.view_of(), invs.view_of(), opts)
+            assert(res.is_ok())
+            let all = all_datasets()
+            for di in 0u64..15u64 {
+                let p = std.path.join(out_dir, "${all[di].name()}.${fmt.extension()}")
+                let .Ok(ex) = try std.sys.Fs.exists(p) else { assert(false); return }
+                assert(ex)
+            }
+        }
+        // Verify written Arrow file reads back
+        let kills_path = std.path.join(std.path.join(base, "arrow"), "kills.arrow")
+        let .Ok(raw) = try std.sys.Fs.read(kills_path) else { assert(false); return }
+        let .Ok((schema, batches)) = try arrow.read_file(raw.view_of()) else { assert(false); return }
+        assert(schema == kills_schema())
+        assert(batches[0u64].num_rows() == 1u64)
+
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}

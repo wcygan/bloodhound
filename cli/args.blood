@@ -1,0 +1,1110 @@
+namespace cli
+
+// Pure CLI argument parsing, validation, dataset selection, and help text.
+
+pub const CLI_VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    Arrow
+    Tsv
+    Csv
+    Jsonl
+    Bhc
+}
+
+pub fn ExportFormat.as_str(f: ExportFormat) -> str {
+    match f {
+        .Arrow => "arrow"
+        .Tsv => "tsv"
+        .Csv => "csv"
+        .Jsonl => "jsonl"
+        .Bhc => "bhc"
+    }
+}
+
+priv fn parse_export_format(s: str) -> Result<ExportFormat, str> {
+    match s {
+        "arrow" | "feather" | "ipc" => .Ok(ExportFormat.Arrow)
+        "tsv" => .Ok(ExportFormat.Tsv)
+        "csv" => .Ok(ExportFormat.Csv)
+        "jsonl" | "ndjson" => .Ok(ExportFormat.Jsonl)
+        "bhc" => .Ok(ExportFormat.Bhc)
+        _ => .Err("unknown format '${s}' (expected arrow|tsv|csv|jsonl|bhc)")
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Json
+    Tsv
+}
+
+priv fn parse_output_format(s: str) -> Result<OutputFormat, str> {
+    match s {
+        "json" => .Ok(OutputFormat.Json)
+        "tsv" => .Ok(OutputFormat.Tsv)
+        _ => .Err("unknown output format '${s}' (expected json|tsv)")
+    }
+}
+
+// Dataset selector flags for user-facing export/batch commands.
+@derive(Copy, Eq)
+pub struct DatasetSelection {
+    pub bits: u32
+    pub include_stats: bool
+}
+
+pub const SEL_ROUNDS: u32 = 1 << 0
+pub const SEL_PLAYERS: u32 = 1 << 1
+pub const SEL_KILLS: u32 = 1 << 2
+pub const SEL_DAMAGES: u32 = 1 << 3
+pub const SEL_BOMB: u32 = 1 << 4
+pub const SEL_BLINDS: u32 = 1 << 5
+pub const SEL_SHOTS: u32 = 1 << 6
+pub const SEL_GRENADES: u32 = 1 << 7
+pub const SEL_FIRES: u32 = 1 << 8
+pub const SEL_SMOKES: u32 = 1 << 9
+pub const SEL_ITEM_EVENTS: u32 = 1 << 10
+pub const SEL_CHAT: u32 = 1 << 11
+pub const SEL_ROUND_ECONOMY: u32 = 1 << 12
+pub const SEL_PLAYER_STATS: u32 = 1 << 13
+pub const SEL_SNAPSHOTS: u32 = 1 << 14
+
+pub const SEL_ALL: u32 = (1 << 15) - 1
+
+pub fn DatasetSelection.all() -> DatasetSelection {
+    DatasetSelection { bits: SEL_ALL, include_stats: true }
+}
+
+pub fn DatasetSelection.has(sel: DatasetSelection, flag: u32) -> bool {
+    (sel.bits & flag) != 0
+}
+
+pub fn DatasetSelection.count(sel: DatasetSelection) -> u64 {
+    let n: u64 = 0
+    for i in 0..15 {
+        if (sel.bits & (1 << i.to_u32())) != 0 { n += 1 }
+    }
+    n
+}
+
+pub fn DatasetSelection.to_parse_mask(sel: DatasetSelection) -> bloodhound.datasets.DatasetMask {
+    let bits: u32 = 0
+    if sel.has(SEL_ROUNDS) { bits |= bloodhound.datasets.DS_ROUNDS }
+    if sel.has(SEL_PLAYERS) { bits |= bloodhound.datasets.DS_PLAYERS }
+    if sel.has(SEL_KILLS) { bits |= bloodhound.datasets.DS_KILLS }
+    if sel.has(SEL_DAMAGES) { bits |= bloodhound.datasets.DS_DAMAGES }
+    if sel.has(SEL_BOMB) { bits |= bloodhound.datasets.DS_BOMB }
+    if sel.has(SEL_BLINDS) { bits |= bloodhound.datasets.DS_BLINDS }
+    if sel.has(SEL_SHOTS) { bits |= bloodhound.datasets.DS_SHOTS }
+    if sel.has(SEL_GRENADES) { bits |= bloodhound.datasets.DS_GRENADES }
+    if sel.has(SEL_FIRES) { bits |= bloodhound.datasets.DS_FIRES }
+    if sel.has(SEL_SMOKES) { bits |= bloodhound.datasets.DS_SMOKES }
+    if sel.has(SEL_ITEM_EVENTS) { bits |= bloodhound.datasets.DS_ITEM_EVENTS }
+    if sel.has(SEL_CHAT) { bits |= bloodhound.datasets.DS_CHAT }
+    if sel.has(SEL_ROUND_ECONOMY) { bits |= bloodhound.datasets.DS_ECONOMY }
+    if sel.has(SEL_SNAPSHOTS) { bits |= bloodhound.datasets.DS_SNAPSHOTS }
+    if sel.has(SEL_PLAYER_STATS) && sel.include_stats {
+        bits |= bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_DAMAGES | bloodhound.datasets.DS_BLINDS
+        if !sel.has(SEL_SHOTS) {
+            bits |= bloodhound.datasets.DS_SHOTS_LITE
+        }
+    }
+    bloodhound.datasets.DatasetMask.of(bits)
+}
+
+priv fn parse_dataset_list(spec: str) -> Result<DatasetSelection, str> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .Err("empty --datasets list")
+    }
+    if trimmed == "all" {
+        return .Ok(DatasetSelection.all())
+    }
+    let parts = trimmed.split(",")
+    let bits: u32 = 0
+    for raw in parts {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        match name {
+            "all" => { bits |= SEL_ALL }
+            "rounds" => { bits |= SEL_ROUNDS }
+            "players" => { bits |= SEL_PLAYERS }
+            "kills" => { bits |= SEL_KILLS }
+            "damages" => { bits |= SEL_DAMAGES }
+            "bomb" => { bits |= SEL_BOMB }
+            "blinds" => { bits |= SEL_BLINDS }
+            "shots" => { bits |= SEL_SHOTS }
+            "grenades" => { bits |= SEL_GRENADES }
+            "fires" => { bits |= SEL_FIRES }
+            "smokes" => { bits |= SEL_SMOKES }
+            "item_events" | "items" => { bits |= SEL_ITEM_EVENTS }
+            "chat" => { bits |= SEL_CHAT }
+            "round_economy" | "economy" => { bits |= SEL_ROUND_ECONOMY }
+            "player_stats" | "stats" => { bits |= SEL_PLAYER_STATS }
+            "snapshots" | "snapshots_64" => { bits |= SEL_SNAPSHOTS }
+            "events" => { bits |= SEL_KILLS | SEL_DAMAGES | SEL_BOMB | SEL_BLINDS | SEL_SHOTS }
+            "projectiles" => { bits |= SEL_GRENADES | SEL_FIRES | SEL_SMOKES }
+            _ => {
+                return .Err("unknown dataset '${name}' (expected all|rounds|players|kills|damages|bomb|blinds|shots|grenades|fires|smokes|item_events|chat|round_economy|player_stats|snapshots)")
+            }
+        }
+    }
+    if bits == 0 {
+        return .Err("empty --datasets list")
+    }
+    .Ok(DatasetSelection { bits, include_stats: (bits & SEL_PLAYER_STATS) != 0 })
+}
+
+// --- Option structs ---
+
+pub struct ExportOpts {
+    pub demo_path: str
+    pub out_dir: str
+    pub format: ExportFormat
+    pub datasets: DatasetSelection
+    pub tick_step: i32
+    pub with_inventory: bool
+    pub workers: Option<u64>
+    pub no_stats: bool
+}
+
+pub struct InfoOpts {
+    pub demo_path: str
+    pub convars: bool
+    pub json: bool
+}
+
+pub struct BatchOpts {
+    pub inputs: Vec<str>
+    pub out_dir: str
+    pub format: ExportFormat
+    pub datasets: DatasetSelection
+    pub tick_step: i32
+    pub with_inventory: bool
+    pub workers: Option<u64>
+    pub concurrency: Option<u64>
+    pub no_stats: bool
+}
+
+pub struct SpatialAreasOpts {
+    pub nav_path: str
+    pub points: Vec<[f32; 3]>
+    pub demo_path: Option<str>
+    pub tick_step: i32
+    pub format: OutputFormat
+}
+
+pub struct SpatialPathOpts {
+    pub nav_path: str
+    pub pairs: Vec<(u32, u32)>
+    pub from_pos: Option<[f32; 3]>
+    pub to_pos: Option<[f32; 3]>
+    pub weight: bloodhound.nav.PathWeight
+    pub format: OutputFormat
+}
+
+pub struct SpatialControlOpts {
+    pub nav_path: str
+    pub mesh_path: Option<str>
+    pub demo_path: Option<str>
+    pub tick_step: i32
+    pub max_ticks: u64
+    pub observers: Vec<bloodhound.map_control.Observer>
+    pub occluders: Vec<bloodhound.map_control.Occluder>
+    pub rays: Vec<([f32; 3], [f32; 3])>
+    pub params: bloodhound.map_control.Params
+    pub all_pairs: bool
+    pub format: OutputFormat
+}
+
+pub enum SpatialCommand {
+    Areas { opts: SpatialAreasOpts }
+    Path { opts: SpatialPathOpts }
+    Raycast { opts: SpatialControlOpts }
+    Vision { opts: SpatialControlOpts }
+    Reachability { opts: SpatialControlOpts }
+}
+
+pub enum CliCommand {
+    Help { topic: Option<str> }
+    Version
+    Export { opts: ExportOpts }
+    Info { opts: InfoOpts }
+    Spatial { cmd: SpatialCommand }
+    Batch { opts: BatchOpts }
+    // Legacy benchmark & dump commands (100% backwards-compatible)
+    Bench { path: str, workers: Option<u64>, iters: u64, cold: bool }
+    BenchSingle { path: str, which: str, workers: Option<u64> }
+    BenchQuery { path: str, mode: str, check: Option<str> }
+    Dump { path: str, out_dir: str, workers: Option<u64> }
+    BenchSpatial { path: str, nav: str, mesh: str, check: Option<str> }
+    BenchCache { path: str, cache_path: str }
+}
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8
+}
+
+priv fn cli_err(message: str) -> CliError {
+    CliError { message: message.clone(), exit_code: 2 }
+}
+
+// --- Help text ---
+
+priv fn top_level_help() -> str {
+"""
+Bloodhound for CS2 ${CLI_VERSION} — CS2 demo parser and spatial analytics engine
+
+Usage:
+  bloodhound <command> [options]
+  bloodhound --help | -h | help [command]
+  bloodhound --version | -V
+
+Commands:
+  export <demo.dem> --out <dir> [options]   Export datasets (alias: parse)
+  info <demo.dem> [--convars] [--json]      Print header, rounds, roster, convars
+  spatial <subcommand> [options]            Query nav areas, paths, occlusion, map control
+  batch <dir-or-demos...> --out <dir>       Export multiple demos in one run
+  help [command]                            Show help for a command
+
+Benchmark / legacy commands:
+  bench <demo.dem> [workers] [iters]        Warm full-match benchmark
+  bench-cold <demo.dem> [workers]           Cold full-match benchmark
+  bench-single <demo.dem> [set] [workers]   Single-projection benchmark
+  bench-query <demo.dem> <mode> [check]     Selective snapshot query benchmark
+  dump <demo.dem> [out_dir] [workers]       Dump 15 headerless TSV tables
+  bench-spatial <dem> <nav> <mesh> [check]  Spatial benchmark and parity check
+  bench-cache <demo.dem> [cache.bhc]        BHND v2 cache benchmark
+
+Run 'bloodhound help <command>' for detailed options.
+"""
+}
+
+priv fn command_help(topic: str) -> Result<str, str> {
+    match topic {
+        "export" | "parse" => .Ok(
+"""
+Usage: bloodhound export <demo.dem> --out <dir> [options]
+Alias: bloodhound parse <demo.dem> --out <dir> [options]
+
+Options:
+  --out <dir>                  Output directory (or .bhc file path with --format bhc)
+  --format <fmt>               arrow | tsv | csv | jsonl | bhc (default: tsv)
+  --datasets <list>            all or comma-separated dataset names (default: all)
+  --tick-step <n>              Snapshot tick interval >= 1 (default: 64)
+  --with-inventory             Include exact slot-ordered snapshot inventory
+  --workers <n>                Worker count >= 1 (default: BLOOD_THREADS / auto)
+  --no-stats                   Skip computing player_stats
+
+Datasets:
+  rounds, players, kills, damages, bomb, blinds, shots, grenades,
+  fires, smokes, item_events, chat, round_economy, player_stats, snapshots
+  (group aliases: events, projectiles, items, economy, stats)
+"""
+        )
+        "info" => .Ok(
+"""
+Usage: bloodhound info <demo.dem> [--convars] [--json]
+
+Prints file header (map, server, client, build, game directory),
+file info (playback ticks/time/frames, tickrate), keyframe count,
+round count and scores, player roster, and optional server convars.
+
+Options:
+  --convars                    Include server convars
+  --json                       Emit structured JSON output
+"""
+        )
+        "spatial" => .Ok(
+"""
+Usage: bloodhound spatial <areas|path|raycast|vision|reachability> [options]
+
+Subcommands:
+  areas <map.nav> (--point x,y,z | --points x,y,z;... | --demo <dem>)
+      Look up nav area IDs for 3D positions or demo snapshots.
+  path <map.nav> (--from <id> --to <id> | --from-pos x,y,z --to-pos x,y,z | --pairs a:b;...)
+      Compute nav paths (--weight distance|hops|size|time).
+  raycast <map.nav> <map.mesh> [--demo <dem> | --observers ... | --ray x1,y1,z1:x2,y2,z2]
+      Run ray occlusion checks or raycast map control.
+  vision <map.nav> <map.mesh> [--demo <dem> | --observers ...]
+      Run FOV-aware vision map control.
+  reachability <map.nav> [--demo <dem> | --observers ...] [--all-pairs]
+      Run travel-distance reachability map control.
+
+Common options:
+  --format json|tsv            Output format (default: json)
+  --demo <demo.dem>            Use live player positions from demo ticks
+  --tick-step <n>              Snapshot interval when using --demo (default: 64)
+  --max-ticks <n>              Limit demo control ticks (default: 100)
+  --observers <spec>           e.g. ct:0,0,0;t:500,200,0@90 (optional c=crouch, b=blind)
+  --smoke x,y,z,r              Add smoke occluder sphere (repeatable)
+  --fire x,y,z,r               Add fire occluder sphere (repeatable)
+  --fov <deg>                  Vision FOV degrees (default: 90)
+  --max-distance <d>           Optional max distance cutoff
+  --contest-margin <m>         Reachability contest margin (default: 200)
+  --eye-height <h>             Standing eye height (default: 64)
+  --crouch-eye-height <h>      Crouched eye height (default: 46)
+  --target-height <h>          Target point height (default: 46)
+"""
+        )
+        "batch" => .Ok(
+"""
+Usage: bloodhound batch <dir-or-demos...> --out <dir> [options]
+
+Exports every .dem file in the given paths/directories into <out>/<stem>/.
+
+Options:
+  --out <dir>                  Output directory (required)
+  --format <fmt>               arrow | tsv | csv | jsonl | bhc (default: tsv)
+  --datasets <list>            all or comma-separated dataset names (default: all)
+  --tick-step <n>              Snapshot tick interval >= 1 (default: 64)
+  --with-inventory             Include exact slot-ordered snapshot inventory
+  --workers <n>                Worker threads >= 1 (default: BLOOD_THREADS / auto)
+  --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
+  --no-stats                   Skip computing player_stats
+"""
+        )
+        "bench" | "bench-cold" => .Ok("Usage: bloodhound bench <demo.dem> [workers] [iters]\n       bloodhound bench-cold <demo.dem> [workers]\n")
+        "bench-single" => .Ok("Usage: bloodhound bench-single <demo.dem> [all|events|projectiles|items|snapshots] [workers]\n")
+        "bench-query" => .Ok("Usage: bloodhound bench-query <demo.dem> <every1|every4|every64|midpoint|keyframes> [check.bhc]\n")
+        "dump" => .Ok("Usage: bloodhound dump <demo.dem> [out_dir] [workers]\n")
+        "bench-spatial" => .Ok("Usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin]\n")
+        "bench-cache" => .Ok("Usage: bloodhound bench-cache <demo.dem> [cache.bhc]\n")
+        _ => .Err("unknown help topic '${topic}'")
+    }
+}
+
+// --- Value parsers ---
+
+priv fn parse_pos_u64(raw: str, flag: str) -> Result<u64, CliError> {
+    let val = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid integer for ${flag}: '${raw}'"))
+        std.Overflow { .. } => return .Err(cli_err("integer out of range for ${flag}: '${raw}'"))
+    }
+    if val == 0 {
+        return .Err(cli_err("${flag} must be >= 1"))
+    }
+    .Ok(val)
+}
+
+priv fn parse_pos_i32(raw: str, flag: str) -> Result<i32, CliError> {
+    let val = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid integer for ${flag}: '${raw}'"))
+        std.Overflow { .. } => return .Err(cli_err("integer out of range for ${flag}: '${raw}'"))
+    }
+    if val <= 0 || val > std.i32.MAX.to_i64() {
+        return .Err(cli_err("${flag} must be between 1 and ${std.i32.MAX}"))
+    }
+    .Ok(val.to_i32())
+}
+
+priv fn parse_u32_val(raw: str, flag: str) -> Result<u32, CliError> {
+    let val = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid integer for ${flag}: '${raw}'"))
+        std.Overflow { .. } => return .Err(cli_err("integer out of range for ${flag}: '${raw}'"))
+    }
+    if val > std.u32.MAX.to_u64() {
+        return .Err(cli_err("${flag} out of u32 range: '${raw}'"))
+    }
+    .Ok(val.to_u32())
+}
+
+priv fn parse_f32_val(raw: str, flag: str) -> Result<f32, CliError> {
+    let val = try { std.num.parse_f64(raw.trim())? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid number for ${flag}: '${raw}'"))
+    }
+    let f = val.to_f32()
+    if !is_finite_f32(f) {
+        return .Err(cli_err("${flag} must be finite: '${raw}'"))
+    }
+    .Ok(f)
+}
+
+priv fn parse_f64_val(raw: str, flag: str) -> Result<f64, CliError> {
+    let val = try { std.num.parse_f64(raw.trim())? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid number for ${flag}: '${raw}'"))
+    }
+    .Ok(val)
+}
+
+priv fn parse_point3(raw: str, flag: str) -> Result<[f32; 3], CliError> {
+    let parts = raw.trim().split(",")
+    if parts.len() != 3 {
+        return .Err(cli_err("expected x,y,z for ${flag}, got '${raw}'"))
+    }
+    let x = parse_f32_val(parts[0], flag)?
+    let y = parse_f32_val(parts[1], flag)?
+    let z = parse_f32_val(parts[2], flag)?
+    .Ok([x, y, z])
+}
+
+priv fn parse_occluder(raw: str, flag: str) -> Result<bloodhound.map_control.Occluder, CliError> {
+    let parts = raw.trim().split(",")
+    if parts.len() != 4 {
+        return .Err(cli_err("expected x,y,z,radius for ${flag}, got '${raw}'"))
+    }
+    let x = parse_f32_val(parts[0], flag)?
+    let y = parse_f32_val(parts[1], flag)?
+    let z = parse_f32_val(parts[2], flag)?
+    let r = parse_f32_val(parts[3], flag)?
+    if r <= 0.0 {
+        return .Err(cli_err("radius for ${flag} must be > 0"))
+    }
+    .Ok(bloodhound.map_control.Occluder { center: [x, y, z], radius: r })
+}
+
+priv fn parse_ray_spec(raw: str) -> Result<([f32; 3], [f32; 3]), CliError> {
+    let parts = raw.trim().split(":")
+    if parts.len() != 2 {
+        return .Err(cli_err("expected x1,y1,z1:x2,y2,z2 for --ray, got '${raw}'"))
+    }
+    let a = parse_point3(parts[0], "--ray")?
+    let b = parse_point3(parts[1], "--ray")?
+    .Ok((a, b))
+}
+
+priv fn parse_area_pair(raw: str) -> Result<(u32, u32), CliError> {
+    let parts = raw.trim().split(":")
+    if parts.len() != 2 {
+        return .Err(cli_err("expected from_id:to_id for --pairs, got '${raw}'"))
+    }
+    let a = parse_u32_val(parts[0], "--pairs")?
+    let b = parse_u32_val(parts[1], "--pairs")?
+    .Ok((a, b))
+}
+
+// Syntax: team:x,y,z[@yaw][,c][,b]  (multiple separated by ';')
+// Examples: ct:100,200,0;t:500,300,10@90   ct:0,0,0,c,b
+priv fn parse_observers(raw: str) -> Result<Vec<bloodhound.map_control.Observer>, CliError> {
+    let out: Vec<bloodhound.map_control.Observer> = []
+    let entries = raw.trim().split(";")
+    for entry_raw in entries {
+        let entry = entry_raw.trim()
+        if entry.is_empty() { continue }
+        let colon = entry.split(":")
+        if colon.len() != 2 {
+            return .Err(cli_err("invalid observer '${entry}' (expected ct|t:x,y,z[@yaw][,c][,b])"))
+        }
+        let team: bloodhound.map_control.Team = match colon[0].trim() {
+            "ct" | "CT" => bloodhound.map_control.Team.Ct
+            "t" | "T" => bloodhound.map_control.Team.T
+            _ => return .Err(cli_err("invalid observer team '${colon[0]}' (expected ct or t)"))
+        }
+        let rest = colon[1].trim()
+        let yaw: Option<f32> = .None
+        let coords_part = rest.clone()
+        let at_split = rest.split("@")
+        if at_split.len() == 2 {
+            coords_part = at_split[0].trim()
+            let yaw_and_flags = at_split[1].split(",")
+            yaw = .Some(parse_f32_val(yaw_and_flags[0], "--observers yaw")?)
+            // Any extra trailing flags after @yaw are handled below via coords_part + extra
+            let crouched = false
+            let blind = false
+            for fi in 1..yaw_and_flags.len() {
+                let fl = yaw_and_flags[fi].trim()
+                if fl == "c" || fl == "crouch" || fl == "crouched" { crouched = true }
+                else if fl == "b" || fl == "blind" { blind = true }
+                else if !fl.is_empty() { return .Err(cli_err("unknown observer flag '${fl}'")) }
+            }
+            let cp = coords_part.split(",")
+            if cp.len() < 3 {
+                return .Err(cli_err("invalid observer position '${coords_part}' (expected x,y,z)"))
+            }
+            for fi in 3..cp.len() {
+                let fl = cp[fi].trim()
+                if fl == "c" || fl == "crouch" || fl == "crouched" { crouched = true }
+                else if fl == "b" || fl == "blind" { blind = true }
+                else if !fl.is_empty() { return .Err(cli_err("unknown observer flag '${fl}'")) }
+            }
+            let pos = [
+                parse_f32_val(cp[0], "--observers")?,
+                parse_f32_val(cp[1], "--observers")?,
+                parse_f32_val(cp[2], "--observers")?,
+            ]
+            out.push(bloodhound.map_control.Observer { pos, team, crouched, blind, yaw })
+            continue
+        } else if at_split.len() > 2 {
+            return .Err(cli_err("invalid observer yaw syntax in '${entry}'"))
+        }
+        let cp = coords_part.split(",")
+        if cp.len() < 3 {
+            return .Err(cli_err("invalid observer position '${coords_part}' (expected x,y,z)"))
+        }
+        let crouched = false
+        let blind = false
+        for fi in 3..cp.len() {
+            let fl = cp[fi].trim()
+            if fl == "c" || fl == "crouch" || fl == "crouched" { crouched = true }
+            else if fl == "b" || fl == "blind" { blind = true }
+            else if !fl.is_empty() { return .Err(cli_err("unknown observer flag '${fl}'")) }
+        }
+        let pos = [
+            parse_f32_val(cp[0], "--observers")?,
+            parse_f32_val(cp[1], "--observers")?,
+            parse_f32_val(cp[2], "--observers")?,
+        ]
+        out.push(bloodhound.map_control.Observer { pos, team, crouched, blind, yaw })
+    }
+    if out.is_empty() {
+        return .Err(cli_err("--observers list is empty"))
+    }
+    .Ok(move out)
+}
+
+priv fn parse_path_weight(raw: str) -> Result<bloodhound.nav.PathWeight, CliError> {
+    match raw {
+        "distance" | "dist" => .Ok(bloodhound.nav.PathWeight.Distance)
+        "hops" => .Ok(bloodhound.nav.PathWeight.Hops)
+        "size" => .Ok(bloodhound.nav.PathWeight.Size)
+        "time" | "travel_time" | "travel-time" => .Ok(bloodhound.nav.PathWeight.TravelTime)
+        _ => .Err(cli_err("unknown --weight '${raw}' (expected distance|hops|size|time)"))
+    }
+}
+
+priv fn require_value(args: [str], i: u64, flag: str) -> Result<(str, u64), CliError> {
+    if i + 1 >= args.len() {
+        return .Err(cli_err("missing value for ${flag}"))
+    }
+    .Ok((args[i + 1].clone(), i + 2))
+}
+
+priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
+    let demo_path: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let format = ExportFormat.Tsv
+    let datasets = DatasetSelection.all()
+    let tick_step: i32 = 64
+    let with_inventory = false
+    let workers: Option<u64> = .None
+    let no_stats = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("export") })
+        } else if a == "--out" || a == "-o" {
+            let (v, next) = require_value(args, i, a)?
+            out_dir = .Some(v.clone())
+            i = next
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_export_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--datasets" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_dataset_list(v) {
+                .Ok(sel) => { datasets = sel }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--tick-step" {
+            let (v, next) = require_value(args, i, a)?
+            tick_step = parse_pos_i32(v, a)?
+            i = next
+        } else if a == "--with-inventory" {
+            with_inventory = true
+            i += 1
+        } else if a == "--workers" || a == "-w" {
+            let (v, next) = require_value(args, i, a)?
+            workers = .Some(parse_pos_u64(v, a)?)
+            i = next
+        } else if a == "--no-stats" {
+            no_stats = true
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for export"))
+        } else if demo_path.is_none() {
+            demo_path = .Some(a.clone())
+            i += 1
+        } else {
+            return .Err(cli_err("unexpected positional argument '${a}' for export"))
+        }
+    }
+    let .Some(dp) = demo_path else { return .Err(cli_err("export requires <demo.dem>")) }
+    let .Some(od) = out_dir else { return .Err(cli_err("export requires --out <dir>")) }
+    if no_stats {
+        datasets.include_stats = false
+        datasets.bits &= ~SEL_PLAYER_STATS
+    }
+    .Ok(CliCommand.Export {
+        opts: ExportOpts {
+            demo_path: dp,
+            out_dir: od,
+            format,
+            datasets,
+            tick_step,
+            with_inventory,
+            workers,
+            no_stats,
+        }
+    })
+}
+
+priv fn parse_info_args(args: [str]) -> Result<CliCommand, CliError> {
+    let demo_path: Option<str> = .None
+    let convars = false
+    let json = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("info") })
+        } else if a == "--convars" {
+            convars = true
+            i += 1
+        } else if a == "--json" {
+            json = true
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for info"))
+        } else if demo_path.is_none() {
+            demo_path = .Some(a.clone())
+            i += 1
+        } else {
+            return .Err(cli_err("unexpected positional argument '${a}' for info"))
+        }
+    }
+    let .Some(dp) = demo_path else { return .Err(cli_err("info requires <demo.dem>")) }
+    .Ok(CliCommand.Info { opts: InfoOpts { demo_path: dp, convars, json } })
+}
+
+priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
+    let inputs: Vec<str> = []
+    let out_dir: Option<str> = .None
+    let format = ExportFormat.Tsv
+    let datasets = DatasetSelection.all()
+    let tick_step: i32 = 64
+    let with_inventory = false
+    let workers: Option<u64> = .None
+    let concurrency: Option<u64> = .None
+    let no_stats = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("batch") })
+        } else if a == "--out" || a == "-o" {
+            let (v, next) = require_value(args, i, a)?
+            out_dir = .Some(v.clone())
+            i = next
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_export_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--datasets" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_dataset_list(v) {
+                .Ok(sel) => { datasets = sel }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--tick-step" {
+            let (v, next) = require_value(args, i, a)?
+            tick_step = parse_pos_i32(v, a)?
+            i = next
+        } else if a == "--with-inventory" {
+            with_inventory = true
+            i += 1
+        } else if a == "--workers" || a == "-w" {
+            let (v, next) = require_value(args, i, a)?
+            workers = .Some(parse_pos_u64(v, a)?)
+            i = next
+        } else if a == "--concurrency" || a == "-j" {
+            let (v, next) = require_value(args, i, a)?
+            concurrency = .Some(parse_pos_u64(v, a)?)
+            i = next
+        } else if a == "--no-stats" {
+            no_stats = true
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for batch"))
+        } else {
+            inputs.push(a.clone())
+            i += 1
+        }
+    }
+    if inputs.is_empty() {
+        return .Err(cli_err("batch requires at least one demo file or directory"))
+    }
+    let .Some(od) = out_dir else { return .Err(cli_err("batch requires --out <dir>")) }
+    if no_stats {
+        datasets.include_stats = false
+        datasets.bits &= ~SEL_PLAYER_STATS
+    }
+    .Ok(CliCommand.Batch {
+        opts: BatchOpts {
+            inputs: move inputs,
+            out_dir: od,
+            format,
+            datasets,
+            tick_step,
+            with_inventory,
+            workers,
+            concurrency,
+            no_stats,
+        }
+    })
+}
+
+priv fn parse_spatial_areas(args: [str]) -> Result<CliCommand, CliError> {
+    let nav_path: Option<str> = .None
+    let points: Vec<[f32; 3]> = []
+    let demo_path: Option<str> = .None
+    let tick_step: i32 = 64
+    let format = OutputFormat.Json
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("spatial") })
+        } else if a == "--point" {
+            let (v, next) = require_value(args, i, a)?
+            points.push(parse_point3(v, a)?)
+            i = next
+        } else if a == "--points" {
+            let (v, next) = require_value(args, i, a)?
+            for seg in v.split(";") {
+                let s = seg.trim()
+                if !s.is_empty() { points.push(parse_point3(s, a)?) }
+            }
+            i = next
+        } else if a == "--demo" {
+            let (v, next) = require_value(args, i, a)?
+            demo_path = .Some(v.clone())
+            i = next
+        } else if a == "--tick-step" {
+            let (v, next) = require_value(args, i, a)?
+            tick_step = parse_pos_i32(v, a)?
+            i = next
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_output_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for spatial areas"))
+        } else if nav_path.is_none() {
+            nav_path = .Some(a.clone())
+            i += 1
+        } else {
+            return .Err(cli_err("unexpected positional argument '${a}' for spatial areas"))
+        }
+    }
+    let .Some(np) = nav_path else { return .Err(cli_err("spatial areas requires <map.nav>")) }
+    if points.is_empty() && demo_path.is_none() {
+        return .Err(cli_err("spatial areas requires --point, --points, or --demo"))
+    }
+    .Ok(CliCommand.Spatial {
+        cmd: SpatialCommand.Areas {
+            opts: SpatialAreasOpts { nav_path: np, points: move points, demo_path, tick_step, format }
+        }
+    })
+}
+
+priv fn parse_spatial_path(args: [str]) -> Result<CliCommand, CliError> {
+    let nav_path: Option<str> = .None
+    let from_id: Option<u32> = .None
+    let to_id: Option<u32> = .None
+    let from_pos: Option<[f32; 3]> = .None
+    let to_pos: Option<[f32; 3]> = .None
+    let pairs: Vec<(u32, u32)> = []
+    let weight = bloodhound.nav.PathWeight.Distance
+    let format = OutputFormat.Json
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("spatial") })
+        } else if a == "--from" {
+            let (v, next) = require_value(args, i, a)?
+            from_id = .Some(parse_u32_val(v, a)?)
+            i = next
+        } else if a == "--to" {
+            let (v, next) = require_value(args, i, a)?
+            to_id = .Some(parse_u32_val(v, a)?)
+            i = next
+        } else if a == "--from-pos" {
+            let (v, next) = require_value(args, i, a)?
+            from_pos = .Some(parse_point3(v, a)?)
+            i = next
+        } else if a == "--to-pos" {
+            let (v, next) = require_value(args, i, a)?
+            to_pos = .Some(parse_point3(v, a)?)
+            i = next
+        } else if a == "--pairs" {
+            let (v, next) = require_value(args, i, a)?
+            for seg in v.split(";") {
+                let s = seg.trim()
+                if !s.is_empty() { pairs.push(parse_area_pair(s)?) }
+            }
+            i = next
+        } else if a == "--weight" {
+            let (v, next) = require_value(args, i, a)?
+            weight = parse_path_weight(v)?
+            i = next
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_output_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for spatial path"))
+        } else if nav_path.is_none() {
+            nav_path = .Some(a.clone())
+            i += 1
+        } else {
+            return .Err(cli_err("unexpected positional argument '${a}' for spatial path"))
+        }
+    }
+    let .Some(np) = nav_path else { return .Err(cli_err("spatial path requires <map.nav>")) }
+    if from_id.is_some() || to_id.is_some() {
+        let (.Some(a), .Some(b)) = (from_id, to_id) else {
+            return .Err(cli_err("spatial path requires both --from and --to"))
+        }
+        pairs.push((a, b))
+    }
+    let has_pos = from_pos.is_some() || to_pos.is_some()
+    if has_pos && (from_pos.is_none() || to_pos.is_none()) {
+        return .Err(cli_err("spatial path requires both --from-pos and --to-pos"))
+    }
+    if pairs.is_empty() && !has_pos {
+        return .Err(cli_err("spatial path requires --from/--to, --from-pos/--to-pos, or --pairs"))
+    }
+    .Ok(CliCommand.Spatial {
+        cmd: SpatialCommand.Path {
+            opts: SpatialPathOpts { nav_path: np, pairs: move pairs, from_pos, to_pos, weight, format }
+        }
+    })
+}
+
+priv fn parse_spatial_control(args: [str], sub: str) -> Result<CliCommand, CliError> {
+    let needs_mesh = sub == "raycast" || sub == "vision"
+    let nav_path: Option<str> = .None
+    let mesh_path: Option<str> = .None
+    let demo_path: Option<str> = .None
+    let tick_step: i32 = 64
+    let max_ticks: u64 = 100
+    let observers: Vec<bloodhound.map_control.Observer> = []
+    let occluders: Vec<bloodhound.map_control.Occluder> = []
+    let rays: Vec<([f32; 3], [f32; 3])> = []
+    let params = bloodhound.map_control.Params.default()
+    let all_pairs = false
+    let format = OutputFormat.Json
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("spatial") })
+        } else if a == "--demo" {
+            let (v, next) = require_value(args, i, a)?
+            demo_path = .Some(v.clone())
+            i = next
+        } else if a == "--tick-step" {
+            let (v, next) = require_value(args, i, a)?
+            tick_step = parse_pos_i32(v, a)?
+            i = next
+        } else if a == "--max-ticks" {
+            let (v, next) = require_value(args, i, a)?
+            max_ticks = parse_pos_u64(v, a)?
+            i = next
+        } else if a == "--observers" {
+            let (v, next) = require_value(args, i, a)?
+            let parsed = parse_observers(v)?
+            for obs in parsed { observers.push(obs) }
+            i = next
+        } else if a == "--smoke" || a == "--fire" || a == "--occluder" {
+            let (v, next) = require_value(args, i, a)?
+            occluders.push(parse_occluder(v, a)?)
+            i = next
+        } else if a == "--ray" {
+            let (v, next) = require_value(args, i, a)?
+            rays.push(parse_ray_spec(v)?)
+            i = next
+        } else if a == "--fov" {
+            let (v, next) = require_value(args, i, a)?
+            params.fov = parse_f32_val(v, a)?
+            i = next
+        } else if a == "--max-distance" {
+            let (v, next) = require_value(args, i, a)?
+            params.max_distance = .Some(parse_f32_val(v, a)?)
+            i = next
+        } else if a == "--contest-margin" {
+            let (v, next) = require_value(args, i, a)?
+            params.contest_margin = parse_f64_val(v, a)?
+            i = next
+        } else if a == "--eye-height" {
+            let (v, next) = require_value(args, i, a)?
+            params.eye_height = parse_f32_val(v, a)?
+            i = next
+        } else if a == "--crouch-eye-height" {
+            let (v, next) = require_value(args, i, a)?
+            params.crouch_eye_height = parse_f32_val(v, a)?
+            i = next
+        } else if a == "--target-height" {
+            let (v, next) = require_value(args, i, a)?
+            params.target_height = parse_f32_val(v, a)?
+            i = next
+        } else if a == "--all-pairs" {
+            all_pairs = true
+            i += 1
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_output_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for spatial ${sub}"))
+        } else if nav_path.is_none() {
+            nav_path = .Some(a.clone())
+            i += 1
+        } else if needs_mesh && mesh_path.is_none() {
+            mesh_path = .Some(a.clone())
+            i += 1
+        } else {
+            return .Err(cli_err("unexpected positional argument '${a}' for spatial ${sub}"))
+        }
+    }
+    let .Some(np) = nav_path else {
+        let usage = if needs_mesh { "<map.nav> <map.mesh>" } else { "<map.nav>" }
+        return .Err(cli_err("spatial ${sub} requires ${usage}"))
+    }
+    if needs_mesh && mesh_path.is_none() {
+        return .Err(cli_err("spatial ${sub} requires <map.nav> <map.mesh>"))
+    }
+    if !rays.is_empty() && sub != "raycast" {
+        return .Err(cli_err("--ray is only supported for 'spatial raycast'"))
+    }
+    if observers.is_empty() && demo_path.is_none() && rays.is_empty() {
+        return .Err(cli_err("spatial ${sub} requires --demo or --observers"))
+    }
+    let opts = SpatialControlOpts {
+        nav_path: np,
+        mesh_path,
+        demo_path,
+        tick_step,
+        max_ticks,
+        observers: move observers,
+        occluders: move occluders,
+        rays: move rays,
+        params,
+        all_pairs,
+        format,
+    }
+    let cmd = match sub {
+        "raycast" => SpatialCommand.Raycast { opts: move opts }
+        "vision" => SpatialCommand.Vision { opts: move opts }
+        _ => SpatialCommand.Reachability { opts: move opts }
+    }
+    .Ok(CliCommand.Spatial { cmd: move cmd })
+}
+
+priv fn parse_spatial_args(args: [str]) -> Result<CliCommand, CliError> {
+    if args.len() < 2 {
+        return .Err(cli_err("spatial requires a subcommand: areas|path|raycast|vision|reachability"))
+    }
+    let sub = args[1]
+    match sub {
+        "--help" | "-h" => .Ok(CliCommand.Help { topic: .Some("spatial") })
+        "areas" => parse_spatial_areas(args)
+        "path" => parse_spatial_path(args)
+        "raycast" | "vision" | "reachability" => parse_spatial_control(args, sub)
+        _ => .Err(cli_err("unknown spatial subcommand '${sub}' (expected areas|path|raycast|vision|reachability)"))
+    }
+}
+
+priv fn parse_opt_u64_lenient(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
+    if args.is_empty() {
+        return .Ok(CliCommand.Help { topic: .None })
+    }
+    let cmd = args[0]
+    match cmd {
+        "--help" | "-h" => return .Ok(CliCommand.Help { topic: .None })
+        "help" => {
+            if args.len() >= 2 { return .Ok(CliCommand.Help { topic: .Some(args[1].clone()) }) }
+            return .Ok(CliCommand.Help { topic: .None })
+        }
+        "--version" | "-V" | "version" => return .Ok(CliCommand.Version)
+        "export" | "parse" => return parse_export_args(args)
+        "info" => return parse_info_args(args)
+        "spatial" => return parse_spatial_args(args)
+        "batch" => return parse_batch_args(args)
+        _ => {}
+    }
+
+    // Legacy commands keep exact argument parsing and contracts.
+    if args.len() < 2 {
+        return .Err(cli_err("unknown command or missing argument: '${cmd}'"))
+    }
+    let path = args[1].clone()
+    if cmd == "bench" || cmd == "bench-cold" {
+        let w: Option<u64> = if args.len() >= 3 { parse_opt_u64_lenient(args[2]) } else { .None }
+        let iters: u64 = if args.len() >= 4 {
+            try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 }
+        } else { 3 }
+        let cold = cmd == "bench-cold"
+        return .Ok(CliCommand.Bench { path, workers: w, iters: if cold { 1 } else { iters }, cold })
+    } else if cmd == "bench-single" {
+        let which = "all"
+        let w: Option<u64> = .None
+        if args.len() >= 3 {
+            let a2 = args[2]
+            if a2 == "all" || a2 == "events" || a2 == "projectiles" || a2 == "items" || a2 == "snapshots" {
+                which = a2.clone()
+                if args.len() >= 4 { w = parse_opt_u64_lenient(args[3]) }
+            } else {
+                w = parse_opt_u64_lenient(a2)
+            }
+        }
+        return .Ok(CliCommand.BenchSingle { path, which, workers: w })
+    } else if cmd == "bench-query" {
+        if args.len() < 3 || args.len() > 4 {
+            return .Err(cli_err("usage: bloodhound bench-query <demo.dem> <every1|every4|every64|midpoint|keyframes> [check.bhc]"))
+        }
+        let check: Option<str> = if args.len() == 4 { .Some(args[3].clone()) } else { .None }
+        return .Ok(CliCommand.BenchQuery { path, mode: args[2].clone(), check })
+    } else if cmd == "dump" {
+        let out_dir = if args.len() >= 3 { args[2].clone() } else { "__DEFAULT_DUMP__" }
+        let w: Option<u64> = if args.len() >= 4 { parse_opt_u64_lenient(args[3]) } else { .None }
+        return .Ok(CliCommand.Dump { path, out_dir, workers: w })
+    } else if cmd == "bench-spatial" {
+        if args.len() < 4 || args.len() > 5 {
+            return .Err(cli_err("usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin]"))
+        }
+        let check: Option<str> = if args.len() == 5 { .Some(args[4].clone()) } else { .None }
+        return .Ok(CliCommand.BenchSpatial { path, nav: args[2].clone(), mesh: args[3].clone(), check })
+    } else if cmd == "bench-cache" {
+        let cache_path = if args.len() >= 3 { args[2].clone() } else { "__DEFAULT_CACHE__" }
+        return .Ok(CliCommand.BenchCache { path, cache_path })
+    }
+    .Err(cli_err("unknown command: ${cmd}"))
+}

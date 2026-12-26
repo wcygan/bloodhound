@@ -1,0 +1,8 @@
+Package {
+    name: "export"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodhound", source: .Path { path: "../lib" } }
+        Dep { name: "arrow", source: .Blood }
+    ]
+}

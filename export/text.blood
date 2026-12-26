@@ -1,0 +1,1198 @@
+/// Properly escaped RFC-4180 CSV, reversible-escaped TSV, and RFC-8259 JSONL exporters
+/// for all 15 awpy 3.7.0 datasets.
+///
+/// Escaping guarantees:
+/// - **CSV (RFC-4180):** fields containing `,`, `"`, `\r`, or `\n` are double-quoted with
+///   embedded quotes doubled (`""`). Nulls are emitted as empty unquoted fields.
+/// - **TSV:** `\`, `\t`, `\n`, and `\r` are escaped as `\\`, `\t`, `\n`, `\r` so chat
+///   messages and player names can never split or corrupt a row. Nulls are empty strings.
+/// - **JSONL (RFC-8259):** one JSON object per line using `std.json.push_str`; non-finite
+///   floats (`NaN`, `Infinity`) and `.None` emit `null`.
+namespace bloodhound.export
+
+// ---------------------------------------------------------------------------
+// Low-level formatters & escapers
+// ---------------------------------------------------------------------------
+
+priv fn csv_needs_quote(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let c = s.byte(i)
+        if c == ',' || c == '"' || c == '\n' || c == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Append `s` formatted according to RFC-4180 CSV rules.
+pub fn csv_escape_into(mut b: std.bytes.Bytes, s: str) {
+    if !csv_needs_quote(s) {
+        b.push_str(s)
+        return
+    }
+    b.push_byte('"')
+    let n = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == '"' {
+            if i > start {
+                b.push_str(s[start..i])
+            }
+            b.push_str("\"\"")
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        b.push_str(s[start..n])
+    }
+    b.push_byte('"')
+}
+
+/// Append `s` with `\`, `\t`, `\n`, and `\r` escaped so rows stay intact.
+pub fn tsv_escape_into(mut b: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let c = s.byte(i)
+        if c == '\\' || c == '\t' || c == '\n' || c == '\r' {
+            if i > start {
+                b.push_str(s[start..i])
+            }
+            if c == '\\' { b.push_str("\\\\") }
+            else if c == '\t' { b.push_str("\\t") }
+            else if c == '\n' { b.push_str("\\n") }
+            else { b.push_str("\\r") }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        b.push_str(s[start..n])
+    }
+}
+
+@inline(always)
+priv fn push_f32_text(mut b: std.bytes.Bytes, x: f32) {
+    if std.f32.to_bits(x) == 0u32 {
+        b.push_str("0.0")
+        return
+    }
+    let s: str = ""
+    std.Show.show(x, mut s)
+    b.push_str(s)
+}
+
+@inline(always)
+priv fn push_f32_json(mut b: std.bytes.Bytes, x: f32) {
+    if !std.f32.is_finite(x) {
+        b.push_str("null")
+        return
+    }
+    push_f32_text(mut b, x)
+}
+
+@inline(always)
+priv fn push_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+@derive(Copy, Eq)
+priv enum Delim {
+    Csv
+    Tsv
+}
+
+priv fn Delim.sep(d: Delim) -> u8 {
+    match d {
+        .Csv => ','
+        .Tsv => '\t'
+    }
+}
+
+priv fn put_str_delim(mut b: std.bytes.Bytes, d: Delim, s: str) {
+    match d {
+        .Csv => csv_escape_into(mut b, s)
+        .Tsv => tsv_escape_into(mut b, s)
+    }
+}
+
+priv fn put_opt_str_delim(mut b: std.bytes.Bytes, d: Delim, v: Option<str>) {
+    if v is .Some(s) {
+        put_str_delim(mut b, d, s)
+    }
+}
+
+priv fn put_opt_i32_delim(mut b: std.bytes.Bytes, v: Option<i32>) {
+    if v is .Some(x) {
+        b.push_i64(x.to_i64())
+    }
+}
+
+priv fn put_opt_u32_delim(mut b: std.bytes.Bytes, v: Option<u32>) {
+    if v is .Some(x) {
+        b.push_u64(x.to_u64())
+    }
+}
+
+priv fn put_opt_u64_delim(mut b: std.bytes.Bytes, v: Option<u64>) {
+    if v is .Some(x) {
+        b.push_u64(x)
+    }
+}
+
+priv fn put_opt_f32_delim(mut b: std.bytes.Bytes, v: Option<f32>) {
+    if v is .Some(x) {
+        push_f32_text(mut b, x)
+    }
+}
+
+priv fn put_opt_bool_delim(mut b: std.bytes.Bytes, v: Option<bool>) {
+    if v is .Some(x) {
+        push_bool(mut b, x)
+    }
+}
+
+priv fn push_header(mut b: std.bytes.Bytes, d: Delim, schema: arrow.Schema) {
+    let sep = d.sep()
+    for i in 0u64..schema.fields.len() {
+        if i > 0u64 { b.push_byte(sep) }
+        put_str_delim(mut b, d, schema.fields[i].name)
+    }
+    b.push_byte('\n')
+}
+
+// JSON helpers
+@inline(always)
+priv fn jk(mut b: std.bytes.Bytes, key: str, first: bool) {
+    if !first { b.push_byte(',') }
+    b.push_byte('"')
+    b.push_str(key)
+    b.push_str("\":")
+}
+
+priv fn j_str(mut b: std.bytes.Bytes, key: str, val: str, first: bool) {
+    jk(mut b, key, first)
+    std.json.push_str(mut b, val)
+}
+
+priv fn j_opt_str(mut b: std.bytes.Bytes, key: str, val: Option<str>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(s) => std.json.push_str(mut b, s)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn j_i32(mut b: std.bytes.Bytes, key: str, val: i32, first: bool) {
+    jk(mut b, key, first)
+    b.push_i64(val.to_i64())
+}
+
+priv fn j_opt_i32(mut b: std.bytes.Bytes, key: str, val: Option<i32>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(x) => b.push_i64(x.to_i64())
+        .None => b.push_str("null")
+    }
+}
+
+priv fn j_u32(mut b: std.bytes.Bytes, key: str, val: u32, first: bool) {
+    jk(mut b, key, first)
+    b.push_u64(val.to_u64())
+}
+
+priv fn j_opt_u32(mut b: std.bytes.Bytes, key: str, val: Option<u32>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(x) => b.push_u64(x.to_u64())
+        .None => b.push_str("null")
+    }
+}
+
+priv fn j_u64(mut b: std.bytes.Bytes, key: str, val: u64, first: bool) {
+    jk(mut b, key, first)
+    b.push_u64(val)
+}
+
+priv fn j_opt_u64(mut b: std.bytes.Bytes, key: str, val: Option<u64>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(x) => b.push_u64(x)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn j_f32(mut b: std.bytes.Bytes, key: str, val: f32, first: bool) {
+    jk(mut b, key, first)
+    push_f32_json(mut b, val)
+}
+
+priv fn j_opt_f32(mut b: std.bytes.Bytes, key: str, val: Option<f32>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(x) => push_f32_json(mut b, x)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn j_bool(mut b: std.bytes.Bytes, key: str, val: bool, first: bool) {
+    jk(mut b, key, first)
+    push_bool(mut b, val)
+}
+
+priv fn j_opt_bool(mut b: std.bytes.Bytes, key: str, val: Option<bool>, first: bool) {
+    jk(mut b, key, first)
+    match val {
+        .Some(x) => push_bool(mut b, x)
+        .None => b.push_str("null")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delimited (CSV / TSV) encoders
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn put_snapshot_name_delim(mut b: std.bytes.Bytes, d: Delim, name_idx: u16, player_names: [str]) {
+    let idx = name_idx.to_u64()
+    if name_idx != 0xFFFFu16 && idx < player_names.len() {
+        put_str_delim(mut b, d, player_names[idx])
+    }
+}
+
+@inline(always)
+priv fn j_snapshot_name(mut b: std.bytes.Bytes, key: str, name_idx: u16, player_names: [str], first: bool) {
+    jk(mut b, key, first)
+    let idx = name_idx.to_u64()
+    if name_idx != 0xFFFFu16 && idx < player_names.len() {
+        std.json.push_str(mut b, player_names[idx])
+    } else {
+        b.push_str("null")
+    }
+}
+
+priv fn estimated_delim_cap(d: Dataset, m: bloodhound.datasets.MatchData, st: [bloodhound.stats.PlayerStats]) -> u64 {
+    match d {
+        .Rounds => m.rounds.len() * 64u64 + 128u64
+        .Players => m.players.len() * 64u64 + 64u64
+        .Kills => m.kills.len() * 240u64 + 512u64
+        .Damages => m.damages.len() * 180u64 + 256u64
+        .Bomb => m.bomb.len() * 80u64 + 128u64
+        .Blinds => m.blinds.len() * 150u64 + 256u64
+        .Shots => m.shots.len() * 120u64 + 192u64
+        .Grenades => m.grenades.len() * 100u64 + 128u64
+        .Fires => m.fires.len() * 100u64 + 128u64
+        .Smokes => m.smokes.len() * 96u64 + 128u64
+        .ItemEvents => m.item_events.len() * 110u64 + 160u64
+        .Chat => m.chat.len() * 80u64 + 64u64
+        .RoundEconomy => m.round_economy.len() * 40u64 + 64u64
+        .PlayerStats => st.len() * 128u64 + 384u64
+        .Snapshots => m.snapshots.len() * 200u64 + 512u64
+    }
+}
+
+priv fn estimated_jsonl_cap(d: Dataset, m: bloodhound.datasets.MatchData, st: [bloodhound.stats.PlayerStats]) -> u64 {
+    estimated_delim_cap(d, m, st) * 3u64
+}
+
+priv fn encode_delim_into(
+    mut b: std.bytes.Bytes,
+    d: Dataset,
+    delim: Delim,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    include_header: bool,
+) {
+    if include_header {
+        push_header(mut b, delim, schema_for(d))
+    }
+    let sep = delim.sep()
+    match d {
+        .Rounds => {
+            for i in 0u64..m.rounds.len() {
+                let r = m.rounds[i]
+                b.push_i64(r.round_num.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, r.start_tick); b.push_byte(sep)
+                put_opt_i32_delim(mut b, r.freeze_end_tick); b.push_byte(sep)
+                b.push_i64(r.end_tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, r.official_end_tick); b.push_byte(sep)
+                b.push_i64(r.winner.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, r.winner_side); b.push_byte(sep)
+                b.push_i64(r.reason.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, r.reason_name); b.push_byte(sep)
+                push_bool(mut b, r.is_knife_round); b.push_byte('\n')
+            }
+        }
+        .Players => {
+            for i in 0u64..m.players.len() {
+                let p = m.players[i]
+                put_opt_u64_delim(mut b, p.steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, p.name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, p.side); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, p.team_clan_name); b.push_byte('\n')
+            }
+        }
+        .Kills => {
+            for i in 0u64..m.kills.len() {
+                let k = m.kills[i]
+                b.push_i64(k.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, k.attacker_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, k.attacker_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, k.attacker_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.attacker_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.attacker_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.attacker_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.attacker_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.attacker_z); b.push_byte(sep)
+                put_opt_i32_delim(mut b, k.victim_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, k.victim_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, k.victim_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.victim_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.victim_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.victim_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.victim_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.victim_z); b.push_byte(sep)
+                put_opt_i32_delim(mut b, k.assister_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, k.assister_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, k.assister_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.assister_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, k.assister_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.assister_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.assister_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, k.assister_z); b.push_byte(sep)
+                put_str_delim(mut b, delim, k.weapon); b.push_byte(sep)
+                push_bool(mut b, k.headshot); b.push_byte(sep)
+                push_bool(mut b, k.assist_flash); b.push_byte(sep)
+                b.push_i64(k.dominated.to_i64()); b.push_byte(sep)
+                push_bool(mut b, k.noscope); b.push_byte(sep)
+                b.push_i64(k.penetrated.to_i64()); b.push_byte(sep)
+                b.push_i64(k.revenge.to_i64()); b.push_byte(sep)
+                push_bool(mut b, k.thrusmoke); b.push_byte(sep)
+                b.push_i64(k.hitgroup.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, k.hitgroup_name); b.push_byte(sep)
+                push_bool(mut b, k.is_trade); b.push_byte(sep)
+                put_opt_i32_delim(mut b, k.traded_death_tick); b.push_byte(sep)
+                put_opt_u64_delim(mut b, k.traded_steamid); b.push_byte(sep)
+                push_bool(mut b, k.victim_traded); b.push_byte('\n')
+            }
+        }
+        .Damages => {
+            for i in 0u64..m.damages.len() {
+                let x = m.damages[i]
+                b.push_i64(x.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, x.attacker_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, x.attacker_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, x.attacker_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, x.attacker_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, x.attacker_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.attacker_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.attacker_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.attacker_z); b.push_byte(sep)
+                put_opt_i32_delim(mut b, x.victim_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, x.victim_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, x.victim_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, x.victim_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, x.victim_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.victim_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.victim_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, x.victim_z); b.push_byte(sep)
+                put_str_delim(mut b, delim, x.weapon); b.push_byte(sep)
+                b.push_i64(x.dmg_health.to_i64()); b.push_byte(sep)
+                b.push_i64(x.dmg_armor.to_i64()); b.push_byte(sep)
+                b.push_i64(x.hitgroup.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, x.hitgroup_name); b.push_byte(sep)
+                b.push_i64(x.health_pre.to_i64()); b.push_byte(sep)
+                b.push_i64(x.health_post.to_i64()); b.push_byte(sep)
+                b.push_i64(x.armor_pre.to_i64()); b.push_byte(sep)
+                b.push_i64(x.armor_post.to_i64()); b.push_byte('\n')
+            }
+        }
+        .Bomb => {
+            for i in 0u64..m.bomb.len() {
+                let e = m.bomb[i]
+                b.push_i64(e.tick.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, e.event); b.push_byte(sep)
+                put_opt_i32_delim(mut b, e.entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, e.entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, e.steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, e.name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, e.bombsite); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.z); b.push_byte('\n')
+            }
+        }
+        .Blinds => {
+            for i in 0u64..m.blinds.len() {
+                let bl = m.blinds[i]
+                b.push_i64(bl.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, bl.attacker_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, bl.attacker_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, bl.attacker_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, bl.attacker_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, bl.attacker_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.attacker_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.attacker_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.attacker_z); b.push_byte(sep)
+                put_opt_i32_delim(mut b, bl.victim_entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, bl.victim_entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, bl.victim_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, bl.victim_name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, bl.victim_side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.victim_x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.victim_y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, bl.victim_z); b.push_byte(sep)
+                push_f32_text(mut b, bl.duration); b.push_byte('\n')
+            }
+        }
+        .Shots => {
+            for i in 0u64..m.shots.len() {
+                let s = m.shots[i]
+                b.push_i64(s.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, s.entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, s.entity_serial); b.push_byte(sep)
+                put_opt_u64_delim(mut b, s.steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, s.name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, s.side); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.z); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.pitch); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.yaw); b.push_byte(sep)
+                put_str_delim(mut b, delim, s.weapon); b.push_byte(sep)
+                put_opt_bool_delim(mut b, s.scoped); b.push_byte(sep)
+                put_opt_f32_delim(mut b, s.inaccuracy); b.push_byte(sep)
+                put_opt_i32_delim(mut b, s.num_bullets_remaining); b.push_byte('\n')
+            }
+        }
+        .Grenades => {
+            for i in 0u64..m.grenades.len() {
+                let g = m.grenades[i]
+                b.push_i64(g.tick.to_i64()); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, g.thrower_name); b.push_byte(sep)
+                put_opt_u64_delim(mut b, g.thrower_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, g.thrower_side); b.push_byte(sep)
+                put_str_delim(mut b, delim, g.grenade_type); b.push_byte(sep)
+                b.push_i64(g.entity_id.to_i64()); b.push_byte(sep)
+                b.push_u64(g.entity_serial.to_u64()); b.push_byte(sep)
+                push_f32_text(mut b, g.x); b.push_byte(sep)
+                push_f32_text(mut b, g.y); b.push_byte(sep)
+                push_f32_text(mut b, g.z); b.push_byte(sep)
+                b.push_i64(g.start_tick.to_i64()); b.push_byte(sep)
+                b.push_i64(g.end_tick.to_i64()); b.push_byte('\n')
+            }
+        }
+        .Fires => {
+            for i in 0u64..m.fires.len() {
+                let f = m.fires[i]
+                b.push_i64(f.start_tick.to_i64()); b.push_byte(sep)
+                b.push_i64(f.end_tick.to_i64()); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, f.thrower_name); b.push_byte(sep)
+                put_opt_u64_delim(mut b, f.thrower_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, f.thrower_side); b.push_byte(sep)
+                put_str_delim(mut b, delim, f.fire_type); b.push_byte(sep)
+                b.push_i64(f.entity_id.to_i64()); b.push_byte(sep)
+                b.push_u64(f.entity_serial.to_u64()); b.push_byte(sep)
+                push_f32_text(mut b, f.x); b.push_byte(sep)
+                push_f32_text(mut b, f.y); b.push_byte(sep)
+                push_f32_text(mut b, f.z); b.push_byte('\n')
+            }
+        }
+        .Smokes => {
+            for i in 0u64..m.smokes.len() {
+                let s = m.smokes[i]
+                b.push_i64(s.start_tick.to_i64()); b.push_byte(sep)
+                b.push_i64(s.end_tick.to_i64()); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, s.thrower_name); b.push_byte(sep)
+                put_opt_u64_delim(mut b, s.thrower_steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, s.thrower_side); b.push_byte(sep)
+                b.push_i64(s.entity_id.to_i64()); b.push_byte(sep)
+                b.push_u64(s.entity_serial.to_u64()); b.push_byte(sep)
+                push_f32_text(mut b, s.x); b.push_byte(sep)
+                push_f32_text(mut b, s.y); b.push_byte(sep)
+                push_f32_text(mut b, s.z); b.push_byte('\n')
+            }
+        }
+        .ItemEvents => {
+            for i in 0u64..m.item_events.len() {
+                let e = m.item_events[i]
+                b.push_i64(e.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, e.entity_id); b.push_byte(sep)
+                put_opt_u32_delim(mut b, e.entity_serial); b.push_byte(sep)
+                put_str_delim(mut b, delim, e.action); b.push_byte(sep)
+                put_opt_u64_delim(mut b, e.steamid); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, e.name); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, e.side); b.push_byte(sep)
+                put_str_delim(mut b, delim, e.item); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.x); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.y); b.push_byte(sep)
+                put_opt_f32_delim(mut b, e.z); b.push_byte(sep)
+                put_opt_u64_delim(mut b, e.original_owner_steamid); b.push_byte(sep)
+                put_opt_i32_delim(mut b, e.cost); b.push_byte(sep)
+                put_opt_bool_delim(mut b, e.near_buy_zone); b.push_byte('\n')
+            }
+        }
+        .Chat => {
+            for i in 0u64..m.chat.len() {
+                let c = m.chat[i]
+                b.push_i64(c.tick.to_i64()); b.push_byte(sep)
+                put_opt_i32_delim(mut b, c.entity_index); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, c.name); b.push_byte(sep)
+                put_str_delim(mut b, delim, c.message); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, c.channel); b.push_byte('\n')
+            }
+        }
+        .RoundEconomy => {
+            for i in 0u64..m.round_economy.len() {
+                let e = m.round_economy[i]
+                b.push_i64(e.round_num.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, e.side); b.push_byte(sep)
+                b.push_i64(e.equipment_value.to_i64()); b.push_byte(sep)
+                put_str_delim(mut b, delim, e.buy_type); b.push_byte(sep)
+                b.push_i64(e.n_players.to_i64()); b.push_byte('\n')
+            }
+        }
+        .PlayerStats => {
+            for i in 0u64..st.len() {
+                let p = st[i]
+                b.push_u64(p.steamid); b.push_byte(sep)
+                put_str_delim(mut b, delim, p.name); b.push_byte(sep)
+                b.push_i64(p.rounds_played.to_i64()); b.push_byte(sep)
+                b.push_i64(p.kills.to_i64()); b.push_byte(sep)
+                b.push_i64(p.deaths.to_i64()); b.push_byte(sep)
+                b.push_i64(p.assists.to_i64()); b.push_byte(sep)
+                b.push_i64(p.flash_assists.to_i64()); b.push_byte(sep)
+                b.push_i64(p.headshot_kills.to_i64()); b.push_byte(sep)
+                push_f32_text(mut b, p.headshot_pct); b.push_byte(sep)
+                b.push_i64(p.opening_kills.to_i64()); b.push_byte(sep)
+                b.push_i64(p.opening_deaths.to_i64()); b.push_byte(sep)
+                b.push_i64(p.traded_deaths.to_i64()); b.push_byte(sep)
+                b.push_i64(p.multikill_2k.to_i64()); b.push_byte(sep)
+                b.push_i64(p.multikill_3k.to_i64()); b.push_byte(sep)
+                b.push_i64(p.multikill_4k.to_i64()); b.push_byte(sep)
+                b.push_i64(p.multikill_5k.to_i64()); b.push_byte(sep)
+                push_f32_text(mut b, p.kast); b.push_byte(sep)
+                push_f32_text(mut b, p.adr); b.push_byte(sep)
+                b.push_i64(p.clutches_played.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutches_won.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutch_1v1.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutch_1v2.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutch_1v3.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutch_1v4.to_i64()); b.push_byte(sep)
+                b.push_i64(p.clutch_1v5.to_i64()); b.push_byte(sep)
+                b.push_i64(p.utility_damage.to_i64()); b.push_byte(sep)
+                b.push_i64(p.flashes_thrown.to_i64()); b.push_byte(sep)
+                b.push_i64(p.enemies_flashed.to_i64()); b.push_byte(sep)
+                push_f32_text(mut b, p.flash_duration_dealt); b.push_byte('\n')
+            }
+        }
+        .Snapshots => {
+            let sv = m.snapshots.view_of()
+            let n = m.snapshots.len()
+            let has_inv = !inventories.is_empty() && inventories.len() == n
+            for i in 0u64..n {
+                b.push_i64(sv.tick[i].to_i64()); b.push_byte(sep)
+                if sv.has_steamid[i] { b.push_u64(sv.steamid[i]) }
+                b.push_byte(sep)
+                put_snapshot_name_delim(mut b, delim, sv.name_idx[i], m.player_names.view_of()); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, snapshot_side_opt(sv.side[i])); b.push_byte(sep)
+                if sv.has_pos[i] {
+                    push_f32_text(mut b, sv.x[i]); b.push_byte(sep)
+                    push_f32_text(mut b, sv.y[i]); b.push_byte(sep)
+                    push_f32_text(mut b, sv.z[i]); b.push_byte(sep)
+                } else {
+                    b.push_byte(sep); b.push_byte(sep); b.push_byte(sep)
+                }
+                if sv.has_vel[i] {
+                    push_f32_text(mut b, sv.vx[i]); b.push_byte(sep)
+                    push_f32_text(mut b, sv.vy[i]); b.push_byte(sep)
+                    push_f32_text(mut b, sv.vz[i]); b.push_byte(sep)
+                    push_f32_text(mut b, sv.velocity[i]); b.push_byte(sep)
+                } else {
+                    b.push_byte(sep); b.push_byte(sep); b.push_byte(sep); b.push_byte(sep)
+                }
+                push_f32_text(mut b, sv.pitch[i]); b.push_byte(sep)
+                push_f32_text(mut b, sv.yaw[i]); b.push_byte(sep)
+                b.push_i64(sv.health[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.armor[i].to_i64()); b.push_byte(sep)
+                let sb = sv.status_bits[i]
+                push_bool(mut b, (sb & (1u16 << 0)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 1)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 2)) != 0u16); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, snapshot_weapon_opt(sv.active_weapon[i])); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, snapshot_weapon_opt(sv.primary_weapon[i])); b.push_byte(sep)
+                put_opt_str_delim(mut b, delim, snapshot_weapon_opt(sv.secondary_weapon[i])); b.push_byte(sep)
+                b.push_i64(sv.fire_grenades[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.smoke_grenades[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.he_grenades[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.flashbangs[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.decoy_grenades[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.equipment_value[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.equipment_value_round_start[i].to_i64()); b.push_byte(sep)
+                b.push_i64(sv.money[i].to_i64()); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 3)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 4)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 5)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 6)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 7)) != 0u16); b.push_byte(sep)
+                put_opt_bool_delim(mut b, reload_flag(sb)); b.push_byte(sep)
+                put_opt_bool_delim(mut b, silent_reload_flag(sb)); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 8)) != 0u16); b.push_byte(sep)
+                push_bool(mut b, (sb & (1u16 << 9)) != 0u16); b.push_byte(sep)
+                push_f32_text(mut b, sv.flash_duration[i]); b.push_byte(sep)
+                if has_inv {
+                    put_str_delim(mut b, delim, inventories[i])
+                }
+                b.push_byte('\n')
+            }
+        }
+    }
+}
+
+/// Encode a single dataset as RFC-4180 CSV bytes.
+pub fn encode_dataset_csv(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    include_header: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(estimated_delim_cap(d, m, st))
+    encode_delim_into(mut b, d, .Csv, m, st, inventories, include_header)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a single dataset as safely escaped TSV bytes.
+pub fn encode_dataset_tsv(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    include_header: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(estimated_delim_cap(d, m, st))
+    encode_delim_into(mut b, d, .Tsv, m, st, inventories, include_header)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// JSONL (RFC-8259) encoder
+// ---------------------------------------------------------------------------
+
+/// Encode a single dataset as newline-delimited JSON objects (RFC-8259).
+pub fn encode_dataset_jsonl(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(estimated_jsonl_cap(d, m, st))
+    match d {
+        .Rounds => {
+            for i in 0u64..m.rounds.len() {
+                let r = m.rounds[i]
+                b.push_byte('{')
+                j_i32(mut b, "round_num", r.round_num, true)
+                j_opt_i32(mut b, "start_tick", r.start_tick, false)
+                j_opt_i32(mut b, "freeze_end_tick", r.freeze_end_tick, false)
+                j_i32(mut b, "end_tick", r.end_tick, false)
+                j_opt_i32(mut b, "official_end_tick", r.official_end_tick, false)
+                j_i32(mut b, "winner", r.winner, false)
+                j_str(mut b, "winner_side", r.winner_side, false)
+                j_i32(mut b, "reason", r.reason, false)
+                j_str(mut b, "reason_name", r.reason_name, false)
+                j_bool(mut b, "is_knife_round", r.is_knife_round, false)
+                b.push_str("}\n")
+            }
+        }
+        .Players => {
+            for i in 0u64..m.players.len() {
+                let p = m.players[i]
+                b.push_byte('{')
+                j_opt_u64(mut b, "steamid", p.steamid, true)
+                j_opt_str(mut b, "name", p.name, false)
+                j_opt_str(mut b, "side", p.side, false)
+                j_opt_str(mut b, "team_clan_name", p.team_clan_name, false)
+                b.push_str("}\n")
+            }
+        }
+        .Kills => {
+            for i in 0u64..m.kills.len() {
+                let k = m.kills[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", k.tick, true)
+                j_opt_i32(mut b, "attacker_entity_id", k.attacker_entity_id, false)
+                j_opt_u32(mut b, "attacker_entity_serial", k.attacker_entity_serial, false)
+                j_opt_u64(mut b, "attacker_steamid", k.attacker_steamid, false)
+                j_opt_str(mut b, "attacker_name", k.attacker_name, false)
+                j_opt_str(mut b, "attacker_side", k.attacker_side, false)
+                j_opt_f32(mut b, "attacker_x", k.attacker_x, false)
+                j_opt_f32(mut b, "attacker_y", k.attacker_y, false)
+                j_opt_f32(mut b, "attacker_z", k.attacker_z, false)
+                j_opt_i32(mut b, "victim_entity_id", k.victim_entity_id, false)
+                j_opt_u32(mut b, "victim_entity_serial", k.victim_entity_serial, false)
+                j_opt_u64(mut b, "victim_steamid", k.victim_steamid, false)
+                j_opt_str(mut b, "victim_name", k.victim_name, false)
+                j_opt_str(mut b, "victim_side", k.victim_side, false)
+                j_opt_f32(mut b, "victim_x", k.victim_x, false)
+                j_opt_f32(mut b, "victim_y", k.victim_y, false)
+                j_opt_f32(mut b, "victim_z", k.victim_z, false)
+                j_opt_i32(mut b, "assister_entity_id", k.assister_entity_id, false)
+                j_opt_u32(mut b, "assister_entity_serial", k.assister_entity_serial, false)
+                j_opt_u64(mut b, "assister_steamid", k.assister_steamid, false)
+                j_opt_str(mut b, "assister_name", k.assister_name, false)
+                j_opt_str(mut b, "assister_side", k.assister_side, false)
+                j_opt_f32(mut b, "assister_x", k.assister_x, false)
+                j_opt_f32(mut b, "assister_y", k.assister_y, false)
+                j_opt_f32(mut b, "assister_z", k.assister_z, false)
+                j_str(mut b, "weapon", k.weapon, false)
+                j_bool(mut b, "headshot", k.headshot, false)
+                j_bool(mut b, "assist_flash", k.assist_flash, false)
+                j_i32(mut b, "dominated", k.dominated, false)
+                j_bool(mut b, "noscope", k.noscope, false)
+                j_i32(mut b, "penetrated", k.penetrated, false)
+                j_i32(mut b, "revenge", k.revenge, false)
+                j_bool(mut b, "thrusmoke", k.thrusmoke, false)
+                j_i32(mut b, "hitgroup", k.hitgroup, false)
+                j_str(mut b, "hitgroup_name", k.hitgroup_name, false)
+                j_bool(mut b, "is_trade", k.is_trade, false)
+                j_opt_i32(mut b, "traded_death_tick", k.traded_death_tick, false)
+                j_opt_u64(mut b, "traded_steamid", k.traded_steamid, false)
+                j_bool(mut b, "victim_traded", k.victim_traded, false)
+                b.push_str("}\n")
+            }
+        }
+        .Damages => {
+            for i in 0u64..m.damages.len() {
+                let x = m.damages[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", x.tick, true)
+                j_opt_i32(mut b, "attacker_entity_id", x.attacker_entity_id, false)
+                j_opt_u32(mut b, "attacker_entity_serial", x.attacker_entity_serial, false)
+                j_opt_u64(mut b, "attacker_steamid", x.attacker_steamid, false)
+                j_opt_str(mut b, "attacker_name", x.attacker_name, false)
+                j_opt_str(mut b, "attacker_side", x.attacker_side, false)
+                j_opt_f32(mut b, "attacker_x", x.attacker_x, false)
+                j_opt_f32(mut b, "attacker_y", x.attacker_y, false)
+                j_opt_f32(mut b, "attacker_z", x.attacker_z, false)
+                j_opt_i32(mut b, "victim_entity_id", x.victim_entity_id, false)
+                j_opt_u32(mut b, "victim_entity_serial", x.victim_entity_serial, false)
+                j_opt_u64(mut b, "victim_steamid", x.victim_steamid, false)
+                j_opt_str(mut b, "victim_name", x.victim_name, false)
+                j_opt_str(mut b, "victim_side", x.victim_side, false)
+                j_opt_f32(mut b, "victim_x", x.victim_x, false)
+                j_opt_f32(mut b, "victim_y", x.victim_y, false)
+                j_opt_f32(mut b, "victim_z", x.victim_z, false)
+                j_str(mut b, "weapon", x.weapon, false)
+                j_i32(mut b, "dmg_health", x.dmg_health, false)
+                j_i32(mut b, "dmg_armor", x.dmg_armor, false)
+                j_i32(mut b, "hitgroup", x.hitgroup, false)
+                j_str(mut b, "hitgroup_name", x.hitgroup_name, false)
+                j_i32(mut b, "health_pre", x.health_pre, false)
+                j_i32(mut b, "health_post", x.health_post, false)
+                j_i32(mut b, "armor_pre", x.armor_pre, false)
+                j_i32(mut b, "armor_post", x.armor_post, false)
+                b.push_str("}\n")
+            }
+        }
+        .Bomb => {
+            for i in 0u64..m.bomb.len() {
+                let e = m.bomb[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", e.tick, true)
+                j_str(mut b, "event", e.event, false)
+                j_opt_i32(mut b, "entity_id", e.entity_id, false)
+                j_opt_u32(mut b, "entity_serial", e.entity_serial, false)
+                j_opt_u64(mut b, "steamid", e.steamid, false)
+                j_opt_str(mut b, "name", e.name, false)
+                j_opt_str(mut b, "bombsite", e.bombsite, false)
+                j_opt_f32(mut b, "x", e.x, false)
+                j_opt_f32(mut b, "y", e.y, false)
+                j_opt_f32(mut b, "z", e.z, false)
+                b.push_str("}\n")
+            }
+        }
+        .Blinds => {
+            for i in 0u64..m.blinds.len() {
+                let bl = m.blinds[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", bl.tick, true)
+                j_opt_i32(mut b, "attacker_entity_id", bl.attacker_entity_id, false)
+                j_opt_u32(mut b, "attacker_entity_serial", bl.attacker_entity_serial, false)
+                j_opt_u64(mut b, "attacker_steamid", bl.attacker_steamid, false)
+                j_opt_str(mut b, "attacker_name", bl.attacker_name, false)
+                j_opt_str(mut b, "attacker_side", bl.attacker_side, false)
+                j_opt_f32(mut b, "attacker_x", bl.attacker_x, false)
+                j_opt_f32(mut b, "attacker_y", bl.attacker_y, false)
+                j_opt_f32(mut b, "attacker_z", bl.attacker_z, false)
+                j_opt_i32(mut b, "victim_entity_id", bl.victim_entity_id, false)
+                j_opt_u32(mut b, "victim_entity_serial", bl.victim_entity_serial, false)
+                j_opt_u64(mut b, "victim_steamid", bl.victim_steamid, false)
+                j_opt_str(mut b, "victim_name", bl.victim_name, false)
+                j_opt_str(mut b, "victim_side", bl.victim_side, false)
+                j_opt_f32(mut b, "victim_x", bl.victim_x, false)
+                j_opt_f32(mut b, "victim_y", bl.victim_y, false)
+                j_opt_f32(mut b, "victim_z", bl.victim_z, false)
+                j_f32(mut b, "duration", bl.duration, false)
+                b.push_str("}\n")
+            }
+        }
+        .Shots => {
+            for i in 0u64..m.shots.len() {
+                let s = m.shots[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", s.tick, true)
+                j_opt_i32(mut b, "entity_id", s.entity_id, false)
+                j_opt_u32(mut b, "entity_serial", s.entity_serial, false)
+                j_opt_u64(mut b, "steamid", s.steamid, false)
+                j_opt_str(mut b, "name", s.name, false)
+                j_opt_str(mut b, "side", s.side, false)
+                j_opt_f32(mut b, "x", s.x, false)
+                j_opt_f32(mut b, "y", s.y, false)
+                j_opt_f32(mut b, "z", s.z, false)
+                j_opt_f32(mut b, "pitch", s.pitch, false)
+                j_opt_f32(mut b, "yaw", s.yaw, false)
+                j_str(mut b, "weapon", s.weapon, false)
+                j_opt_bool(mut b, "scoped", s.scoped, false)
+                j_opt_f32(mut b, "inaccuracy", s.inaccuracy, false)
+                j_opt_i32(mut b, "num_bullets_remaining", s.num_bullets_remaining, false)
+                b.push_str("}\n")
+            }
+        }
+        .Grenades => {
+            for i in 0u64..m.grenades.len() {
+                let g = m.grenades[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", g.tick, true)
+                j_opt_str(mut b, "thrower_name", g.thrower_name, false)
+                j_opt_u64(mut b, "thrower_steamid", g.thrower_steamid, false)
+                j_opt_str(mut b, "thrower_side", g.thrower_side, false)
+                j_str(mut b, "type", g.grenade_type, false)
+                j_i32(mut b, "entity_id", g.entity_id, false)
+                j_u32(mut b, "entity_serial", g.entity_serial, false)
+                j_f32(mut b, "x", g.x, false)
+                j_f32(mut b, "y", g.y, false)
+                j_f32(mut b, "z", g.z, false)
+                j_i32(mut b, "start_tick", g.start_tick, false)
+                j_i32(mut b, "end_tick", g.end_tick, false)
+                b.push_str("}\n")
+            }
+        }
+        .Fires => {
+            for i in 0u64..m.fires.len() {
+                let f = m.fires[i]
+                b.push_byte('{')
+                j_i32(mut b, "start_tick", f.start_tick, true)
+                j_i32(mut b, "end_tick", f.end_tick, false)
+                j_opt_str(mut b, "thrower_name", f.thrower_name, false)
+                j_opt_u64(mut b, "thrower_steamid", f.thrower_steamid, false)
+                j_opt_str(mut b, "thrower_side", f.thrower_side, false)
+                j_str(mut b, "type", f.fire_type, false)
+                j_i32(mut b, "entity_id", f.entity_id, false)
+                j_u32(mut b, "entity_serial", f.entity_serial, false)
+                j_f32(mut b, "x", f.x, false)
+                j_f32(mut b, "y", f.y, false)
+                j_f32(mut b, "z", f.z, false)
+                b.push_str("}\n")
+            }
+        }
+        .Smokes => {
+            for i in 0u64..m.smokes.len() {
+                let s = m.smokes[i]
+                b.push_byte('{')
+                j_i32(mut b, "start_tick", s.start_tick, true)
+                j_i32(mut b, "end_tick", s.end_tick, false)
+                j_opt_str(mut b, "thrower_name", s.thrower_name, false)
+                j_opt_u64(mut b, "thrower_steamid", s.thrower_steamid, false)
+                j_opt_str(mut b, "thrower_side", s.thrower_side, false)
+                j_i32(mut b, "entity_id", s.entity_id, false)
+                j_u32(mut b, "entity_serial", s.entity_serial, false)
+                j_f32(mut b, "x", s.x, false)
+                j_f32(mut b, "y", s.y, false)
+                j_f32(mut b, "z", s.z, false)
+                b.push_str("}\n")
+            }
+        }
+        .ItemEvents => {
+            for i in 0u64..m.item_events.len() {
+                let e = m.item_events[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", e.tick, true)
+                j_opt_i32(mut b, "entity_id", e.entity_id, false)
+                j_opt_u32(mut b, "entity_serial", e.entity_serial, false)
+                j_str(mut b, "action", e.action, false)
+                j_opt_u64(mut b, "steamid", e.steamid, false)
+                j_opt_str(mut b, "name", e.name, false)
+                j_opt_str(mut b, "side", e.side, false)
+                j_str(mut b, "item", e.item, false)
+                j_opt_f32(mut b, "x", e.x, false)
+                j_opt_f32(mut b, "y", e.y, false)
+                j_opt_f32(mut b, "z", e.z, false)
+                j_opt_u64(mut b, "original_owner_steamid", e.original_owner_steamid, false)
+                j_opt_i32(mut b, "cost", e.cost, false)
+                j_opt_bool(mut b, "near_buy_zone", e.near_buy_zone, false)
+                b.push_str("}\n")
+            }
+        }
+        .Chat => {
+            for i in 0u64..m.chat.len() {
+                let c = m.chat[i]
+                b.push_byte('{')
+                j_i32(mut b, "tick", c.tick, true)
+                j_opt_i32(mut b, "entity_index", c.entity_index, false)
+                j_opt_str(mut b, "name", c.name, false)
+                j_str(mut b, "message", c.message, false)
+                j_opt_str(mut b, "channel", c.channel, false)
+                b.push_str("}\n")
+            }
+        }
+        .RoundEconomy => {
+            for i in 0u64..m.round_economy.len() {
+                let e = m.round_economy[i]
+                b.push_byte('{')
+                j_i32(mut b, "round_num", e.round_num, true)
+                j_str(mut b, "side", e.side, false)
+                j_i32(mut b, "equipment_value", e.equipment_value, false)
+                j_str(mut b, "buy_type", e.buy_type, false)
+                j_i32(mut b, "n_players", e.n_players, false)
+                b.push_str("}\n")
+            }
+        }
+        .PlayerStats => {
+            for i in 0u64..st.len() {
+                let p = st[i]
+                b.push_byte('{')
+                j_u64(mut b, "steamid", p.steamid, true)
+                j_str(mut b, "name", p.name, false)
+                j_i32(mut b, "rounds_played", p.rounds_played, false)
+                j_i32(mut b, "kills", p.kills, false)
+                j_i32(mut b, "deaths", p.deaths, false)
+                j_i32(mut b, "assists", p.assists, false)
+                j_i32(mut b, "flash_assists", p.flash_assists, false)
+                j_i32(mut b, "headshot_kills", p.headshot_kills, false)
+                j_f32(mut b, "headshot_pct", p.headshot_pct, false)
+                j_i32(mut b, "opening_kills", p.opening_kills, false)
+                j_i32(mut b, "opening_deaths", p.opening_deaths, false)
+                j_i32(mut b, "traded_deaths", p.traded_deaths, false)
+                j_i32(mut b, "multikill_2k", p.multikill_2k, false)
+                j_i32(mut b, "multikill_3k", p.multikill_3k, false)
+                j_i32(mut b, "multikill_4k", p.multikill_4k, false)
+                j_i32(mut b, "multikill_5k", p.multikill_5k, false)
+                j_f32(mut b, "kast", p.kast, false)
+                j_f32(mut b, "adr", p.adr, false)
+                j_i32(mut b, "clutches_played", p.clutches_played, false)
+                j_i32(mut b, "clutches_won", p.clutches_won, false)
+                j_i32(mut b, "clutch_1v1", p.clutch_1v1, false)
+                j_i32(mut b, "clutch_1v2", p.clutch_1v2, false)
+                j_i32(mut b, "clutch_1v3", p.clutch_1v3, false)
+                j_i32(mut b, "clutch_1v4", p.clutch_1v4, false)
+                j_i32(mut b, "clutch_1v5", p.clutch_1v5, false)
+                j_i32(mut b, "utility_damage", p.utility_damage, false)
+                j_i32(mut b, "flashes_thrown", p.flashes_thrown, false)
+                j_i32(mut b, "enemies_flashed", p.enemies_flashed, false)
+                j_f32(mut b, "flash_duration_dealt", p.flash_duration_dealt, false)
+                b.push_str("}\n")
+            }
+        }
+        .Snapshots => {
+            let sv = m.snapshots.view_of()
+            let n = m.snapshots.len()
+            let has_inv = !inventories.is_empty() && inventories.len() == n
+            for i in 0u64..n {
+                b.push_byte('{')
+                j_i32(mut b, "tick", sv.tick[i], true)
+                let sid_opt: Option<u64> = if sv.has_steamid[i] { .Some(sv.steamid[i]) } else { .None }
+                j_opt_u64(mut b, "steamid", sid_opt, false)
+                j_snapshot_name(mut b, "name", sv.name_idx[i], m.player_names.view_of(), false)
+                j_opt_str(mut b, "side", snapshot_side_opt(sv.side[i]), false)
+                if sv.has_pos[i] {
+                    j_f32(mut b, "x", sv.x[i], false)
+                    j_f32(mut b, "y", sv.y[i], false)
+                    j_f32(mut b, "z", sv.z[i], false)
+                } else {
+                    b.push_str(",\"x\":null,\"y\":null,\"z\":null")
+                }
+                if sv.has_vel[i] {
+                    j_f32(mut b, "velocity_x", sv.vx[i], false)
+                    j_f32(mut b, "velocity_y", sv.vy[i], false)
+                    j_f32(mut b, "velocity_z", sv.vz[i], false)
+                    j_f32(mut b, "velocity", sv.velocity[i], false)
+                } else {
+                    b.push_str(",\"velocity_x\":null,\"velocity_y\":null,\"velocity_z\":null,\"velocity\":null")
+                }
+                j_f32(mut b, "pitch", sv.pitch[i], false)
+                j_f32(mut b, "yaw", sv.yaw[i], false)
+                j_i32(mut b, "health", sv.health[i], false)
+                j_i32(mut b, "armor", sv.armor[i], false)
+                let sb = sv.status_bits[i]
+                j_bool(mut b, "has_helmet", (sb & (1u16 << 0)) != 0u16, false)
+                j_bool(mut b, "has_defuser", (sb & (1u16 << 1)) != 0u16, false)
+                j_bool(mut b, "has_bomb", (sb & (1u16 << 2)) != 0u16, false)
+                j_opt_str(mut b, "active_weapon", snapshot_weapon_opt(sv.active_weapon[i]), false)
+                j_opt_str(mut b, "primary_weapon", snapshot_weapon_opt(sv.primary_weapon[i]), false)
+                j_opt_str(mut b, "secondary_weapon", snapshot_weapon_opt(sv.secondary_weapon[i]), false)
+                j_i32(mut b, "fire_grenades", sv.fire_grenades[i], false)
+                j_i32(mut b, "smoke_grenades", sv.smoke_grenades[i], false)
+                j_i32(mut b, "he_grenades", sv.he_grenades[i], false)
+                j_i32(mut b, "flashbangs", sv.flashbangs[i], false)
+                j_i32(mut b, "decoy_grenades", sv.decoy_grenades[i], false)
+                j_i32(mut b, "equipment_value", sv.equipment_value[i], false)
+                j_i32(mut b, "equipment_value_round_start", sv.equipment_value_round_start[i], false)
+                j_i32(mut b, "money", sv.money[i], false)
+                j_bool(mut b, "is_crouched", (sb & (1u16 << 3)) != 0u16, false)
+                j_bool(mut b, "is_walking", (sb & (1u16 << 4)) != 0u16, false)
+                j_bool(mut b, "is_jumping", (sb & (1u16 << 5)) != 0u16, false)
+                j_bool(mut b, "is_in_bomb_zone", (sb & (1u16 << 6)) != 0u16, false)
+                j_bool(mut b, "is_scoped", (sb & (1u16 << 7)) != 0u16, false)
+                j_opt_bool(mut b, "is_reloading", reload_flag(sb), false)
+                j_opt_bool(mut b, "is_silent_reloading", silent_reload_flag(sb), false)
+                j_bool(mut b, "is_defusing", (sb & (1u16 << 8)) != 0u16, false)
+                j_bool(mut b, "is_blinded", (sb & (1u16 << 9)) != 0u16, false)
+                j_f32(mut b, "flash_duration", sv.flash_duration[i], false)
+                jk(mut b, "inventory", false)
+                if has_inv {
+                    std.json.push_str(mut b, inventories[i])
+                } else {
+                    b.push_str("null")
+                }
+                b.push_str("}\n")
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// File export (`needs { std.sys.Fs }`)
+// ---------------------------------------------------------------------------
+
+pub fn write_match_csv(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    include_header: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = resolve_datasets(datasets)
+    for i in 0u64..ds.len() {
+        let d = ds[i]
+        let bytes = encode_dataset_csv(d, m, st, inventories, include_header)
+        write_file_bytes(out_dir, "${d.name()}.csv", bytes)?
+    }
+}
+
+pub fn write_match_tsv(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    include_header: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = resolve_datasets(datasets)
+    for i in 0u64..ds.len() {
+        let d = ds[i]
+        let bytes = encode_dataset_tsv(d, m, st, inventories, include_header)
+        write_file_bytes(out_dir, "${d.name()}.tsv", bytes)?
+    }
+}
+
+pub fn write_match_jsonl(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = resolve_datasets(datasets)
+    for i in 0u64..ds.len() {
+        let d = ds[i]
+        let bytes = encode_dataset_jsonl(d, m, st, inventories)
+        write_file_bytes(out_dir, "${d.name()}.jsonl", bytes)?
+    }
+}
+
+/// Parallel variant of `write_match_csv`.
+pub fn write_match_csv_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    include_header: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = schedule_datasets_lpt(datasets)
+    if ds.len() <= 1u64 {
+        write_match_csv(out_dir, m, st, ds.view_of(), inventories, include_header)?
+        return
+    }
+    let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
+        let bytes = encode_dataset_csv(d, m, st, inventories, include_header)
+        try write_file_bytes(out_dir, "${d.name()}.csv", bytes)
+    })
+    for r in results {
+        match r {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+/// Parallel variant of `write_match_tsv`.
+pub fn write_match_tsv_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    include_header: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = schedule_datasets_lpt(datasets)
+    if ds.len() <= 1u64 {
+        write_match_tsv(out_dir, m, st, ds.view_of(), inventories, include_header)?
+        return
+    }
+    let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
+        let bytes = encode_dataset_tsv(d, m, st, inventories, include_header)
+        try write_file_bytes(out_dir, "${d.name()}.tsv", bytes)
+    })
+    for r in results {
+        match r {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+/// Parallel variant of `write_match_jsonl`.
+pub fn write_match_jsonl_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let ds = schedule_datasets_lpt(datasets)
+    if ds.len() <= 1u64 {
+        write_match_jsonl(out_dir, m, st, ds.view_of(), inventories)?
+        return
+    }
+    let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
+        let bytes = encode_dataset_jsonl(d, m, st, inventories)
+        try write_file_bytes(out_dir, "${d.name()}.jsonl", bytes)
+    })
+    for r in results {
+        match r {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+}

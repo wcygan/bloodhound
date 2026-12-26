@@ -1,0 +1,510 @@
+namespace cli
+
+// User-facing `export` (alias: `parse`) and `batch` command runners.
+
+priv fn build_export_mask(sel: DatasetSelection, with_inventory: bool) -> bloodhound.datasets.DatasetMask {
+    let bits = sel.to_parse_mask().bits
+    if with_inventory && sel.has(SEL_SNAPSHOTS) {
+        bits |= bloodhound.datasets.DS_SNAP_INVENTORY
+    }
+    bloodhound.datasets.DatasetMask.of(bits)
+}
+
+priv fn selection_to_export_datasets(sel: DatasetSelection) -> Vec<bloodhound.export.Dataset> {
+    let out: Vec<bloodhound.export.Dataset> = []
+    if sel.has(SEL_ROUNDS) { out.push(.Rounds) }
+    if sel.has(SEL_PLAYERS) { out.push(.Players) }
+    if sel.has(SEL_KILLS) { out.push(.Kills) }
+    if sel.has(SEL_DAMAGES) { out.push(.Damages) }
+    if sel.has(SEL_BOMB) { out.push(.Bomb) }
+    if sel.has(SEL_BLINDS) { out.push(.Blinds) }
+    if sel.has(SEL_SHOTS) { out.push(.Shots) }
+    if sel.has(SEL_GRENADES) { out.push(.Grenades) }
+    if sel.has(SEL_FIRES) { out.push(.Fires) }
+    if sel.has(SEL_SMOKES) { out.push(.Smokes) }
+    if sel.has(SEL_ITEM_EVENTS) { out.push(.ItemEvents) }
+    if sel.has(SEL_CHAT) { out.push(.Chat) }
+    if sel.has(SEL_ROUND_ECONOMY) { out.push(.RoundEconomy) }
+    if sel.has(SEL_PLAYER_STATS) && sel.include_stats { out.push(.PlayerStats) }
+    if sel.has(SEL_SNAPSHOTS) { out.push(.Snapshots) }
+    out
+}
+
+priv fn is_bhc_filename(path: str) -> bool {
+    if path.len() < 4 { return false }
+    let tail = path[path.len() - 4..path.len()]
+    tail == ".bhc" || tail == ".BHC"
+}
+
+priv fn resolve_bhc_output_path(out_arg: str, demo_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(out_arg)?
+    let is_dir = if exists {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out_arg))?.kind == std.sys.FileKind.Dir
+    } else {
+        !is_bhc_filename(out_arg)
+    }
+    if is_dir {
+        if !exists { std.sys.Fs.make_dir_all(out_arg)? }
+        join_path(out_arg, "${file_stem_str(demo_path)}.bhc")
+    } else {
+        out_arg.clone()
+    }
+}
+
+priv fn write_selected_tables(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    sel: DatasetSelection,
+    format: ExportFormat,
+    with_inventory: bool,
+) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if format == ExportFormat.Bhc {
+        if std.sys.Fs.exists(out_dir)? {
+            let st_out = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out_dir))?
+            if st_out.kind == std.sys.FileKind.Dir {
+                let target = join_path(out_dir, "match.bhc")
+                bloodhound.cache.save_file(target, m)?
+                return .Ok(())
+            }
+        }
+        bloodhound.cache.save_file(out_dir, m)?
+        return .Ok(())
+    }
+    let exp_fmt = match format {
+        .Arrow => bloodhound.export.ExportFormat.Arrow
+        .Csv => bloodhound.export.ExportFormat.Csv
+        .Tsv => bloodhound.export.ExportFormat.Tsv
+        .Jsonl => bloodhound.export.ExportFormat.Jsonl
+        .Bhc => return .Ok(())
+    }
+    let datasets = selection_to_export_datasets(sel)
+    if datasets.is_empty() {
+        return .Ok(())
+    }
+    let inv: [str] = if with_inventory && m.snapshots.has_inventory() {
+        m.snapshots.inventory.view_of()
+    } else {
+        []
+    }
+    let opts = bloodhound.export.ExportOptions {
+        format: exp_fmt,
+        datasets: move datasets,
+        include_header: true,
+    }
+    let res = try bloodhound.export.write_match(out_dir, m, st, inv, opts)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(bloodhound.export.ExportError.Io { err }) => fail err
+        .Err(bloodhound.export.ExportError.Arrow { err }) => .Err("arrow export failed: ${err}")
+    }
+}
+
+priv fn write_selected_tables_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    sel: DatasetSelection,
+    format: ExportFormat,
+    with_inventory: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if format == ExportFormat.Bhc {
+        return write_selected_tables(out_dir, m, st, sel, format, with_inventory)?
+    }
+    let exp_fmt = match format {
+        .Arrow => bloodhound.export.ExportFormat.Arrow
+        .Csv => bloodhound.export.ExportFormat.Csv
+        .Tsv => bloodhound.export.ExportFormat.Tsv
+        .Jsonl => bloodhound.export.ExportFormat.Jsonl
+        .Bhc => return .Ok(())
+    }
+    let datasets = selection_to_export_datasets(sel)
+    if datasets.is_empty() {
+        return .Ok(())
+    }
+    let inv: [str] = if with_inventory && m.snapshots.has_inventory() {
+        m.snapshots.inventory.view_of()
+    } else {
+        []
+    }
+    let opts = bloodhound.export.ExportOptions {
+        format: exp_fmt,
+        datasets: move datasets,
+        include_header: true,
+    }
+    let res = try bloodhound.export.write_match_par(out_dir, m, st, inv, opts)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(bloodhound.export.ExportError.Io { err }) => fail err
+        .Err(bloodhound.export.ExportError.Arrow { err }) => .Err("arrow export failed: ${err}")
+    }
+}
+
+priv fn compute_stats_if_needed(
+    m: bloodhound.datasets.MatchData,
+    sel: DatasetSelection,
+) -> Vec<bloodhound.stats.PlayerStats> {
+    if sel.has(SEL_PLAYER_STATS) && sel.include_stats {
+        bloodhound.stats.player_stats(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+            m.shots.view_of(), m.rounds.view_of(),
+            bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+        )
+    } else {
+        []
+    }
+}
+
+priv fn export_one_data(
+    data: [u8],
+    out_dir: str,
+    format: ExportFormat,
+    sel: DatasetSelection,
+    tick_step: i32,
+    with_inventory: bool,
+    workers: u64,
+    no_stats: bool,
+) -> Result<(u64, u64), str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let eff_sel = DatasetSelection { bits: sel.bits, include_stats: sel.include_stats && !no_stats }
+    let mask = build_export_mask(eff_sel, with_inventory)
+    let prep_res = try bloodhound.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(e) => return .Err("prepare_demo failed: ${e}")
+    }
+    let step: Option<i32> = if eff_sel.has(SEL_SNAPSHOTS) { .Some(tick_step) } else { .None }
+    let m_res = try bloodhound.demo.parse_match_with_workers(
+        data, prep, mask, step, Set.new(), 0, std.i32.MAX, workers,
+    )
+    let m = match move m_res {
+        .Ok(md) => move md
+        .Err(e) => return .Err("parse_match failed: ${e}")
+    }
+    let st = compute_stats_if_needed(m, eff_sel)
+    let res = write_selected_tables_par(out_dir, m, st.view_of(), eff_sel, format, with_inventory)?
+    match res {
+        .Ok(_) => .Ok((eff_sel.count(), m.snapshots.len()))
+        .Err(msg) => .Err(msg)
+    }
+}
+
+priv fn run_export(opts: ExportOpts, default_workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let workers = opts.workers ?? default_workers
+    let target_out = if opts.format == ExportFormat.Bhc {
+        let resolved = try resolve_bhc_output_path(opts.out_dir, opts.demo_path)
+        match resolved {
+            .Ok(p) => p
+            .Err(io) => {
+                std.sys.Stdio.eprintln("error: could not prepare output '${opts.out_dir}': ${io}")
+                return 1
+            }
+        }
+    } else {
+        opts.out_dir.clone()
+    }
+    let inputs: [str; 1] = [opts.demo_path.clone()]
+    if opts.format == ExportFormat.Bhc {
+        let sep_res = try separate_output(target_out, inputs)
+        match sep_res {
+            .Ok(true) => {}
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("error: use a separate file for --out")
+                return 2
+            }
+            .Err(io) => {
+                std.sys.Stdio.eprintln("error: could not inspect output '${target_out}': ${io}")
+                return 1
+            }
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.demo_path))
+    let map = match move map_res {
+        .Ok(mp) => move mp
+        .Err(io) => {
+            std.sys.Stdio.eprintln("error: could not open demo '${opts.demo_path}': ${io}")
+            return 1
+        }
+    }
+    let res = try export_one_data(
+        map.view_of(), target_out, opts.format, opts.datasets,
+        opts.tick_step, opts.with_inventory, workers, opts.no_stats,
+    )
+    if !close_demo(move map) { return 1 }
+    let t1 = std.perf.now_ns()
+    match res {
+        .Ok(.Ok((n_datasets, n_snaps))) => {
+            std.sys.Stdio.write_out("exported ${n_datasets} dataset(s) (${opts.format.as_str()}) to ${target_out} in ${fmt_ms(t1 - t0)} ms (snapshots=${n_snaps})\n")?
+            0
+        }
+        .Ok(.Err(msg)) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            1
+        }
+        .Err(io) => {
+            std.sys.Stdio.eprintln("error: failed writing output '${target_out}': ${io}")
+            1
+        }
+    }
+}
+
+// --- Batch demo discovery and error-isolated export ---
+
+priv fn discover_batch_demos(inputs: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in inputs {
+        if !std.sys.Fs.exists(raw)? {
+            return .Err("input path not found: '${raw}'")
+        }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(raw))?
+        if st.kind == std.sys.FileKind.Dir {
+            let entries = std.sys.Fs.list(raw)?
+            let names: Vec<str> = []
+            for e in entries {
+                if (e.kind == std.sys.FileKind.File || e.kind == std.sys.FileKind.Symlink) && is_dem_filename(e.name) {
+                    names.push(e.name.clone())
+                }
+            }
+            names.sort()
+            for name in names {
+                let p = join_path(raw, name)
+                if seen.insert(p.clone()) { found.push(p) }
+            }
+        } else {
+            if seen.insert(raw.clone()) { found.push(raw.clone()) }
+        }
+    }
+    .Ok(move found)
+}
+
+priv fn batch_output_target(out_dir: str, demo_path: str, format: ExportFormat, mut used_stems: Map<str, u64>) -> str {
+    let stem = file_stem_str(demo_path)
+    let count = used_stems.lookup(stem) ?? 0
+    used_stems.insert(stem.clone(), count + 1)
+    let unique = if count == 0 { stem } else { "${stem}_${count + 1}" }
+    if format == ExportFormat.Bhc {
+        join_path(out_dir, "${unique}.bhc")
+    } else {
+        join_path(out_dir, unique)
+    }
+}
+
+@derive(Copy)
+priv struct BatchDatasetJob {
+    item_idx: u64
+    dataset: bloodhound.export.Dataset
+    est_rows: u64
+}
+
+priv fn export_dataset_row_est(d: bloodhound.export.Dataset, m: bloodhound.datasets.MatchData) -> u64 {
+    match d {
+        .Grenades => m.grenades.len()
+        .Snapshots => m.snapshots.len() * 3u64
+        .Shots => m.shots.len() * 2u64
+        .ItemEvents => m.item_events.len()
+        .Damages => m.damages.len() * 2u64
+        .Kills => m.kills.len() * 2u64
+        .Blinds => m.blinds.len()
+        .Bomb => m.bomb.len()
+        .Smokes => m.smokes.len()
+        .Fires => m.fires.len()
+        .Chat => m.chat.len()
+        .RoundEconomy => m.round_economy.len()
+        .PlayerStats => m.players.len()
+        .Rounds => m.rounds.len()
+        .Players => m.players.len()
+    }
+}
+
+priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let workers = opts.workers ?? default_workers
+    let concurrency = opts.concurrency ?? 4
+    let demos_res = discover_batch_demos(opts.inputs.view_of())?
+    let demos = match move demos_res {
+        .Ok(ds) => move ds
+        .Err(msg) => { std.sys.Stdio.eprintln("error: ${msg}"); return 2 }
+    }
+    if demos.is_empty() {
+        std.sys.Stdio.eprintln("error: no .dem files found in provided paths")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(opts.out_dir)?
+
+    let eff_sel = DatasetSelection { bits: opts.datasets.bits, include_stats: opts.datasets.include_stats && !opts.no_stats }
+    let selected_ds = selection_to_export_datasets(eff_sel)
+    let scheduled_ds = if selected_ds.is_empty() { [] } else { bloodhound.export.schedule_datasets_lpt(selected_ds.view_of()) }
+    let cache = bloodhound.batch.SchemaCache.new()
+    let bopts = bloodhound.batch.BatchOptions.default()
+    bopts.mask = build_export_mask(eff_sel, opts.with_inventory)
+    bopts.snap_every = if eff_sel.has(SEL_SNAPSHOTS) { .Some(opts.tick_step) } else { .None }
+    bopts.window_size = if concurrency == 0 { 1 } else { concurrency }
+    bopts.max_workers = workers
+
+    let exp_fmt_opt: Option<bloodhound.export.ExportFormat> = match opts.format {
+        .Arrow => .Some(.Arrow)
+        .Csv => .Some(.Csv)
+        .Tsv => .Some(.Tsv)
+        .Jsonl => .Some(.Jsonl)
+        .Bhc => .None
+    }
+    let arrow_opts = bloodhound.export.ExportOptions { format: .Arrow }.arrow_options()
+
+    let used_stems: Map<str, u64> = Map.new()
+    let succeeded: u64 = 0
+    let failed: u64 = 0
+    let t0 = std.perf.now_ns()
+    let total = demos.len()
+    let start: u64 = 0
+    while start < total {
+        let end = start + bopts.window_size
+        if end > total { end = total }
+        let window_paths = demos.slice(start, end)
+        let (items, _) = bloodhound.batch.parse_batch(window_paths.view_of(), bopts, mut cache)
+        let wn = items.len()
+
+        // Step 1: assign deterministic deduplicated output paths and report parse failures.
+        let targets: Vec<str> = Vec.with_capacity(wn)
+        let ok_indices: Vec<u64> = Vec.with_capacity(wn)
+        let item_failed: Vec<bool> = Vec.with_capacity(wn)
+        let item_err_msg: Vec<str> = Vec.with_capacity(wn)
+        for i in 0u64..wn {
+            let target = batch_output_target(opts.out_dir, items[i].path, opts.format, mut used_stems)
+            targets.push(target)
+            item_failed.push(false)
+            item_err_msg.push("")
+            match items[i].result {
+                .Err(e) => {
+                    item_failed[i] = true
+                    item_err_msg[i] = "${e}"
+                }
+                .Ok(_) => {
+                    ok_indices.push(i)
+                }
+            }
+        }
+
+        if exp_fmt_opt is .Some(exp_fmt) {
+            if !scheduled_ds.is_empty() && !ok_indices.is_empty() {
+                // Step 2: create per-demo output directories once upfront.
+                let ready_indices: Vec<u64> = Vec.with_capacity(ok_indices.len())
+                for idx in ok_indices {
+                    match (try std.sys.Fs.make_dir_all(targets[idx])) {
+                        .Ok(_) => { ready_indices.push(idx) }
+                        .Err(io) => {
+                            item_failed[idx] = true
+                            item_err_msg[idx] = "${io}"
+                        }
+                    }
+                }
+
+                // Step 3: compute PlayerStats in parallel across all ready demos in this window.
+                let stats_par = std.tasks.par_map_dynamic(ready_indices.view_of(), 1u64, { idx =>
+                    match items[idx].result {
+                        .Ok(m) => compute_stats_if_needed(m, eff_sel)
+                        .Err(_) => []
+                    }
+                })
+                let stats_by_item: Vec<Vec<bloodhound.stats.PlayerStats>> = Vec.with_capacity(wn)
+                for _ in 0u64..wn { stats_by_item.push([]) }
+                let sk = ready_indices.len()
+                while sk > 0u64 {
+                    sk -= 1u64
+                    let popped = try stats_par.pop()
+                    if popped is .Ok(sv) {
+                        stats_by_item[ready_indices[sk]] = move sv
+                    }
+                }
+
+                // Step 4: encode and write ALL (demo, dataset) files in ONE LPT parallel wave.
+                let jobs: Vec<BatchDatasetJob> = Vec.with_capacity(ready_indices.len() * scheduled_ds.len())
+                for idx in ready_indices {
+                    if items[idx].result is .Ok(m) {
+                        for d in scheduled_ds {
+                            jobs.push(BatchDatasetJob {
+                                item_idx: idx,
+                                dataset: d,
+                                est_rows: export_dataset_row_est(d, m),
+                            })
+                        }
+                    }
+                }
+                jobs.sort_by({ a, b =>
+                    if a.est_rows > b.est_rows { Ordering.Less }
+                    else if a.est_rows < b.est_rows { Ordering.Greater }
+                    else { Ordering.Equal }
+                })
+                let job_res = std.tasks.par_map_dynamic(jobs.view_of(), 1u64, { job =>
+                    match items[job.item_idx].result {
+                        .Err(_) => std.Result<(), bloodhound.export.ExportError>.Ok { value: () }
+                        .Ok(m) => {
+                            let inv: [str] = if opts.with_inventory && m.snapshots.has_inventory() {
+                                m.snapshots.inventory.view_of()
+                            } else {
+                                []
+                            }
+                            try bloodhound.export.write_dataset_direct(
+                                targets[job.item_idx],
+                                job.dataset,
+                                m,
+                                stats_by_item[job.item_idx].view_of(),
+                                inv,
+                                exp_fmt,
+                                arrow_opts,
+                                true,
+                            )
+                        }
+                    }
+                })
+                for k in 0u64..jobs.len() {
+                    let idx = jobs[k].item_idx
+                    if !item_failed[idx] {
+                        match job_res[k] {
+                            .Ok(_) => {}
+                            .Err(bloodhound.export.ExportError.Io { err }) => {
+                                item_failed[idx] = true
+                                item_err_msg[idx] = "${err}"
+                            }
+                            .Err(bloodhound.export.ExportError.Arrow { err }) => {
+                                item_failed[idx] = true
+                                item_err_msg[idx] = "arrow export failed: ${err}"
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !ok_indices.is_empty() {
+            // BHC format: save all ready demos in the window concurrently.
+            let bhc_res = std.tasks.par_map_dynamic(ok_indices.view_of(), 1u64, { idx =>
+                match items[idx].result {
+                    .Err(_) => std.Result<(), std.sys.IoError>.Ok { value: () }
+                    .Ok(m) => try bloodhound.cache.save_file(targets[idx], m)
+                }
+            })
+            for k in 0u64..ok_indices.len() {
+                let idx = ok_indices[k]
+                match bhc_res[k] {
+                    .Ok(_) => {}
+                    .Err(io) => {
+                        item_failed[idx] = true
+                        item_err_msg[idx] = "${io}"
+                    }
+                }
+            }
+        }
+
+        // Step 5: report outcomes in deterministic input order.
+        for i in 0u64..wn {
+            if item_failed[i] {
+                std.sys.Stdio.eprintln("batch error: ${items[i].path}: ${item_err_msg[i]}")
+                failed += 1
+            } else {
+                succeeded += 1
+            }
+        }
+        start = end
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.write_out("batch complete: ${succeeded} succeeded, ${failed} failed in ${fmt_ms(t1 - t0)} ms (${opts.out_dir})\n")?
+    if failed > 0 { 1 } else { 0 }
+}

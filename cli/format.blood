@@ -1,0 +1,270 @@
+namespace cli
+
+// Fast decimal/TSV helpers (zero-alloc on hot paths) plus JSON, CSV, and
+// escaped TSV encoders shared across user-facing CLI commands.
+
+priv fn fmt_ms(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 3)
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn file_stem_str(path: str) -> str {
+    let op = std.path.OsPath.from_str(path)
+    match op.file_stem_in(std.path.host_flavor()) {
+        .Some(raw) => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "demo" }
+        .None => "demo"
+    }
+}
+
+priv fn is_dem_filename(name: str) -> bool {
+    if name.len() < 4 { return false }
+    let tail = name[name.len() - 4..name.len()]
+    tail == ".dem" || tail == ".DEM"
+}
+
+// Keep each formatted float in a short string. Combining whole rows via
+// interpolation allocates and copies each row before appending it.
+@inline(always)
+priv fn push_float(mut b: std.bytes.Bytes, x: f32) {
+    if std.f32.to_bits(x) == 0 { b.push_str("0.0"); return }
+    let text: str = ""
+    std.Show.show(x, mut text)
+    b.push_str(text)
+}
+
+@inline(always)
+priv fn i32_field(mut b: std.bytes.Bytes, x: i32) {
+    if x >= 0 && x < 10 {
+        // A single ASCII digit and a tab.
+        b.push_u16_le(x.to_u16() + 0x0930)
+    } else {
+        b.push_i64(x.to_i64())
+        b.push_str("\t")
+    }
+}
+
+@inline(always)
+priv fn float_field(mut b: std.bytes.Bytes, x: f32) {
+    push_float(mut b, x)
+    b.push_str("\t")
+}
+
+@inline(always)
+priv fn push_three_flags(mut b: std.bytes.Bytes, bits: u16) {
+    b.push_str(match bits & 7 {
+        0 => "false\tfalse\tfalse\t"
+        1 => "true\tfalse\tfalse\t"
+        2 => "false\ttrue\tfalse\t"
+        3 => "true\ttrue\tfalse\t"
+        4 => "false\tfalse\ttrue\t"
+        5 => "true\tfalse\ttrue\t"
+        6 => "false\ttrue\ttrue\t"
+        _ => "true\ttrue\ttrue\t"
+    })
+}
+
+// For multiples of 1/32 below 8192 the shortest decimal fractional part
+// depends only on the low five bits and on which side of 1024 we are on.
+// Only the odd numerators need a fifth place. Dropping it changes the
+// value by 0.00005, which is below half an ulp from 1024 onward. A fourth
+// place remains necessary because dropping that changes it by >= 0.00025.
+priv fn grenade_fractions() -> Vec<str> {
+    let suffixes: Vec<str> = Vec.with_capacity(64)
+    for i in 0..64 {
+        let base: f32 = if i < 32 { 0.0 } else { 1024.0 }
+        let x = base + (i % 32).to_f32() * (1.0 / 32.0)
+        let text = "${x}\t"
+        let start = if i < 32 { 1u64 } else { 4u64 }
+        suffixes.push(text[start..text.len()].clone())
+    }
+    suffixes
+}
+
+@inline(always)
+priv fn grenade_coord(mut b: std.bytes.Bytes, x: f32, suffixes: [str]) {
+    let u = std.f32.abs(x) * 32.0
+    if u < 8192.0 * 32.0 && u == std.f32.floor(u) {
+        if std.f32.to_bits(x) >> 31 != 0 { b.push_str("-") }
+        let units = u.to_u64()
+        b.push_u64(units >> 5)
+        let index = (units & 31) + (if units < 1024 * 32 { 0u64 } else { 32u64 })
+        b.push_str(suffixes[index])
+    } else {
+        float_field(mut b, x)
+    }
+}
+
+priv fn push_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v { .Some(x) => b.push_i64(x.to_i64()), .None => b.push_str("null") }
+}
+
+priv fn push_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v { .Some(x) => b.push_u64(x.to_u64()), .None => b.push_str("null") }
+}
+
+priv fn push_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(x) => b.push_u64(x), .None => b.push_str("null") }
+}
+
+priv fn push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v { .Some(s) => b.push_str(s), .None => b.push_str("") }
+}
+
+priv fn push_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+}
+
+priv fn push_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v { .Some(x) => b.push_str(if x { "true" } else { "false" }), .None => b.push_str("null") }
+}
+
+priv fn push_wpn_id(mut b: std.bytes.Bytes, id: u8) {
+    if id == 0 { b.push_str("null") } else { b.push_str(bloodhound.tables.weapon_name_by_id(id)) }
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x7F800000) != 0x7F800000
+}
+
+// --- JSON formatting helpers ---
+
+priv fn push_hex_digit(mut b: std.bytes.Bytes, n: u8) {
+    let d = n & 0x0F
+    if d < 10 { b.push_byte(0x30 + d) } else { b.push_byte(0x61 + (d - 10)) }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(0x22) // '"'
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0x22 { b.push_str("\\\"") }
+        else if ch == 0x5C { b.push_str("\\\\") }
+        else if ch == 0x08 { b.push_str("\\b") }
+        else if ch == 0x0C { b.push_str("\\f") }
+        else if ch == 0x0A { b.push_str("\\n") }
+        else if ch == 0x0D { b.push_str("\\r") }
+        else if ch == 0x09 { b.push_str("\\t") }
+        else if ch < 0x20 {
+            b.push_str("\\u00")
+            push_hex_digit(mut b, ch >> 4)
+            push_hex_digit(mut b, ch & 0x0F)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(0x22) // '"'
+}
+
+priv fn push_json_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v { .Some(s) => push_json_str(mut b, s), .None => b.push_str("null") }
+}
+
+priv fn push_json_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v { .Some(x) => b.push_i64(x.to_i64()), .None => b.push_str("null") }
+}
+
+priv fn push_json_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v { .Some(x) => b.push_u64(x.to_u64()), .None => b.push_str("null") }
+}
+
+priv fn push_json_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(x) => b.push_u64(x), .None => b.push_str("null") }
+}
+
+priv fn push_json_f32(mut b: std.bytes.Bytes, x: f32) {
+    if is_finite_f32(x) { push_float(mut b, x) } else { b.push_str("null") }
+}
+
+priv fn push_json_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v { .Some(x) => push_json_f32(mut b, x), .None => b.push_str("null") }
+}
+
+priv fn push_json_bool(mut b: std.bytes.Bytes, x: bool) {
+    b.push_str(if x { "true" } else { "false" })
+}
+
+priv fn push_json_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v { .Some(x) => push_json_bool(mut b, x), .None => b.push_str("null") }
+}
+
+priv fn push_json_wpn_id(mut b: std.bytes.Bytes, id: u8) {
+    if id == 0 { b.push_str("null") } else { push_json_str(mut b, bloodhound.tables.weapon_name_by_id(id)) }
+}
+
+// --- RFC-4180 CSV & escaped TSV helpers ---
+
+priv fn push_csv_str(mut b: std.bytes.Bytes, s: str) {
+    let needs_quote = for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0x2C || ch == 0x22 || ch == 0x0A || ch == 0x0D {
+            break true
+        }
+    } else { false }
+    if !needs_quote {
+        b.push_str(s)
+        return
+    }
+    b.push_byte(0x22)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0x22 { b.push_str("\"\"") } else { b.push_byte(ch) }
+    }
+    b.push_byte(0x22)
+}
+
+priv fn push_csv_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v { .Some(s) => push_csv_str(mut b, s), .None => {} }
+}
+
+priv fn push_csv_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v { .Some(x) => b.push_i64(x.to_i64()), .None => {} }
+}
+
+priv fn push_csv_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v { .Some(x) => b.push_u64(x.to_u64()), .None => {} }
+}
+
+priv fn push_csv_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(x) => b.push_u64(x), .None => {} }
+}
+
+priv fn push_csv_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v { .Some(x) => push_float(mut b, x), .None => {} }
+}
+
+priv fn push_csv_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v { .Some(x) => b.push_str(if x { "true" } else { "false" }), .None => {} }
+}
+
+priv fn push_tsv_escaped_str(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0x5C { b.push_str("\\\\") }
+        else if ch == 0x09 { b.push_str("\\t") }
+        else if ch == 0x0A { b.push_str("\\n") }
+        else if ch == 0x0D { b.push_str("\\r") }
+        else { b.push_byte(ch) }
+    }
+}
+
+priv fn push_tsv_escaped_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v { .Some(s) => push_tsv_escaped_str(mut b, s), .None => {} }
+}
+
+priv fn side_name(sd: u8) -> str {
+    if sd == 3 { "counter-terrorist" }
+    else if sd == 2 { "terrorist" }
+    else if sd == 1 { "spectator" }
+    else { "" }
+}
+
+priv fn status_opt_bool(bits: u16, known_bit: u16, val_bit: u16) -> Option<bool> {
+    if (bits & (1 << known_bit)) != 0 {
+        .Some((bits & (1 << val_bit)) != 0)
+    } else {
+        .None
+    }
+}

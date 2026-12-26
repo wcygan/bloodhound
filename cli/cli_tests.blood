@@ -1,0 +1,441 @@
+namespace cli
+
+priv fn make_sample_match() -> bloodhound.datasets.MatchData {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_mirage"
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1,
+        start_tick: .Some(100),
+        freeze_end_tick: .Some(200),
+        end_tick: 1000,
+        official_end_tick: .Some(1050),
+        winner: 3,
+        winner_side: "counter-terrorist",
+        reason: 1,
+        reason_name: "ct_killed",
+        is_knife_round: false,
+    })
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 2,
+        start_tick: .Some(1200),
+        freeze_end_tick: .Some(1300),
+        end_tick: 2000,
+        official_end_tick: .Some(2050),
+        winner: 2,
+        winner_side: "terrorist",
+        reason: 2,
+        reason_name: "t_win",
+        is_knife_round: false,
+    })
+    m.players.push(bloodhound.datasets.Player {
+        steamid: .Some(76561198000000001),
+        name: .Some("Alice \"Ace\", CT"),
+        side: .Some("counter-terrorist"),
+        team_clan_name: .Some("Team\tAlpha"),
+    })
+    m.players.push(bloodhound.datasets.Player {
+        steamid: .Some(76561198000000002),
+        name: .Some("Bob\nT"),
+        side: .Some("terrorist"),
+        team_clan_name: .None,
+    })
+    m.chat.push(bloodhound.datasets.ChatMessage {
+        tick: 500,
+        entity_index: .Some(1),
+        name: .Some("Alice \"Ace\", CT"),
+        message: "gg\\wp\tline1\nline2",
+        channel: .Some("all"),
+    })
+    m.player_names.push("Alice \"Ace\", CT")
+    m.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 128,
+        steamid: 76561198000000001,
+        has_steamid: true,
+        side: 3,
+        x: 10.5, y: -20.25, z: 30.0,
+        has_pos: true,
+        vx: 100.0, vy: 0.0, vz: 0.0, velocity: 100.0,
+        has_vel: true,
+        pitch: 1.5, yaw: 90.0,
+        health: 100, armor: 100,
+        equipment_value: 4700,
+        equipment_value_round_start: 4700,
+        money: 1200,
+        active_weapon: 0,
+        primary_weapon: 0,
+        secondary_weapon: 0,
+        he_grenades: 1, flashbangs: 2, smoke_grenades: 1, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: (1 << 0) | (1 << 1) | (1 << 10) | (1 << 11) | (1 << 12),
+        flash_duration: 0.0,
+        name_idx: 0,
+        inventory_mask: 0,
+    })
+    m
+}
+
+test "parse_args handles help and version flags" {
+    assert parse_args([]) is .Ok(.Help { topic: .None })
+    assert parse_args(["--help"]) is .Ok(.Help { topic: .None })
+    assert parse_args(["-h"]) is .Ok(.Help { topic: .None })
+    assert parse_args(["help"]) is .Ok(.Help { topic: .None })
+    assert parse_args(["help", "export"]) is .Ok(.Help { topic: .Some("export") })
+    assert parse_args(["--version"]) is .Ok(.Version)
+    assert parse_args(["-V"]) is .Ok(.Version)
+    assert command_help("export").is_ok()
+    assert command_help("parse").is_ok()
+    assert command_help("info").is_ok()
+    assert command_help("spatial").is_ok()
+    assert command_help("batch").is_ok()
+    assert command_help("no-such-cmd").is_err()
+}
+
+test "parse_args preserves all legacy command contracts" {
+    let .Ok(.Bench { path, workers, iters, cold }) = parse_args(["bench", "a.dem", "4", "7"]) else {
+        assert false; return
+    }
+    assert path == "a.dem" && workers == .Some(4) && iters == 7 && !cold
+
+    let .Ok(.Bench { cold: is_cold, iters: cold_iters, .. }) = parse_args(["bench-cold", "a.dem", "18"]) else {
+        assert false; return
+    }
+    assert is_cold && cold_iters == 1
+
+    let .Ok(.BenchSingle { which, workers: sw, .. }) = parse_args(["bench-single", "a.dem", "events", "8"]) else {
+        assert false; return
+    }
+    assert which == "events" && sw == .Some(8)
+
+    let .Ok(.BenchQuery { mode, check, .. }) = parse_args(["bench-query", "a.dem", "every64", "out.bhc"]) else {
+        assert false; return
+    }
+    assert mode == "every64" && check == .Some("out.bhc")
+
+    let .Ok(.Dump { out_dir, workers: dw, .. }) = parse_args(["dump", "a.dem", "/x", "2"]) else {
+        assert false; return
+    }
+    assert out_dir == "/x" && dw == .Some(2)
+
+    let .Ok(.BenchSpatial { nav, mesh, check: sc, .. }) = parse_args(["bench-spatial", "a.dem", "m.nav", "m.mesh", "c.bin"]) else {
+        assert false; return
+    }
+    assert nav == "m.nav" && mesh == "m.mesh" && sc == .Some("c.bin")
+
+    let .Ok(.BenchCache { cache_path, .. }) = parse_args(["bench-cache", "a.dem", "m.bhc"]) else {
+        assert false; return
+    }
+    assert cache_path == "m.bhc"
+
+    // Error exit code 2 on unknown or malformed commands
+    let .Err(e1) = parse_args(["wat", "a.dem"]) else { assert false; return }
+    assert e1.exit_code == 2
+    let .Err(e2) = parse_args(["bench-query", "a.dem"]) else { assert false; return }
+    assert e2.exit_code == 2
+}
+
+test "parse_args validates export and parse alias flags" {
+    let .Ok(.Export { opts }) = parse_args([
+        "export", "match.dem", "--out", "out_dir", "--format", "jsonl",
+        "--datasets", "rounds,kills,snapshots", "--tick-step", "4",
+        "--with-inventory", "--workers", "6", "--no-stats",
+    ]) else { assert false; return }
+    assert opts.demo_path == "match.dem"
+    assert opts.out_dir == "out_dir"
+    assert opts.format == ExportFormat.Jsonl
+    assert opts.tick_step == 4
+    assert opts.with_inventory
+    assert opts.workers == .Some(6)
+    assert opts.no_stats
+    assert opts.datasets.has(SEL_ROUNDS) && opts.datasets.has(SEL_KILLS) && opts.datasets.has(SEL_SNAPSHOTS)
+    assert !opts.datasets.has(SEL_CHAT) && !opts.datasets.has(SEL_PLAYER_STATS)
+
+    // `parse` alias works identically and supports arrow/csv/tsv/bhc
+    let .Ok(.Export { opts: popts }) = parse_args(["parse", "m.dem", "-o", "d", "-f", "arrow"]) else {
+        assert false; return
+    }
+    assert popts.format == ExportFormat.Arrow && popts.datasets.count() == 15
+
+    // Validation failures return exit code 2
+    let bad_cases: [Vec<str>; 7] = [
+        ["export", "m.dem"],
+        ["export", "--out", "d"],
+        ["export", "m.dem", "--out", "d", "--format", "parquet"],
+        ["export", "m.dem", "--out", "d", "--datasets", "nope"],
+        ["export", "m.dem", "--out", "d", "--tick-step", "0"],
+        ["export", "m.dem", "--out", "d", "--workers", "0"],
+        ["export", "m.dem", "--out", "d", "--bogus"],
+    ]
+    for argv in bad_cases {
+        let .Err(e) = parse_args(argv.view_of()) else { assert false; return }
+        assert e.exit_code == 2
+    }
+}
+
+test "dataset list parser handles aliases and mask compilation" {
+    let .Ok(sel) = parse_dataset_list("events,items,economy,stats") else { assert false; return }
+    let mask = sel.to_parse_mask()
+    assert mask.has(bloodhound.datasets.DS_KILLS)
+    assert mask.has(bloodhound.datasets.DS_DAMAGES)
+    assert mask.has(bloodhound.datasets.DS_ITEM_EVENTS)
+    assert mask.has(bloodhound.datasets.DS_ECONOMY)
+    assert mask.has(bloodhound.datasets.DS_ROUNDS)
+    assert !mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+    assert parse_dataset_list("").is_err()
+    assert parse_dataset_list(", ,").is_err()
+    assert parse_dataset_list("invalid").is_err()
+}
+
+test "parse_args validates info, spatial, and batch commands" {
+    let .Ok(.Info { opts: iopts }) = parse_args(["info", "m.dem", "--convars", "--json"]) else {
+        assert false; return
+    }
+    assert iopts.demo_path == "m.dem" && iopts.convars && iopts.json
+    assert parse_args(["info"]).is_err()
+    assert parse_args(["info", "m.dem", "--bad"]).is_err()
+
+    let .Ok(.Spatial { cmd: .Areas { opts: aopts } }) = parse_args([
+        "spatial", "areas", "m.nav", "--points", "1,2,3;4,5,6", "--format", "tsv",
+    ]) else { assert false; return }
+    assert aopts.points.len() == 2 && aopts.format == OutputFormat.Tsv
+
+    let .Ok(.Spatial { cmd: .Path { opts: popts } }) = parse_args([
+        "spatial", "path", "m.nav", "--from", "10", "--to", "20", "--weight", "time",
+    ]) else { assert false; return }
+    assert popts.pairs.len() == 1 && popts.weight == bloodhound.nav.PathWeight.TravelTime
+
+    let .Ok(.Spatial { cmd: .Vision { opts: vopts } }) = parse_args([
+        "spatial", "vision", "m.nav", "m.mesh",
+        "--observers", "ct:1,2,3@90,c;t:4,5,6,b",
+        "--smoke", "10,20,30,144", "--fov", "110",
+    ]) else { assert false; return }
+    assert vopts.observers.len() == 2 && vopts.occluders.len() == 1
+    assert vopts.observers[0].crouched && vopts.observers[0].yaw == .Some(90.0)
+    assert vopts.observers[1].blind && vopts.params.fov == 110.0
+
+    let .Ok(.Spatial { cmd: .Reachability { opts: ropts } }) = parse_args([
+        "spatial", "reachability", "m.nav", "--demo", "m.dem", "--all-pairs",
+    ]) else { assert false; return }
+    assert ropts.all_pairs && ropts.demo_path == .Some("m.dem")
+
+    let .Ok(.Spatial { cmd: .Raycast { opts: rcopts } }) = parse_args([
+        "spatial", "raycast", "m.nav", "m.mesh", "--ray", "0,0,0:10,0,0",
+    ]) else { assert false; return }
+    assert rcopts.rays.len() == 1
+
+    assert parse_args(["spatial"]).is_err()
+    assert parse_args(["spatial", "unknown", "m.nav"]).is_err()
+    assert parse_args(["spatial", "path", "m.nav", "--from", "1"]).is_err()
+    assert parse_args(["spatial", "vision", "m.nav"]).is_err()
+
+    let .Ok(.Batch { opts: bopts }) = parse_args([
+        "batch", "dir1", "a.dem", "--out", "out", "--format", "csv",
+        "--concurrency", "2", "--workers", "4",
+    ]) else { assert false; return }
+    assert bopts.inputs.len() == 2 && bopts.format == ExportFormat.Csv
+    assert bopts.concurrency == .Some(2) && bopts.workers == .Some(4)
+    assert parse_args(["batch", "--out", "out"]).is_err()
+    assert parse_args(["batch", "dir1"]).is_err()
+}
+
+test "escaping helpers safely encode JSON, CSV, and TSV" {
+    let jb = std.bytes.Bytes.new()
+    push_json_str(mut jb, "a\"b\\c\nd\te\r")
+    assert (try jb.to_str()) == .Ok("\"a\\\"b\\\\c\\nd\\te\\r\"")
+
+    let cb = std.bytes.Bytes.new()
+    push_csv_str(mut cb, "plain")
+    assert (try cb.to_str()) == .Ok("plain")
+    cb.clear()
+    push_csv_str(mut cb, "a, \"b\"\nc")
+    assert (try cb.to_str()) == .Ok("\"a, \"\"b\"\"\nc\"")
+
+    let tb = std.bytes.Bytes.new()
+    push_tsv_escaped_str(mut tb, "a\tb\nc\\d\r")
+    assert (try tb.to_str()) == .Ok("a\\tb\\nc\\\\d\\r")
+}
+
+test "info formatter emits readable text and escaped JSON" {
+    let m = make_sample_match()
+    let cv: Map<str, str> = Map.new()
+    cv.insert("sv_cheats", "0")
+    cv.insert("mp_maxrounds", "24")
+    let summary = DemoSummary {
+        path: "sample.dem",
+        size_bytes: 4096,
+        header: bloodhound.wire.DemoFileHeader {
+            demo_file_stamp: "PBDEMS2",
+            server_name: "Valve \"Test\"",
+            client_name: "SourceTV",
+            map_name: "de_mirage",
+            game_directory: "csgo",
+            fullpackets_version: 2,
+            build_num: 14000,
+            game: "cs2",
+            server_start_tick: 0,
+        },
+        file_info: bloodhound.wire.DemoFileInfo {
+            playback_time: 120.5,
+            playback_ticks: 7712,
+            playback_frames: 3856,
+            has_time: true,
+            has_ticks: true,
+        },
+        tickrate: 64.0,
+        keyframe_count: 12,
+        distinct_tick_count: 7000,
+        has_schema_changes: false,
+        rounds: move m.rounds,
+        players: move m.players,
+        convars: .Some(move cv),
+    }
+    let text = format_info_text(summary)
+    assert text.contains("map:            de_mirage")
+    assert text.contains("CT 1 - 1 T")
+    assert text.contains("mp_maxrounds = 24")
+
+    let json = format_info_json(summary)
+    assert json.contains("\"map_name\":\"de_mirage\"")
+    assert json.contains("\"server_name\":\"Valve \\\"Test\\\"\"")
+    assert json.contains("\"ct\":1,\"t\":1")
+    assert json.contains("\"sv_cheats\":\"0\"")
+}
+
+test "export writes escaped TSV, CSV, JSONL, Arrow, and BHC round-trip under MemFs" {
+    provide { std.sys.MemFs } {
+        let m = make_sample_match()
+        m.snapshots.inventory.push("ak47")
+        let st: Vec<bloodhound.stats.PlayerStats> = []
+        let sel = DatasetSelection.all()
+
+        assert write_selected_tables("/out_tsv", m, st.view_of(), sel, ExportFormat.Tsv, true)?.is_ok()
+        let chat_tsv = std.sys.Fs.read_text("/out_tsv/chat.tsv")?
+        assert chat_tsv.starts_with("tick\tentity_index\tname\tmessage\tchannel\n")
+        assert chat_tsv.contains("gg\\\\wp\\tline1\\nline2")
+        let snap_tsv = std.sys.Fs.read_text("/out_tsv/snapshots.tsv")?
+        assert snap_tsv.contains("is_reloading\tis_silent_reloading\tis_defusing\tis_blinded\tflash_duration\tinventory\n")
+        assert snap_tsv.ends_with("\ttrue\tfalse\tfalse\tfalse\t0.0\tak47\n")
+
+        assert write_selected_tables("/out_csv", m, st.view_of(), sel, ExportFormat.Csv, true)?.is_ok()
+        let chat_csv = std.sys.Fs.read_text("/out_csv/chat.csv")?
+        assert chat_csv.contains("\"Alice \"\"Ace\"\", CT\"")
+        let snap_csv = std.sys.Fs.read_text("/out_csv/snapshots.csv")?
+        assert snap_csv.contains("is_reloading,is_silent_reloading,is_defusing,is_blinded,flash_duration,inventory\n")
+        assert snap_csv.ends_with(",true,false,false,false,0.0,ak47\n")
+
+        assert write_selected_tables("/out_jsonl", m, st.view_of(), sel, ExportFormat.Jsonl, true)?.is_ok()
+        let chat_jsonl = std.sys.Fs.read_text("/out_jsonl/chat.jsonl")?
+        assert chat_jsonl.contains("\"message\":\"gg\\\\wp\\tline1\\nline2\"")
+        let snap_jsonl = std.sys.Fs.read_text("/out_jsonl/snapshots.jsonl")?
+        assert snap_jsonl.contains("\"is_reloading\":true,\"is_silent_reloading\":false,\"is_defusing\":false,\"is_blinded\":false,\"flash_duration\":0.0,\"inventory\":\"ak47\"")
+
+        // Without inventory, inventory column stays null/empty.
+        assert write_selected_tables("/out_jsonl_noinv", m, st.view_of(), sel, ExportFormat.Jsonl, false)?.is_ok()
+        let snap_noinv = std.sys.Fs.read_text("/out_jsonl_noinv/snapshots.jsonl")?
+        assert snap_noinv.contains("\"inventory\":null")
+
+        assert write_selected_tables("/out.bhc", m, st.view_of(), sel, ExportFormat.Bhc, false)?.is_ok()
+        let loaded = bloodhound.cache.load_file("/out.bhc")?
+        assert loaded.map_name == "de_mirage" && loaded.rounds.len() == 2
+
+        // Directory output with --format bhc resolves cleanly to <dir>/<stem>.bhc.
+        std.sys.Fs.make_dir_all("/bhc_existing")?
+        assert resolve_bhc_output_path("/bhc_existing", "/path/to/match.dem")? == "/bhc_existing/match.bhc"
+        assert resolve_bhc_output_path("/bhc_new", "/path/to/match.dem")? == "/bhc_new/match.bhc"
+        assert std.sys.Fs.exists("/bhc_new")?
+        assert resolve_bhc_output_path("/custom/out.bhc", "/path/to/match.dem")? == "/custom/out.bhc"
+        assert write_selected_tables("/bhc_existing", m, st.view_of(), sel, ExportFormat.Bhc, false)?.is_ok()
+        assert bloodhound.cache.load_file("/bhc_existing/match.bhc")?.map_name == "de_mirage"
+
+        // Arrow IPC export writes valid Feather v2 files for all 15 datasets.
+        let arrow_res = write_selected_tables("/out_arrow", m, st.view_of(), sel, ExportFormat.Arrow, true)?
+        assert arrow_res.is_ok()
+        let arrow_snaps = std.sys.Fs.read("/out_arrow/snapshots.arrow")?
+        assert arrow_snaps.len() >= 12
+        assert arrow_snaps[0] == 'A' && arrow_snaps[1] == 'R' && arrow_snaps[2] == 'R' && arrow_snaps[3] == 'O' && arrow_snaps[4] == 'W' && arrow_snaps[5] == '1'
+        assert std.sys.Fs.exists("/out_arrow/rounds.arrow")?
+        assert std.sys.Fs.exists("/out_arrow/player_stats.arrow")?
+    }
+}
+
+test "build_export_mask sets DS_SNAP_INVENTORY only when snapshots and with_inventory are enabled" {
+    let sel_snaps = DatasetSelection { bits: SEL_SNAPSHOTS, include_stats: false }
+    assert build_export_mask(sel_snaps, true).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+    assert !build_export_mask(sel_snaps, false).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+    let sel_rounds = DatasetSelection { bits: SEL_ROUNDS, include_stats: false }
+    assert !build_export_mask(sel_rounds, true).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+}
+
+test "spatial formatters emit valid JSON and TSV" {
+    let pts: [[f32; 3]; 1] = [[1.0, 2.0, 3.0]]
+    let ids: [Option<u32>; 1] = [.Some(42)]
+    assert format_areas_output(pts, ids, OutputFormat.Json).contains("\"area_id\":42")
+    assert format_areas_output(pts, ids, OutputFormat.Tsv).contains("x\ty\tz\tarea_id\n")
+
+    let pairs: [(u32, u32); 1] = [(1, 3)]
+    let route: Vec<u32> = [1, 2, 3]
+    let routes: [Vec<u32>; 1] = [move route]
+    assert format_paths_output(pairs, routes, OutputFormat.Json).contains("\"path\":[1,2,3]")
+    assert format_paths_output(pairs, routes, OutputFormat.Tsv).contains("1\t3\t3\t1,2,3\n")
+
+    let rays: [([f32; 3], [f32; 3]); 1] = [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
+    let occ: [bool; 1] = [true]
+    assert format_rays_output(rays, occ, OutputFormat.Json).contains("\"occluded\":true,\"visible\":false")
+    assert format_rays_output(rays, occ, OutputFormat.Tsv).contains("\ttrue\tfalse\n")
+}
+
+test "batch discovery finds sorted demos and deduplicates output stems" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d1")?
+        std.sys.write_text("/d1/b.dem", "bad")?
+        std.sys.write_text("/d1/a.dem", "bad")?
+        std.sys.write_text("/d1/ignore.txt", "x")?
+        let res = discover_batch_demos(["/d1"])?
+        let .Ok(list) = move res else { assert false; return }
+        assert list.len() == 2
+        assert list[0].ends_with("a.dem") && list[1].ends_with("b.dem")
+
+        let used: Map<str, u64> = Map.new()
+        assert batch_output_target("/out", "/d1/match.dem", ExportFormat.Tsv, mut used) == "/out/match"
+        assert batch_output_target("/out", "/d2/match.dem", ExportFormat.Tsv, mut used) == "/out/match_2"
+        assert batch_output_target("/out", "/d3/match.dem", ExportFormat.Bhc, mut used) == "/out/match_3.bhc"
+        let fresh: Map<str, u64> = Map.new()
+        assert batch_output_target("/out", "/d3/match.dem", ExportFormat.Bhc, mut fresh) == "/out/match.bhc"
+    }
+}
+
+test "parallel export matches sequential output byte-for-byte under MemFs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = make_sample_match()
+        m.snapshots.inventory.push("ak47")
+        let st: Vec<bloodhound.stats.PlayerStats> = []
+        let sel = DatasetSelection.all()
+
+        assert write_selected_tables("/seq_arrow", m, st.view_of(), sel, ExportFormat.Arrow, true)?.is_ok()
+        assert write_selected_tables_par("/par_arrow", m, st.view_of(), sel, ExportFormat.Arrow, true)?.is_ok()
+        assert write_selected_tables("/seq_csv", m, st.view_of(), sel, ExportFormat.Csv, true)?.is_ok()
+        assert write_selected_tables_par("/par_csv", m, st.view_of(), sel, ExportFormat.Csv, true)?.is_ok()
+        assert write_selected_tables("/seq_tsv", m, st.view_of(), sel, ExportFormat.Tsv, true)?.is_ok()
+        assert write_selected_tables_par("/par_tsv", m, st.view_of(), sel, ExportFormat.Tsv, true)?.is_ok()
+        assert write_selected_tables("/seq_jsonl", m, st.view_of(), sel, ExportFormat.Jsonl, true)?.is_ok()
+        assert write_selected_tables_par("/par_jsonl", m, st.view_of(), sel, ExportFormat.Jsonl, true)?.is_ok()
+
+        for d in bloodhound.export.all_datasets() {
+            let name = d.name()
+            assert std.sys.Fs.read("/seq_arrow/${name}.arrow")? == std.sys.Fs.read("/par_arrow/${name}.arrow")?
+            assert std.sys.Fs.read("/seq_csv/${name}.csv")? == std.sys.Fs.read("/par_csv/${name}.csv")?
+            assert std.sys.Fs.read("/seq_tsv/${name}.tsv")? == std.sys.Fs.read("/par_tsv/${name}.tsv")?
+            assert std.sys.Fs.read("/seq_jsonl/${name}.jsonl")? == std.sys.Fs.read("/par_jsonl/${name}.jsonl")?
+        }
+
+        let opts = bloodhound.export.ExportOptions { format: .Arrow }
+        let b_seq = try bloodhound.export.encode_match_bundle_ipc_with(
+            m, st.view_of(), [], m.snapshots.inventory.view_of(), opts,
+        )
+        let b_par = try bloodhound.export.encode_match_bundle_ipc_with_par(
+            m, st.view_of(), [], m.snapshots.inventory.view_of(), opts,
+        )
+        let .Ok(seq_bytes) = b_seq else { assert false; return }
+        let .Ok(par_bytes) = b_par else { assert false; return }
+        assert seq_bytes == par_bytes
+    }
+}

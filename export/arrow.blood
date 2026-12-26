@@ -1,0 +1,1818 @@
+/// Apache Arrow IPC (Feather v2 file & stream) encoders for all 15 awpy 3.7.0 datasets.
+///
+/// Every column matches awpy 3.7.0's exact field name, Arrow logical type, and nullability.
+/// `inventory` on `snapshots` is nullable `Utf8`: non-null when exact slot-ordered inventory
+/// strings are provided, null when omitted (keeping a single stable 40-column schema).
+namespace bloodhound.export
+
+@inline(always)
+priv fn push_opt_u32(mut b: arrow.UInt32Builder, v: Option<u32>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+@inline(always)
+priv fn push_opt_u64(mut b: arrow.UInt64Builder, v: Option<u64>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+@inline(always)
+priv fn push_opt_f32(mut b: arrow.Float32Builder, v: Option<f32>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+@inline(always)
+priv fn f_i32(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Int32, nullable)
+}
+
+@inline(always)
+priv fn f_u32(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.UInt32, nullable)
+}
+
+@inline(always)
+priv fn f_u64(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.UInt64, nullable)
+}
+
+@inline(always)
+priv fn f_f32(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Float32, nullable)
+}
+
+@inline(always)
+priv fn f_bool(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Boolean, nullable)
+}
+
+@inline(always)
+priv fn f_utf8(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Utf8, nullable)
+}
+
+/// Canonical Arrow `Schema` for any of the 15 datasets.
+pub fn schema_for(d: Dataset) -> arrow.Schema {
+    match d {
+        .Rounds => rounds_schema()
+        .Players => players_schema()
+        .Kills => kills_schema()
+        .Damages => damages_schema()
+        .Bomb => bomb_schema()
+        .Blinds => blinds_schema()
+        .Shots => shots_schema()
+        .Grenades => grenades_schema()
+        .Fires => fires_schema()
+        .Smokes => smokes_schema()
+        .ItemEvents => item_events_schema()
+        .Chat => chat_schema()
+        .RoundEconomy => round_economy_schema()
+        .PlayerStats => player_stats_schema()
+        .Snapshots => snapshots_schema()
+    }
+}
+
+pub fn rounds_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_i32("start_tick", true),
+        f_i32("freeze_end_tick", true),
+        f_i32("end_tick", false),
+        f_i32("official_end_tick", true),
+        f_i32("winner", false),
+        f_utf8("winner_side", false),
+        f_i32("reason", false),
+        f_utf8("reason_name", false),
+        f_bool("is_knife_round", false),
+    ])
+}
+
+pub fn players_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("side", true),
+        f_utf8("team_clan_name", true),
+    ])
+}
+
+pub fn kills_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("attacker_entity_id", true),
+        f_u32("attacker_entity_serial", true),
+        f_u64("attacker_steamid", true),
+        f_utf8("attacker_name", true),
+        f_utf8("attacker_side", true),
+        f_f32("attacker_x", true),
+        f_f32("attacker_y", true),
+        f_f32("attacker_z", true),
+        f_i32("victim_entity_id", true),
+        f_u32("victim_entity_serial", true),
+        f_u64("victim_steamid", true),
+        f_utf8("victim_name", true),
+        f_utf8("victim_side", true),
+        f_f32("victim_x", true),
+        f_f32("victim_y", true),
+        f_f32("victim_z", true),
+        f_i32("assister_entity_id", true),
+        f_u32("assister_entity_serial", true),
+        f_u64("assister_steamid", true),
+        f_utf8("assister_name", true),
+        f_utf8("assister_side", true),
+        f_f32("assister_x", true),
+        f_f32("assister_y", true),
+        f_f32("assister_z", true),
+        f_utf8("weapon", false),
+        f_bool("headshot", false),
+        f_bool("assist_flash", false),
+        f_i32("dominated", false),
+        f_bool("noscope", false),
+        f_i32("penetrated", false),
+        f_i32("revenge", false),
+        f_bool("thrusmoke", false),
+        f_i32("hitgroup", false),
+        f_utf8("hitgroup_name", false),
+        f_bool("is_trade", false),
+        f_i32("traded_death_tick", true),
+        f_u64("traded_steamid", true),
+        f_bool("victim_traded", false),
+    ])
+}
+
+pub fn damages_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("attacker_entity_id", true),
+        f_u32("attacker_entity_serial", true),
+        f_u64("attacker_steamid", true),
+        f_utf8("attacker_name", true),
+        f_utf8("attacker_side", true),
+        f_f32("attacker_x", true),
+        f_f32("attacker_y", true),
+        f_f32("attacker_z", true),
+        f_i32("victim_entity_id", true),
+        f_u32("victim_entity_serial", true),
+        f_u64("victim_steamid", true),
+        f_utf8("victim_name", true),
+        f_utf8("victim_side", true),
+        f_f32("victim_x", true),
+        f_f32("victim_y", true),
+        f_f32("victim_z", true),
+        f_utf8("weapon", false),
+        f_i32("dmg_health", false),
+        f_i32("dmg_armor", false),
+        f_i32("hitgroup", false),
+        f_utf8("hitgroup_name", false),
+        f_i32("health_pre", false),
+        f_i32("health_post", false),
+        f_i32("armor_pre", false),
+        f_i32("armor_post", false),
+    ])
+}
+
+pub fn bomb_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_utf8("event", false),
+        f_i32("entity_id", true),
+        f_u32("entity_serial", true),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("bombsite", true),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+    ])
+}
+
+pub fn blinds_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("attacker_entity_id", true),
+        f_u32("attacker_entity_serial", true),
+        f_u64("attacker_steamid", true),
+        f_utf8("attacker_name", true),
+        f_utf8("attacker_side", true),
+        f_f32("attacker_x", true),
+        f_f32("attacker_y", true),
+        f_f32("attacker_z", true),
+        f_i32("victim_entity_id", true),
+        f_u32("victim_entity_serial", true),
+        f_u64("victim_steamid", true),
+        f_utf8("victim_name", true),
+        f_utf8("victim_side", true),
+        f_f32("victim_x", true),
+        f_f32("victim_y", true),
+        f_f32("victim_z", true),
+        f_f32("duration", false),
+    ])
+}
+
+pub fn shots_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", true),
+        f_u32("entity_serial", true),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("side", true),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+        f_f32("pitch", true),
+        f_f32("yaw", true),
+        f_utf8("weapon", false),
+        f_bool("scoped", true),
+        f_f32("inaccuracy", true),
+        f_i32("num_bullets_remaining", true),
+    ])
+}
+
+pub fn grenades_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_utf8("thrower_name", true),
+        f_u64("thrower_steamid", true),
+        f_utf8("thrower_side", true),
+        f_utf8("type", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+    ])
+}
+
+pub fn fires_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_utf8("thrower_name", true),
+        f_u64("thrower_steamid", true),
+        f_utf8("thrower_side", true),
+        f_utf8("type", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+    ])
+}
+
+pub fn smokes_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_utf8("thrower_name", true),
+        f_u64("thrower_steamid", true),
+        f_utf8("thrower_side", true),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+    ])
+}
+
+pub fn item_events_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", true),
+        f_u32("entity_serial", true),
+        f_utf8("action", false),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("side", true),
+        f_utf8("item", false),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+        f_u64("original_owner_steamid", true),
+        f_i32("cost", true),
+        f_bool("near_buy_zone", true),
+    ])
+}
+
+pub fn chat_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_index", true),
+        f_utf8("name", true),
+        f_utf8("message", false),
+        f_utf8("channel", true),
+    ])
+}
+
+pub fn round_economy_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_utf8("side", false),
+        f_i32("equipment_value", false),
+        f_utf8("buy_type", false),
+        f_i32("n_players", false),
+    ])
+}
+
+pub fn player_stats_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("steamid", false),
+        f_utf8("name", false),
+        f_i32("rounds_played", false),
+        f_i32("kills", false),
+        f_i32("deaths", false),
+        f_i32("assists", false),
+        f_i32("flash_assists", false),
+        f_i32("headshot_kills", false),
+        f_f32("headshot_pct", false),
+        f_i32("opening_kills", false),
+        f_i32("opening_deaths", false),
+        f_i32("traded_deaths", false),
+        f_i32("multikill_2k", false),
+        f_i32("multikill_3k", false),
+        f_i32("multikill_4k", false),
+        f_i32("multikill_5k", false),
+        f_f32("kast", false),
+        f_f32("adr", false),
+        f_i32("clutches_played", false),
+        f_i32("clutches_won", false),
+        f_i32("clutch_1v1", false),
+        f_i32("clutch_1v2", false),
+        f_i32("clutch_1v3", false),
+        f_i32("clutch_1v4", false),
+        f_i32("clutch_1v5", false),
+        f_i32("utility_damage", false),
+        f_i32("flashes_thrown", false),
+        f_i32("enemies_flashed", false),
+        f_f32("flash_duration_dealt", false),
+    ])
+}
+
+pub fn snapshots_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("side", true),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+        f_f32("velocity_x", true),
+        f_f32("velocity_y", true),
+        f_f32("velocity_z", true),
+        f_f32("velocity", true),
+        f_f32("pitch", false),
+        f_f32("yaw", false),
+        f_i32("health", false),
+        f_i32("armor", false),
+        f_bool("has_helmet", false),
+        f_bool("has_defuser", false),
+        f_bool("has_bomb", false),
+        f_utf8("active_weapon", true),
+        f_utf8("primary_weapon", true),
+        f_utf8("secondary_weapon", true),
+        f_i32("fire_grenades", false),
+        f_i32("smoke_grenades", false),
+        f_i32("he_grenades", false),
+        f_i32("flashbangs", false),
+        f_i32("decoy_grenades", false),
+        f_i32("equipment_value", false),
+        f_i32("equipment_value_round_start", false),
+        f_i32("money", false),
+        f_bool("is_crouched", false),
+        f_bool("is_walking", false),
+        f_bool("is_jumping", false),
+        f_bool("is_in_bomb_zone", false),
+        f_bool("is_scoped", false),
+        f_bool("is_reloading", true),
+        f_bool("is_silent_reloading", true),
+        f_bool("is_defusing", false),
+        f_bool("is_blinded", false),
+        f_f32("flash_duration", false),
+        f_utf8("inventory", true),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// RecordBatch builders
+// ---------------------------------------------------------------------------
+
+pub fn rounds_batch(rows: [bloodhound.datasets.Round]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_round_num = arrow.Int32Builder.with_capacity(n)
+    let c_start = arrow.Int32Builder.with_capacity(n)
+    let c_freeze = arrow.Int32Builder.with_capacity(n)
+    let c_end = arrow.Int32Builder.with_capacity(n)
+    let c_official = arrow.Int32Builder.with_capacity(n)
+    let c_winner = arrow.Int32Builder.with_capacity(n)
+    let c_winner_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_reason = arrow.Int32Builder.with_capacity(n)
+    let c_reason_name = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_knife = arrow.BooleanBuilder.with_capacity(n)
+    for i in 0u64..n {
+        let r = rows[i]
+        c_round_num.append(r.round_num)
+        c_start.append_option(r.start_tick)
+        c_freeze.append_option(r.freeze_end_tick)
+        c_end.append(r.end_tick)
+        c_official.append_option(r.official_end_tick)
+        c_winner.append(r.winner)
+        c_winner_side.append(r.winner_side)?
+        c_reason.append(r.reason)
+        c_reason_name.append(r.reason_name)?
+        c_knife.append(r.is_knife_round)
+    }
+    arrow.RecordBatch.with_row_count(rounds_schema(), [
+        c_round_num.finish(),
+        c_start.finish(),
+        c_freeze.finish(),
+        c_end.finish(),
+        c_official.finish(),
+        c_winner.finish(),
+        c_winner_side.finish(),
+        c_reason.finish(),
+        c_reason_name.finish(),
+        c_knife.finish(),
+    ], n)?
+}
+
+pub fn players_batch(rows: [bloodhound.datasets.Player]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_clan = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    for i in 0u64..n {
+        let p = rows[i]
+        push_opt_u64(mut c_sid, p.steamid)
+        c_name.append_option(p.name)?
+        c_side.append_option(p.side)?
+        c_clan.append_option(p.team_clan_name)?
+    }
+    arrow.RecordBatch.with_row_count(players_schema(), [
+        c_sid.finish(),
+        c_name.finish(),
+        c_side.finish(),
+        c_clan.finish(),
+    ], n)?
+}
+
+pub fn kills_batch(rows: [bloodhound.datasets.Kill]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_a_id = arrow.Int32Builder.with_capacity(n)
+    let c_a_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_a_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_a_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_a_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_a_x = arrow.Float32Builder.with_capacity(n)
+    let c_a_y = arrow.Float32Builder.with_capacity(n)
+    let c_a_z = arrow.Float32Builder.with_capacity(n)
+    let c_v_id = arrow.Int32Builder.with_capacity(n)
+    let c_v_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_v_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_v_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_v_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_v_x = arrow.Float32Builder.with_capacity(n)
+    let c_v_y = arrow.Float32Builder.with_capacity(n)
+    let c_v_z = arrow.Float32Builder.with_capacity(n)
+    let c_s_id = arrow.Int32Builder.with_capacity(n)
+    let c_s_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_s_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_s_name = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_s_side = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_s_x = arrow.Float32Builder.with_capacity(n)
+    let c_s_y = arrow.Float32Builder.with_capacity(n)
+    let c_s_z = arrow.Float32Builder.with_capacity(n)
+    let c_weapon = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_hs = arrow.BooleanBuilder.with_capacity(n)
+    let c_af = arrow.BooleanBuilder.with_capacity(n)
+    let c_dom = arrow.Int32Builder.with_capacity(n)
+    let c_ns = arrow.BooleanBuilder.with_capacity(n)
+    let c_pen = arrow.Int32Builder.with_capacity(n)
+    let c_rev = arrow.Int32Builder.with_capacity(n)
+    let c_ts = arrow.BooleanBuilder.with_capacity(n)
+    let c_hg = arrow.Int32Builder.with_capacity(n)
+    let c_hgn = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_is_tr = arrow.BooleanBuilder.with_capacity(n)
+    let c_tr_t = arrow.Int32Builder.with_capacity(n)
+    let c_tr_s = arrow.UInt64Builder.with_capacity(n)
+    let c_vt = arrow.BooleanBuilder.with_capacity(n)
+
+    for i in 0u64..n {
+        let k = rows[i]
+        c_tick.append(k.tick)
+        c_a_id.append_option(k.attacker_entity_id)
+        push_opt_u32(mut c_a_ser, k.attacker_entity_serial)
+        push_opt_u64(mut c_a_sid, k.attacker_steamid)
+        c_a_name.append_option(k.attacker_name)?
+        c_a_side.append_option(k.attacker_side)?
+        push_opt_f32(mut c_a_x, k.attacker_x)
+        push_opt_f32(mut c_a_y, k.attacker_y)
+        push_opt_f32(mut c_a_z, k.attacker_z)
+        c_v_id.append_option(k.victim_entity_id)
+        push_opt_u32(mut c_v_ser, k.victim_entity_serial)
+        push_opt_u64(mut c_v_sid, k.victim_steamid)
+        c_v_name.append_option(k.victim_name)?
+        c_v_side.append_option(k.victim_side)?
+        push_opt_f32(mut c_v_x, k.victim_x)
+        push_opt_f32(mut c_v_y, k.victim_y)
+        push_opt_f32(mut c_v_z, k.victim_z)
+        c_s_id.append_option(k.assister_entity_id)
+        push_opt_u32(mut c_s_ser, k.assister_entity_serial)
+        push_opt_u64(mut c_s_sid, k.assister_steamid)
+        c_s_name.append_option(k.assister_name)?
+        c_s_side.append_option(k.assister_side)?
+        push_opt_f32(mut c_s_x, k.assister_x)
+        push_opt_f32(mut c_s_y, k.assister_y)
+        push_opt_f32(mut c_s_z, k.assister_z)
+        c_weapon.append(k.weapon)?
+        c_hs.append(k.headshot)
+        c_af.append(k.assist_flash)
+        c_dom.append(k.dominated)
+        c_ns.append(k.noscope)
+        c_pen.append(k.penetrated)
+        c_rev.append(k.revenge)
+        c_ts.append(k.thrusmoke)
+        c_hg.append(k.hitgroup)
+        c_hgn.append(k.hitgroup_name)?
+        c_is_tr.append(k.is_trade)
+        c_tr_t.append_option(k.traded_death_tick)
+        push_opt_u64(mut c_tr_s, k.traded_steamid)
+        c_vt.append(k.victim_traded)
+    }
+
+    arrow.RecordBatch.with_row_count(kills_schema(), [
+        c_tick.finish(),
+        c_a_id.finish(), c_a_ser.finish(), c_a_sid.finish(), c_a_name.finish(), c_a_side.finish(),
+        c_a_x.finish(), c_a_y.finish(), c_a_z.finish(),
+        c_v_id.finish(), c_v_ser.finish(), c_v_sid.finish(), c_v_name.finish(), c_v_side.finish(),
+        c_v_x.finish(), c_v_y.finish(), c_v_z.finish(),
+        c_s_id.finish(), c_s_ser.finish(), c_s_sid.finish(), c_s_name.finish(), c_s_side.finish(),
+        c_s_x.finish(), c_s_y.finish(), c_s_z.finish(),
+        c_weapon.finish(), c_hs.finish(), c_af.finish(), c_dom.finish(), c_ns.finish(),
+        c_pen.finish(), c_rev.finish(), c_ts.finish(), c_hg.finish(), c_hgn.finish(),
+        c_is_tr.finish(), c_tr_t.finish(), c_tr_s.finish(), c_vt.finish(),
+    ], n)?
+}
+
+pub fn damages_batch(rows: [bloodhound.datasets.Damage]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_a_id = arrow.Int32Builder.with_capacity(n)
+    let c_a_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_a_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_a_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_a_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_a_x = arrow.Float32Builder.with_capacity(n)
+    let c_a_y = arrow.Float32Builder.with_capacity(n)
+    let c_a_z = arrow.Float32Builder.with_capacity(n)
+    let c_v_id = arrow.Int32Builder.with_capacity(n)
+    let c_v_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_v_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_v_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_v_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_v_x = arrow.Float32Builder.with_capacity(n)
+    let c_v_y = arrow.Float32Builder.with_capacity(n)
+    let c_v_z = arrow.Float32Builder.with_capacity(n)
+    let c_weapon = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_dh = arrow.Int32Builder.with_capacity(n)
+    let c_da = arrow.Int32Builder.with_capacity(n)
+    let c_hg = arrow.Int32Builder.with_capacity(n)
+    let c_hgn = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_hp_pre = arrow.Int32Builder.with_capacity(n)
+    let c_hp_post = arrow.Int32Builder.with_capacity(n)
+    let c_ar_pre = arrow.Int32Builder.with_capacity(n)
+    let c_ar_post = arrow.Int32Builder.with_capacity(n)
+
+    for i in 0u64..n {
+        let d = rows[i]
+        c_tick.append(d.tick)
+        c_a_id.append_option(d.attacker_entity_id)
+        push_opt_u32(mut c_a_ser, d.attacker_entity_serial)
+        push_opt_u64(mut c_a_sid, d.attacker_steamid)
+        c_a_name.append_option(d.attacker_name)?
+        c_a_side.append_option(d.attacker_side)?
+        push_opt_f32(mut c_a_x, d.attacker_x)
+        push_opt_f32(mut c_a_y, d.attacker_y)
+        push_opt_f32(mut c_a_z, d.attacker_z)
+        c_v_id.append_option(d.victim_entity_id)
+        push_opt_u32(mut c_v_ser, d.victim_entity_serial)
+        push_opt_u64(mut c_v_sid, d.victim_steamid)
+        c_v_name.append_option(d.victim_name)?
+        c_v_side.append_option(d.victim_side)?
+        push_opt_f32(mut c_v_x, d.victim_x)
+        push_opt_f32(mut c_v_y, d.victim_y)
+        push_opt_f32(mut c_v_z, d.victim_z)
+        c_weapon.append(d.weapon)?
+        c_dh.append(d.dmg_health)
+        c_da.append(d.dmg_armor)
+        c_hg.append(d.hitgroup)
+        c_hgn.append(d.hitgroup_name)?
+        c_hp_pre.append(d.health_pre)
+        c_hp_post.append(d.health_post)
+        c_ar_pre.append(d.armor_pre)
+        c_ar_post.append(d.armor_post)
+    }
+
+    arrow.RecordBatch.with_row_count(damages_schema(), [
+        c_tick.finish(),
+        c_a_id.finish(), c_a_ser.finish(), c_a_sid.finish(), c_a_name.finish(), c_a_side.finish(),
+        c_a_x.finish(), c_a_y.finish(), c_a_z.finish(),
+        c_v_id.finish(), c_v_ser.finish(), c_v_sid.finish(), c_v_name.finish(), c_v_side.finish(),
+        c_v_x.finish(), c_v_y.finish(), c_v_z.finish(),
+        c_weapon.finish(), c_dh.finish(), c_da.finish(), c_hg.finish(), c_hgn.finish(),
+        c_hp_pre.finish(), c_hp_post.finish(), c_ar_pre.finish(), c_ar_post.finish(),
+    ], n)?
+}
+
+pub fn bomb_batch(rows: [bloodhound.datasets.BombEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_event = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_id = arrow.Int32Builder.with_capacity(n)
+    let c_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_site = arrow.StringBuilder.with_capacity(n, n * 2u64)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let e = rows[i]
+        c_tick.append(e.tick)
+        c_event.append(e.event)?
+        c_id.append_option(e.entity_id)
+        push_opt_u32(mut c_ser, e.entity_serial)
+        push_opt_u64(mut c_sid, e.steamid)
+        c_name.append_option(e.name)?
+        c_site.append_option(e.bombsite)?
+        push_opt_f32(mut c_x, e.x)
+        push_opt_f32(mut c_y, e.y)
+        push_opt_f32(mut c_z, e.z)
+    }
+    arrow.RecordBatch.with_row_count(bomb_schema(), [
+        c_tick.finish(), c_event.finish(), c_id.finish(), c_ser.finish(), c_sid.finish(),
+        c_name.finish(), c_site.finish(), c_x.finish(), c_y.finish(), c_z.finish(),
+    ], n)?
+}
+
+pub fn blinds_batch(rows: [bloodhound.datasets.Blind]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_a_id = arrow.Int32Builder.with_capacity(n)
+    let c_a_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_a_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_a_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_a_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_a_x = arrow.Float32Builder.with_capacity(n)
+    let c_a_y = arrow.Float32Builder.with_capacity(n)
+    let c_a_z = arrow.Float32Builder.with_capacity(n)
+    let c_v_id = arrow.Int32Builder.with_capacity(n)
+    let c_v_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_v_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_v_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_v_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_v_x = arrow.Float32Builder.with_capacity(n)
+    let c_v_y = arrow.Float32Builder.with_capacity(n)
+    let c_v_z = arrow.Float32Builder.with_capacity(n)
+    let c_dur = arrow.Float32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let b = rows[i]
+        c_tick.append(b.tick)
+        c_a_id.append_option(b.attacker_entity_id)
+        push_opt_u32(mut c_a_ser, b.attacker_entity_serial)
+        push_opt_u64(mut c_a_sid, b.attacker_steamid)
+        c_a_name.append_option(b.attacker_name)?
+        c_a_side.append_option(b.attacker_side)?
+        push_opt_f32(mut c_a_x, b.attacker_x)
+        push_opt_f32(mut c_a_y, b.attacker_y)
+        push_opt_f32(mut c_a_z, b.attacker_z)
+        c_v_id.append_option(b.victim_entity_id)
+        push_opt_u32(mut c_v_ser, b.victim_entity_serial)
+        push_opt_u64(mut c_v_sid, b.victim_steamid)
+        c_v_name.append_option(b.victim_name)?
+        c_v_side.append_option(b.victim_side)?
+        push_opt_f32(mut c_v_x, b.victim_x)
+        push_opt_f32(mut c_v_y, b.victim_y)
+        push_opt_f32(mut c_v_z, b.victim_z)
+        c_dur.append(b.duration)
+    }
+    arrow.RecordBatch.with_row_count(blinds_schema(), [
+        c_tick.finish(),
+        c_a_id.finish(), c_a_ser.finish(), c_a_sid.finish(), c_a_name.finish(), c_a_side.finish(),
+        c_a_x.finish(), c_a_y.finish(), c_a_z.finish(),
+        c_v_id.finish(), c_v_ser.finish(), c_v_sid.finish(), c_v_name.finish(), c_v_side.finish(),
+        c_v_x.finish(), c_v_y.finish(), c_v_z.finish(),
+        c_dur.finish(),
+    ], n)?
+}
+
+pub fn shots_batch(rows: [bloodhound.datasets.Shot]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_id = arrow.Int32Builder.with_capacity(n)
+    let c_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_pitch = arrow.Float32Builder.with_capacity(n)
+    let c_yaw = arrow.Float32Builder.with_capacity(n)
+    let c_weapon = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_scoped = arrow.BooleanBuilder.with_capacity(n)
+    let c_inacc = arrow.Float32Builder.with_capacity(n)
+    let c_bullets = arrow.Int32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let s = rows[i]
+        c_tick.append(s.tick)
+        c_id.append_option(s.entity_id)
+        push_opt_u32(mut c_ser, s.entity_serial)
+        push_opt_u64(mut c_sid, s.steamid)
+        c_name.append_option(s.name)?
+        c_side.append_option(s.side)?
+        push_opt_f32(mut c_x, s.x)
+        push_opt_f32(mut c_y, s.y)
+        push_opt_f32(mut c_z, s.z)
+        push_opt_f32(mut c_pitch, s.pitch)
+        push_opt_f32(mut c_yaw, s.yaw)
+        c_weapon.append(s.weapon)?
+        c_scoped.append_option(s.scoped)
+        push_opt_f32(mut c_inacc, s.inaccuracy)
+        c_bullets.append_option(s.num_bullets_remaining)
+    }
+    arrow.RecordBatch.with_row_count(shots_schema(), [
+        c_tick.finish(), c_id.finish(), c_ser.finish(), c_sid.finish(),
+        c_name.finish(), c_side.finish(), c_x.finish(), c_y.finish(), c_z.finish(),
+        c_pitch.finish(), c_yaw.finish(), c_weapon.finish(), c_scoped.finish(),
+        c_inacc.finish(), c_bullets.finish(),
+    ], n)?
+}
+
+@inline(always)
+priv fn append_snapshot_name(mut b: arrow.StringBuilder, name_idx: u16, player_names: [str]) fails { arrow.Error } {
+    let idx = name_idx.to_u64()
+    if name_idx != 0xFFFFu16 && idx < player_names.len() {
+        b.append(player_names[idx])?
+    } else {
+        b.append_null()
+    }
+}
+
+@inline(always)
+priv fn append_snapshot_weapon(mut b: arrow.StringBuilder, id: u8) fails { arrow.Error } {
+    if id == 0u8 {
+        b.append_null()
+    } else {
+        let name = bloodhound.tables.weapon_name_by_id(id)
+        if name.is_empty() { b.append_null() } else { b.append(name)? }
+    }
+}
+
+@inline(always)
+priv fn i32_array_from_slice(xs: [i32]) -> arrow.Array {
+    let b = arrow.Int32Builder.with_capacity(xs.len())
+    b.append_slice(xs)
+    b.finish()
+}
+
+@overflow(wrap)
+priv fn f32_bytes_from_slice(xs: [f32]) -> std.bytes.Bytes {
+    let n = xs.len()
+    let total = n * 4u64
+    let b = std.bytes.Bytes.with_capacity(total)
+    if n == 0u64 { return b }
+    b.resize(total, 0u8)
+    let dst = b.slice_mut(0u64, total)
+    let i: u64 = 0u64
+    while n - i >= 8u64 {
+        let v: simd<f32, 8> = std.simd.f32x8.load_slice(xs, i)
+        std.simd.f32x8.store(v, mut dst, i * 4u64)
+        i += 8u64
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut dst, i * 4u64, std.f32.to_bits(xs[i]))
+        i += 1u64
+    }
+    b
+}
+
+@inline(always)
+priv fn f32_array_from_slice(xs: [f32]) -> arrow.Array fails { arrow.Error } {
+    let n = xs.len()
+    let b = f32_bytes_from_slice(xs)
+    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+        arrow.DataType.Float32,
+        arrow.Buffer.from_bytes(move b),
+        arrow.NullBuffer.none(n),
+        0u64,
+        n,
+    )?)
+}
+
+/// Pack a `[bool]` validity slice into a reusable raw bitmap `(bytes, null_count)`.
+priv fn pack_valid_bitmap(valid: [bool]) -> (Vec<u8>, u64) {
+    let n = valid.len()
+    let byte_len = (n + 7u64) >> 3u64
+    let b = std.bytes.Bytes.with_capacity(byte_len)
+    if byte_len == 0u64 {
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+    b.resize(byte_len, 0u8)
+    let dst = b.slice_mut(0u64, byte_len)
+    let null_count: u64 = 0u64
+    let bi: u64 = 0u64
+    let i: u64 = 0u64
+    while n - i >= 8u64 {
+        let m: u8 = 0u8
+        if valid[i]      { m |= 1u8 }   else { null_count += 1u64 }
+        if valid[i + 1u64] { m |= 2u8 } else { null_count += 1u64 }
+        if valid[i + 2u64] { m |= 4u8 } else { null_count += 1u64 }
+        if valid[i + 3u64] { m |= 8u8 } else { null_count += 1u64 }
+        if valid[i + 4u64] { m |= 16u8 } else { null_count += 1u64 }
+        if valid[i + 5u64] { m |= 32u8 } else { null_count += 1u64 }
+        if valid[i + 6u64] { m |= 64u8 } else { null_count += 1u64 }
+        if valid[i + 7u64] { m |= 128u8 } else { null_count += 1u64 }
+        dst[bi] = m
+        bi += 1u64
+        i += 8u64
+    }
+    if i < n {
+        let m: u8 = 0u8
+        let bit: u64 = 0u64
+        while i < n {
+            if valid[i] { m |= (1u8 << bit.to_u8()) } else { null_count += 1u64 }
+            i += 1u64
+            bit += 1u64
+        }
+        dst[bi] = m
+    }
+    (std.bytes.Bytes.into_vec(move b), null_count)
+}
+
+@inline(always)
+priv fn null_buffer_from_packed(raw: [u8], bit_len: u64, null_count: u64) -> arrow.NullBuffer fails { arrow.Error } {
+    if null_count == 0u64 {
+        arrow.NullBuffer.none(bit_len)
+    } else {
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_slice(raw), 0u64, bit_len, null_count)?
+    }
+}
+
+@overflow(wrap)
+priv fn nullable_f32_array(xs: [f32], valid: [bool], raw_nulls: [u8], null_count: u64) -> arrow.Array fails { arrow.Error } {
+    let n = xs.len()
+    let b = f32_bytes_from_slice(xs)
+    if null_count > 0u64 {
+        let dst = b.slice_mut(0u64, n * 4u64)
+        for i in 0u64..n {
+            if !valid[i] {
+                std.bytes.store_u32_le_slice(mut dst, i * 4u64, 0u32)
+            }
+        }
+    }
+    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+        arrow.DataType.Float32,
+        arrow.Buffer.from_bytes(move b),
+        null_buffer_from_packed(raw_nulls, n, null_count)?,
+        0u64,
+        n,
+    )?)
+}
+
+@overflow(wrap)
+priv fn nullable_u64_array(xs: [u64], valid: [bool]) -> arrow.Array fails { arrow.Error } {
+    let n = xs.len()
+    let total = n * 8u64
+    let b = std.bytes.Bytes.with_capacity(total)
+    let (raw_nulls, null_count) = pack_valid_bitmap(valid)
+    if n > 0u64 {
+        b.resize(total, 0u8)
+        let dst = b.slice_mut(0u64, total)
+        if null_count == 0u64 {
+            for i in 0u64..n {
+                std.bytes.store_u64_le_slice(mut dst, i * 8u64, xs[i])
+            }
+        } else {
+            for i in 0u64..n {
+                if valid[i] {
+                    std.bytes.store_u64_le_slice(mut dst, i * 8u64, xs[i])
+                }
+            }
+        }
+    }
+    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+        arrow.DataType.UInt64,
+        arrow.Buffer.from_bytes(move b),
+        null_buffer_from_packed(raw_nulls.view_of(), n, null_count)?,
+        0u64,
+        n,
+    )?)
+}
+
+priv fn pack_bool_array(move b: std.bytes.Bytes, move nulls: arrow.NullBuffer, n: u64) -> arrow.Array fails { arrow.Error } {
+    arrow.Array.Boolean(arrow.BooleanArray.from_parts(arrow.Buffer.from_bytes(move b), move nulls, 0u64, n)?)
+}
+
+pub fn grenades_batch(rows: [bloodhound.datasets.Grenade]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let b4 = n * 4u64
+    let b8 = n * 8u64
+    let bm_len = (n + 7u64) >> 3u64
+    let v_tick = std.bytes.Bytes.with_capacity(b4)
+    let v_id = std.bytes.Bytes.with_capacity(b4)
+    let v_ser = std.bytes.Bytes.with_capacity(b4)
+    let v_x = std.bytes.Bytes.with_capacity(b4)
+    let v_y = std.bytes.Bytes.with_capacity(b4)
+    let v_z = std.bytes.Bytes.with_capacity(b4)
+    let v_st = std.bytes.Bytes.with_capacity(b4)
+    let v_et = std.bytes.Bytes.with_capacity(b4)
+    let v_tsid = std.bytes.Bytes.with_capacity(b8)
+    let v_tsid_null = std.bytes.Bytes.with_capacity(bm_len)
+    if n > 0u64 {
+        v_tick.resize(b4, 0u8)
+        v_id.resize(b4, 0u8)
+        v_ser.resize(b4, 0u8)
+        v_x.resize(b4, 0u8)
+        v_y.resize(b4, 0u8)
+        v_z.resize(b4, 0u8)
+        v_st.resize(b4, 0u8)
+        v_et.resize(b4, 0u8)
+        v_tsid.resize(b8, 0u8)
+        v_tsid_null.resize(bm_len, 0u8)
+    }
+    let d_tick = v_tick.slice_mut(0u64, b4)
+    let d_id = v_id.slice_mut(0u64, b4)
+    let d_ser = v_ser.slice_mut(0u64, b4)
+    let d_x = v_x.slice_mut(0u64, b4)
+    let d_y = v_y.slice_mut(0u64, b4)
+    let d_z = v_z.slice_mut(0u64, b4)
+    let d_st = v_st.slice_mut(0u64, b4)
+    let d_et = v_et.slice_mut(0u64, b4)
+    let d_tsid = v_tsid.slice_mut(0u64, b8)
+    let d_tsid_null = v_tsid_null.slice_mut(0u64, bm_len)
+    let tsid_nulls: u64 = 0u64
+
+    let c_tname = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_tside = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_type = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    for i in 0u64..n {
+        let g = rows[i]
+        let o4 = i * 4u64
+        std.bytes.store_u32_le_slice(mut d_tick, o4, g.tick.to_u32())
+        c_tname.append_option(g.thrower_name)?
+        if g.thrower_steamid is .Some(sid) {
+            std.bytes.store_u64_le_slice(mut d_tsid, i * 8u64, sid)
+            let bi = i >> 3u64
+            d_tsid_null[bi] = d_tsid_null[bi] | (1u8 << (i & 7u64).to_u8())
+        } else {
+            tsid_nulls += 1u64
+        }
+        c_tside.append_option(g.thrower_side)?
+        c_type.append(g.grenade_type)?
+        std.bytes.store_u32_le_slice(mut d_id, o4, g.entity_id.to_u32())
+        std.bytes.store_u32_le_slice(mut d_ser, o4, g.entity_serial)
+        std.bytes.store_u32_le_slice(mut d_x, o4, std.f32.to_bits(g.x))
+        std.bytes.store_u32_le_slice(mut d_y, o4, std.f32.to_bits(g.y))
+        std.bytes.store_u32_le_slice(mut d_z, o4, std.f32.to_bits(g.z))
+        std.bytes.store_u32_le_slice(mut d_st, o4, g.start_tick.to_u32())
+        std.bytes.store_u32_le_slice(mut d_et, o4, g.end_tick.to_u32())
+    }
+    let tsid_nb = if tsid_nulls == 0u64 {
+        arrow.NullBuffer.none(n)
+    } else {
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_bytes(move v_tsid_null), 0u64, n, tsid_nulls)?
+    }
+    arrow.RecordBatch.with_row_count(grenades_schema(), [
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Int32, arrow.Buffer.from_bytes(move v_tick), arrow.NullBuffer.none(n), 0u64, n)?),
+        c_tname.finish(),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.UInt64, arrow.Buffer.from_bytes(move v_tsid), move tsid_nb, 0u64, n)?),
+        c_tside.finish(),
+        c_type.finish(),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Int32, arrow.Buffer.from_bytes(move v_id), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.UInt32, arrow.Buffer.from_bytes(move v_ser), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Float32, arrow.Buffer.from_bytes(move v_x), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Float32, arrow.Buffer.from_bytes(move v_y), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Float32, arrow.Buffer.from_bytes(move v_z), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Int32, arrow.Buffer.from_bytes(move v_st), arrow.NullBuffer.none(n), 0u64, n)?),
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(arrow.DataType.Int32, arrow.Buffer.from_bytes(move v_et), arrow.NullBuffer.none(n), 0u64, n)?),
+    ], n)?
+}
+
+pub fn fires_batch(rows: [bloodhound.datasets.Fire]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_tname = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_tsid = arrow.UInt64Builder.with_capacity(n)
+    let c_tside = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_type = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_id = arrow.Int32Builder.with_capacity(n)
+    let c_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let f = rows[i]
+        c_st.append(f.start_tick)
+        c_et.append(f.end_tick)
+        c_tname.append_option(f.thrower_name)?
+        push_opt_u64(mut c_tsid, f.thrower_steamid)
+        c_tside.append_option(f.thrower_side)?
+        c_type.append(f.fire_type)?
+        c_id.append(f.entity_id)
+        c_ser.append(f.entity_serial)
+        c_x.append(f.x)
+        c_y.append(f.y)
+        c_z.append(f.z)
+    }
+    arrow.RecordBatch.with_row_count(fires_schema(), [
+        c_st.finish(), c_et.finish(), c_tname.finish(), c_tsid.finish(), c_tside.finish(),
+        c_type.finish(), c_id.finish(), c_ser.finish(), c_x.finish(), c_y.finish(), c_z.finish(),
+    ], n)?
+}
+
+pub fn smokes_batch(rows: [bloodhound.datasets.Smoke]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_tname = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_tsid = arrow.UInt64Builder.with_capacity(n)
+    let c_tside = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_id = arrow.Int32Builder.with_capacity(n)
+    let c_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let s = rows[i]
+        c_st.append(s.start_tick)
+        c_et.append(s.end_tick)
+        c_tname.append_option(s.thrower_name)?
+        push_opt_u64(mut c_tsid, s.thrower_steamid)
+        c_tside.append_option(s.thrower_side)?
+        c_id.append(s.entity_id)
+        c_ser.append(s.entity_serial)
+        c_x.append(s.x)
+        c_y.append(s.y)
+        c_z.append(s.z)
+    }
+    arrow.RecordBatch.with_row_count(smokes_schema(), [
+        c_st.finish(), c_et.finish(), c_tname.finish(), c_tsid.finish(), c_tside.finish(),
+        c_id.finish(), c_ser.finish(), c_x.finish(), c_y.finish(), c_z.finish(),
+    ], n)?
+}
+
+pub fn item_events_batch(rows: [bloodhound.datasets.ItemEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_id = arrow.Int32Builder.with_capacity(n)
+    let c_ser = arrow.UInt32Builder.with_capacity(n)
+    let c_action = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_item = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_orig = arrow.UInt64Builder.with_capacity(n)
+    let c_cost = arrow.Int32Builder.with_capacity(n)
+    let c_near = arrow.BooleanBuilder.with_capacity(n)
+    for i in 0u64..n {
+        let e = rows[i]
+        c_tick.append(e.tick)
+        c_id.append_option(e.entity_id)
+        push_opt_u32(mut c_ser, e.entity_serial)
+        c_action.append(e.action)?
+        push_opt_u64(mut c_sid, e.steamid)
+        c_name.append_option(e.name)?
+        c_side.append_option(e.side)?
+        c_item.append(e.item)?
+        push_opt_f32(mut c_x, e.x)
+        push_opt_f32(mut c_y, e.y)
+        push_opt_f32(mut c_z, e.z)
+        push_opt_u64(mut c_orig, e.original_owner_steamid)
+        c_cost.append_option(e.cost)
+        c_near.append_option(e.near_buy_zone)
+    }
+    arrow.RecordBatch.with_row_count(item_events_schema(), [
+        c_tick.finish(), c_id.finish(), c_ser.finish(), c_action.finish(),
+        c_sid.finish(), c_name.finish(), c_side.finish(), c_item.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
+        c_orig.finish(), c_cost.finish(), c_near.finish(),
+    ], n)?
+}
+
+pub fn chat_batch(rows: [bloodhound.datasets.ChatMessage]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_idx = arrow.Int32Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_msg = arrow.StringBuilder.with_capacity(n, n * 24u64)
+    let c_ch = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    for i in 0u64..n {
+        let c = rows[i]
+        c_tick.append(c.tick)
+        c_idx.append_option(c.entity_index)
+        c_name.append_option(c.name)?
+        c_msg.append(c.message)?
+        c_ch.append_option(c.channel)?
+    }
+    arrow.RecordBatch.with_row_count(chat_schema(), [
+        c_tick.finish(), c_idx.finish(), c_name.finish(), c_msg.finish(), c_ch.finish(),
+    ], n)?
+}
+
+pub fn round_economy_batch(rows: [bloodhound.datasets.RoundEconomy]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_eq = arrow.Int32Builder.with_capacity(n)
+    let c_bt = arrow.StringBuilder.with_capacity(n, n * 6u64)
+    let c_np = arrow.Int32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let e = rows[i]
+        c_rn.append(e.round_num)
+        c_side.append(e.side)?
+        c_eq.append(e.equipment_value)
+        c_bt.append(e.buy_type)?
+        c_np.append(e.n_players)
+    }
+    arrow.RecordBatch.with_row_count(round_economy_schema(), [
+        c_rn.finish(), c_side.finish(), c_eq.finish(), c_bt.finish(), c_np.finish(),
+    ], n)?
+}
+
+pub fn player_stats_batch(rows: [bloodhound.stats.PlayerStats]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_rp = arrow.Int32Builder.with_capacity(n)
+    let c_k = arrow.Int32Builder.with_capacity(n)
+    let c_d = arrow.Int32Builder.with_capacity(n)
+    let c_a = arrow.Int32Builder.with_capacity(n)
+    let c_fa = arrow.Int32Builder.with_capacity(n)
+    let c_hs = arrow.Int32Builder.with_capacity(n)
+    let c_hsp = arrow.Float32Builder.with_capacity(n)
+    let c_ok = arrow.Int32Builder.with_capacity(n)
+    let c_od = arrow.Int32Builder.with_capacity(n)
+    let c_td = arrow.Int32Builder.with_capacity(n)
+    let c_2k = arrow.Int32Builder.with_capacity(n)
+    let c_3k = arrow.Int32Builder.with_capacity(n)
+    let c_4k = arrow.Int32Builder.with_capacity(n)
+    let c_5k = arrow.Int32Builder.with_capacity(n)
+    let c_kast = arrow.Float32Builder.with_capacity(n)
+    let c_adr = arrow.Float32Builder.with_capacity(n)
+    let c_cp = arrow.Int32Builder.with_capacity(n)
+    let c_cw = arrow.Int32Builder.with_capacity(n)
+    let c_1v1 = arrow.Int32Builder.with_capacity(n)
+    let c_1v2 = arrow.Int32Builder.with_capacity(n)
+    let c_1v3 = arrow.Int32Builder.with_capacity(n)
+    let c_1v4 = arrow.Int32Builder.with_capacity(n)
+    let c_1v5 = arrow.Int32Builder.with_capacity(n)
+    let c_ud = arrow.Int32Builder.with_capacity(n)
+    let c_ft = arrow.Int32Builder.with_capacity(n)
+    let c_ef = arrow.Int32Builder.with_capacity(n)
+    let c_fdd = arrow.Float32Builder.with_capacity(n)
+    for i in 0u64..n {
+        let p = rows[i]
+        c_sid.append(p.steamid)
+        c_name.append(p.name)?
+        c_rp.append(p.rounds_played)
+        c_k.append(p.kills)
+        c_d.append(p.deaths)
+        c_a.append(p.assists)
+        c_fa.append(p.flash_assists)
+        c_hs.append(p.headshot_kills)
+        c_hsp.append(p.headshot_pct)
+        c_ok.append(p.opening_kills)
+        c_od.append(p.opening_deaths)
+        c_td.append(p.traded_deaths)
+        c_2k.append(p.multikill_2k)
+        c_3k.append(p.multikill_3k)
+        c_4k.append(p.multikill_4k)
+        c_5k.append(p.multikill_5k)
+        c_kast.append(p.kast)
+        c_adr.append(p.adr)
+        c_cp.append(p.clutches_played)
+        c_cw.append(p.clutches_won)
+        c_1v1.append(p.clutch_1v1)
+        c_1v2.append(p.clutch_1v2)
+        c_1v3.append(p.clutch_1v3)
+        c_1v4.append(p.clutch_1v4)
+        c_1v5.append(p.clutch_1v5)
+        c_ud.append(p.utility_damage)
+        c_ft.append(p.flashes_thrown)
+        c_ef.append(p.enemies_flashed)
+        c_fdd.append(p.flash_duration_dealt)
+    }
+    arrow.RecordBatch.with_row_count(player_stats_schema(), [
+        c_sid.finish(), c_name.finish(), c_rp.finish(), c_k.finish(), c_d.finish(),
+        c_a.finish(), c_fa.finish(), c_hs.finish(), c_hsp.finish(),
+        c_ok.finish(), c_od.finish(), c_td.finish(),
+        c_2k.finish(), c_3k.finish(), c_4k.finish(), c_5k.finish(),
+        c_kast.finish(), c_adr.finish(),
+        c_cp.finish(), c_cw.finish(),
+        c_1v1.finish(), c_1v2.finish(), c_1v3.finish(), c_1v4.finish(), c_1v5.finish(),
+        c_ud.finish(), c_ft.finish(), c_ef.finish(), c_fdd.finish(),
+    ], n)?
+}
+
+pub fn snapshots_batch(
+    snaps: bloodhound.datasets.PlayerTickSoA,
+    player_names: [str],
+    inventories: [str],
+) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = snaps.len()
+    let has_inv = !inventories.is_empty()
+    if has_inv && inventories.len() != n {
+        fail arrow.Error.LengthMismatch
+    }
+    let sv = snaps.view_of()
+
+    // Non-null contiguous i32 columns via Arrow's SIMD append_slice.
+    let a_tick = i32_array_from_slice(sv.tick)
+    let a_hp = i32_array_from_slice(sv.health)
+    let a_ar = i32_array_from_slice(sv.armor)
+    let a_fg = i32_array_from_slice(sv.fire_grenades)
+    let a_sg = i32_array_from_slice(sv.smoke_grenades)
+    let a_hg = i32_array_from_slice(sv.he_grenades)
+    let a_fl = i32_array_from_slice(sv.flashbangs)
+    let a_dg = i32_array_from_slice(sv.decoy_grenades)
+    let a_eq = i32_array_from_slice(sv.equipment_value)
+    let a_eqr = i32_array_from_slice(sv.equipment_value_round_start)
+    let a_money = i32_array_from_slice(sv.money)
+
+    // Non-null contiguous f32 columns via f32x8 SIMD stores.
+    let a_pitch = f32_array_from_slice(sv.pitch)?
+    let a_yaw = f32_array_from_slice(sv.yaw)?
+    let a_fdur = f32_array_from_slice(sv.flash_duration)?
+
+    // Nullable u64 steamid and shared-validity nullable f32 position/velocity columns.
+    let a_sid = nullable_u64_array(sv.steamid, sv.has_steamid)?
+    let (pos_bm, pos_nulls) = pack_valid_bitmap(sv.has_pos)
+    let a_x = nullable_f32_array(sv.x, sv.has_pos, pos_bm.view_of(), pos_nulls)?
+    let a_y = nullable_f32_array(sv.y, sv.has_pos, pos_bm.view_of(), pos_nulls)?
+    let a_z = nullable_f32_array(sv.z, sv.has_pos, pos_bm.view_of(), pos_nulls)?
+    let (vel_bm, vel_nulls) = pack_valid_bitmap(sv.has_vel)
+    let a_vx = nullable_f32_array(sv.vx, sv.has_vel, vel_bm.view_of(), vel_nulls)?
+    let a_vy = nullable_f32_array(sv.vy, sv.has_vel, vel_bm.view_of(), vel_nulls)?
+    let a_vz = nullable_f32_array(sv.vz, sv.has_vel, vel_bm.view_of(), vel_nulls)?
+    let a_vel = nullable_f32_array(sv.velocity, sv.has_vel, vel_bm.view_of(), vel_nulls)?
+
+    // Pack all 12 boolean columns directly from status_bits in one tight pass.
+    let bm_len = (n + 7u64) >> 3u64
+    let b_helm = std.bytes.Bytes.with_capacity(bm_len)
+    let b_def = std.bytes.Bytes.with_capacity(bm_len)
+    let b_bomb = std.bytes.Bytes.with_capacity(bm_len)
+    let b_crouch = std.bytes.Bytes.with_capacity(bm_len)
+    let b_walk = std.bytes.Bytes.with_capacity(bm_len)
+    let b_jump = std.bytes.Bytes.with_capacity(bm_len)
+    let b_bz = std.bytes.Bytes.with_capacity(bm_len)
+    let b_scoped = std.bytes.Bytes.with_capacity(bm_len)
+    let b_defusing = std.bytes.Bytes.with_capacity(bm_len)
+    let b_blinded = std.bytes.Bytes.with_capacity(bm_len)
+    let b_rel = std.bytes.Bytes.with_capacity(bm_len)
+    let b_rel_v = std.bytes.Bytes.with_capacity(bm_len)
+    let b_srel = std.bytes.Bytes.with_capacity(bm_len)
+    let b_srel_v = std.bytes.Bytes.with_capacity(bm_len)
+    if bm_len > 0u64 {
+        b_helm.resize(bm_len, 0u8)
+        b_def.resize(bm_len, 0u8)
+        b_bomb.resize(bm_len, 0u8)
+        b_crouch.resize(bm_len, 0u8)
+        b_walk.resize(bm_len, 0u8)
+        b_jump.resize(bm_len, 0u8)
+        b_bz.resize(bm_len, 0u8)
+        b_scoped.resize(bm_len, 0u8)
+        b_defusing.resize(bm_len, 0u8)
+        b_blinded.resize(bm_len, 0u8)
+        b_rel.resize(bm_len, 0u8)
+        b_rel_v.resize(bm_len, 0u8)
+        b_srel.resize(bm_len, 0u8)
+        b_srel_v.resize(bm_len, 0u8)
+    }
+    let d_helm = b_helm.slice_mut(0u64, bm_len)
+    let d_def = b_def.slice_mut(0u64, bm_len)
+    let d_bomb = b_bomb.slice_mut(0u64, bm_len)
+    let d_crouch = b_crouch.slice_mut(0u64, bm_len)
+    let d_walk = b_walk.slice_mut(0u64, bm_len)
+    let d_jump = b_jump.slice_mut(0u64, bm_len)
+    let d_bz = b_bz.slice_mut(0u64, bm_len)
+    let d_scoped = b_scoped.slice_mut(0u64, bm_len)
+    let d_defusing = b_defusing.slice_mut(0u64, bm_len)
+    let d_blinded = b_blinded.slice_mut(0u64, bm_len)
+    let d_rel = b_rel.slice_mut(0u64, bm_len)
+    let d_rel_v = b_rel_v.slice_mut(0u64, bm_len)
+    let d_srel = b_srel.slice_mut(0u64, bm_len)
+    let d_srel_v = b_srel_v.slice_mut(0u64, bm_len)
+    let rel_nulls: u64 = 0u64
+    let srel_nulls: u64 = 0u64
+    let bi: u64 = 0u64
+    let si: u64 = 0u64
+    while si < n {
+        let rem = n - si
+        let lim = if rem < 8u64 { rem } else { 8u64 }
+        let mh: u8 = 0u8
+        let md: u8 = 0u8
+        let mb: u8 = 0u8
+        let mc: u8 = 0u8
+        let mw: u8 = 0u8
+        let mj: u8 = 0u8
+        let mbz: u8 = 0u8
+        let msc: u8 = 0u8
+        let mdf: u8 = 0u8
+        let mbl: u8 = 0u8
+        let mr: u8 = 0u8
+        let mrv: u8 = 0u8
+        let msr: u8 = 0u8
+        let msrv: u8 = 0u8
+        for k in 0u64..lim {
+            let sb = sv.status_bits[si + k]
+            let bit: u8 = 1u8 << k.to_u8()
+            if (sb & (1u16 << 0)) != 0u16 { mh |= bit }
+            if (sb & (1u16 << 1)) != 0u16 { md |= bit }
+            if (sb & (1u16 << 2)) != 0u16 { mb |= bit }
+            if (sb & (1u16 << 3)) != 0u16 { mc |= bit }
+            if (sb & (1u16 << 4)) != 0u16 { mw |= bit }
+            if (sb & (1u16 << 5)) != 0u16 { mj |= bit }
+            if (sb & (1u16 << 6)) != 0u16 { mbz |= bit }
+            if (sb & (1u16 << 7)) != 0u16 { msc |= bit }
+            if (sb & (1u16 << 8)) != 0u16 { mdf |= bit }
+            if (sb & (1u16 << 9)) != 0u16 { mbl |= bit }
+            if (sb & (1u16 << 10)) != 0u16 {
+                mrv |= bit
+                if (sb & (1u16 << 11)) != 0u16 { mr |= bit }
+            } else {
+                rel_nulls += 1u64
+            }
+            if (sb & (1u16 << 12)) != 0u16 {
+                msrv |= bit
+                if (sb & (1u16 << 13)) != 0u16 { msr |= bit }
+            } else {
+                srel_nulls += 1u64
+            }
+        }
+        d_helm[bi] = mh
+        d_def[bi] = md
+        d_bomb[bi] = mb
+        d_crouch[bi] = mc
+        d_walk[bi] = mw
+        d_jump[bi] = mj
+        d_bz[bi] = mbz
+        d_scoped[bi] = msc
+        d_defusing[bi] = mdf
+        d_blinded[bi] = mbl
+        d_rel[bi] = mr
+        d_rel_v[bi] = mrv
+        d_srel[bi] = msr
+        d_srel_v[bi] = msrv
+        bi += 1u64
+        si += 8u64
+    }
+    let rel_nb = if rel_nulls == 0u64 {
+        arrow.NullBuffer.none(n)
+    } else {
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_bytes(move b_rel_v), 0u64, n, rel_nulls)?
+    }
+    let srel_nb = if srel_nulls == 0u64 {
+        arrow.NullBuffer.none(n)
+    } else {
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_bytes(move b_srel_v), 0u64, n, srel_nulls)?
+    }
+
+    // String columns (borrowed str, zero per-row cloning).
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_aw = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_pw = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_sw = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let inv_cap = if has_inv { n * 32u64 } else { 0u64 }
+    let c_inv = arrow.StringBuilder.with_capacity(n, inv_cap)
+
+    if has_inv {
+        for i in 0u64..n {
+            append_snapshot_name(mut c_name, sv.name_idx[i], player_names)?
+            c_side.append_option(snapshot_side_opt(sv.side[i]))?
+            append_snapshot_weapon(mut c_aw, sv.active_weapon[i])?
+            append_snapshot_weapon(mut c_pw, sv.primary_weapon[i])?
+            append_snapshot_weapon(mut c_sw, sv.secondary_weapon[i])?
+            c_inv.append(inventories[i])?
+        }
+    } else {
+        for i in 0u64..n {
+            append_snapshot_name(mut c_name, sv.name_idx[i], player_names)?
+            c_side.append_option(snapshot_side_opt(sv.side[i]))?
+            append_snapshot_weapon(mut c_aw, sv.active_weapon[i])?
+            append_snapshot_weapon(mut c_pw, sv.primary_weapon[i])?
+            append_snapshot_weapon(mut c_sw, sv.secondary_weapon[i])?
+            c_inv.append_null()
+        }
+    }
+
+    arrow.RecordBatch.with_row_count(snapshots_schema(), [
+        a_tick, a_sid, c_name.finish(), c_side.finish(),
+        a_x, a_y, a_z,
+        a_vx, a_vy, a_vz, a_vel,
+        a_pitch, a_yaw, a_hp, a_ar,
+        pack_bool_array(move b_helm, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_def, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_bomb, arrow.NullBuffer.none(n), n)?,
+        c_aw.finish(), c_pw.finish(), c_sw.finish(),
+        a_fg, a_sg, a_hg, a_fl, a_dg,
+        a_eq, a_eqr, a_money,
+        pack_bool_array(move b_crouch, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_walk, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_jump, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_bz, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_scoped, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_rel, move rel_nb, n)?,
+        pack_bool_array(move b_srel, move srel_nb, n)?,
+        pack_bool_array(move b_defusing, arrow.NullBuffer.none(n), n)?,
+        pack_bool_array(move b_blinded, arrow.NullBuffer.none(n), n)?,
+        a_fdur, c_inv.finish(),
+    ], n)?
+}
+
+/// Build a `RecordBatch` for any dataset from a `MatchData` + `PlayerStats` slice.
+pub fn dataset_batch(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+) -> arrow.RecordBatch fails { arrow.Error } {
+    match d {
+        .Rounds => rounds_batch(m.rounds.view_of())?
+        .Players => players_batch(m.players.view_of())?
+        .Kills => kills_batch(m.kills.view_of())?
+        .Damages => damages_batch(m.damages.view_of())?
+        .Bomb => bomb_batch(m.bomb.view_of())?
+        .Blinds => blinds_batch(m.blinds.view_of())?
+        .Shots => shots_batch(m.shots.view_of())?
+        .Grenades => grenades_batch(m.grenades.view_of())?
+        .Fires => fires_batch(m.fires.view_of())?
+        .Smokes => smokes_batch(m.smokes.view_of())?
+        .ItemEvents => item_events_batch(m.item_events.view_of())?
+        .Chat => chat_batch(m.chat.view_of())?
+        .RoundEconomy => round_economy_batch(m.round_economy.view_of())?
+        .PlayerStats => player_stats_batch(st)?
+        .Snapshots => snapshots_batch(m.snapshots, m.player_names.view_of(), inventories)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory Arrow IPC File (Feather v2) & Stream encoders (zero capabilities)
+// ---------------------------------------------------------------------------
+
+priv fn batch_to_ipc_file(batch: arrow.RecordBatch, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    let schema = batch.schema().to_owned()
+    let w = arrow.FileWriter.with_options(move schema, opts)?
+    w.write_batch(batch)?
+    let b = w.finish()?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn batch_to_ipc_stream(batch: arrow.RecordBatch, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    let schema = batch.schema().to_owned()
+    let w = arrow.StreamWriter.with_options(move schema, opts)?
+    w.write_batch(batch)?
+    let b = w.finish()
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_rounds_ipc(rows: [bloodhound.datasets.Round], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(rounds_batch(rows)?, opts)?
+}
+
+pub fn encode_players_ipc(rows: [bloodhound.datasets.Player], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(players_batch(rows)?, opts)?
+}
+
+pub fn encode_kills_ipc(rows: [bloodhound.datasets.Kill], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(kills_batch(rows)?, opts)?
+}
+
+pub fn encode_damages_ipc(rows: [bloodhound.datasets.Damage], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(damages_batch(rows)?, opts)?
+}
+
+pub fn encode_bomb_ipc(rows: [bloodhound.datasets.BombEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(bomb_batch(rows)?, opts)?
+}
+
+pub fn encode_blinds_ipc(rows: [bloodhound.datasets.Blind], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(blinds_batch(rows)?, opts)?
+}
+
+pub fn encode_shots_ipc(rows: [bloodhound.datasets.Shot], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(shots_batch(rows)?, opts)?
+}
+
+pub fn encode_grenades_ipc(rows: [bloodhound.datasets.Grenade], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(grenades_batch(rows)?, opts)?
+}
+
+pub fn encode_fires_ipc(rows: [bloodhound.datasets.Fire], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(fires_batch(rows)?, opts)?
+}
+
+pub fn encode_smokes_ipc(rows: [bloodhound.datasets.Smoke], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(smokes_batch(rows)?, opts)?
+}
+
+pub fn encode_item_events_ipc(rows: [bloodhound.datasets.ItemEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(item_events_batch(rows)?, opts)?
+}
+
+pub fn encode_chat_ipc(rows: [bloodhound.datasets.ChatMessage], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(chat_batch(rows)?, opts)?
+}
+
+pub fn encode_round_economy_ipc(rows: [bloodhound.datasets.RoundEconomy], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(round_economy_batch(rows)?, opts)?
+}
+
+pub fn encode_player_stats_ipc(rows: [bloodhound.stats.PlayerStats], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(player_stats_batch(rows)?, opts)?
+}
+
+pub fn encode_snapshots_ipc(
+    snaps: bloodhound.datasets.PlayerTickSoA,
+    player_names: [str],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(snapshots_batch(snaps, player_names, inventories)?, opts)?
+}
+
+/// Encode a single dataset as an Arrow IPC File (Feather v2) byte vector.
+pub fn encode_dataset_ipc(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(dataset_batch(d, m, st, inventories)?, opts)?
+}
+
+/// Encode a single dataset as an Arrow IPC Streaming format byte vector.
+pub fn encode_dataset_stream_ipc(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_stream(dataset_batch(d, m, st, inventories)?, opts)?
+}
+
+/// Encode multiple datasets (empty slice = all 15) as `(name, arrow_ipc_bytes)` pairs.
+pub fn encode_match_ipc(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<(str, Vec<u8>)> fails { arrow.Error } {
+    let ds = resolve_datasets(datasets)
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(ds.len())
+    for i in 0u64..ds.len() {
+        let d = ds[i]
+        let bytes = encode_dataset_ipc(d, m, st, inventories, opts)?
+        out.push((d.name(), move bytes))
+    }
+    out
+}
+
+/// Parallel variant of `encode_match_ipc`: encodes datasets concurrently via LPT work-stealing,
+/// preserving the caller's dataset order in the returned vector.
+pub fn encode_match_ipc_par(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks } fails { arrow.Error } {
+    let ds = resolve_datasets(datasets)
+    let n = ds.len()
+    if n <= 1u64 {
+        return encode_match_ipc(m, st, ds.view_of(), inventories, opts)?
+    }
+    // Schedule largest tables first so grenades and snapshots start immediately.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { order.push(i) }
+    order.sort_by({ a, b =>
+        let pa = dataset_priority(ds[a])
+        let pb = dataset_priority(ds[b])
+        if pa < pb { Ordering.Less } else if pa > pb { Ordering.Greater } else { Ordering.Equal }
+    })
+    let encoded = std.tasks.par_map_dynamic(order.view_of(), 1u64, { idx =>
+        try encode_dataset_ipc(ds[idx], m, st, inventories, opts)
+    })
+    let by_idx: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
+    for _ in 0u64..n { by_idx.push(.None) }
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let item = try encoded.pop()
+        if item is .Ok(res) {
+            match move res {
+                .Ok(bytes) => { by_idx[order[k]] = .Some(move bytes) }
+                .Err(e) => fail e
+            }
+        }
+    }
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(("", [])) }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let slot = try by_idx.pop()
+        if slot is .Ok(.Some(bytes)) {
+            out[i] = (ds[i].name(), move bytes)
+        }
+    }
+    out
+}
+
+/// Pack `(name, ipc_bytes)` pairs into a single contiguous little-endian bundle (`BHIP\x01`).
+///
+/// Format:
+///   magic:      "BHIP" (4B)
+///   version:    u32_le = 1 (4B)
+///   count:      u32_le (4B)
+///   reserved:   u32_le = 0 (4B)
+///   entries[count]:
+///     name_len: u32_le (4B)
+///     data_off: u64_le (8B, offset from bundle start)
+///     data_len: u64_le (8B)
+///     name:     utf8 bytes[name_len]
+///   payload:    concatenated IPC buffers aligned to 8 bytes
+pub fn pack_ipc_bundle(tables: [(str, Vec<u8>)]) -> Vec<u8> {
+    let count = tables.len()
+    let header_len: u64 = 16u64
+    for i in 0u64..count {
+        header_len += 20u64 + tables[i].0.len()
+    }
+    let rem = header_len & 7u64
+    let pad_header: u64 = if rem == 0u64 { 0u64 } else { 8u64 - rem }
+    let payload_off = header_len + pad_header
+    let total = payload_off
+    for i in 0u64..count {
+        let dlen = tables[i].1.len()
+        let drem = dlen & 7u64
+        let dpad = if drem == 0u64 { 0u64 } else { 8u64 - drem }
+        total += dlen + dpad
+    }
+
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_str("BHIP")
+    b.push_u32_le(1u32)
+    b.push_u32_le(count.to_u32())
+    b.push_u32_le(0u32)
+
+    let cur_off = payload_off
+    for i in 0u64..count {
+        let name = tables[i].0
+        let dlen = tables[i].1.len()
+        b.push_u32_le(name.len().to_u32())
+        b.push_u64_le(cur_off)
+        b.push_u64_le(dlen)
+        b.push_str(name)
+        let drem = dlen & 7u64
+        let dpad = if drem == 0u64 { 0u64 } else { 8u64 - drem }
+        cur_off += dlen + dpad
+    }
+    for _ in 0u64..pad_header {
+        b.push_byte(0u8)
+    }
+    for i in 0u64..count {
+        let data = tables[i].1.view_of()
+        b.push_bytes(data)
+        let drem = data.len() & 7u64
+        if drem != 0u64 {
+            let dpad = 8u64 - drem
+            for _ in 0u64..dpad {
+                b.push_byte(0u8)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode selected datasets (empty slice = all 15) directly into a single `BHIP` bundle buffer.
+pub fn encode_match_bundle_ipc(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    let tables = encode_match_ipc(m, st, datasets, inventories, opts)?
+    pack_ipc_bundle(tables.view_of())
+}
+
+/// Parallel variant of `encode_match_bundle_ipc` (`needs { std.tasks.Tasks }`).
+pub fn encode_match_bundle_ipc_par(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { arrow.Error } {
+    let tables = encode_match_ipc_par(m, st, datasets, inventories, opts)?
+    pack_ipc_bundle(tables.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// File export (`needs { std.sys.Fs }`)
+// ---------------------------------------------------------------------------
+
+/// Write a single dataset to `<out_dir>/<dataset>.arrow` (Feather v2).
+pub fn write_dataset_arrow(
+    out_dir: str,
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs } fails { ExportError } {
+    let bytes = try {
+        encode_dataset_ipc(d, m, st, inventories, opts)?
+    } catch {
+        e => fail ExportError.Arrow { err: e }
+    }
+    let filename = "${d.name()}.arrow"
+    try {
+        write_file_bytes(out_dir, filename, bytes)?
+    } catch {
+        e => fail ExportError.Io { err: e }
+    }
+}
+
+/// Write selected datasets (empty slice = all 15) as `<out_dir>/<dataset>.arrow` files.
+pub fn write_match_arrow(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs } fails { ExportError } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        e => fail ExportError.Io { err: e }
+    }
+    let ds = resolve_datasets(datasets)
+    for i in 0u64..ds.len() {
+        write_dataset_arrow(out_dir, ds[i], m, st, inventories, opts)?
+    }
+}
+
+/// Parallel variant of `write_match_arrow`: encodes and writes all selected `.arrow` files
+/// concurrently with LPT scheduling and atomic sibling-temp rename (no `fsync`).
+pub fn write_match_arrow_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        e => fail ExportError.Io { err: e }
+    }
+    let ds = schedule_datasets_lpt(datasets)
+    if ds.len() <= 1u64 {
+        for i in 0u64..ds.len() {
+            write_dataset_arrow(out_dir, ds[i], m, st, inventories, opts)?
+        }
+        return
+    }
+    let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
+        try write_dataset_arrow(out_dir, d, m, st, inventories, opts)
+    })
+    for r in results {
+        match r {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+}

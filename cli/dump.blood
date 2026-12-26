@@ -1,0 +1,1034 @@
+namespace cli
+
+// Legacy 15-table headerless TSV dumper (exact parity contract for bench/run.sh
+// and bench/compare.py) plus headered TSV, RFC-4180 CSV, and JSONL exporters.
+
+priv fn dump_rounds(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..m.rounds.len() {
+        let r = m.rounds[i]
+        b.push_str("${r.round_num}\t"); push_opt_i32(mut b, r.start_tick)
+        b.push_str("\t"); push_opt_i32(mut b, r.freeze_end_tick)
+        b.push_str("\t${r.end_tick}\t"); push_opt_i32(mut b, r.official_end_tick)
+        b.push_str("\t${r.winner}\t${r.winner_side}\t${r.reason}\t${r.reason_name}\t${r.is_knife_round}\n")
+    }
+    std.sys.Fs.write("${out_dir}/rounds.tsv", std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn dump_kills(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bk = std.bytes.Bytes.new()
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        bk.push_str("${k.tick}\t"); push_opt_u64(mut bk, k.attacker_steamid)
+        bk.push_str("\t"); push_opt_u64(mut bk, k.victim_steamid)
+        bk.push_str("\t"); push_opt_u64(mut bk, k.assister_steamid)
+        bk.push_str("\t${k.weapon}\t${k.headshot}\t${k.assist_flash}\t${k.hitgroup}\t${k.is_trade}\t${k.victim_traded}\n")
+    }
+    std.sys.Fs.write("${out_dir}/kills.tsv", std.bytes.Bytes.into_vec(move bk))?
+}
+
+priv fn dump_damages(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bd = std.bytes.Bytes.new()
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        bd.push_str("${d.tick}\t"); push_opt_u64(mut bd, d.attacker_steamid)
+        bd.push_str("\t"); push_opt_u64(mut bd, d.victim_steamid)
+        bd.push_str("\t${d.weapon}\t${d.dmg_health}\t${d.dmg_armor}\t${d.hitgroup}\t${d.health_pre}\t${d.health_post}\n")
+    }
+    std.sys.Fs.write("${out_dir}/damages.tsv", std.bytes.Bytes.into_vec(move bd))?
+}
+
+priv fn dump_bomb(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bb = std.bytes.Bytes.new()
+    for i in 0..m.bomb.len() {
+        let e = m.bomb[i]
+        bb.push_str("${e.tick}\t${e.event}\t"); push_opt_u64(mut bb, e.steamid)
+        bb.push_str("\t"); push_opt_str(mut bb, e.bombsite); bb.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/bomb.tsv", std.bytes.Bytes.into_vec(move bb))?
+}
+
+priv fn dump_blinds(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bbl = std.bytes.Bytes.new()
+    for i in 0..m.blinds.len() {
+        let e = m.blinds[i]
+        bbl.push_str("${e.tick}\t"); push_opt_u64(mut bbl, e.attacker_steamid)
+        bbl.push_str("\t"); push_opt_u64(mut bbl, e.victim_steamid)
+        bbl.push_str("\t${e.duration}\n")
+    }
+    std.sys.Fs.write("${out_dir}/blinds.tsv", std.bytes.Bytes.into_vec(move bbl))?
+}
+
+priv fn dump_fires(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bf = std.bytes.Bytes.new()
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        bf.push_str("${f.start_tick}\t${f.end_tick}\t${f.entity_id}\t${f.entity_serial}\t"); push_opt_u64(mut bf, f.thrower_steamid); bf.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/fires.tsv", std.bytes.Bytes.into_vec(move bf))?
+}
+
+priv fn dump_smokes(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bs = std.bytes.Bytes.new()
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        bs.push_str("${s.start_tick}\t${s.end_tick}\t${s.entity_id}\t${s.entity_serial}\t"); push_opt_u64(mut bs, s.thrower_steamid); bs.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/smokes.tsv", std.bytes.Bytes.into_vec(move bs))?
+}
+
+priv fn dump_item_events(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bi = std.bytes.Bytes.new()
+    for i in 0..m.item_events.len() {
+        let e = m.item_events[i]
+        bi.push_str("${e.tick}\t${e.action}\t"); push_opt_u64(mut bi, e.steamid)
+        bi.push_str("\t${e.item}\t"); push_opt_i32(mut bi, e.cost); bi.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/item_events.tsv", std.bytes.Bytes.into_vec(move bi))?
+}
+
+priv fn dump_round_economy(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let be = std.bytes.Bytes.new()
+    for i in 0..m.round_economy.len() {
+        let e = m.round_economy[i]
+        be.push_str("${e.round_num}\t${e.side}\t${e.equipment_value}\t${e.buy_type}\t${e.n_players}\n")
+    }
+    std.sys.Fs.write("${out_dir}/round_economy.tsv", std.bytes.Bytes.into_vec(move be))?
+}
+
+priv fn dump_player_stats(out_dir: str, st: [bloodhound.stats.PlayerStats]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bp = std.bytes.Bytes.new()
+    for i in 0..st.len() {
+        let ps = st[i]
+        bp.push_str("${ps.steamid}\t${ps.name}\t${ps.rounds_played}\t${ps.kills}\t${ps.deaths}\t${ps.assists}\t${ps.flash_assists}\t${ps.headshot_kills}\t${ps.opening_kills}\t${ps.opening_deaths}\t${ps.traded_deaths}\t${ps.multikill_2k}\t${ps.multikill_3k}\t${ps.multikill_4k}\t${ps.multikill_5k}\t${ps.kast}\t${ps.adr}\t${ps.clutches_played}\t${ps.clutches_won}\t${ps.clutch_1v1}\t${ps.clutch_1v2}\t${ps.clutch_1v3}\t${ps.clutch_1v4}\t${ps.clutch_1v5}\t${ps.utility_damage}\t${ps.flashes_thrown}\t${ps.enemies_flashed}\t${ps.flash_duration_dealt}\n")
+    }
+    std.sys.Fs.write("${out_dir}/player_stats.tsv", std.bytes.Bytes.into_vec(move bp))?
+}
+
+priv fn dump_players(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bpl = std.bytes.Bytes.new()
+    for i in 0..m.players.len() {
+        let p = m.players[i]
+        push_opt_u64(mut bpl, p.steamid); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.name); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.side); bpl.push_str("\t")
+        push_opt_str(mut bpl, p.team_clan_name); bpl.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/players.tsv", std.bytes.Bytes.into_vec(move bpl))?
+}
+
+priv fn dump_shots(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bsh = std.bytes.Bytes.with_capacity(m.shots.len() * 160)
+    for i in 0..m.shots.len() {
+        let sh = m.shots[i]
+        bsh.push_str("${sh.tick}\t"); push_opt_i32(mut bsh, sh.entity_id); bsh.push_str("\t")
+        push_opt_u32(mut bsh, sh.entity_serial); bsh.push_str("\t")
+        push_opt_u64(mut bsh, sh.steamid); bsh.push_str("\t")
+        push_opt_str(mut bsh, sh.name); bsh.push_str("\t")
+        push_opt_str(mut bsh, sh.side); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.x); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.y); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.z); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.pitch); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.yaw); bsh.push_str("\t")
+        bsh.push_str("${sh.weapon}\t"); push_opt_bool(mut bsh, sh.scoped); bsh.push_str("\t")
+        push_opt_f32(mut bsh, sh.inaccuracy); bsh.push_str("\t")
+        push_opt_i32(mut bsh, sh.num_bullets_remaining); bsh.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/shots.tsv", std.bytes.Bytes.into_vec(move bsh))?
+}
+
+priv fn dump_grenades(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let suffixes = grenade_fractions()
+    let bgr = std.bytes.Bytes.with_capacity(m.grenades.len() * 112)
+    for i in 0..m.grenades.len() {
+        let g = m.grenades[i]
+        i32_field(mut bgr, g.tick)
+        push_opt_str(mut bgr, g.thrower_name)
+        bgr.push_str("\t")
+        push_opt_u64(mut bgr, g.thrower_steamid)
+        bgr.push_str("\t")
+        push_opt_str(mut bgr, g.thrower_side)
+        bgr.push_str("\t")
+        bgr.push_str(g.grenade_type)
+        bgr.push_str("\t")
+        i32_field(mut bgr, g.entity_id)
+        bgr.push_u64(g.entity_serial.to_u64())
+        bgr.push_str("\t")
+        grenade_coord(mut bgr, g.x, suffixes.view_of())
+        grenade_coord(mut bgr, g.y, suffixes.view_of())
+        grenade_coord(mut bgr, g.z, suffixes.view_of())
+        i32_field(mut bgr, g.start_tick)
+        bgr.push_i64(g.end_tick.to_i64())
+        bgr.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/grenades.tsv", std.bytes.Bytes.into_vec(move bgr))?
+}
+
+priv fn dump_chat(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bch = std.bytes.Bytes.new()
+    for i in 0..m.chat.len() {
+        let c = m.chat[i]
+        bch.push_str("${c.tick}\t"); push_opt_i32(mut bch, c.entity_index); bch.push_str("\t")
+        push_opt_str(mut bch, c.name); bch.push_str("\t${c.message}\t")
+        push_opt_str(mut bch, c.channel); bch.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/chat.tsv", std.bytes.Bytes.into_vec(move bch))?
+}
+
+priv fn dump_snapshots_64(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sv = m.snapshots.view_of()
+    let nsnap = m.snapshots.len()
+    let bsn = std.bytes.Bytes.with_capacity(nsnap * 256)
+    for i in 0..nsnap {
+        i32_field(mut bsn, sv.tick[i])
+        if sv.has_steamid[i] { bsn.push_u64(sv.steamid[i]) } else { bsn.push_str("null") }
+        bsn.push_str("\t")
+        let nidx = sv.name_idx[i]
+        if nidx != 0xFFFF && nidx.to_u64() < m.player_names.len() { bsn.push_str(m.player_names[nidx.to_u64()]) }
+        bsn.push_str("\t")
+        let sd = sv.side[i]
+        if sd == 3 { bsn.push_str("counter-terrorist") }
+        else if sd == 2 { bsn.push_str("terrorist") }
+        else if sd == 1 { bsn.push_str("spectator") }
+        bsn.push_str("\t")
+        if sv.has_pos[i] {
+            float_field(mut bsn, sv.x[i])
+            float_field(mut bsn, sv.y[i])
+            float_field(mut bsn, sv.z[i])
+        } else { bsn.push_str("null\tnull\tnull\t") }
+        if sv.has_vel[i] {
+            float_field(mut bsn, sv.vx[i])
+            float_field(mut bsn, sv.vy[i])
+            float_field(mut bsn, sv.vz[i])
+            float_field(mut bsn, sv.velocity[i])
+        } else { bsn.push_str("null\tnull\tnull\tnull\t") }
+        float_field(mut bsn, sv.pitch[i])
+        float_field(mut bsn, sv.yaw[i])
+        i32_field(mut bsn, sv.health[i])
+        i32_field(mut bsn, sv.armor[i])
+        let sb = sv.status_bits[i]
+        push_three_flags(mut bsn, sb)
+        push_wpn_id(mut bsn, sv.active_weapon[i])
+        bsn.push_str("\t")
+        push_wpn_id(mut bsn, sv.primary_weapon[i])
+        bsn.push_str("\t")
+        push_wpn_id(mut bsn, sv.secondary_weapon[i])
+        bsn.push_str("\t")
+        i32_field(mut bsn, sv.fire_grenades[i])
+        i32_field(mut bsn, sv.smoke_grenades[i])
+        i32_field(mut bsn, sv.he_grenades[i])
+        i32_field(mut bsn, sv.flashbangs[i])
+        i32_field(mut bsn, sv.decoy_grenades[i])
+        i32_field(mut bsn, sv.equipment_value[i])
+        i32_field(mut bsn, sv.equipment_value_round_start[i])
+        i32_field(mut bsn, sv.money[i])
+        push_three_flags(mut bsn, sb >> 3)
+        push_three_flags(mut bsn, sb >> 6)
+        bsn.push_str(if (sb & (1 << 9)) != 0 { "true\t" } else { "false\t" })
+        push_float(mut bsn, sv.flash_duration[i])
+        bsn.push_str("\n")
+    }
+    std.sys.Fs.write("${out_dir}/snapshots_64.tsv", std.bytes.Bytes.into_vec(move bsn))?
+}
+
+@derive(Copy)
+priv enum DumpTable {
+    Snapshots, Grenades, Shots, Rounds, Kills, Damages, Bomb, Blinds,
+    Fires, Smokes, ItemEvents, RoundEconomy, PlayerStats, Players, Chat,
+}
+
+priv fn dump_tables(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    tables: [DumpTable],
+    start: u64,
+    stride: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = start
+    while i < tables.len() {
+        match tables[i] {
+            .Snapshots => dump_snapshots_64(out_dir, m)?,
+            .Grenades => dump_grenades(out_dir, m)?,
+            .Shots => dump_shots(out_dir, m)?,
+            .Rounds => dump_rounds(out_dir, m)?,
+            .Kills => dump_kills(out_dir, m)?,
+            .Damages => dump_damages(out_dir, m)?,
+            .Bomb => dump_bomb(out_dir, m)?,
+            .Blinds => dump_blinds(out_dir, m)?,
+            .Fires => dump_fires(out_dir, m)?,
+            .Smokes => dump_smokes(out_dir, m)?,
+            .ItemEvents => dump_item_events(out_dir, m)?,
+            .RoundEconomy => dump_round_economy(out_dir, m)?,
+            .PlayerStats => dump_player_stats(out_dir, st)?,
+            .Players => dump_players(out_dir, m)?,
+            .Chat => dump_chat(out_dir, m)?,
+        }
+        i += stride
+    }
+}
+
+priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let prep_res = try bloodhound.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(_) => { std.sys.Stdio.eprintln("prepare_demo failed"); return 1 }
+    }
+    let m_res = try bloodhound.demo.parse_match_with_workers(
+        data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64), Set.new(), 0, 2_147_483_647, workers,
+    )
+    let m = match move m_res {
+        .Ok(md) => move md
+        .Err(_) => { std.sys.Stdio.eprintln("parse_match failed"); return 1 }
+    }
+    let st = bloodhound.stats.player_stats(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+        m.shots.view_of(), m.rounds.view_of(),
+        bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+    )
+
+    // Schedule the largest tables first. Each task owns its formatting
+    // buffers and keeps the same durable, atomic write for each destination.
+    let tables: [DumpTable; 15] = [
+        .Snapshots, .Grenades, .Shots, .Rounds, .Kills, .Damages, .Bomb, .Blinds,
+        .Fires, .Smokes, .ItemEvents, .RoundEconomy, .PlayerStats, .Players, .Chat,
+    ]
+    let width = std.num.clamp(workers, 1u64, tables.len())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<(), std.sys.IoError>, std.tasks.NoError>>()
+        for i in 0..width {
+            tasks.push_linear(fork { try dump_tables(out_dir, m, st.view_of(), tables, i, width) })
+        }
+        let err: Option<std.sys.IoError> = .None
+        for task in move tasks {
+            if std.tasks.Task.join_ok(move task) is .Err(e) { err = .Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+    std.sys.Stdio.write_out("dumped to ${out_dir}\n")?
+    0
+}
+
+priv fn run_dump(path: str, out_dir: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_dump_data(map.view_of(), out_dir, workers)
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
+}
+
+// --- Structured user-facing encoders (TSV w/ header, RFC-4180 CSV, JSONL) ---
+// NOTE: Once the sibling `export` package is integrated into workspace.blood,
+// export_match_files can delegate directly to export.arrow / export.text.
+
+priv fn sep_of(csv: bool) -> str {
+    if csv { "," } else { "\t" }
+}
+
+priv fn push_delim_str(mut b: std.bytes.Bytes, s: str, csv: bool) {
+    if csv { push_csv_str(mut b, s) } else { push_tsv_escaped_str(mut b, s) }
+}
+
+priv fn push_delim_opt_str(mut b: std.bytes.Bytes, v: Option<str>, csv: bool) {
+    if csv { push_csv_opt_str(mut b, v) } else { push_tsv_escaped_opt_str(mut b, v) }
+}
+
+priv fn push_delim_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>, csv: bool) {
+    if csv { push_csv_opt_i32(mut b, v) } else { push_opt_i32(mut b, v) }
+}
+
+priv fn push_delim_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>, csv: bool) {
+    if csv { push_csv_opt_u32(mut b, v) } else { push_opt_u32(mut b, v) }
+}
+
+priv fn push_delim_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>, csv: bool) {
+    if csv { push_csv_opt_u64(mut b, v) } else { push_opt_u64(mut b, v) }
+}
+
+priv fn push_delim_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>, csv: bool) {
+    if csv { push_csv_opt_f32(mut b, v) } else { push_opt_f32(mut b, v) }
+}
+
+priv fn push_delim_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>, csv: bool) {
+    if csv { push_csv_opt_bool(mut b, v) } else { push_opt_bool(mut b, v) }
+}
+
+priv fn write_delim_header(mut b: std.bytes.Bytes, cols: str, csv: bool) {
+    if csv {
+        b.push_str(cols.replace("\t", ","))
+    } else {
+        b.push_str(cols)
+    }
+    b.push_byte(0x0A)
+}
+
+priv fn encode_rounds_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "round_num\tstart_tick\tfreeze_end_tick\tend_tick\tofficial_end_tick\twinner\twinner_side\treason\treason_name\tis_knife_round", csv)
+    for r in m.rounds {
+        b.push_i64(r.round_num.to_i64()); b.push_str(sep)
+        push_delim_opt_i32(mut b, r.start_tick, csv); b.push_str(sep)
+        push_delim_opt_i32(mut b, r.freeze_end_tick, csv); b.push_str(sep)
+        b.push_i64(r.end_tick.to_i64()); b.push_str(sep)
+        push_delim_opt_i32(mut b, r.official_end_tick, csv); b.push_str(sep)
+        b.push_i64(r.winner.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, r.winner_side, csv); b.push_str(sep)
+        b.push_i64(r.reason.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, r.reason_name, csv); b.push_str(sep)
+        b.push_str(if r.is_knife_round { "true\n" } else { "false\n" })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_players_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "steamid\tname\tside\tteam_clan_name", csv)
+    for p in m.players {
+        push_delim_opt_u64(mut b, p.steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, p.name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, p.side, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, p.team_clan_name, csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_kills_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\tattacker_steamid\tattacker_name\tattacker_side\tvictim_steamid\tvictim_name\tvictim_side\tassister_steamid\tweapon\theadshot\tassist_flash\thitgroup\thitgroup_name\tis_trade\tvictim_traded", csv)
+    for k in m.kills {
+        b.push_i64(k.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_u64(mut b, k.attacker_steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, k.attacker_name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, k.attacker_side, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, k.victim_steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, k.victim_name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, k.victim_side, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, k.assister_steamid, csv); b.push_str(sep)
+        push_delim_str(mut b, k.weapon, csv); b.push_str(sep)
+        b.push_str(if k.headshot { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if k.assist_flash { "true" } else { "false" }); b.push_str(sep)
+        b.push_i64(k.hitgroup.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, k.hitgroup_name, csv); b.push_str(sep)
+        b.push_str(if k.is_trade { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if k.victim_traded { "true\n" } else { "false\n" })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_damages_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\tattacker_steamid\tvictim_steamid\tweapon\tdmg_health\tdmg_armor\thitgroup\thitgroup_name\thealth_pre\thealth_post\tarmor_pre\tarmor_post", csv)
+    for d in m.damages {
+        b.push_i64(d.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_u64(mut b, d.attacker_steamid, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, d.victim_steamid, csv); b.push_str(sep)
+        push_delim_str(mut b, d.weapon, csv); b.push_str(sep)
+        b.push_i64(d.dmg_health.to_i64()); b.push_str(sep)
+        b.push_i64(d.dmg_armor.to_i64()); b.push_str(sep)
+        b.push_i64(d.hitgroup.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, d.hitgroup_name, csv); b.push_str(sep)
+        b.push_i64(d.health_pre.to_i64()); b.push_str(sep)
+        b.push_i64(d.health_post.to_i64()); b.push_str(sep)
+        b.push_i64(d.armor_pre.to_i64()); b.push_str(sep)
+        b.push_i64(d.armor_post.to_i64()); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_bomb_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\tevent\tsteamid\tname\tbombsite\tx\ty\tz", csv)
+    for e in m.bomb {
+        b.push_i64(e.tick.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, e.event, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, e.steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, e.name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, e.bombsite, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, e.x, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, e.y, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, e.z, csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_blinds_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\tattacker_steamid\tvictim_steamid\tduration", csv)
+    for e in m.blinds {
+        b.push_i64(e.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_u64(mut b, e.attacker_steamid, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, e.victim_steamid, csv); b.push_str(sep)
+        push_float(mut b, e.duration); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_shots_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.with_capacity(m.shots.len() * 128)
+    write_delim_header(mut b, "tick\tentity_id\tentity_serial\tsteamid\tname\tside\tx\ty\tz\tpitch\tyaw\tweapon\tscoped\tinaccuracy\tnum_bullets_remaining", csv)
+    for sh in m.shots {
+        b.push_i64(sh.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_i32(mut b, sh.entity_id, csv); b.push_str(sep)
+        push_delim_opt_u32(mut b, sh.entity_serial, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, sh.steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, sh.name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, sh.side, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.x, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.y, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.z, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.pitch, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.yaw, csv); b.push_str(sep)
+        push_delim_str(mut b, sh.weapon, csv); b.push_str(sep)
+        push_delim_opt_bool(mut b, sh.scoped, csv); b.push_str(sep)
+        push_delim_opt_f32(mut b, sh.inaccuracy, csv); b.push_str(sep)
+        push_delim_opt_i32(mut b, sh.num_bullets_remaining, csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_grenades_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.with_capacity(m.grenades.len() * 112)
+    write_delim_header(mut b, "tick\tthrower_name\tthrower_steamid\tthrower_side\tgrenade_type\tentity_id\tentity_serial\tx\ty\tz\tstart_tick\tend_tick", csv)
+    for g in m.grenades {
+        b.push_i64(g.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_str(mut b, g.thrower_name, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, g.thrower_steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, g.thrower_side, csv); b.push_str(sep)
+        push_delim_str(mut b, g.grenade_type, csv); b.push_str(sep)
+        b.push_i64(g.entity_id.to_i64()); b.push_str(sep)
+        b.push_u64(g.entity_serial.to_u64()); b.push_str(sep)
+        push_float(mut b, g.x); b.push_str(sep)
+        push_float(mut b, g.y); b.push_str(sep)
+        push_float(mut b, g.z); b.push_str(sep)
+        b.push_i64(g.start_tick.to_i64()); b.push_str(sep)
+        b.push_i64(g.end_tick.to_i64()); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_fires_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "start_tick\tend_tick\tentity_id\tentity_serial\tthrower_steamid\tthrower_name\tthrower_side\tfire_type\tx\ty\tz", csv)
+    for f in m.fires {
+        b.push_i64(f.start_tick.to_i64()); b.push_str(sep)
+        b.push_i64(f.end_tick.to_i64()); b.push_str(sep)
+        b.push_i64(f.entity_id.to_i64()); b.push_str(sep)
+        b.push_u64(f.entity_serial.to_u64()); b.push_str(sep)
+        push_delim_opt_u64(mut b, f.thrower_steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, f.thrower_name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, f.thrower_side, csv); b.push_str(sep)
+        push_delim_str(mut b, f.fire_type, csv); b.push_str(sep)
+        push_float(mut b, f.x); b.push_str(sep)
+        push_float(mut b, f.y); b.push_str(sep)
+        push_float(mut b, f.z); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_smokes_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "start_tick\tend_tick\tentity_id\tentity_serial\tthrower_steamid\tthrower_name\tthrower_side\tx\ty\tz", csv)
+    for s in m.smokes {
+        b.push_i64(s.start_tick.to_i64()); b.push_str(sep)
+        b.push_i64(s.end_tick.to_i64()); b.push_str(sep)
+        b.push_i64(s.entity_id.to_i64()); b.push_str(sep)
+        b.push_u64(s.entity_serial.to_u64()); b.push_str(sep)
+        push_delim_opt_u64(mut b, s.thrower_steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, s.thrower_name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, s.thrower_side, csv); b.push_str(sep)
+        push_float(mut b, s.x); b.push_str(sep)
+        push_float(mut b, s.y); b.push_str(sep)
+        push_float(mut b, s.z); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_item_events_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\taction\tsteamid\tname\tside\titem\tcost\tnear_buy_zone", csv)
+    for e in m.item_events {
+        b.push_i64(e.tick.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, e.action, csv); b.push_str(sep)
+        push_delim_opt_u64(mut b, e.steamid, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, e.name, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, e.side, csv); b.push_str(sep)
+        push_delim_str(mut b, e.item, csv); b.push_str(sep)
+        push_delim_opt_i32(mut b, e.cost, csv); b.push_str(sep)
+        push_delim_opt_bool(mut b, e.near_buy_zone, csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_chat_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "tick\tentity_index\tname\tmessage\tchannel", csv)
+    for c in m.chat {
+        b.push_i64(c.tick.to_i64()); b.push_str(sep)
+        push_delim_opt_i32(mut b, c.entity_index, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, c.name, csv); b.push_str(sep)
+        push_delim_str(mut b, c.message, csv); b.push_str(sep)
+        push_delim_opt_str(mut b, c.channel, csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_round_economy_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "round_num\tside\tequipment_value\tbuy_type\tn_players", csv)
+    for e in m.round_economy {
+        b.push_i64(e.round_num.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, e.side, csv); b.push_str(sep)
+        b.push_i64(e.equipment_value.to_i64()); b.push_str(sep)
+        push_delim_str(mut b, e.buy_type, csv); b.push_str(sep)
+        b.push_i64(e.n_players.to_i64()); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_player_stats_delim(st: [bloodhound.stats.PlayerStats], csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let b = std.bytes.Bytes.new()
+    write_delim_header(mut b, "steamid\tname\trounds_played\tkills\tdeaths\tassists\tflash_assists\theadshot_kills\theadshot_pct\topening_kills\topening_deaths\ttraded_deaths\tmultikill_2k\tmultikill_3k\tmultikill_4k\tmultikill_5k\tkast\tadr\tclutches_played\tclutches_won\tclutch_1v1\tclutch_1v2\tclutch_1v3\tclutch_1v4\tclutch_1v5\tutility_damage\tflashes_thrown\tenemies_flashed\tflash_duration_dealt", csv)
+    for ps in st {
+        b.push_u64(ps.steamid); b.push_str(sep)
+        push_delim_str(mut b, ps.name, csv); b.push_str(sep)
+        b.push_i64(ps.rounds_played.to_i64()); b.push_str(sep)
+        b.push_i64(ps.kills.to_i64()); b.push_str(sep)
+        b.push_i64(ps.deaths.to_i64()); b.push_str(sep)
+        b.push_i64(ps.assists.to_i64()); b.push_str(sep)
+        b.push_i64(ps.flash_assists.to_i64()); b.push_str(sep)
+        b.push_i64(ps.headshot_kills.to_i64()); b.push_str(sep)
+        push_float(mut b, ps.headshot_pct); b.push_str(sep)
+        b.push_i64(ps.opening_kills.to_i64()); b.push_str(sep)
+        b.push_i64(ps.opening_deaths.to_i64()); b.push_str(sep)
+        b.push_i64(ps.traded_deaths.to_i64()); b.push_str(sep)
+        b.push_i64(ps.multikill_2k.to_i64()); b.push_str(sep)
+        b.push_i64(ps.multikill_3k.to_i64()); b.push_str(sep)
+        b.push_i64(ps.multikill_4k.to_i64()); b.push_str(sep)
+        b.push_i64(ps.multikill_5k.to_i64()); b.push_str(sep)
+        push_float(mut b, ps.kast); b.push_str(sep)
+        push_float(mut b, ps.adr); b.push_str(sep)
+        b.push_i64(ps.clutches_played.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutches_won.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutch_1v1.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutch_1v2.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutch_1v3.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutch_1v4.to_i64()); b.push_str(sep)
+        b.push_i64(ps.clutch_1v5.to_i64()); b.push_str(sep)
+        b.push_i64(ps.utility_damage.to_i64()); b.push_str(sep)
+        b.push_i64(ps.flashes_thrown.to_i64()); b.push_str(sep)
+        b.push_i64(ps.enemies_flashed.to_i64()); b.push_str(sep)
+        push_float(mut b, ps.flash_duration_dealt); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_snapshots_delim(m: bloodhound.datasets.MatchData, csv: bool) -> Vec<u8> {
+    let sep = sep_of(csv)
+    let sv = m.snapshots.view_of()
+    let nsnap = m.snapshots.len()
+    let b = std.bytes.Bytes.with_capacity(nsnap * 256)
+    write_delim_header(mut b, "tick\tsteamid\tname\tside\tx\ty\tz\tvx\tvy\tvz\tvelocity\tpitch\tyaw\thealth\tarmor\thas_helmet\thas_defuser\thas_bomb\tactive_weapon\tprimary_weapon\tsecondary_weapon\tfire_grenades\tsmoke_grenades\the_grenades\tflashbangs\tdecoy_grenades\tequipment_value\tequipment_value_round_start\tmoney\tis_crouched\tis_walking\tis_jumping\tis_in_bomb_zone\tis_scoped\tis_defusing\tis_blinded\tflash_duration\tis_reloading\tis_silent_reloading", csv)
+    for i in 0..nsnap {
+        b.push_i64(sv.tick[i].to_i64()); b.push_str(sep)
+        if sv.has_steamid[i] { b.push_u64(sv.steamid[i]) } else if !csv { b.push_str("null") }
+        b.push_str(sep)
+        let nidx = sv.name_idx[i]
+        if nidx != 0xFFFF && nidx.to_u64() < m.player_names.len() {
+            push_delim_str(mut b, m.player_names[nidx.to_u64()], csv)
+        }
+        b.push_str(sep)
+        push_delim_str(mut b, side_name(sv.side[i]), csv); b.push_str(sep)
+        if sv.has_pos[i] {
+            push_float(mut b, sv.x[i]); b.push_str(sep)
+            push_float(mut b, sv.y[i]); b.push_str(sep)
+            push_float(mut b, sv.z[i]); b.push_str(sep)
+        } else if csv {
+            b.push_str(",,,")
+        } else {
+            b.push_str("null\tnull\tnull\t")
+        }
+        if sv.has_vel[i] {
+            push_float(mut b, sv.vx[i]); b.push_str(sep)
+            push_float(mut b, sv.vy[i]); b.push_str(sep)
+            push_float(mut b, sv.vz[i]); b.push_str(sep)
+            push_float(mut b, sv.velocity[i]); b.push_str(sep)
+        } else if csv {
+            b.push_str(",,,,")
+        } else {
+            b.push_str("null\tnull\tnull\tnull\t")
+        }
+        push_float(mut b, sv.pitch[i]); b.push_str(sep)
+        push_float(mut b, sv.yaw[i]); b.push_str(sep)
+        b.push_i64(sv.health[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.armor[i].to_i64()); b.push_str(sep)
+        let sb = sv.status_bits[i]
+        b.push_str(if (sb & (1 << 0)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 1)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 2)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        if sv.active_weapon[i] == 0 { if !csv { b.push_str("null") } } else { b.push_str(bloodhound.tables.weapon_name_by_id(sv.active_weapon[i])) }
+        b.push_str(sep)
+        if sv.primary_weapon[i] == 0 { if !csv { b.push_str("null") } } else { b.push_str(bloodhound.tables.weapon_name_by_id(sv.primary_weapon[i])) }
+        b.push_str(sep)
+        if sv.secondary_weapon[i] == 0 { if !csv { b.push_str("null") } } else { b.push_str(bloodhound.tables.weapon_name_by_id(sv.secondary_weapon[i])) }
+        b.push_str(sep)
+        b.push_i64(sv.fire_grenades[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.smoke_grenades[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.he_grenades[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.flashbangs[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.decoy_grenades[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.equipment_value[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.equipment_value_round_start[i].to_i64()); b.push_str(sep)
+        b.push_i64(sv.money[i].to_i64()); b.push_str(sep)
+        b.push_str(if (sb & (1 << 3)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 4)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 5)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 6)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 7)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 8)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        b.push_str(if (sb & (1 << 9)) != 0 { "true" } else { "false" }); b.push_str(sep)
+        push_float(mut b, sv.flash_duration[i]); b.push_str(sep)
+        push_delim_opt_bool(mut b, status_opt_bool(sb, 10, 11), csv); b.push_str(sep)
+        push_delim_opt_bool(mut b, status_opt_bool(sb, 12, 13), csv); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- JSONL encoders ---
+
+priv fn encode_rounds_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for r in m.rounds {
+        b.push_str("{\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"start_tick\":"); push_json_opt_i32(mut b, r.start_tick)
+        b.push_str(",\"freeze_end_tick\":"); push_json_opt_i32(mut b, r.freeze_end_tick)
+        b.push_str(",\"end_tick\":"); b.push_i64(r.end_tick.to_i64())
+        b.push_str(",\"official_end_tick\":"); push_json_opt_i32(mut b, r.official_end_tick)
+        b.push_str(",\"winner\":"); b.push_i64(r.winner.to_i64())
+        b.push_str(",\"winner_side\":"); push_json_str(mut b, r.winner_side)
+        b.push_str(",\"reason\":"); b.push_i64(r.reason.to_i64())
+        b.push_str(",\"reason_name\":"); push_json_str(mut b, r.reason_name)
+        b.push_str(",\"is_knife_round\":"); push_json_bool(mut b, r.is_knife_round)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_players_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in m.players {
+        b.push_str("{\"steamid\":"); push_json_opt_u64(mut b, p.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, p.name)
+        b.push_str(",\"side\":"); push_json_opt_str(mut b, p.side)
+        b.push_str(",\"team_clan_name\":"); push_json_opt_str(mut b, p.team_clan_name)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_kills_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for k in m.kills {
+        b.push_str("{\"tick\":"); b.push_i64(k.tick.to_i64())
+        b.push_str(",\"attacker_steamid\":"); push_json_opt_u64(mut b, k.attacker_steamid)
+        b.push_str(",\"attacker_name\":"); push_json_opt_str(mut b, k.attacker_name)
+        b.push_str(",\"attacker_side\":"); push_json_opt_str(mut b, k.attacker_side)
+        b.push_str(",\"victim_steamid\":"); push_json_opt_u64(mut b, k.victim_steamid)
+        b.push_str(",\"victim_name\":"); push_json_opt_str(mut b, k.victim_name)
+        b.push_str(",\"victim_side\":"); push_json_opt_str(mut b, k.victim_side)
+        b.push_str(",\"assister_steamid\":"); push_json_opt_u64(mut b, k.assister_steamid)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, k.weapon)
+        b.push_str(",\"headshot\":"); push_json_bool(mut b, k.headshot)
+        b.push_str(",\"assist_flash\":"); push_json_bool(mut b, k.assist_flash)
+        b.push_str(",\"hitgroup\":"); b.push_i64(k.hitgroup.to_i64())
+        b.push_str(",\"hitgroup_name\":"); push_json_str(mut b, k.hitgroup_name)
+        b.push_str(",\"is_trade\":"); push_json_bool(mut b, k.is_trade)
+        b.push_str(",\"victim_traded\":"); push_json_bool(mut b, k.victim_traded)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_damages_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for d in m.damages {
+        b.push_str("{\"tick\":"); b.push_i64(d.tick.to_i64())
+        b.push_str(",\"attacker_steamid\":"); push_json_opt_u64(mut b, d.attacker_steamid)
+        b.push_str(",\"victim_steamid\":"); push_json_opt_u64(mut b, d.victim_steamid)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, d.weapon)
+        b.push_str(",\"dmg_health\":"); b.push_i64(d.dmg_health.to_i64())
+        b.push_str(",\"dmg_armor\":"); b.push_i64(d.dmg_armor.to_i64())
+        b.push_str(",\"hitgroup\":"); b.push_i64(d.hitgroup.to_i64())
+        b.push_str(",\"hitgroup_name\":"); push_json_str(mut b, d.hitgroup_name)
+        b.push_str(",\"health_pre\":"); b.push_i64(d.health_pre.to_i64())
+        b.push_str(",\"health_post\":"); b.push_i64(d.health_post.to_i64())
+        b.push_str(",\"armor_pre\":"); b.push_i64(d.armor_pre.to_i64())
+        b.push_str(",\"armor_post\":"); b.push_i64(d.armor_post.to_i64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_bomb_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for e in m.bomb {
+        b.push_str("{\"tick\":"); b.push_i64(e.tick.to_i64())
+        b.push_str(",\"event\":"); push_json_str(mut b, e.event)
+        b.push_str(",\"steamid\":"); push_json_opt_u64(mut b, e.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, e.name)
+        b.push_str(",\"bombsite\":"); push_json_opt_str(mut b, e.bombsite)
+        b.push_str(",\"x\":"); push_json_opt_f32(mut b, e.x)
+        b.push_str(",\"y\":"); push_json_opt_f32(mut b, e.y)
+        b.push_str(",\"z\":"); push_json_opt_f32(mut b, e.z)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_blinds_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for e in m.blinds {
+        b.push_str("{\"tick\":"); b.push_i64(e.tick.to_i64())
+        b.push_str(",\"attacker_steamid\":"); push_json_opt_u64(mut b, e.attacker_steamid)
+        b.push_str(",\"victim_steamid\":"); push_json_opt_u64(mut b, e.victim_steamid)
+        b.push_str(",\"duration\":"); push_json_f32(mut b, e.duration)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_shots_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for sh in m.shots {
+        b.push_str("{\"tick\":"); b.push_i64(sh.tick.to_i64())
+        b.push_str(",\"entity_id\":"); push_json_opt_i32(mut b, sh.entity_id)
+        b.push_str(",\"entity_serial\":"); push_json_opt_u32(mut b, sh.entity_serial)
+        b.push_str(",\"steamid\":"); push_json_opt_u64(mut b, sh.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, sh.name)
+        b.push_str(",\"side\":"); push_json_opt_str(mut b, sh.side)
+        b.push_str(",\"x\":"); push_json_opt_f32(mut b, sh.x)
+        b.push_str(",\"y\":"); push_json_opt_f32(mut b, sh.y)
+        b.push_str(",\"z\":"); push_json_opt_f32(mut b, sh.z)
+        b.push_str(",\"pitch\":"); push_json_opt_f32(mut b, sh.pitch)
+        b.push_str(",\"yaw\":"); push_json_opt_f32(mut b, sh.yaw)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, sh.weapon)
+        b.push_str(",\"scoped\":"); push_json_opt_bool(mut b, sh.scoped)
+        b.push_str(",\"inaccuracy\":"); push_json_opt_f32(mut b, sh.inaccuracy)
+        b.push_str(",\"num_bullets_remaining\":"); push_json_opt_i32(mut b, sh.num_bullets_remaining)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_grenades_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for g in m.grenades {
+        b.push_str("{\"tick\":"); b.push_i64(g.tick.to_i64())
+        b.push_str(",\"thrower_name\":"); push_json_opt_str(mut b, g.thrower_name)
+        b.push_str(",\"thrower_steamid\":"); push_json_opt_u64(mut b, g.thrower_steamid)
+        b.push_str(",\"thrower_side\":"); push_json_opt_str(mut b, g.thrower_side)
+        b.push_str(",\"grenade_type\":"); push_json_str(mut b, g.grenade_type)
+        b.push_str(",\"entity_id\":"); b.push_i64(g.entity_id.to_i64())
+        b.push_str(",\"entity_serial\":"); b.push_u64(g.entity_serial.to_u64())
+        b.push_str(",\"x\":"); push_json_f32(mut b, g.x)
+        b.push_str(",\"y\":"); push_json_f32(mut b, g.y)
+        b.push_str(",\"z\":"); push_json_f32(mut b, g.z)
+        b.push_str(",\"start_tick\":"); b.push_i64(g.start_tick.to_i64())
+        b.push_str(",\"end_tick\":"); b.push_i64(g.end_tick.to_i64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_fires_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for f in m.fires {
+        b.push_str("{\"start_tick\":"); b.push_i64(f.start_tick.to_i64())
+        b.push_str(",\"end_tick\":"); b.push_i64(f.end_tick.to_i64())
+        b.push_str(",\"entity_id\":"); b.push_i64(f.entity_id.to_i64())
+        b.push_str(",\"entity_serial\":"); b.push_u64(f.entity_serial.to_u64())
+        b.push_str(",\"thrower_steamid\":"); push_json_opt_u64(mut b, f.thrower_steamid)
+        b.push_str(",\"thrower_name\":"); push_json_opt_str(mut b, f.thrower_name)
+        b.push_str(",\"thrower_side\":"); push_json_opt_str(mut b, f.thrower_side)
+        b.push_str(",\"fire_type\":"); push_json_str(mut b, f.fire_type)
+        b.push_str(",\"x\":"); push_json_f32(mut b, f.x)
+        b.push_str(",\"y\":"); push_json_f32(mut b, f.y)
+        b.push_str(",\"z\":"); push_json_f32(mut b, f.z)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_smokes_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for s in m.smokes {
+        b.push_str("{\"start_tick\":"); b.push_i64(s.start_tick.to_i64())
+        b.push_str(",\"end_tick\":"); b.push_i64(s.end_tick.to_i64())
+        b.push_str(",\"entity_id\":"); b.push_i64(s.entity_id.to_i64())
+        b.push_str(",\"entity_serial\":"); b.push_u64(s.entity_serial.to_u64())
+        b.push_str(",\"thrower_steamid\":"); push_json_opt_u64(mut b, s.thrower_steamid)
+        b.push_str(",\"thrower_name\":"); push_json_opt_str(mut b, s.thrower_name)
+        b.push_str(",\"thrower_side\":"); push_json_opt_str(mut b, s.thrower_side)
+        b.push_str(",\"x\":"); push_json_f32(mut b, s.x)
+        b.push_str(",\"y\":"); push_json_f32(mut b, s.y)
+        b.push_str(",\"z\":"); push_json_f32(mut b, s.z)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_item_events_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for e in m.item_events {
+        b.push_str("{\"tick\":"); b.push_i64(e.tick.to_i64())
+        b.push_str(",\"action\":"); push_json_str(mut b, e.action)
+        b.push_str(",\"steamid\":"); push_json_opt_u64(mut b, e.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, e.name)
+        b.push_str(",\"side\":"); push_json_opt_str(mut b, e.side)
+        b.push_str(",\"item\":"); push_json_str(mut b, e.item)
+        b.push_str(",\"cost\":"); push_json_opt_i32(mut b, e.cost)
+        b.push_str(",\"near_buy_zone\":"); push_json_opt_bool(mut b, e.near_buy_zone)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_chat_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for c in m.chat {
+        b.push_str("{\"tick\":"); b.push_i64(c.tick.to_i64())
+        b.push_str(",\"entity_index\":"); push_json_opt_i32(mut b, c.entity_index)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, c.name)
+        b.push_str(",\"message\":"); push_json_str(mut b, c.message)
+        b.push_str(",\"channel\":"); push_json_opt_str(mut b, c.channel)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_round_economy_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for e in m.round_economy {
+        b.push_str("{\"round_num\":"); b.push_i64(e.round_num.to_i64())
+        b.push_str(",\"side\":"); push_json_str(mut b, e.side)
+        b.push_str(",\"equipment_value\":"); b.push_i64(e.equipment_value.to_i64())
+        b.push_str(",\"buy_type\":"); push_json_str(mut b, e.buy_type)
+        b.push_str(",\"n_players\":"); b.push_i64(e.n_players.to_i64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_player_stats_jsonl(st: [bloodhound.stats.PlayerStats]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for ps in st {
+        b.push_str("{\"steamid\":"); b.push_u64(ps.steamid)
+        b.push_str(",\"name\":"); push_json_str(mut b, ps.name)
+        b.push_str(",\"rounds_played\":"); b.push_i64(ps.rounds_played.to_i64())
+        b.push_str(",\"kills\":"); b.push_i64(ps.kills.to_i64())
+        b.push_str(",\"deaths\":"); b.push_i64(ps.deaths.to_i64())
+        b.push_str(",\"assists\":"); b.push_i64(ps.assists.to_i64())
+        b.push_str(",\"flash_assists\":"); b.push_i64(ps.flash_assists.to_i64())
+        b.push_str(",\"headshot_kills\":"); b.push_i64(ps.headshot_kills.to_i64())
+        b.push_str(",\"headshot_pct\":"); push_json_f32(mut b, ps.headshot_pct)
+        b.push_str(",\"opening_kills\":"); b.push_i64(ps.opening_kills.to_i64())
+        b.push_str(",\"opening_deaths\":"); b.push_i64(ps.opening_deaths.to_i64())
+        b.push_str(",\"traded_deaths\":"); b.push_i64(ps.traded_deaths.to_i64())
+        b.push_str(",\"multikill_2k\":"); b.push_i64(ps.multikill_2k.to_i64())
+        b.push_str(",\"multikill_3k\":"); b.push_i64(ps.multikill_3k.to_i64())
+        b.push_str(",\"multikill_4k\":"); b.push_i64(ps.multikill_4k.to_i64())
+        b.push_str(",\"multikill_5k\":"); b.push_i64(ps.multikill_5k.to_i64())
+        b.push_str(",\"kast\":"); push_json_f32(mut b, ps.kast)
+        b.push_str(",\"adr\":"); push_json_f32(mut b, ps.adr)
+        b.push_str(",\"clutches_played\":"); b.push_i64(ps.clutches_played.to_i64())
+        b.push_str(",\"clutches_won\":"); b.push_i64(ps.clutches_won.to_i64())
+        b.push_str(",\"clutch_1v1\":"); b.push_i64(ps.clutch_1v1.to_i64())
+        b.push_str(",\"clutch_1v2\":"); b.push_i64(ps.clutch_1v2.to_i64())
+        b.push_str(",\"clutch_1v3\":"); b.push_i64(ps.clutch_1v3.to_i64())
+        b.push_str(",\"clutch_1v4\":"); b.push_i64(ps.clutch_1v4.to_i64())
+        b.push_str(",\"clutch_1v5\":"); b.push_i64(ps.clutch_1v5.to_i64())
+        b.push_str(",\"utility_damage\":"); b.push_i64(ps.utility_damage.to_i64())
+        b.push_str(",\"flashes_thrown\":"); b.push_i64(ps.flashes_thrown.to_i64())
+        b.push_str(",\"enemies_flashed\":"); b.push_i64(ps.enemies_flashed.to_i64())
+        b.push_str(",\"flash_duration_dealt\":"); push_json_f32(mut b, ps.flash_duration_dealt)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_snapshots_jsonl(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let sv = m.snapshots.view_of()
+    let nsnap = m.snapshots.len()
+    let b = std.bytes.Bytes.with_capacity(nsnap * 320)
+    for i in 0..nsnap {
+        b.push_str("{\"tick\":"); b.push_i64(sv.tick[i].to_i64())
+        b.push_str(",\"steamid\":"); if sv.has_steamid[i] { b.push_u64(sv.steamid[i]) } else { b.push_str("null") }
+        let nidx = sv.name_idx[i]
+        b.push_str(",\"name\":")
+        if nidx != 0xFFFF && nidx.to_u64() < m.player_names.len() { push_json_str(mut b, m.player_names[nidx.to_u64()]) }
+        else { b.push_str("null") }
+        let sn = side_name(sv.side[i])
+        b.push_str(",\"side\":")
+        if sn.is_empty() { b.push_str("null") } else { push_json_str(mut b, sn) }
+        if sv.has_pos[i] {
+            b.push_str(",\"x\":"); push_json_f32(mut b, sv.x[i])
+            b.push_str(",\"y\":"); push_json_f32(mut b, sv.y[i])
+            b.push_str(",\"z\":"); push_json_f32(mut b, sv.z[i])
+        } else {
+            b.push_str(",\"x\":null,\"y\":null,\"z\":null")
+        }
+        if sv.has_vel[i] {
+            b.push_str(",\"vx\":"); push_json_f32(mut b, sv.vx[i])
+            b.push_str(",\"vy\":"); push_json_f32(mut b, sv.vy[i])
+            b.push_str(",\"vz\":"); push_json_f32(mut b, sv.vz[i])
+            b.push_str(",\"velocity\":"); push_json_f32(mut b, sv.velocity[i])
+        } else {
+            b.push_str(",\"vx\":null,\"vy\":null,\"vz\":null,\"velocity\":null")
+        }
+        b.push_str(",\"pitch\":"); push_json_f32(mut b, sv.pitch[i])
+        b.push_str(",\"yaw\":"); push_json_f32(mut b, sv.yaw[i])
+        b.push_str(",\"health\":"); b.push_i64(sv.health[i].to_i64())
+        b.push_str(",\"armor\":"); b.push_i64(sv.armor[i].to_i64())
+        let sb = sv.status_bits[i]
+        b.push_str(",\"has_helmet\":"); push_json_bool(mut b, (sb & (1 << 0)) != 0)
+        b.push_str(",\"has_defuser\":"); push_json_bool(mut b, (sb & (1 << 1)) != 0)
+        b.push_str(",\"has_bomb\":"); push_json_bool(mut b, (sb & (1 << 2)) != 0)
+        b.push_str(",\"active_weapon\":"); push_json_wpn_id(mut b, sv.active_weapon[i])
+        b.push_str(",\"primary_weapon\":"); push_json_wpn_id(mut b, sv.primary_weapon[i])
+        b.push_str(",\"secondary_weapon\":"); push_json_wpn_id(mut b, sv.secondary_weapon[i])
+        b.push_str(",\"fire_grenades\":"); b.push_i64(sv.fire_grenades[i].to_i64())
+        b.push_str(",\"smoke_grenades\":"); b.push_i64(sv.smoke_grenades[i].to_i64())
+        b.push_str(",\"he_grenades\":"); b.push_i64(sv.he_grenades[i].to_i64())
+        b.push_str(",\"flashbangs\":"); b.push_i64(sv.flashbangs[i].to_i64())
+        b.push_str(",\"decoy_grenades\":"); b.push_i64(sv.decoy_grenades[i].to_i64())
+        b.push_str(",\"equipment_value\":"); b.push_i64(sv.equipment_value[i].to_i64())
+        b.push_str(",\"equipment_value_round_start\":"); b.push_i64(sv.equipment_value_round_start[i].to_i64())
+        b.push_str(",\"money\":"); b.push_i64(sv.money[i].to_i64())
+        b.push_str(",\"is_crouched\":"); push_json_bool(mut b, (sb & (1 << 3)) != 0)
+        b.push_str(",\"is_walking\":"); push_json_bool(mut b, (sb & (1 << 4)) != 0)
+        b.push_str(",\"is_jumping\":"); push_json_bool(mut b, (sb & (1 << 5)) != 0)
+        b.push_str(",\"is_in_bomb_zone\":"); push_json_bool(mut b, (sb & (1 << 6)) != 0)
+        b.push_str(",\"is_scoped\":"); push_json_bool(mut b, (sb & (1 << 7)) != 0)
+        b.push_str(",\"is_defusing\":"); push_json_bool(mut b, (sb & (1 << 8)) != 0)
+        b.push_str(",\"is_blinded\":"); push_json_bool(mut b, (sb & (1 << 9)) != 0)
+        b.push_str(",\"flash_duration\":"); push_json_f32(mut b, sv.flash_duration[i])
+        b.push_str(",\"is_reloading\":"); push_json_opt_bool(mut b, status_opt_bool(sb, 10, 11))
+        b.push_str(",\"is_silent_reloading\":"); push_json_opt_bool(mut b, status_opt_bool(sb, 12, 13))
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

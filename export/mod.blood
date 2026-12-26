@@ -1,0 +1,461 @@
+/// Columnar and text export for all 15 awpy 3.7.0 datasets in Bloodhound for CS2.
+///
+/// Buffer encoding APIs require zero capabilities (`caps: []`) and never touch disk.
+/// File export APIs need only `std.sys.Fs`.
+namespace bloodhound.export
+
+/// Closed error type returned by file-export functions.
+@derive(Eq, Show)
+pub enum ExportError {
+    Arrow { err: arrow.Error }
+    Io { err: std.sys.IoError }
+}
+
+/// Output serialization format.
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    Arrow
+    Csv
+    Tsv
+    Jsonl
+}
+
+/// One of the 15 canonical awpy 3.7.0 datasets produced by Bloodhound.
+@derive(Copy, Eq, Hash, Show)
+pub enum Dataset {
+    Rounds
+    Players
+    Kills
+    Damages
+    Bomb
+    Blinds
+    Shots
+    Grenades
+    Fires
+    Smokes
+    ItemEvents
+    Chat
+    RoundEconomy
+    PlayerStats
+    Snapshots
+}
+
+/// All 15 datasets in canonical order.
+pub fn all_datasets() -> [Dataset; 15] {
+    [
+        .Rounds,
+        .Players,
+        .Kills,
+        .Damages,
+        .Bomb,
+        .Blinds,
+        .Shots,
+        .Grenades,
+        .Fires,
+        .Smokes,
+        .ItemEvents,
+        .Chat,
+        .RoundEconomy,
+        .PlayerStats,
+        .Snapshots,
+    ]
+}
+
+/// Canonical dataset name matching awpy 3.7.0 table names and output filenames.
+pub fn Dataset.name(d: Dataset) -> str {
+    match d {
+        .Rounds => "rounds"
+        .Players => "players"
+        .Kills => "kills"
+        .Damages => "damages"
+        .Bomb => "bomb"
+        .Blinds => "blinds"
+        .Shots => "shots"
+        .Grenades => "grenades"
+        .Fires => "fires"
+        .Smokes => "smokes"
+        .ItemEvents => "item_events"
+        .Chat => "chat"
+        .RoundEconomy => "round_economy"
+        .PlayerStats => "player_stats"
+        .Snapshots => "snapshots"
+    }
+}
+
+/// Parse a canonical dataset name (case-sensitive). Returns `.None` for unknown names.
+pub fn Dataset.from_name(s: str) -> Option<Dataset> {
+    match s {
+        "rounds" => .Some(.Rounds)
+        "players" => .Some(.Players)
+        "kills" => .Some(.Kills)
+        "damages" => .Some(.Damages)
+        "bomb" => .Some(.Bomb)
+        "blinds" => .Some(.Blinds)
+        "shots" => .Some(.Shots)
+        "grenades" => .Some(.Grenades)
+        "fires" => .Some(.Fires)
+        "smokes" => .Some(.Smokes)
+        "item_events" => .Some(.ItemEvents)
+        "chat" => .Some(.Chat)
+        "round_economy" => .Some(.RoundEconomy)
+        "player_stats" => .Some(.PlayerStats)
+        "snapshots" => .Some(.Snapshots)
+        _ => .None
+    }
+}
+
+/// File extension (without leading dot) for an `ExportFormat`.
+pub fn ExportFormat.extension(fmt: ExportFormat) -> str {
+    match fmt {
+        .Arrow => "arrow"
+        .Csv => "csv"
+        .Tsv => "tsv"
+        .Jsonl => "jsonl"
+    }
+}
+
+/// Parse a format name (`arrow`, `ipc`, `feather`, `csv`, `tsv`, `jsonl`, `ndjson`).
+pub fn ExportFormat.from_name(s: str) -> Option<ExportFormat> {
+    match s {
+        "arrow" | "ipc" | "feather" => .Some(.Arrow)
+        "csv" => .Some(.Csv)
+        "tsv" => .Some(.Tsv)
+        "jsonl" | "ndjson" => .Some(.Jsonl)
+        _ => .None
+    }
+}
+
+/// Corresponding `bloodhound.datasets` bitmask flag for a dataset.
+/// Note: `.PlayerStats` requires kills, damages, blinds, shots, and rounds.
+pub fn Dataset.to_mask_bits(d: Dataset) -> u32 {
+    match d {
+        .Rounds => bloodhound.datasets.DS_ROUNDS
+        .Players => bloodhound.datasets.DS_PLAYERS
+        .Kills => bloodhound.datasets.DS_KILLS
+        .Damages => bloodhound.datasets.DS_DAMAGES
+        .Bomb => bloodhound.datasets.DS_BOMB
+        .Blinds => bloodhound.datasets.DS_BLINDS
+        .Shots => bloodhound.datasets.DS_SHOTS
+        .Grenades => bloodhound.datasets.DS_GRENADES
+        .Fires => bloodhound.datasets.DS_FIRES
+        .Smokes => bloodhound.datasets.DS_SMOKES
+        .ItemEvents => bloodhound.datasets.DS_ITEM_EVENTS
+        .Chat => bloodhound.datasets.DS_CHAT
+        .RoundEconomy => bloodhound.datasets.DS_ECONOMY
+        .PlayerStats =>
+            bloodhound.datasets.DS_ROUNDS
+                | bloodhound.datasets.DS_KILLS
+                | bloodhound.datasets.DS_DAMAGES
+                | bloodhound.datasets.DS_BLINDS
+                | bloodhound.datasets.DS_SHOTS_LITE
+        .Snapshots => bloodhound.datasets.DS_SNAPSHOTS
+    }
+}
+
+/// Compute the combined `DatasetMask` for a slice of datasets (empty = `DS_ALL`).
+pub fn mask_for_datasets(datasets: [Dataset]) -> bloodhound.datasets.DatasetMask {
+    if datasets.is_empty() {
+        return bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+    }
+    let bits: u32 = 0u32
+    for i in 0u64..datasets.len() {
+        bits = bits | datasets[i].to_mask_bits()
+    }
+    bloodhound.datasets.DatasetMask.of(bits)
+}
+
+/// Options controlling `write_match`.
+pub struct ExportOptions {
+    pub format: ExportFormat = .Arrow
+    /// Empty slice means all 15 datasets.
+    pub datasets: Vec<Dataset> = []
+    /// Arrow IPC body compression codec (`.None`, `.Lz4Frame`, or `.Zstd`).
+    pub compression: arrow.IpcCompression = .None
+    /// Arrow IPC body buffer alignment (8 or 64 bytes).
+    pub alignment: u64 = 8u64
+    /// Include a header row for CSV and TSV output.
+    pub include_header: bool = true
+}
+
+pub fn ExportOptions.arrow_options(o: ExportOptions) -> arrow.IpcWriteOptions {
+    arrow.IpcWriteOptions { alignment: o.alignment, compression: o.compression }
+}
+
+/// Resolve an empty dataset list to all 15 canonical datasets.
+pub fn resolve_datasets(datasets: [Dataset]) -> Vec<Dataset> {
+    if datasets.is_empty() {
+        let all = all_datasets()
+        let out: Vec<Dataset> = Vec.with_capacity(15u64)
+        for i in 0u64..15u64 {
+            out.push(all[i])
+        }
+        return out
+    }
+    let out: Vec<Dataset> = Vec.with_capacity(datasets.len())
+    for i in 0u64..datasets.len() {
+        out.push(datasets[i])
+    }
+    out
+}
+
+/// Decode `is_reloading` from `PlayerTick.status_bits` (bit 10 = known, bit 11 = value).
+@inline(always)
+pub fn reload_flag(status_bits: u16) -> Option<bool> {
+    if (status_bits & (1u16 << 10)) != 0u16 {
+        .Some((status_bits & (1u16 << 11)) != 0u16)
+    } else {
+        .None
+    }
+}
+
+/// Decode `is_silent_reloading` from `PlayerTick.status_bits` (bit 12 = known, bit 13 = value).
+@inline(always)
+pub fn silent_reload_flag(status_bits: u16) -> Option<bool> {
+    if (status_bits & (1u16 << 12)) != 0u16 {
+        .Some((status_bits & (1u16 << 13)) != 0u16)
+    } else {
+        .None
+    }
+}
+
+/// Decode a snapshot `side` byte (0=none, 1=spectator, 2=terrorist, 3=counter-terrorist).
+@inline(always)
+pub fn snapshot_side_opt(side: u8) -> Option<str> {
+    match side {
+        1u8 => .Some("spectator")
+        2u8 => .Some("terrorist")
+        3u8 => .Some("counter-terrorist")
+        _ => .None
+    }
+}
+
+/// Decode a snapshot `name_idx` into `player_names` (`0xFFFF` or out-of-range -> `.None`).
+@inline(always)
+pub fn snapshot_name_opt(name_idx: u16, player_names: [str]) -> Option<str> {
+    if name_idx != 0xFFFFu16 && name_idx.to_u64() < player_names.len() {
+        .Some(player_names[name_idx.to_u64()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Decode a snapshot weapon ID (`0` -> `.None`).
+@inline(always)
+pub fn snapshot_weapon_opt(id: u8) -> Option<str> {
+    if id == 0u8 {
+        .None
+    } else {
+        let name = bloodhound.tables.weapon_name_by_id(id)
+        if name.is_empty() { .None } else { .Some(name) }
+    }
+}
+
+/// Ensure `out_dir` exists and write a single file via a unique sibling temp file +
+/// `write_all` + `close` + `rename`, removing the temp file on any error.
+/// Avoids `SystemFs.write_atomic`'s per-file APFS `fsync`/`F_FULLFSYNC` while preventing
+/// torn or truncated output files at `path`.
+@overflow(wrap)
+priv fn open_unique_tmp(out_dir: str, filename: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(filename)
+    for attempt in 0u64..16u64 {
+        let tmp = std.path.join(out_dir, ".${filename}.${pid}.${nonce + attempt}.tmp")
+        match (try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)) {
+            .Ok(fd) => return (tmp, move fd)
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.Exists && attempt + 1u64 < 16u64 {
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.Exists, filename)
+}
+
+priv fn write_file_bytes(out_dir: str, filename: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(out_dir, filename)
+    let (tmp, fd) = open_unique_tmp(out_dir, filename)?
+    let wr = try std.sys.Fs.write_all(fd, data.view_of())
+    let cr = try std.sys.Fs.close(move fd)
+    if wr.is_err() || cr.is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        wr?
+        cr?
+    }
+    let rr = try std.sys.Fs.rename(tmp, path)
+    if rr.is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        rr?
+    }
+}
+
+/// Priority ordering for work-stealing parallel export (largest tables start first).
+priv fn dataset_priority(d: Dataset) -> u64 {
+    match d {
+        .Grenades => 0u64
+        .Snapshots => 1u64
+        .Shots => 2u64
+        .ItemEvents => 3u64
+        .Damages => 4u64
+        .Kills => 5u64
+        .Blinds => 6u64
+        .Bomb => 7u64
+        .Smokes => 8u64
+        .Fires => 9u64
+        .Chat => 10u64
+        .RoundEconomy => 11u64
+        .PlayerStats => 12u64
+        .Rounds => 13u64
+        .Players => 14u64
+    }
+}
+
+/// Return a copy of `datasets` sorted largest-first for parallel scheduling.
+pub fn schedule_datasets_lpt(datasets: [Dataset]) -> Vec<Dataset> {
+    let out = resolve_datasets(datasets)
+    out.sort_by({ a, b =>
+        let pa = dataset_priority(a)
+        let pb = dataset_priority(b)
+        if pa < pb { Ordering.Less } else if pa > pb { Ordering.Greater } else { Ordering.Equal }
+    })
+    out
+}
+
+/// Encode selected datasets (empty slice = all 15) into a contiguous `BHIP` v1 bundle buffer.
+pub fn encode_match_bundle_ipc_with(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: ExportOptions,
+) -> Vec<u8> fails { ExportError } {
+    try {
+        encode_match_bundle_ipc(m, st, datasets, inventories, opts.arrow_options())?
+    } catch {
+        e => fail ExportError.Arrow { err: e }
+    }
+}
+
+/// Parallel variant of `encode_match_bundle_ipc_with` (`needs { std.tasks.Tasks }`).
+pub fn encode_match_bundle_ipc_with_par(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    opts: ExportOptions,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { ExportError } {
+    try {
+        encode_match_bundle_ipc_par(m, st, datasets, inventories, opts.arrow_options())?
+    } catch {
+        e => fail ExportError.Arrow { err: e }
+    }
+}
+
+/// Write a single dataset in `fmt` to `<out_dir>/<dataset>.<ext>` via sibling temp + rename (no `fsync`).
+pub fn write_dataset_direct(
+    out_dir: str,
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    fmt: ExportFormat,
+    arrow_opts: arrow.IpcWriteOptions,
+    include_header: bool,
+) needs { std.sys.Fs } fails { ExportError } {
+    let bytes = match fmt {
+        .Arrow => {
+            try {
+                encode_dataset_ipc(d, m, st, inventories, arrow_opts)?
+            } catch {
+                e => fail ExportError.Arrow { err: e }
+            }
+        }
+        .Csv => encode_dataset_csv(d, m, st, inventories, include_header)
+        .Tsv => encode_dataset_tsv(d, m, st, inventories, include_header)
+        .Jsonl => encode_dataset_jsonl(d, m, st, inventories)
+    }
+    let filename = "${d.name()}.${fmt.extension()}"
+    try {
+        write_file_bytes(out_dir, filename, bytes)?
+    } catch {
+        e => fail ExportError.Io { err: e }
+    }
+}
+
+/// Write selected datasets (all 15 when `opts.datasets` is empty) to `out_dir`.
+///
+/// `inventories` supplies optional exact slot-ordered inventory strings for `snapshots`
+/// (must be either empty or the same length as `m.snapshots`).
+pub fn write_match(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    opts: ExportOptions,
+) needs { std.sys.Fs } fails { ExportError } {
+    let ds = resolve_datasets(opts.datasets.view_of())
+    match opts.format {
+        .Arrow => {
+            write_match_arrow(out_dir, m, st, ds.view_of(), inventories, opts.arrow_options())?
+        }
+        .Csv => {
+            try {
+                write_match_csv(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+        .Tsv => {
+            try {
+                write_match_tsv(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+        .Jsonl => {
+            try {
+                write_match_jsonl(out_dir, m, st, ds.view_of(), inventories)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+    }
+}
+
+/// Parallel variant of `write_match`: encodes and writes selected datasets concurrently
+/// across `std.tasks.Tasks`, ordered largest-first (LPT) with atomic sibling-temp rename (no `fsync`).
+pub fn write_match_par(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    opts: ExportOptions,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    let ds = resolve_datasets(opts.datasets.view_of())
+    match opts.format {
+        .Arrow => {
+            write_match_arrow_par(out_dir, m, st, ds.view_of(), inventories, opts.arrow_options())?
+        }
+        .Csv => {
+            try {
+                write_match_csv_par(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+        .Tsv => {
+            try {
+                write_match_tsv_par(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+        .Jsonl => {
+            try {
+                write_match_jsonl_par(out_dir, m, st, ds.view_of(), inventories)?
+            } catch {
+                e => fail ExportError.Io { err: e }
+            }
+        }
+    }
+}

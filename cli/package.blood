@@ -2,5 +2,8 @@ Package {
     name: "cli"
     version: "0.1.0"
     entry: "cli.main"
-    deps: [Dep { name: "bloodhound", source: .Path { path: "../lib" } }]
+    deps: [
+        Dep { name: "bloodhound", source: .Path { path: "../lib" } }
+        Dep { name: "export", source: .Path { path: "../export" } }
+    ]
 }

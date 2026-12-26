@@ -1,0 +1,589 @@
+namespace cli
+
+// Legacy benchmark commands preserved with exact stdout/stderr/exit contracts
+// so bench/run.sh, bench/compare.py, and bench/report.py continue to work identically.
+
+priv fn close_demo(move map: std.ReadMap) -> bool needs { std.sys.Stdio } {
+    if (try std.ReadMap.close(move map)).is_err() {
+        std.sys.Stdio.eprintln("could not close demo")
+        return false
+    }
+    true
+}
+
+// Compare file identities so alternate spellings, symlinks and hard links
+// cannot turn a benchmark output into one of its inputs.
+priv fn separate_output(output: str, inputs: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(output)? { return true }
+    let dest = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output))?.file_id()
+    if dest.is_none() { return false }
+    for input in inputs {
+        let source = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input))?.file_id()
+        if source.is_none() || source == dest { return false }
+    }
+    true
+}
+
+priv fn bench_metadata(data: [u8]) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let fh_res = try bloodhound.demo.read_file_header(data)
+    let t1 = std.perf.now_ns()
+    let fh_ok = match fh_res {
+        .Ok(fh) => {
+            std.sys.Stdio.write_out("map=${fh.map_name} build=${fh.build_num}\n")?
+            true
+        }
+        .Err(_) => false
+    }
+    if !fh_ok {
+        std.sys.Stdio.eprintln("read_file_header failed")
+        return false
+    }
+    std.sys.Stdio.write_out("file_header: ${fmt_ms(t1 - t0)} ms\n")?
+
+    let t2 = std.perf.now_ns()
+    let fi_res = try bloodhound.demo.read_file_info(data)
+    let t3 = std.perf.now_ns()
+    match fi_res {
+        .Ok(fi) => {
+            std.sys.Stdio.write_out("file_info:   ${fmt_ms(t3 - t2)} ms (ticks=${fi.playback_ticks})\n")?
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("file_info failed"); return false }
+    }
+
+    let t4 = std.perf.now_ns()
+    let msgs_res = try bloodhound.demo.list_messages_par(data)
+    let t5 = std.perf.now_ns()
+    match msgs_res {
+        .Ok(ms) => {
+            std.sys.Stdio.write_out("messages:    ${fmt_ms(t5 - t4)} ms (count=${ms.len()})\n")?
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("list_messages failed"); return false }
+    }
+    true
+}
+
+priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64, cold: bool) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let label = if cold { "bench-cold" } else { "bench" }
+    std.sys.Stdio.write_out("bloodhound ${label}: ${path} (${data.len()} bytes, workers=${workers}, iters=${iters})\n")?
+
+    // Keep the cold trial independent of the header, file info and message
+    // benchmarks. Listing messages touches nearly every page of the mapping.
+    if !cold && !bench_metadata(data)? { return 1 }
+    let all_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+    let best_prep: u64 = std.u64.MAX
+    let best_full: u64 = std.u64.MAX
+    let best_total: u64 = std.u64.MAX
+    let best_stats: u64 = std.u64.MAX
+
+    for it in 0..iters {
+        let tp0 = std.perf.now_ns()
+        let prep_res = try bloodhound.demo.prepare_demo_par(data)
+        let prep = match move prep_res {
+            .Ok(p) => move p
+            .Err(_) => {
+                std.sys.Stdio.eprintln("prepare_demo failed")
+                return 1
+            }
+        }
+        let tp1 = std.perf.now_ns()
+        let m_res = try bloodhound.demo.parse_match_with_workers(
+            data, prep, all_mask, .Some(64), Set.new(), 0, 2_147_483_647, workers,
+        )
+        let m = match move m_res {
+            .Ok(md) => move md
+            .Err(_) => {
+                std.sys.Stdio.eprintln("parse_match failed")
+                return 1
+            }
+        }
+        let tp2 = std.perf.now_ns()
+        let st = bloodhound.stats.player_stats(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+            m.shots.view_of(), m.rounds.view_of(),
+            bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+        )
+        let tp3 = std.perf.now_ns()
+
+        let d_prep = tp1 - tp0
+        let d_parse = tp2 - tp1
+        let d_stats = tp3 - tp2
+        let d_tot = tp3 - tp0
+        if d_prep < best_prep { best_prep = d_prep }
+        if d_parse < best_full { best_full = d_parse }
+        if d_stats < best_stats { best_stats = d_stats }
+        if d_tot < best_total { best_total = d_tot }
+
+        if it == 0 {
+            std.sys.Stdio.write_out("keyframes=${prep.keyframes.len()} distinct_ticks=${prep.distinct_ticks.len()}\n")?
+            std.sys.Stdio.write_out("COUNTS: rounds=${m.rounds.len()} players=${m.players.len()} kills=${m.kills.len()} damages=${m.damages.len()} bomb=${m.bomb.len()} blinds=${m.blinds.len()} shots=${m.shots.len()} grenades=${m.grenades.len()} fires=${m.fires.len()} smokes=${m.smokes.len()} items=${m.item_events.len()} chat=${m.chat.len()} econ=${m.round_economy.len()} stats=${st.len()} snaps64=${m.snapshots.len()}\n")?
+            for si in 0..st.len() {
+                let ps = st[si]
+                std.sys.Stdio.write_out("  STAT ${ps.steamid} ${ps.name}: R=${ps.rounds_played} K=${ps.kills} D=${ps.deaths} A=${ps.assists} FA=${ps.flash_assists} HS=${ps.headshot_kills} OK=${ps.opening_kills} OD=${ps.opening_deaths} TD=${ps.traded_deaths} 2k=${ps.multikill_2k} 3k=${ps.multikill_3k} 4k=${ps.multikill_4k} 5k=${ps.multikill_5k} CP=${ps.clutches_played} CW=${ps.clutches_won} UD=${ps.utility_damage} FT=${ps.flashes_thrown} EF=${ps.enemies_flashed} ADR=${ps.adr} KAST=${ps.kast}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("  iter ${it}: prep=${fmt_ms(d_prep)} ms  parse=${fmt_ms(d_parse)} ms  stats=${fmt_ms(d_stats)} ms  TOTAL=${fmt_ms(d_tot)} ms\n")?
+    }
+    std.sys.Stdio.write_out("BEST: prep=${fmt_ms(best_prep)} ms  parse=${fmt_ms(best_full)} ms  stats=${fmt_ms(best_stats)} ms  TOTAL=${fmt_ms(best_total)} ms\n")?
+    0
+}
+
+priv fn run_bench(path: str, workers: u64, iters: u64, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_bench_data(path, map.view_of(), workers, iters, cold)
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
+}
+
+// The oracle uses the same xorshift32 stream. Two linear sequences
+// modulo the area count would repeat all pairs after a single cycle.
+@overflow(wrap)
+priv fn next_ray_index(mut state: u32, n: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    state.to_u64() % n
+}
+
+// Shared with the Rust oracle. Counts are little-endian u64, IDs and f32
+// bits are u32, and option tags, area flags and ray results are bytes.
+priv fn control_flags(a: bloodhound.map_control.AreaControl) -> u8 {
+    let label: u8 = match a.control {
+        .Ct => 0
+        .T => 1
+        .Contested => 2
+        .Neutral => 3
+    }
+    (label << 2) | (if a.ct { 1 } else { 0 }) | (if a.t { 2 } else { 0 })
+}
+
+priv fn control_bits(c: bloodhound.map_control.MapControl) -> [u32; 5] {
+    [
+        std.f32.to_bits(c.ct_fraction), std.f32.to_bits(c.t_fraction),
+        std.f32.to_bits(c.contested_fraction), std.f32.to_bits(c.neutral_fraction),
+        std.f32.to_bits(c.net_control),
+    ]
+}
+
+priv fn same_control(a: bloodhound.map_control.MapControl, b: bloodhound.map_control.MapControl) -> bool {
+    if a.areas.len() != b.areas.len() || control_bits(a) != control_bits(b) { return false }
+    for i in 0..a.areas.len() {
+        let left = a.areas[i]
+        let right = b.areas[i]
+        if left.area_id != right.area_id || control_flags(left) != control_flags(right) { return false }
+    }
+    true
+}
+
+priv fn push_controls(mut b: std.bytes.Bytes, controls: [bloodhound.map_control.MapControl]) {
+    for c in controls {
+        b.push_u64_le(c.areas.len())
+        for area in c.areas {
+            b.push_u32_le(area.area_id)
+            b.push_byte(control_flags(area))
+        }
+        for bits in control_bits(c) { b.push_u32_le(bits) }
+    }
+}
+
+priv fn write_spatial_check(
+    path: str,
+    areas: [Option<u32>], paths: [Vec<u32>], rays: [bool], ticks: [i32],
+    raycast: [bloodhound.map_control.MapControl],
+    vision: [bloodhound.map_control.MapControl],
+    reach: [bloodhound.map_control.MapControl],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(areas.len())
+    for id in areas {
+        b.push_byte(if id.is_some() { 1 } else { 0 })
+        b.push_u32_le(id ?? 0)
+    }
+    b.push_u64_le(paths.len())
+    for route in paths {
+        b.push_u64_le(route.len())
+        for id in route { b.push_u32_le(id) }
+    }
+    b.push_u64_le(rays.len())
+    for hit in rays { b.push_byte(if hit { 1 } else { 0 }) }
+    b.push_u64_le(ticks.len())
+    for tick in ticks { b.push_u32_le(tick.to_u32()) }
+    push_controls(mut b, raycast)
+    push_controls(mut b, vision)
+    push_controls(mut b, reach)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str, check: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    // 1. Load nav & mesh
+    let t0 = std.perf.now_ns()
+    let nav_res = try bloodhound.nav.Nav.from_file(nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(_) => { std.sys.Stdio.eprintln("nav load failed"); return 1 }
+    }
+    let t1 = std.perf.now_ns()
+
+    let t2 = std.perf.now_ns()
+    let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mesh_path)
+    let vis = match move vis_res {
+        .Ok(v) => move v
+        .Err(_) => { std.sys.Stdio.eprintln("mesh load failed"); return 1 }
+    }
+    let t3 = std.perf.now_ns()
+
+    std.sys.Stdio.write_out("nav_from_file:     ${fmt_ms(t1 - t0)} ms (areas=${nav.area_count()} v=${nav.version})\n")?
+    std.sys.Stdio.write_out("vis_from_file_par: ${fmt_ms(t3 - t2)} ms (tris=${vis.tri_count} bvh4_nodes=${vis.nodes4.len()})\n")?
+
+    // Parse demo snapshots (step 64) to match awpy-oracle inputs bit-for-bit
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(dem_path))?
+    let snap_res = try {
+        let data = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(data)?
+        bloodhound.demo.parse_match(data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS), .Some(64))?
+    }
+    if !close_demo(move map) { return 1 }
+    let md = match move snap_res {
+        .Ok(m) => move m
+        .Err(_) => { std.sys.Stdio.eprintln("demo snap parse failed"); return 1 }
+    }
+
+    let snaps = md.snapshots.view_of()
+    let n_snaps = md.snapshots.len()
+    let pts: Vec<[f32; 3]> = Vec.with_capacity(n_snaps)
+    let by_tick_t: Vec<i32> = []
+    let by_tick_obs: Vec<Vec<bloodhound.map_control.Observer>> = []
+    for i in 0..n_snaps {
+        if snaps.has_pos[i] {
+            pts.push([snaps.x[i], snaps.y[i], snaps.z[i]])
+        }
+        if snaps.health[i] <= 0 || !snaps.has_pos[i] { continue }
+        let side = snaps.side[i]
+        let team: bloodhound.map_control.Team = if side == 3 {
+            bloodhound.map_control.Team.Ct
+        } else if side == 2 {
+            bloodhound.map_control.Team.T
+        } else { continue }
+        let sbits = snaps.status_bits[i]
+        let obs = bloodhound.map_control.Observer {
+            pos: [snaps.x[i], snaps.y[i], snaps.z[i]],
+            team,
+            crouched: (sbits & (1 << 3)) != 0,
+            blind: (sbits & (1 << 9)) != 0,
+            yaw: .Some(snaps.yaw[i]),
+        }
+        let tk = snaps.tick[i]
+        if !by_tick_t.is_empty() && by_tick_t[by_tick_t.len() - 1] == tk {
+            by_tick_obs[by_tick_obs.len() - 1].push(obs)
+        } else {
+            by_tick_t.push(tk)
+            let v: Vec<bloodhound.map_control.Observer> = []
+            v.push(obs)
+            by_tick_obs.push(move v)
+        }
+    }
+
+    let smoke_occ: [bloodhound.map_control.Occluder; 1] = [
+        bloodhound.map_control.Occluder { center: [-1000.0, -500.0, -100.0], radius: 144.0 },
+    ]
+    let sample_ticks: Vec<i32> = []
+    let sample_inputs_smoke: Vec<bloodhound.map_control.TickControlInput> = []
+    let sample_inputs_empty: Vec<bloodhound.map_control.TickControlInput> = []
+    for i in 0..by_tick_obs.len() {
+        if by_tick_obs[i].len() >= 8 {
+            sample_ticks.push(by_tick_t[i])
+            let obs_s: Vec<bloodhound.map_control.Observer> = []
+            let obs_e: Vec<bloodhound.map_control.Observer> = []
+            for k in 0..by_tick_obs[i].len() {
+                obs_s.push(by_tick_obs[i][k])
+                obs_e.push(by_tick_obs[i][k])
+            }
+            let occs: Vec<bloodhound.map_control.Occluder> = []
+            occs.push(smoke_occ[0])
+            sample_inputs_smoke.push(bloodhound.map_control.TickControlInput { observers: move obs_s, occluders: move occs })
+            sample_inputs_empty.push(bloodhound.map_control.TickControlInput { observers: move obs_e, occluders: [] })
+            if sample_inputs_smoke.len() >= 100 { break }
+        }
+    }
+
+    std.sys.Stdio.write_out("control_ticks: ${sample_inputs_smoke.len()}\n")?
+
+    // 2. find_area over all snapshot positions
+    let pview = pts.view_of()
+    let fa0 = std.perf.now_ns()
+    let found: Vec<Option<u32>> = Vec.with_capacity(pview.len())
+    for point in pview { found.push(nav.find_area(point)) }
+    let fa1 = std.perf.now_ns()
+    let found_par = nav.find_areas_par(pview)
+    let fa2 = std.perf.now_ns()
+    if found != found_par {
+        std.sys.Stdio.eprintln("parallel area lookups disagree with serial lookups")
+        return 1
+    }
+    let found_cnt: u64 = 0
+    for area in found { if area.is_some() { found_cnt += 1 } }
+    std.sys.Stdio.write_out("nav_find_area_all_snaps: ${fmt_ms(fa1 - fa0)} ms (found=${found_cnt}/${pview.len()})\n")?
+    std.sys.Stdio.write_out("nav_find_area_all_snaps (par): ${fmt_ms(fa2 - fa1)} ms (found=${found_cnt}/${pview.len()})\n")?
+
+    // 3. find_path 500 pairs (1-thread reusable scratch + parallel)
+    let n_areas = nav.area_count()
+    if n_areas == 0 { std.sys.Stdio.eprintln("no areas for spatial benchmark"); return 1 }
+    let path_pairs: Vec<(u32, u32)> = Vec.with_capacity(500)
+    for i in 0..500 {
+        let a = nav.areas[(i * 37) % n_areas].area_id
+        let b = nav.areas[(i * 113 + 17) % n_areas].area_id
+        path_pairs.push((a, b))
+    }
+    let fp0 = std.perf.now_ns()
+    let sc = bloodhound.nav.DijkstraScratch.new(n_areas)
+    let paths: Vec<Vec<u32>> = Vec.with_capacity(path_pairs.len())
+    for pair in path_pairs {
+        paths.push(nav.find_path_with(pair.0, pair.1, bloodhound.nav.PathWeight.Distance, mut sc))
+    }
+    let fp1 = std.perf.now_ns()
+    let fpp0 = std.perf.now_ns()
+    let paths_par = nav.find_paths_par(path_pairs.view_of(), bloodhound.nav.PathWeight.Distance)
+    let fpp1 = std.perf.now_ns()
+    if paths != paths_par {
+        std.sys.Stdio.eprintln("parallel routes disagree with serial routes")
+        return 1
+    }
+    let path_sum: u64 = 0
+    for route in paths { path_sum += route.len() }
+    std.sys.Stdio.write_out("nav_find_path_500 (1t):  ${fmt_ms(fp1 - fp0)} ms (path_sum=${path_sum})\n")?
+    std.sys.Stdio.write_out("nav_find_path_500 (par): ${fmt_ms(fpp1 - fpp0)} ms (path_sum=${path_sum})\n")?
+
+    // 4. Visibility 100k rays (1-thread AND parallel)
+    let ra: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    let rb: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    let seed = 0x5EED_1234u32
+    for _ in 0..100_000 {
+        let a = nav.areas[next_ray_index(mut seed, n_areas)].centroid
+        let b = nav.areas[next_ray_index(mut seed, n_areas)].centroid
+        ra.push([a[0], a[1], a[2] + 64.0])
+        rb.push([b[0], b[1], b[2] + 46.0])
+    }
+    let occ: Vec<bool> = Vec.with_capacity(100_000)
+    for _ in 0..100_000 { occ.push(false) }
+
+    let v0 = std.perf.now_ns()
+    vis.occluded_into(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+    let v1 = std.perf.now_ns()
+    let occ_1t: u64 = 0
+    for i in 0..100_000 { if occ[i] { occ_1t += 1 } }
+
+    // Invert the serial answers so a missed parallel write cannot pass.
+    let parallel: Vec<bool> = Vec.with_capacity(occ.len())
+    for hit in occ { parallel.push(!hit) }
+    let vp0 = std.perf.now_ns()
+    vis.occluded_into_par(ra.view_of(), rb.view_of(), mut parallel.view_of_mut())
+    let vp1 = std.perf.now_ns()
+    if parallel != occ {
+        std.sys.Stdio.eprintln("parallel rays disagree with serial rays")
+        return 1
+    }
+    std.sys.Stdio.write_out("vis_occluded_100k (1t):  ${fmt_ms(v1 - v0)} ms (occ=${occ_1t}/100000)\n")?
+    std.sys.Stdio.write_out("vis_occluded_100k (par): ${fmt_ms(vp1 - vp0)} ms (occ=${occ_1t}/100000)\n")?
+
+    // 5. Map control for up to 100 ticks, plus optional AllPairsDist
+    let params = bloodhound.map_control.Params.default()
+    let s_sm = sample_inputs_smoke.view_of()
+    let s_em = sample_inputs_empty.view_of()
+
+    let rc0 = std.perf.now_ns()
+    let rc_res = bloodhound.map_control.raycast_control_batch(nav, vis, s_sm, params)
+    let rc1 = std.perf.now_ns()
+    let rc_sum: f64 = 0.0
+    for i in 0..rc_res.len() { rc_sum += rc_res[i].net_control.to_f64() }
+
+    let vc0 = std.perf.now_ns()
+    let vc_res = bloodhound.map_control.vision_control_batch(nav, vis, s_sm, params)
+    let vc1 = std.perf.now_ns()
+    let vc_sum: f64 = 0.0
+    for i in 0..vc_res.len() { vc_sum += vc_res[i].net_control.to_f64() }
+
+    let rch0 = std.perf.now_ns()
+    let rch_res = bloodhound.map_control.reachability_control_batch(nav, s_em, params)
+    let rch1 = std.perf.now_ns()
+    let rch_sum: f64 = 0.0
+    for i in 0..rch_res.len() { rch_sum += rch_res[i].net_control.to_f64() }
+
+    let apd0 = std.perf.now_ns()
+    let apd = bloodhound.nav.AllPairsDist.build(nav)
+    let apd1 = std.perf.now_ns()
+
+    let rchf0 = std.perf.now_ns()
+    let rchf_res = bloodhound.map_control.reachability_control_batch_fast(nav, apd, s_em, params)
+    let rchf1 = std.perf.now_ns()
+    let nt = sample_ticks.len()
+    if rc_res.len() != nt || vc_res.len() != nt || rch_res.len() != nt || rchf_res.len() != nt {
+        std.sys.Stdio.eprintln("map control did not return every tick")
+        return 1
+    }
+    for i in 0..nt {
+        if !same_control(rch_res[i], rchf_res[i]) {
+            std.sys.Stdio.eprintln("precomputed reachability disagrees with direct reachability")
+            return 1
+        }
+    }
+    if check is .Some(path) {
+        write_spatial_check(
+            path, found.view_of(), paths.view_of(), occ.view_of(), sample_ticks.view_of(),
+            rc_res.view_of(), vc_res.view_of(), rch_res.view_of(),
+        )?
+    }
+
+    std.sys.Stdio.write_out("map_control_raycast_100t (par):   ${fmt_ms(rc1 - rc0)} ms (rc=${rc_sum})\n")?
+    std.sys.Stdio.write_out("map_control_vision_100t (par):    ${fmt_ms(vc1 - vc0)} ms (vc=${vc_sum})\n")?
+    std.sys.Stdio.write_out("map_control_reach_100t (par):     ${fmt_ms(rch1 - rch0)} ms (rch=${rch_sum})\n")?
+    std.sys.Stdio.write_out("all_pairs_dist_build (par):       ${fmt_ms(apd1 - apd0)} ms\n")?
+    std.sys.Stdio.write_out("map_control_reach_100t (allpair): ${fmt_ms(rchf1 - rchf0)} ms (rch=${rch_sum})\n")?
+    0
+}
+
+priv fn run_bench_single_data(data: [u8], which: str, workers: u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Each timed projection includes fresh preparation.
+    let ev_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_EVENT_DATASETS)
+    let pr_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_PROJECTILES)
+    let it_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ITEM_EVENTS)
+    let sn_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
+
+    if which == "all" || which == "events" {
+        let t0 = std.perf.now_ns()
+        let r_ev = try {
+            let p = bloodhound.demo.prepare_demo_par(data)?
+            bloodhound.demo.parse_match_with_workers(data, p, ev_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t1 = std.perf.now_ns()
+        match move r_ev {
+            .Ok(m) => std.sys.Stdio.write_out("single_event_datasets: ${fmt_ms(t1 - t0)} ms (kills=${m.kills.len()} damages=${m.damages.len()} bomb=${m.bomb.len()} blinds=${m.blinds.len()} shots=${m.shots.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_event_datasets failed"); return 1 }
+        }
+    }
+
+    if which == "all" || which == "projectiles" {
+        let t2 = std.perf.now_ns()
+        let r_pr = try {
+            let p = bloodhound.demo.prepare_demo_par(data)?
+            bloodhound.demo.parse_match_with_workers(data, p, pr_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t3 = std.perf.now_ns()
+        match move r_pr {
+            .Ok(m) => std.sys.Stdio.write_out("single_projectiles:    ${fmt_ms(t3 - t2)} ms (grenades=${m.grenades.len()} fires=${m.fires.len()} smokes=${m.smokes.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_projectiles failed"); return 1 }
+        }
+    }
+
+    if which == "all" || which == "items" {
+        let t4 = std.perf.now_ns()
+        let r_it = try {
+            let p = bloodhound.demo.prepare_demo_par(data)?
+            bloodhound.demo.parse_match_with_workers(data, p, it_mask, .None, Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t5 = std.perf.now_ns()
+        match move r_it {
+            .Ok(m) => std.sys.Stdio.write_out("single_item_events:    ${fmt_ms(t5 - t4)} ms (items=${m.item_events.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_item_events failed"); return 1 }
+        }
+    }
+
+    if which == "all" || which == "snapshots" {
+        let t6 = std.perf.now_ns()
+        let r_sn = try {
+            let p = bloodhound.demo.prepare_demo_par(data)?
+            bloodhound.demo.parse_match_with_workers(data, p, sn_mask, .Some(64), Set.new(), 0, 2_147_483_647, workers)?
+        }
+        let t7 = std.perf.now_ns()
+        match move r_sn {
+            .Ok(m) => std.sys.Stdio.write_out("single_snapshots_64:   ${fmt_ms(t7 - t6)} ms (snaps64=${m.snapshots.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_snapshots_64 failed"); return 1 }
+        }
+    }
+    0
+}
+
+priv fn run_bench_single(path: str, which: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let res = try run_bench_single_data(map.view_of(), which, workers)
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
+}
+
+priv fn run_bench_cache(path: str, cache_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let inputs: [str; 1] = [path.clone()]
+    if !separate_output(cache_path, inputs)? {
+        std.sys.Stdio.eprintln("use a separate file for the cache")
+        return 2
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let parsed_res = try {
+        let d = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(d)?
+        bloodhound.demo.parse_match(d, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64))?
+    }
+    if !close_demo(move map) { return 1 }
+    match move parsed_res {
+        .Err(_) => { std.sys.Stdio.eprintln("parse failed"); return 1 }
+        .Ok(m) => {
+            let ts0 = std.perf.now_ns()
+            bloodhound.cache.save_file(cache_path, m)?
+            let ts1 = std.perf.now_ns()
+            // Check every scan against the original columns, outside the timers.
+            let s = m.snapshots.view_of()
+            let expected_alive: u64 = 0
+            let expected_sum: f64 = 0.0
+            for i in 0..m.snapshots.len() {
+                if s.health[i] > 0 && s.has_pos[i] {
+                    expected_alive += 1
+                    expected_sum += s.x[i].to_f64() + s.y[i].to_f64() + s.z[i].to_f64()
+                }
+            }
+            let best_view: u64 = std.u64.MAX
+            let best_load: u64 = std.u64.MAX
+            let view_alive: u64 = 0
+            let loaded_kills: u64 = 0
+            let loaded_snaps: u64 = 0
+            for _ in 0..10 {
+                let tv0 = std.perf.now_ns()
+                let vres = try bloodhound.cache.CacheView.open(cache_path)
+                match move vres {
+                    .Ok(v) => {
+                        let (alive, acc) = v.sum_alive_positions()
+                        let _ = acc.black_box()
+                        view_alive = alive
+                        if (try bloodhound.cache.CacheView.close(move v)).is_err() {
+                            std.sys.Stdio.eprintln("could not close cache")
+                            return 1
+                        }
+                        let tv1 = std.perf.now_ns()
+                        if alive != expected_alive || std.f64.to_bits(acc) != std.f64.to_bits(expected_sum) {
+                            std.sys.Stdio.eprintln("cache scan disagrees with original snapshots")
+                            return 1
+                        }
+                        if tv1 - tv0 < best_view { best_view = tv1 - tv0 }
+                    }
+                    .Err(_) => { std.sys.Stdio.eprintln("cache view failed"); return 1 }
+                }
+            }
+            for _ in 0..5 {
+                let tl0 = std.perf.now_ns()
+                let lm = try bloodhound.cache.load_file(cache_path)
+                let tl1 = std.perf.now_ns()
+                match move lm {
+                    .Ok(md) => {
+                        loaded_kills = md.kills.len()
+                        loaded_snaps = md.snapshots.len()
+                        if loaded_kills != m.kills.len() || loaded_snaps != m.snapshots.len() {
+                            std.sys.Stdio.eprintln("cache reload disagrees with original counts")
+                            return 1
+                        }
+                        if tl1 - tl0 < best_load { best_load = tl1 - tl0 }
+                    }
+                    .Err(_) => { std.sys.Stdio.eprintln("cache load failed"); return 1 }
+                }
+            }
+            std.sys.Stdio.write_out("cache_save: ${fmt_ms(ts1 - ts0)} ms | cache_view_scan_best: ${fmt_ms(best_view)} ms (alive_snaps=${view_alive}) | cache_load_full_best: ${fmt_ms(best_load)} ms (kills=${loaded_kills}, snaps64=${loaded_snaps})\n")?
+        }
+    }
+    0
+}

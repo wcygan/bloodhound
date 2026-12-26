@@ -1,0 +1,281 @@
+namespace cli
+
+// `bloodhound info <demo.dem> [--convars] [--json]`
+// Prints file header, file info, keyframes, round scores, player roster, and
+// optionally server convars in human-readable text or structured JSON.
+
+pub struct DemoSummary {
+    pub path: str
+    pub size_bytes: u64
+    pub header: bloodhound.wire.DemoFileHeader
+    pub file_info: bloodhound.wire.DemoFileInfo
+    pub tickrate: f32
+    pub keyframe_count: u64
+    pub distinct_tick_count: u64
+    pub has_schema_changes: bool
+    pub rounds: Vec<bloodhound.datasets.Round>
+    pub players: Vec<bloodhound.datasets.Player>
+    pub convars: Option<Map<str, str>>
+}
+
+@derive(Copy)
+pub struct ScoreSummary {
+    pub total_rounds: u64
+    pub live_rounds: u64
+    pub knife_rounds: u64
+    pub ct_score: u64
+    pub t_score: u64
+    pub overtime: bool
+}
+
+priv fn compute_scores(rounds: [bloodhound.datasets.Round]) -> ScoreSummary {
+    let ct: u64 = 0
+    let t: u64 = 0
+    let knife: u64 = 0
+    let live: u64 = 0
+    for r in rounds {
+        if r.is_knife_round {
+            knife += 1
+            continue
+        }
+        live += 1
+        if r.winner == 3 || r.winner_side == "counter-terrorist" || r.winner_side == "CT" {
+            ct += 1
+        } else if r.winner == 2 || r.winner_side == "terrorist" || r.winner_side == "T" {
+            t += 1
+        }
+    }
+    ScoreSummary {
+        total_rounds: rounds.len(),
+        live_rounds: live,
+        knife_rounds: knife,
+        ct_score: ct,
+        t_score: t,
+        overtime: live > 24,
+    }
+}
+
+priv fn side_rank(s: Option<str>) -> u8 {
+    match s {
+        .Some(v) if v == "counter-terrorist" || v == "CT" => 0
+        .Some(v) if v == "terrorist" || v == "T" => 1
+        .Some(v) if v == "spectator" => 2
+        _ => 3
+    }
+}
+
+priv fn sorted_players(players: [bloodhound.datasets.Player]) -> Vec<bloodhound.datasets.Player> {
+    let out: Vec<bloodhound.datasets.Player> = Vec.with_capacity(players.len())
+    for p in players { out.push(p.clone()) }
+    out.sort_by { a, b =>
+        let ra = side_rank(a.side)
+        let rb = side_rank(b.side)
+        if ra < rb { return Ordering.Less }
+        if ra > rb { return Ordering.Greater }
+        let na = a.name ?? ""
+        let nb = b.name ?? ""
+        if na < nb { return Ordering.Less }
+        if na > nb { return Ordering.Greater }
+        let sa = a.steamid ?? 0
+        let sb = b.steamid ?? 0
+        if sa < sb { Ordering.Less }
+        else if sa > sb { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}
+
+priv fn sorted_convar_keys(convars: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(convars.len())
+    for k in convars.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn format_info_text(s: DemoSummary) -> str {
+    let sc = compute_scores(s.rounds.view_of())
+    let b = std.bytes.Bytes.new()
+    b.push_str("Demo: ${s.path} (${s.size_bytes} bytes)\n")
+    b.push_str("\nHeader:\n")
+    b.push_str("  map:            ${s.header.map_name}\n")
+    b.push_str("  server:         ${s.header.server_name}\n")
+    b.push_str("  client:         ${s.header.client_name}\n")
+    b.push_str("  build:          ${s.header.build_num}\n")
+    b.push_str("  game_directory: ${s.header.game_directory}\n")
+    if !s.header.game.is_empty() {
+        b.push_str("  game:           ${s.header.game}\n")
+    }
+    b.push_str("  fullpackets_v:  ${s.header.fullpackets_version}\n")
+    b.push_str("\nPlayback:\n")
+    b.push_str("  tickrate:       ")
+    push_float(mut b, s.tickrate)
+    b.push_str("\n")
+    b.push_str("  ticks:          ${s.file_info.playback_ticks}\n")
+    b.push_str("  frames:         ${s.file_info.playback_frames}\n")
+    b.push_str("  time_seconds:   ${std.text.fmt_f64_fixed(s.file_info.playback_time.to_f64(), 2)}\n")
+    b.push_str("  keyframes:      ${s.keyframe_count}\n")
+    b.push_str("  distinct_ticks: ${s.distinct_tick_count}\n")
+    b.push_str("  schema_changes: ${s.has_schema_changes}\n")
+    b.push_str("\nRounds:\n")
+    b.push_str("  total:          ${sc.total_rounds}")
+    if sc.knife_rounds > 0 { b.push_str(" (${sc.knife_rounds} knife)") }
+    b.push_str("\n")
+    b.push_str("  score:          CT ${sc.ct_score} - ${sc.t_score} T")
+    if sc.overtime { b.push_str(" (OT)") }
+    b.push_str("\n")
+
+    let players = sorted_players(s.players.view_of())
+    b.push_str("\nPlayers (${players.len()}):\n")
+    for p in players {
+        let side = p.side ?? "unknown"
+        let name = p.name ?? ""
+        let clan = p.team_clan_name ?? ""
+        b.push_str("  ")
+        push_opt_u64(mut b, p.steamid)
+        b.push_str("  ${side}  ${name}")
+        if !clan.is_empty() { b.push_str(" [${clan}]") }
+        b.push_byte(0x0A)
+    }
+
+    if s.convars is .Some(cv) {
+        let keys = sorted_convar_keys(cv)
+        b.push_str("\nConvars (${keys.len()}):\n")
+        for k in keys {
+            let v = cv.lookup(k) ?? ""
+            b.push_str("  ${k} = ${v}\n")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn format_info_json(s: DemoSummary) -> str {
+    let sc = compute_scores(s.rounds.view_of())
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"path\":"); push_json_str(mut b, s.path)
+    b.push_str(",\"size_bytes\":"); b.push_u64(s.size_bytes)
+    b.push_str(",\"header\":{")
+    b.push_str("\"demo_file_stamp\":"); push_json_str(mut b, s.header.demo_file_stamp)
+    b.push_str(",\"map_name\":"); push_json_str(mut b, s.header.map_name)
+    b.push_str(",\"server_name\":"); push_json_str(mut b, s.header.server_name)
+    b.push_str(",\"client_name\":"); push_json_str(mut b, s.header.client_name)
+    b.push_str(",\"game_directory\":"); push_json_str(mut b, s.header.game_directory)
+    b.push_str(",\"game\":"); push_json_str(mut b, s.header.game)
+    b.push_str(",\"fullpackets_version\":"); b.push_i64(s.header.fullpackets_version.to_i64())
+    b.push_str(",\"build_num\":"); b.push_i64(s.header.build_num.to_i64())
+    b.push_str(",\"server_start_tick\":"); b.push_i64(s.header.server_start_tick.to_i64())
+    b.push_str("},\"file_info\":{")
+    b.push_str("\"playback_ticks\":"); b.push_i64(s.file_info.playback_ticks.to_i64())
+    b.push_str(",\"playback_frames\":"); b.push_i64(s.file_info.playback_frames.to_i64())
+    b.push_str(",\"playback_time\":"); push_json_f32(mut b, s.file_info.playback_time)
+    b.push_str(",\"has_time\":"); push_json_bool(mut b, s.file_info.has_time)
+    b.push_str(",\"has_ticks\":"); push_json_bool(mut b, s.file_info.has_ticks)
+    b.push_str(",\"tickrate\":"); push_json_f32(mut b, s.tickrate)
+    b.push_str("},\"keyframes\":"); b.push_u64(s.keyframe_count)
+    b.push_str(",\"distinct_ticks\":"); b.push_u64(s.distinct_tick_count)
+    b.push_str(",\"has_schema_changes\":"); push_json_bool(mut b, s.has_schema_changes)
+    b.push_str(",\"scores\":{")
+    b.push_str("\"total_rounds\":"); b.push_u64(sc.total_rounds)
+    b.push_str(",\"live_rounds\":"); b.push_u64(sc.live_rounds)
+    b.push_str(",\"knife_rounds\":"); b.push_u64(sc.knife_rounds)
+    b.push_str(",\"ct\":"); b.push_u64(sc.ct_score)
+    b.push_str(",\"t\":"); b.push_u64(sc.t_score)
+    b.push_str(",\"overtime\":"); push_json_bool(mut b, sc.overtime)
+    b.push_str("},\"rounds\":[")
+    for i in 0..s.rounds.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let r = s.rounds[i]
+        b.push_str("{\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"start_tick\":"); push_json_opt_i32(mut b, r.start_tick)
+        b.push_str(",\"freeze_end_tick\":"); push_json_opt_i32(mut b, r.freeze_end_tick)
+        b.push_str(",\"end_tick\":"); b.push_i64(r.end_tick.to_i64())
+        b.push_str(",\"official_end_tick\":"); push_json_opt_i32(mut b, r.official_end_tick)
+        b.push_str(",\"winner\":"); b.push_i64(r.winner.to_i64())
+        b.push_str(",\"winner_side\":"); push_json_str(mut b, r.winner_side)
+        b.push_str(",\"reason\":"); b.push_i64(r.reason.to_i64())
+        b.push_str(",\"reason_name\":"); push_json_str(mut b, r.reason_name)
+        b.push_str(",\"is_knife_round\":"); push_json_bool(mut b, r.is_knife_round)
+        b.push_byte(0x7D)
+    }
+    b.push_str("],\"players\":[")
+    let players = sorted_players(s.players.view_of())
+    for i in 0..players.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let p = players[i]
+        b.push_str("{\"steamid\":"); push_json_opt_u64(mut b, p.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, p.name)
+        b.push_str(",\"side\":"); push_json_opt_str(mut b, p.side)
+        b.push_str(",\"team_clan_name\":"); push_json_opt_str(mut b, p.team_clan_name)
+        b.push_byte(0x7D)
+    }
+    b.push_byte(0x5D)
+    if s.convars is .Some(cv) {
+        let keys = sorted_convar_keys(cv)
+        b.push_str(",\"convars\":{")
+        for i in 0..keys.len() {
+            if i > 0 { b.push_byte(0x2C) }
+            let k = keys[i]
+            let v = cv.lookup(k) ?? ""
+            push_json_str(mut b, k)
+            b.push_byte(0x3A)
+            push_json_str(mut b, v)
+        }
+        b.push_byte(0x7D)
+    }
+    b.push_str("}\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn run_info_data(opts: InfoOpts, data: [u8]) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let prep_res = try bloodhound.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: failed to prepare demo '${opts.demo_path}': ${e}")
+            return 1
+        }
+    }
+    let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_PLAYERS)
+    let match_res = try bloodhound.demo.parse_match(data, prep, mask, .None)
+    let m = match move match_res {
+        .Ok(md) => move md
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: failed to parse demo '${opts.demo_path}': ${e}")
+            return 1
+        }
+    }
+    let convars: Option<Map<str, str>> = if opts.convars {
+        let cv_res = try bloodhound.demo.read_convars_par(data, prep)
+        match move cv_res {
+            .Ok(cv) => .Some(move cv)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: failed to read convars from '${opts.demo_path}': ${e}")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    let summary = DemoSummary {
+        path: opts.demo_path.clone(),
+        size_bytes: data.len(),
+        header: prep.header.clone(),
+        file_info: prep.file_info,
+        tickrate: prep.tickrate,
+        keyframe_count: prep.keyframes.len(),
+        distinct_tick_count: prep.distinct_ticks.len(),
+        has_schema_changes: prep.has_schema_changes,
+        rounds: move m.rounds,
+        players: move m.players,
+        convars: move convars,
+    }
+    let out = if opts.json { format_info_json(summary) } else { format_info_text(summary) }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_info(opts: InfoOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.demo_path))?
+    let res = try run_info_data(opts, map.view_of())
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
+}

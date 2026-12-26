@@ -1,0 +1,360 @@
+namespace cli
+
+// `bloodhound spatial <areas|path|raycast|vision|reachability> ...`
+// User-facing spatial analytics CLI with JSON and TSV output.
+
+priv fn extract_demo_points_and_ticks(
+    dem_path: str,
+    tick_step: i32,
+    max_ticks: u64,
+    occluders: [bloodhound.map_control.Occluder],
+) -> Result<(Vec<[f32; 3]>, Vec<i32>, Vec<bloodhound.map_control.TickControlInput>), str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(dem_path))?
+    let parsed = try {
+        let data = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(data)?
+        bloodhound.demo.parse_match(
+            data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS), .Some(tick_step),
+        )?
+    }
+    if !close_demo(move map) { return .Err("failed to close demo mapping") }
+    let .Ok(md) = move parsed else { return .Err("failed to parse demo snapshots from '${dem_path}'") }
+
+    let snaps = md.snapshots.view_of()
+    let n = md.snapshots.len()
+    let pts: Vec<[f32; 3]> = []
+    let by_tick_t: Vec<i32> = []
+    let by_tick_obs: Vec<Vec<bloodhound.map_control.Observer>> = []
+    for i in 0..n {
+        if snaps.has_pos[i] {
+            pts.push([snaps.x[i], snaps.y[i], snaps.z[i]])
+        }
+        if snaps.health[i] <= 0 || !snaps.has_pos[i] { continue }
+        let side = snaps.side[i]
+        let team: bloodhound.map_control.Team = if side == 3 {
+            bloodhound.map_control.Team.Ct
+        } else if side == 2 {
+            bloodhound.map_control.Team.T
+        } else { continue }
+        let sbits = snaps.status_bits[i]
+        let obs = bloodhound.map_control.Observer {
+            pos: [snaps.x[i], snaps.y[i], snaps.z[i]],
+            team,
+            crouched: (sbits & (1 << 3)) != 0,
+            blind: (sbits & (1 << 9)) != 0,
+            yaw: .Some(snaps.yaw[i]),
+        }
+        let tk = snaps.tick[i]
+        if !by_tick_t.is_empty() && by_tick_t[by_tick_t.len() - 1] == tk {
+            by_tick_obs[by_tick_obs.len() - 1].push(obs)
+        } else if by_tick_t.len() < max_ticks {
+            by_tick_t.push(tk)
+            let v: Vec<bloodhound.map_control.Observer> = []
+            v.push(obs)
+            by_tick_obs.push(move v)
+        }
+    }
+    let inputs: Vec<bloodhound.map_control.TickControlInput> = []
+    for i in 0..by_tick_obs.len() {
+        let obs_copy: Vec<bloodhound.map_control.Observer> = []
+        for obs in by_tick_obs[i] { obs_copy.push(obs) }
+        let occ_copy: Vec<bloodhound.map_control.Occluder> = []
+        for occ in occluders { occ_copy.push(occ) }
+        inputs.push(bloodhound.map_control.TickControlInput { observers: move obs_copy, occluders: move occ_copy })
+    }
+    .Ok((move pts, move by_tick_t, move inputs))
+}
+
+priv fn format_areas_output(points: [[f32; 3]], areas: [Option<u32>], fmt: OutputFormat) -> str {
+    let b = std.bytes.Bytes.new()
+    match fmt {
+        .Json => {
+            b.push_byte(0x5B)
+            for i in 0..points.len() {
+                if i > 0 { b.push_byte(0x2C) }
+                let p = points[i]
+                b.push_str("{\"x\":"); push_json_f32(mut b, p[0])
+                b.push_str(",\"y\":"); push_json_f32(mut b, p[1])
+                b.push_str(",\"z\":"); push_json_f32(mut b, p[2])
+                b.push_str(",\"area_id\":"); push_json_opt_u32(mut b, areas[i])
+                b.push_byte(0x7D)
+            }
+            b.push_str("]\n")
+        }
+        .Tsv => {
+            b.push_str("x\ty\tz\tarea_id\n")
+            for i in 0..points.len() {
+                let p = points[i]
+                push_float(mut b, p[0]); b.push_str("\t")
+                push_float(mut b, p[1]); b.push_str("\t")
+                push_float(mut b, p[2]); b.push_str("\t")
+                push_opt_u32(mut b, areas[i]); b.push_byte(0x0A)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn format_paths_output(pairs: [(u32, u32)], paths: [Vec<u32>], fmt: OutputFormat) -> str {
+    let b = std.bytes.Bytes.new()
+    match fmt {
+        .Json => {
+            b.push_byte(0x5B)
+            for i in 0..pairs.len() {
+                if i > 0 { b.push_byte(0x2C) }
+                let pair = pairs[i]
+                let route = paths[i].view_of()
+                b.push_str("{\"from\":"); b.push_u64(pair.0.to_u64())
+                b.push_str(",\"to\":"); b.push_u64(pair.1.to_u64())
+                b.push_str(",\"length\":"); b.push_u64(route.len())
+                b.push_str(",\"path\":[")
+                for j in 0..route.len() {
+                    if j > 0 { b.push_byte(0x2C) }
+                    b.push_u64(route[j].to_u64())
+                }
+                b.push_str("]}")
+            }
+            b.push_str("]\n")
+        }
+        .Tsv => {
+            b.push_str("from\tto\tlength\tpath\n")
+            for i in 0..pairs.len() {
+                let pair = pairs[i]
+                let route = paths[i].view_of()
+                b.push_u64(pair.0.to_u64()); b.push_str("\t")
+                b.push_u64(pair.1.to_u64()); b.push_str("\t")
+                b.push_u64(route.len()); b.push_str("\t")
+                for j in 0..route.len() {
+                    if j > 0 { b.push_byte(0x2C) }
+                    b.push_u64(route[j].to_u64())
+                }
+                b.push_byte(0x0A)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn format_rays_output(rays: [([f32; 3], [f32; 3])], occluded: [bool], fmt: OutputFormat) -> str {
+    let b = std.bytes.Bytes.new()
+    match fmt {
+        .Json => {
+            b.push_byte(0x5B)
+            for i in 0..rays.len() {
+                if i > 0 { b.push_byte(0x2C) }
+                let (a, d) = rays[i]
+                b.push_str("{\"from\":[")
+                push_json_f32(mut b, a[0]); b.push_byte(0x2C)
+                push_json_f32(mut b, a[1]); b.push_byte(0x2C)
+                push_json_f32(mut b, a[2])
+                b.push_str("],\"to\":[")
+                push_json_f32(mut b, d[0]); b.push_byte(0x2C)
+                push_json_f32(mut b, d[1]); b.push_byte(0x2C)
+                push_json_f32(mut b, d[2])
+                b.push_str("],\"occluded\":"); push_json_bool(mut b, occluded[i])
+                b.push_str(",\"visible\":"); push_json_bool(mut b, !occluded[i])
+                b.push_byte(0x7D)
+            }
+            b.push_str("]\n")
+        }
+        .Tsv => {
+            b.push_str("ax\tay\taz\tbx\tby\tbz\toccluded\tvisible\n")
+            for i in 0..rays.len() {
+                let (a, d) = rays[i]
+                push_float(mut b, a[0]); b.push_str("\t")
+                push_float(mut b, a[1]); b.push_str("\t")
+                push_float(mut b, a[2]); b.push_str("\t")
+                push_float(mut b, d[0]); b.push_str("\t")
+                push_float(mut b, d[1]); b.push_str("\t")
+                push_float(mut b, d[2]); b.push_str("\t")
+                b.push_str(if occluded[i] { "true\tfalse\n" } else { "false\ttrue\n" })
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn format_control_output(
+    mode: str,
+    ticks: [Option<i32>],
+    controls: [bloodhound.map_control.MapControl],
+    fmt: OutputFormat,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    match fmt {
+        .Json => {
+            b.push_str("{\"mode\":"); push_json_str(mut b, mode)
+            b.push_str(",\"ticks\":[")
+            for i in 0..controls.len() {
+                if i > 0 { b.push_byte(0x2C) }
+                let c = controls[i]
+                b.push_str("{\"tick\":"); push_json_opt_i32(mut b, ticks[i])
+                b.push_str(",\"ct_fraction\":"); push_json_f32(mut b, c.ct_fraction)
+                b.push_str(",\"t_fraction\":"); push_json_f32(mut b, c.t_fraction)
+                b.push_str(",\"contested_fraction\":"); push_json_f32(mut b, c.contested_fraction)
+                b.push_str(",\"neutral_fraction\":"); push_json_f32(mut b, c.neutral_fraction)
+                b.push_str(",\"net_control\":"); push_json_f32(mut b, c.net_control)
+                b.push_str(",\"area_count\":"); b.push_u64(c.areas.len())
+                b.push_byte(0x7D)
+            }
+            b.push_str("]}\n")
+        }
+        .Tsv => {
+            b.push_str("mode\ttick\tct_fraction\tt_fraction\tcontested_fraction\tneutral_fraction\tnet_control\tarea_count\n")
+            for i in 0..controls.len() {
+                let c = controls[i]
+                b.push_str(mode); b.push_str("\t")
+                push_opt_i32(mut b, ticks[i]); b.push_str("\t")
+                push_float(mut b, c.ct_fraction); b.push_str("\t")
+                push_float(mut b, c.t_fraction); b.push_str("\t")
+                push_float(mut b, c.contested_fraction); b.push_str("\t")
+                push_float(mut b, c.neutral_fraction); b.push_str("\t")
+                push_float(mut b, c.net_control); b.push_str("\t")
+                b.push_u64(c.areas.len()); b.push_byte(0x0A)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn run_spatial_areas(opts: SpatialAreasOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nav_res = try bloodhound.nav.Nav.from_file(opts.nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(e) => { std.sys.Stdio.eprintln("error: nav load failed for '${opts.nav_path}': ${e}"); return 1 }
+    }
+    let points: Vec<[f32; 3]> = []
+    for p in opts.points { points.push(p) }
+    if opts.demo_path is .Some(dp) {
+        let extracted = extract_demo_points_and_ticks(dp, opts.tick_step, 1, [])?
+        match move extracted {
+            .Ok((dpts, _, _)) => {
+                for p in dpts { points.push(p) }
+            }
+            .Err(msg) => { std.sys.Stdio.eprintln("error: ${msg}"); return 1 }
+        }
+    }
+    let found = nav.find_areas_par(points.view_of())
+    std.sys.Stdio.write_out(format_areas_output(points.view_of(), found.view_of(), opts.format))?
+    0
+}
+
+priv fn run_spatial_path(opts: SpatialPathOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nav_res = try bloodhound.nav.Nav.from_file(opts.nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(e) => { std.sys.Stdio.eprintln("error: nav load failed for '${opts.nav_path}': ${e}"); return 1 }
+    }
+    let pairs: Vec<(u32, u32)> = []
+    for p in opts.pairs { pairs.push(p) }
+    if opts.from_pos is .Some(fp) && opts.to_pos is .Some(tp) {
+        let .Some(a) = nav.find_area(fp) else {
+            std.sys.Stdio.eprintln("error: no nav area found at --from-pos")
+            return 1
+        }
+        let .Some(b) = nav.find_area(tp) else {
+            std.sys.Stdio.eprintln("error: no nav area found at --to-pos")
+            return 1
+        }
+        pairs.push((a, b))
+    }
+    let paths = nav.find_paths_par(pairs.view_of(), opts.weight)
+    std.sys.Stdio.write_out(format_paths_output(pairs.view_of(), paths.view_of(), opts.format))?
+    0
+}
+
+priv fn run_spatial_control(mode: str, opts: SpatialControlOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nav_res = try bloodhound.nav.Nav.from_file(opts.nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(e) => { std.sys.Stdio.eprintln("error: nav load failed for '${opts.nav_path}': ${e}"); return 1 }
+    }
+    let vis_opt: Option<bloodhound.geometry.VisibilityMesh> = if opts.mesh_path is .Some(mp) {
+        let vres = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
+        match move vres {
+            .Ok(v) => .Some(move v)
+            .Err(e) => { std.sys.Stdio.eprintln("error: mesh load failed for '${mp}': ${e}"); return 1 }
+        }
+    } else {
+        .None
+    }
+
+    // Direct ray occlusion checks (`spatial raycast --ray ...`)
+    if mode == "raycast" && !opts.rays.is_empty() {
+        let .Some(vis) = vis_opt else {
+            std.sys.Stdio.eprintln("error: spatial raycast requires <map.mesh>")
+            return 2
+        }
+        let ra: Vec<[f32; 3]> = Vec.with_capacity(opts.rays.len())
+        let rb: Vec<[f32; 3]> = Vec.with_capacity(opts.rays.len())
+        let occ: Vec<bool> = Vec.with_capacity(opts.rays.len())
+        for r in opts.rays {
+            ra.push(r.0)
+            rb.push(r.1)
+            occ.push(false)
+        }
+        vis.occluded_into_par(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+        std.sys.Stdio.write_out(format_rays_output(opts.rays.view_of(), occ.view_of(), opts.format))?
+        return 0
+    }
+
+    let ticks: Vec<Option<i32>> = []
+    let inputs: Vec<bloodhound.map_control.TickControlInput> = []
+    if !opts.observers.is_empty() {
+        ticks.push(.None)
+        let obs_copy: Vec<bloodhound.map_control.Observer> = []
+        for o in opts.observers { obs_copy.push(o) }
+        let occ_copy: Vec<bloodhound.map_control.Occluder> = []
+        for oc in opts.occluders { occ_copy.push(oc) }
+        inputs.push(bloodhound.map_control.TickControlInput { observers: move obs_copy, occluders: move occ_copy })
+    }
+    if opts.demo_path is .Some(dp) {
+        let extracted = extract_demo_points_and_ticks(dp, opts.tick_step, opts.max_ticks, opts.occluders.view_of())?
+        match move extracted {
+            .Ok((_, dticks, dinputs)) => {
+                for i in 0..dinputs.len() {
+                    ticks.push(.Some(dticks[i]))
+                    inputs.push(dinputs[i].clone())
+                }
+            }
+            .Err(msg) => { std.sys.Stdio.eprintln("error: ${msg}"); return 1 }
+        }
+    }
+
+    let results: Vec<bloodhound.map_control.MapControl> = match mode {
+        "raycast" => {
+            let .Some(vis) = vis_opt else {
+                std.sys.Stdio.eprintln("error: spatial raycast requires <map.mesh>")
+                return 2
+            }
+            bloodhound.map_control.raycast_control_batch(nav, vis, inputs.view_of(), opts.params)
+        }
+        "vision" => {
+            let .Some(vis) = vis_opt else {
+                std.sys.Stdio.eprintln("error: spatial vision requires <map.mesh>")
+                return 2
+            }
+            bloodhound.map_control.vision_control_batch(nav, vis, inputs.view_of(), opts.params)
+        }
+        _ => {
+            if opts.all_pairs {
+                let apd = bloodhound.nav.AllPairsDist.build(nav)
+                bloodhound.map_control.reachability_control_batch_fast(nav, apd, inputs.view_of(), opts.params)
+            } else {
+                bloodhound.map_control.reachability_control_batch(nav, inputs.view_of(), opts.params)
+            }
+        }
+    }
+    std.sys.Stdio.write_out(format_control_output(mode, ticks.view_of(), results.view_of(), opts.format))?
+    0
+}
+
+priv fn run_spatial(cmd: SpatialCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    match cmd {
+        .Areas { opts } => run_spatial_areas(opts)?
+        .Path { opts } => run_spatial_path(opts)?
+        .Raycast { opts } => run_spatial_control("raycast", opts)?
+        .Vision { opts } => run_spatial_control("vision", opts)?
+        .Reachability { opts } => run_spatial_control("reachability", opts)?
+    }
+}
