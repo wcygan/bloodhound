@@ -99,7 +99,7 @@ Cross-platform checks run in GitHub Actions under [`.github/workflows/`](.github
 ## Use Bloodhound as a library
 
 ```sh
-blood pkg add github:wcygan/bloodhound@769d4b0ac7b00df7e699baffa32e90cd40a4740b \
+blood pkg add github:wcygan/bloodhound@a6414cb0f51d5ff0cbfc09fbfafa421ae01dd1eb \
   --path=lib --name=bloodhound --caps=Fs --caps=Scheduler
 ```
 
