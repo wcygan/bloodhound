@@ -998,7 +998,6 @@ pub fn Nav.from_file(path: str) -> Nav needs { std.sys.Fs } fails { bloodhound.e
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         _ => fail bloodhound.error.parse_err("nav: open failed: ${path}")
     }
-    let _ = try map.advise(std.MmapAdvice.Sequential)
     let res = try Nav.from_bytes(map.view_of())
     let _ = try std.ReadMap.close(move map)
     match move res { .Ok(v) => move v, .Err(e) => fail e }
@@ -3885,12 +3884,11 @@ pub fn Nav.save_cache(nav: Nav, path: str) needs { std.sys.Fs } fails { bloodhou
     Nav.save_cache_with(nav, .None, .None, path)?
 }
 
-/// Load a full `.blnav` cache via read-only memory mapping with sequential advice.
+/// Load a full `.blnav` cache via read-only memory mapping.
 pub fn Nav.load_cache_full(path: str) -> NavCache needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         _ => fail bloodhound.error.Error.Io { detail: "blnav: open failed: ${path}" }
     }
-    let _ = try map.advise(std.MmapAdvice.Sequential)
     let res = try Nav.decode_cache_full(map.view_of())
     let _ = try std.ReadMap.close(move map)
     match move res { .Ok(v) => move v, .Err(e) => fail e }
@@ -3901,7 +3899,6 @@ pub fn Nav.load_cache(path: str) -> Nav needs { std.sys.Fs } fails { bloodhound.
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         _ => fail bloodhound.error.Error.Io { detail: "blnav: open failed: ${path}" }
     }
-    let _ = try map.advise(std.MmapAdvice.Sequential)
     let res = try Nav.from_cache_bytes(map.view_of())
     let _ = try std.ReadMap.close(move map)
     match move res { .Ok(v) => move v, .Err(e) => fail e }
