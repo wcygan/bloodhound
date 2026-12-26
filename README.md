@@ -40,11 +40,11 @@ Written in safe Blood with zero `unsafe`, one dependency (`snappy`), and compile
 - **Speculative parallel indexing ([`demo.blood`](lib/demo.blood))** — Splits the memory-mapped `.dem` and runs parallel walks to find full-packet keyframes, verifying exact byte boundaries with an automatic sequential fallback.
 - **Keyframe work stealing ([`demo.blood`](lib/demo.blood))** — Decodes the largest keyframe intervals first across cores, then merges all 15 datasets in tick order so 1-worker and 18-worker outputs match byte for byte.
 - **Skip what you don't need ([`entity.blood`](lib/entity.blood), [`field_path.blood`](lib/field_path.blood))** — Compiles schemas into compact field descriptors, skips unwatched entities and byte runs in bulk, and uses a fused Huffman table plus a fast Snappy path.
-- **Columnar memory & zero-copy cache ([`datasets.blood`](lib/datasets.blood), [`cache.blood`](lib/cache.blood))** — Stores snapshots in columnar `SoA` blocks (cutting peak memory by 70–80 MiB on every-tick runs) and supports a memory-mapped `BHND` v2 cache (~0.1 ms scans).
+- **Columnar memory & zero-copy cache ([`datasets.blood`](lib/datasets.blood), [`cache.blood`](lib/cache.blood))** — Stores snapshots in columnar `SoA` blocks (cutting peak memory by 70–80 MiB on every-tick runs), dictionary-encodes opt-in `DS_SNAP_INVENTORY` across segments, and supports a memory-mapped `BHND` v2 cache (~0.1 ms scans).
 - **Multi-demo batch engine ([`batch.blood`](lib/batch.blood))** — Shares one `SchemaCache` (keyed and byte-verified on `DEM_SEND_TABLES` and `DEM_CLASS_INFO`) and one LPT worker pool across bounded concurrency windows, isolating missing or corrupt demos.
 - **Arrow IPC & text export ([`export/`](export/))** — Writes exact 40-column `awpy 3.7.0` schemas (including `is_reloading`, `is_silent_reloading`, and opt-in `inventory`) as Feather v2 Arrow IPC, streaming IPC, contiguous `BHIP` v1 bundles, RFC-4180 CSV, reversible-escaped TSV, and JSONL.
-- **SIMD 4-wide ray tracing ([`geometry.blood`](lib/geometry.blood))** — Builds a parallel 4-way BVH over `.mesh` triangles, tests 4 boxes or triangles at a time, and uses an exact blocker cache with zero approximation.
-- **Fast nav queries ([`nav.blood`](lib/nav.blood))** — Uses an adaptive spatial grid for point lookup, shares one graph search across routes from the same origin, and supports an optional precomputed distance matrix.
+- **SIMD 4-wide ray tracing ([`geometry.blood`](lib/geometry.blood), [`map_control.blood`](lib/map_control.blood))** — Builds a parallel 4-way BVH over `.mesh` triangles, tests 4 boxes or triangles at a time, uses an exact blocker cache with zero approximation, and supports `.blmesh` binary caches plus conservative volumetric `MapControlPvs` (`.blpvs` cache).
+- **Fast nav queries ([`nav.blood`](lib/nav.blood))** — Uses an adaptive spatial grid for point lookup, shares one graph search across routes from the same origin, and adds opt-in exact directed `NavAlt` pathfinding, `AllPairsDist`, and `.blnav` binary caches.
 
 ## Use the CLI
 
@@ -110,11 +110,11 @@ blood pkg add github:wcygan/bloodhound@769d4b0ac7b00df7e699baffa32e90cd40a4740b 
 
 | Area | Capabilities & entry points |
 | --- | --- |
-| **Match datasets** | All 15 tables via [`DatasetMask`](lib/datasets.blood): `rounds`, `players`, `kills`, `damages`, `bomb`, `blinds`, `shots`, `grenades`, `fires`, `smokes`, `item_events`, `chat`, `round_economy`, [`player_stats`](lib/stats.blood), `snapshots`. |
+| **Match datasets** | All 15 tables via [`DatasetMask`](lib/datasets.blood): `rounds`, `players`, `kills`, `damages`, `bomb`, `blinds`, `shots`, `grenades`, `fires`, `smokes`, `item_events`, `chat`, `round_economy`, [`player_stats`](lib/stats.blood), `snapshots` (with opt-in dictionary-encoded `DS_SNAP_INVENTORY`). |
 | **Metadata** | `list_messages_par` for command listing; `read_convars_par` for server settings. |
 | **Sparse queries** | Opt-in `parse_match_selective` skips unrelated packets and stops early (does not validate skipped payloads—use the default parser for validation). |
-| **Navigation** | [`Nav`](lib/nav.blood) area lookup (`find_areas_par`), shared-origin routing (`find_paths_par`), jump inference (`infer_jumps_par`), and optional `AllPairsDist`. |
-| **Visibility & control** | [`VisibilityMesh`](lib/geometry.blood) ray occlusion and [`map_control`](lib/map_control.blood) raycast, vision, and reachability. |
+| **Navigation** | [`Nav`](lib/nav.blood) area lookup (`find_areas_par`), shared-origin routing (`find_paths_par`), exact directed `NavAlt` pathfinding (`find_path_alt`, `find_paths_alt_par`, `travel_time_alt`), jump inference (`infer_jumps_par`), optional `AllPairsDist`, and `.blnav` caches (`save_cache`/`load_cache`). |
+| **Visibility & control** | [`VisibilityMesh`](lib/geometry.blood) ray occlusion and `.blmesh` caches, plus [`map_control`](lib/map_control.blood) raycast, vision, reachability, and conservative volumetric `MapControlPvs` (`.blpvs` caches). |
 | **Repeat scans** | [`CacheView`](lib/cache.blood) reads BHND v2 files directly without re-parsing (regenerate old caches for updated velocity/event ordering). |
 
 ## Roadmap and license
