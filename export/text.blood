@@ -302,6 +302,7 @@ priv fn encode_delim_into(
     m: bloodhound.datasets.MatchData,
     st: [bloodhound.stats.PlayerStats],
     inventories: [str],
+    use_dict: bool,
     include_header: bool,
 ) {
     if include_header {
@@ -590,7 +591,8 @@ priv fn encode_delim_into(
         .Snapshots => {
             let sv = m.snapshots.view_of()
             let n = m.snapshots.len()
-            let has_inv = !inventories.is_empty() && inventories.len() == n
+            let has_inv_override = !inventories.is_empty() && inventories.len() == n
+            let has_inv_dict = use_dict && !has_inv_override && sv.has_inventory()
             for i in 0u64..n {
                 b.push_i64(sv.tick[i].to_i64()); b.push_byte(sep)
                 if sv.has_steamid[i] { b.push_u64(sv.steamid[i]) }
@@ -641,8 +643,13 @@ priv fn encode_delim_into(
                 push_bool(mut b, (sb & (1u16 << 8)) != 0u16); b.push_byte(sep)
                 push_bool(mut b, (sb & (1u16 << 9)) != 0u16); b.push_byte(sep)
                 push_f32_text(mut b, sv.flash_duration[i]); b.push_byte(sep)
-                if has_inv {
+                if has_inv_override {
                     put_str_delim(mut b, delim, inventories[i])
+                } else if has_inv_dict {
+                    let di = sv.inv_idx[i].to_u64()
+                    if di < sv.inv_dict.len() {
+                        put_str_delim(mut b, delim, sv.inv_dict[di])
+                    }
                 }
                 b.push_byte('\n')
             }
@@ -658,8 +665,19 @@ pub fn encode_dataset_csv(
     inventories: [str],
     include_header: bool,
 ) -> Vec<u8> {
+    encode_dataset_csv_opt(d, m, st, inventories, true, include_header)
+}
+
+pub fn encode_dataset_csv_opt(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(estimated_delim_cap(d, m, st))
-    encode_delim_into(mut b, d, .Csv, m, st, inventories, include_header)
+    encode_delim_into(mut b, d, .Csv, m, st, inventories, use_dict, include_header)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -671,8 +689,19 @@ pub fn encode_dataset_tsv(
     inventories: [str],
     include_header: bool,
 ) -> Vec<u8> {
+    encode_dataset_tsv_opt(d, m, st, inventories, true, include_header)
+}
+
+pub fn encode_dataset_tsv_opt(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(estimated_delim_cap(d, m, st))
-    encode_delim_into(mut b, d, .Tsv, m, st, inventories, include_header)
+    encode_delim_into(mut b, d, .Tsv, m, st, inventories, use_dict, include_header)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -686,6 +715,16 @@ pub fn encode_dataset_jsonl(
     m: bloodhound.datasets.MatchData,
     st: [bloodhound.stats.PlayerStats],
     inventories: [str],
+) -> Vec<u8> {
+    encode_dataset_jsonl_opt(d, m, st, inventories, true)
+}
+
+pub fn encode_dataset_jsonl_opt(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
 ) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(estimated_jsonl_cap(d, m, st))
     match d {
@@ -998,7 +1037,8 @@ pub fn encode_dataset_jsonl(
         .Snapshots => {
             let sv = m.snapshots.view_of()
             let n = m.snapshots.len()
-            let has_inv = !inventories.is_empty() && inventories.len() == n
+            let has_inv_override = !inventories.is_empty() && inventories.len() == n
+            let has_inv_dict = use_dict && !has_inv_override && sv.has_inventory()
             for i in 0u64..n {
                 b.push_byte('{')
                 j_i32(mut b, "tick", sv.tick[i], true)
@@ -1051,8 +1091,15 @@ pub fn encode_dataset_jsonl(
                 j_bool(mut b, "is_blinded", (sb & (1u16 << 9)) != 0u16, false)
                 j_f32(mut b, "flash_duration", sv.flash_duration[i], false)
                 jk(mut b, "inventory", false)
-                if has_inv {
+                if has_inv_override {
                     std.json.push_str(mut b, inventories[i])
+                } else if has_inv_dict {
+                    let di = sv.inv_idx[i].to_u64()
+                    if di < sv.inv_dict.len() {
+                        std.json.push_str(mut b, sv.inv_dict[di])
+                    } else {
+                        b.push_str("\"\"")
+                    }
                 } else {
                     b.push_str("null")
                 }
@@ -1075,11 +1122,23 @@ pub fn write_match_csv(
     inventories: [str],
     include_header: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_match_csv_opt(out_dir, m, st, datasets, inventories, true, include_header)?
+}
+
+pub fn write_match_csv_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = resolve_datasets(datasets)
     for i in 0u64..ds.len() {
         let d = ds[i]
-        let bytes = encode_dataset_csv(d, m, st, inventories, include_header)
+        let bytes = encode_dataset_csv_opt(d, m, st, inventories, use_dict, include_header)
         write_file_bytes(out_dir, "${d.name()}.csv", bytes)?
     }
 }
@@ -1092,11 +1151,23 @@ pub fn write_match_tsv(
     inventories: [str],
     include_header: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_match_tsv_opt(out_dir, m, st, datasets, inventories, true, include_header)?
+}
+
+pub fn write_match_tsv_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = resolve_datasets(datasets)
     for i in 0u64..ds.len() {
         let d = ds[i]
-        let bytes = encode_dataset_tsv(d, m, st, inventories, include_header)
+        let bytes = encode_dataset_tsv_opt(d, m, st, inventories, use_dict, include_header)
         write_file_bytes(out_dir, "${d.name()}.tsv", bytes)?
     }
 }
@@ -1108,11 +1179,22 @@ pub fn write_match_jsonl(
     datasets: [Dataset],
     inventories: [str],
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_match_jsonl_opt(out_dir, m, st, datasets, inventories, true)?
+}
+
+pub fn write_match_jsonl_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = resolve_datasets(datasets)
     for i in 0u64..ds.len() {
         let d = ds[i]
-        let bytes = encode_dataset_jsonl(d, m, st, inventories)
+        let bytes = encode_dataset_jsonl_opt(d, m, st, inventories, use_dict)
         write_file_bytes(out_dir, "${d.name()}.jsonl", bytes)?
     }
 }
@@ -1126,14 +1208,26 @@ pub fn write_match_csv_par(
     inventories: [str],
     include_header: bool,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_match_csv_par_opt(out_dir, m, st, datasets, inventories, true, include_header)?
+}
+
+pub fn write_match_csv_par_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = schedule_datasets_lpt(datasets)
     if ds.len() <= 1u64 {
-        write_match_csv(out_dir, m, st, ds.view_of(), inventories, include_header)?
+        write_match_csv_opt(out_dir, m, st, ds.view_of(), inventories, use_dict, include_header)?
         return
     }
     let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
-        let bytes = encode_dataset_csv(d, m, st, inventories, include_header)
+        let bytes = encode_dataset_csv_opt(d, m, st, inventories, use_dict, include_header)
         try write_file_bytes(out_dir, "${d.name()}.csv", bytes)
     })
     for r in results {
@@ -1153,14 +1247,26 @@ pub fn write_match_tsv_par(
     inventories: [str],
     include_header: bool,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_match_tsv_par_opt(out_dir, m, st, datasets, inventories, true, include_header)?
+}
+
+pub fn write_match_tsv_par_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    include_header: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = schedule_datasets_lpt(datasets)
     if ds.len() <= 1u64 {
-        write_match_tsv(out_dir, m, st, ds.view_of(), inventories, include_header)?
+        write_match_tsv_opt(out_dir, m, st, ds.view_of(), inventories, use_dict, include_header)?
         return
     }
     let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
-        let bytes = encode_dataset_tsv(d, m, st, inventories, include_header)
+        let bytes = encode_dataset_tsv_opt(d, m, st, inventories, use_dict, include_header)
         try write_file_bytes(out_dir, "${d.name()}.tsv", bytes)
     })
     for r in results {
@@ -1179,14 +1285,25 @@ pub fn write_match_jsonl_par(
     datasets: [Dataset],
     inventories: [str],
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_match_jsonl_par_opt(out_dir, m, st, datasets, inventories, true)?
+}
+
+pub fn write_match_jsonl_par_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let ds = schedule_datasets_lpt(datasets)
     if ds.len() <= 1u64 {
-        write_match_jsonl(out_dir, m, st, ds.view_of(), inventories)?
+        write_match_jsonl_opt(out_dir, m, st, ds.view_of(), inventories, use_dict)?
         return
     }
     let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
-        let bytes = encode_dataset_jsonl(d, m, st, inventories)
+        let bytes = encode_dataset_jsonl_opt(d, m, st, inventories, use_dict)
         try write_file_bytes(out_dir, "${d.name()}.jsonl", bytes)
     })
     for r in results {

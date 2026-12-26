@@ -175,6 +175,8 @@ pub struct ExportOptions {
     pub alignment: u64 = 8u64
     /// Include a header row for CSV and TSV output.
     pub include_header: bool = true
+    /// When `inventories` is empty and `m.snapshots.has_inventory()`, read from `inv_dict`/`inv_idx`.
+    pub include_inventory: bool = true
 }
 
 pub fn ExportOptions.arrow_options(o: ExportOptions) -> arrow.IpcWriteOptions {
@@ -330,7 +332,7 @@ pub fn encode_match_bundle_ipc_with(
     opts: ExportOptions,
 ) -> Vec<u8> fails { ExportError } {
     try {
-        encode_match_bundle_ipc(m, st, datasets, inventories, opts.arrow_options())?
+        encode_match_bundle_ipc_opt(m, st, datasets, inventories, opts.include_inventory, opts.arrow_options())?
     } catch {
         e => fail ExportError.Arrow { err: e }
     }
@@ -345,7 +347,7 @@ pub fn encode_match_bundle_ipc_with_par(
     opts: ExportOptions,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { ExportError } {
     try {
-        encode_match_bundle_ipc_par(m, st, datasets, inventories, opts.arrow_options())?
+        encode_match_bundle_ipc_par_opt(m, st, datasets, inventories, opts.include_inventory, opts.arrow_options())?
     } catch {
         e => fail ExportError.Arrow { err: e }
     }
@@ -362,17 +364,31 @@ pub fn write_dataset_direct(
     arrow_opts: arrow.IpcWriteOptions,
     include_header: bool,
 ) needs { std.sys.Fs } fails { ExportError } {
+    write_dataset_direct_opt(out_dir, d, m, st, inventories, true, fmt, arrow_opts, include_header)?
+}
+
+pub fn write_dataset_direct_opt(
+    out_dir: str,
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+    fmt: ExportFormat,
+    arrow_opts: arrow.IpcWriteOptions,
+    include_header: bool,
+) needs { std.sys.Fs } fails { ExportError } {
     let bytes = match fmt {
         .Arrow => {
             try {
-                encode_dataset_ipc(d, m, st, inventories, arrow_opts)?
+                encode_dataset_ipc_opt(d, m, st, inventories, use_dict, arrow_opts)?
             } catch {
                 e => fail ExportError.Arrow { err: e }
             }
         }
-        .Csv => encode_dataset_csv(d, m, st, inventories, include_header)
-        .Tsv => encode_dataset_tsv(d, m, st, inventories, include_header)
-        .Jsonl => encode_dataset_jsonl(d, m, st, inventories)
+        .Csv => encode_dataset_csv_opt(d, m, st, inventories, use_dict, include_header)
+        .Tsv => encode_dataset_tsv_opt(d, m, st, inventories, use_dict, include_header)
+        .Jsonl => encode_dataset_jsonl_opt(d, m, st, inventories, use_dict)
     }
     let filename = "${d.name()}.${fmt.extension()}"
     try {
@@ -396,25 +412,25 @@ pub fn write_match(
     let ds = resolve_datasets(opts.datasets.view_of())
     match opts.format {
         .Arrow => {
-            write_match_arrow(out_dir, m, st, ds.view_of(), inventories, opts.arrow_options())?
+            write_match_arrow_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.arrow_options())?
         }
         .Csv => {
             try {
-                write_match_csv(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+                write_match_csv_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.include_header)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }
         }
         .Tsv => {
             try {
-                write_match_tsv(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+                write_match_tsv_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.include_header)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }
         }
         .Jsonl => {
             try {
-                write_match_jsonl(out_dir, m, st, ds.view_of(), inventories)?
+                write_match_jsonl_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }
@@ -434,25 +450,25 @@ pub fn write_match_par(
     let ds = resolve_datasets(opts.datasets.view_of())
     match opts.format {
         .Arrow => {
-            write_match_arrow_par(out_dir, m, st, ds.view_of(), inventories, opts.arrow_options())?
+            write_match_arrow_par_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.arrow_options())?
         }
         .Csv => {
             try {
-                write_match_csv_par(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+                write_match_csv_par_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.include_header)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }
         }
         .Tsv => {
             try {
-                write_match_tsv_par(out_dir, m, st, ds.view_of(), inventories, opts.include_header)?
+                write_match_tsv_par_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory, opts.include_header)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }
         }
         .Jsonl => {
             try {
-                write_match_jsonl_par(out_dir, m, st, ds.view_of(), inventories)?
+                write_match_jsonl_par_opt(out_dir, m, st, ds.view_of(), inventories, opts.include_inventory)?
             } catch {
                 e => fail ExportError.Io { err: e }
             }

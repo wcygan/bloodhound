@@ -129,3 +129,47 @@ test "damage follows victim health across missing attackers and resets per round
     assert rows.len() == 1 && rows[0].steamid == 1
     assert rows[0].utility_damage == 140 && rows[0].adr == 70.0
 }
+
+test "overtime rounds keep continuous numbering, economy, and player stats beyond round 24" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let samples: Vec<bloodhound.datasets.EconomySample> = []
+    for r in 0..30 {
+        let start = r.to_i32() * 100
+        let fe = start + 5
+        m.rounds.push(round_at(start, if (r % 2) == 0 { T } else { CT }))
+        // Halftime flip after round 12; OT side flip after round 27.
+        let p1_side: u8 = if r < 12 || (r >= 24 && r < 27) { 2 } else { 3 }
+        let p2_side: u8 = if p1_side == 2 { 3 } else { 2 }
+        let eq: i32 = if r == 0 || r == 12 { 800 } else if r >= 24 { 20000 } else { 4500 }
+        samples.push(bloodhound.datasets.EconomySample {
+            tick: fe, steamid: .Some(1), side: p1_side, equipment_value: eq,
+        })
+        samples.push(bloodhound.datasets.EconomySample {
+            tick: fe, steamid: .Some(2), side: p2_side, equipment_value: eq,
+        })
+        // One kill per round, alternating winner.
+        let att: u64 = if (r % 2) == 0 { 1 } else { 2 }
+        let vic: u64 = if att == 1 { 2 } else { 1 }
+        let side = if (r % 2) == 0 { T } else { CT }
+        m.kills.push(kill(start + 20, att, vic, side))
+        m.damages.push(damage(start + 20, 100, 0))
+        m.damages[r].attacker_steamid = .Some(att)
+        m.damages[r].victim_steamid = .Some(vic)
+        m.damages[r].weapon = "ak47"
+    }
+    let econ = bloodhound.datasets.summarize_economy_samples(m.rounds.view_of(), samples.view_of())
+    assert econ.len() == 60
+    assert econ[0].round_num == 1 && econ[0].buy_type == "pistol"
+    assert econ[24].round_num == 13 && econ[24].buy_type == "pistol"
+    // OT rounds 25..30 (even with side flip at 28) are NOT spuriously marked pistol.
+    assert econ[48].round_num == 25 && econ[48].buy_type == "full"
+    assert econ[54].round_num == 28 && econ[54].buy_type == "full"
+    assert econ[59].round_num == 30 && econ[59].equipment_value == 20000
+
+    let rows = stats(m)
+    assert rows.len() == 2
+    assert rows[0].rounds_played == 30 && rows[0].kills == 15 && rows[0].deaths == 15
+    assert rows[0].adr == 50.0
+    assert rows[1].rounds_played == 30 && rows[1].kills == 15 && rows[1].deaths == 15
+    assert rows[1].adr == 50.0
+}

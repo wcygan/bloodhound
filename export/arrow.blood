@@ -1236,11 +1236,22 @@ pub fn snapshots_batch(
     player_names: [str],
     inventories: [str],
 ) -> arrow.RecordBatch fails { arrow.Error } {
+    snapshots_batch_opt(snaps, player_names, inventories, true)?
+}
+
+pub fn snapshots_batch_opt(
+    snaps: bloodhound.datasets.PlayerTickSoA,
+    player_names: [str],
+    inventories: [str],
+    use_dict: bool,
+) -> arrow.RecordBatch fails { arrow.Error } {
     let n = snaps.len()
-    let has_inv = !inventories.is_empty()
-    if has_inv && inventories.len() != n {
+    let has_inv_override = !inventories.is_empty()
+    if has_inv_override && inventories.len() != n {
         fail arrow.Error.LengthMismatch
     }
+    let has_inv_dict = use_dict && !has_inv_override && snaps.has_inventory()
+    let has_inv = has_inv_override || has_inv_dict
     let sv = snaps.view_of()
 
     // Non-null contiguous i32 columns via Arrow's SIMD append_slice.
@@ -1403,7 +1414,7 @@ pub fn snapshots_batch(
     let inv_cap = if has_inv { n * 32u64 } else { 0u64 }
     let c_inv = arrow.StringBuilder.with_capacity(n, inv_cap)
 
-    if has_inv {
+    if has_inv_override {
         for i in 0u64..n {
             append_snapshot_name(mut c_name, sv.name_idx[i], player_names)?
             c_side.append_option(snapshot_side_opt(sv.side[i]))?
@@ -1411,6 +1422,23 @@ pub fn snapshots_batch(
             append_snapshot_weapon(mut c_pw, sv.primary_weapon[i])?
             append_snapshot_weapon(mut c_sw, sv.secondary_weapon[i])?
             c_inv.append(inventories[i])?
+        }
+    } else if has_inv_dict {
+        let inv_dict = sv.inv_dict
+        let inv_idx = sv.inv_idx
+        let dict_len = inv_dict.len()
+        for i in 0u64..n {
+            append_snapshot_name(mut c_name, sv.name_idx[i], player_names)?
+            c_side.append_option(snapshot_side_opt(sv.side[i]))?
+            append_snapshot_weapon(mut c_aw, sv.active_weapon[i])?
+            append_snapshot_weapon(mut c_pw, sv.primary_weapon[i])?
+            append_snapshot_weapon(mut c_sw, sv.secondary_weapon[i])?
+            let di = inv_idx[i].to_u64()
+            if di < dict_len {
+                c_inv.append(inv_dict[di])?
+            } else {
+                c_inv.append("")?
+            }
         }
     } else {
         for i in 0u64..n {
@@ -1454,6 +1482,16 @@ pub fn dataset_batch(
     st: [bloodhound.stats.PlayerStats],
     inventories: [str],
 ) -> arrow.RecordBatch fails { arrow.Error } {
+    dataset_batch_opt(d, m, st, inventories, true)?
+}
+
+pub fn dataset_batch_opt(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+) -> arrow.RecordBatch fails { arrow.Error } {
     match d {
         .Rounds => rounds_batch(m.rounds.view_of())?
         .Players => players_batch(m.players.view_of())?
@@ -1469,7 +1507,7 @@ pub fn dataset_batch(
         .Chat => chat_batch(m.chat.view_of())?
         .RoundEconomy => round_economy_batch(m.round_economy.view_of())?
         .PlayerStats => player_stats_batch(st)?
-        .Snapshots => snapshots_batch(m.snapshots, m.player_names.view_of(), inventories)?
+        .Snapshots => snapshots_batch_opt(m.snapshots, m.player_names.view_of(), inventories, use_dict)?
     }
 }
 
@@ -1569,6 +1607,17 @@ pub fn encode_dataset_ipc(
     batch_to_ipc_file(dataset_batch(d, m, st, inventories)?, opts)?
 }
 
+pub fn encode_dataset_ipc_opt(
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(dataset_batch_opt(d, m, st, inventories, use_dict)?, opts)?
+}
+
 /// Encode a single dataset as an Arrow IPC Streaming format byte vector.
 pub fn encode_dataset_stream_ipc(
     d: Dataset,
@@ -1588,11 +1637,22 @@ pub fn encode_match_ipc(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) -> Vec<(str, Vec<u8>)> fails { arrow.Error } {
+    encode_match_ipc_opt(m, st, datasets, inventories, true, opts)?
+}
+
+pub fn encode_match_ipc_opt(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) -> Vec<(str, Vec<u8>)> fails { arrow.Error } {
     let ds = resolve_datasets(datasets)
     let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(ds.len())
     for i in 0u64..ds.len() {
         let d = ds[i]
-        let bytes = encode_dataset_ipc(d, m, st, inventories, opts)?
+        let bytes = encode_dataset_ipc_opt(d, m, st, inventories, use_dict, opts)?
         out.push((d.name(), move bytes))
     }
     out
@@ -1607,10 +1667,21 @@ pub fn encode_match_ipc_par(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks } fails { arrow.Error } {
+    encode_match_ipc_par_opt(m, st, datasets, inventories, true, opts)?
+}
+
+pub fn encode_match_ipc_par_opt(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks } fails { arrow.Error } {
     let ds = resolve_datasets(datasets)
     let n = ds.len()
     if n <= 1u64 {
-        return encode_match_ipc(m, st, ds.view_of(), inventories, opts)?
+        return encode_match_ipc_opt(m, st, ds.view_of(), inventories, use_dict, opts)?
     }
     // Schedule largest tables first so grenades and snapshots start immediately.
     let order: Vec<u64> = Vec.with_capacity(n)
@@ -1621,7 +1692,7 @@ pub fn encode_match_ipc_par(
         if pa < pb { Ordering.Less } else if pa > pb { Ordering.Greater } else { Ordering.Equal }
     })
     let encoded = std.tasks.par_map_dynamic(order.view_of(), 1u64, { idx =>
-        try encode_dataset_ipc(ds[idx], m, st, inventories, opts)
+        try encode_dataset_ipc_opt(ds[idx], m, st, inventories, use_dict, opts)
     })
     let by_idx: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
     for _ in 0u64..n { by_idx.push(.None) }
@@ -1722,7 +1793,18 @@ pub fn encode_match_bundle_ipc(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) -> Vec<u8> fails { arrow.Error } {
-    let tables = encode_match_ipc(m, st, datasets, inventories, opts)?
+    encode_match_bundle_ipc_opt(m, st, datasets, inventories, true, opts)?
+}
+
+pub fn encode_match_bundle_ipc_opt(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> fails { arrow.Error } {
+    let tables = encode_match_ipc_opt(m, st, datasets, inventories, use_dict, opts)?
     pack_ipc_bundle(tables.view_of())
 }
 
@@ -1734,7 +1816,18 @@ pub fn encode_match_bundle_ipc_par(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { arrow.Error } {
-    let tables = encode_match_ipc_par(m, st, datasets, inventories, opts)?
+    encode_match_bundle_ipc_par_opt(m, st, datasets, inventories, true, opts)?
+}
+
+pub fn encode_match_bundle_ipc_par_opt(
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { arrow.Error } {
+    let tables = encode_match_ipc_par_opt(m, st, datasets, inventories, use_dict, opts)?
     pack_ipc_bundle(tables.view_of())
 }
 
@@ -1751,8 +1844,20 @@ pub fn write_dataset_arrow(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) needs { std.sys.Fs } fails { ExportError } {
+    write_dataset_arrow_opt(out_dir, d, m, st, inventories, true, opts)?
+}
+
+pub fn write_dataset_arrow_opt(
+    out_dir: str,
+    d: Dataset,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs } fails { ExportError } {
     let bytes = try {
-        encode_dataset_ipc(d, m, st, inventories, opts)?
+        encode_dataset_ipc_opt(d, m, st, inventories, use_dict, opts)?
     } catch {
         e => fail ExportError.Arrow { err: e }
     }
@@ -1773,6 +1878,18 @@ pub fn write_match_arrow(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) needs { std.sys.Fs } fails { ExportError } {
+    write_match_arrow_opt(out_dir, m, st, datasets, inventories, true, opts)?
+}
+
+pub fn write_match_arrow_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs } fails { ExportError } {
     try {
         std.sys.Fs.make_dir_all(out_dir)?
     } catch {
@@ -1780,7 +1897,7 @@ pub fn write_match_arrow(
     }
     let ds = resolve_datasets(datasets)
     for i in 0u64..ds.len() {
-        write_dataset_arrow(out_dir, ds[i], m, st, inventories, opts)?
+        write_dataset_arrow_opt(out_dir, ds[i], m, st, inventories, use_dict, opts)?
     }
 }
 
@@ -1794,6 +1911,18 @@ pub fn write_match_arrow_par(
     inventories: [str],
     opts: arrow.IpcWriteOptions,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    write_match_arrow_par_opt(out_dir, m, st, datasets, inventories, true, opts)?
+}
+
+pub fn write_match_arrow_par_opt(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    datasets: [Dataset],
+    inventories: [str],
+    use_dict: bool,
+    opts: arrow.IpcWriteOptions,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
     try {
         std.sys.Fs.make_dir_all(out_dir)?
     } catch {
@@ -1802,12 +1931,12 @@ pub fn write_match_arrow_par(
     let ds = schedule_datasets_lpt(datasets)
     if ds.len() <= 1u64 {
         for i in 0u64..ds.len() {
-            write_dataset_arrow(out_dir, ds[i], m, st, inventories, opts)?
+            write_dataset_arrow_opt(out_dir, ds[i], m, st, inventories, use_dict, opts)?
         }
         return
     }
     let results = std.tasks.par_map_dynamic(ds.view_of(), 1u64, { d =>
-        try write_dataset_arrow(out_dir, d, m, st, inventories, opts)
+        try write_dataset_arrow_opt(out_dir, d, m, st, inventories, use_dict, opts)
     })
     for r in results {
         match r {

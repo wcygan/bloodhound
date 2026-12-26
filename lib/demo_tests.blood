@@ -427,9 +427,11 @@ test "snapshot velocity preserves both fused multiply-add roundings" {
     let rows: Vec<bloodhound.datasets.PlayerTick> = []
     let ids: Map<str, u16> = Map.new()
     let names: Vec<str> = []
-    let inv: Vec<str> = []
+    let inv_idx: Vec<u32> = []
+    let inv_dict: Vec<str> = []
+    let inv_map: Map<str, u32> = Map.new()
     let inv_cache: Vec<CachedSnapInv> = []
-    emit_player_tick(world, 0, mut rows, mut ids, mut names, false, mut inv, mut inv_cache)
+    emit_player_tick(world, 0, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut inv_cache)
     assert std.f32.to_bits(rows[0].velocity) == 0x435EEA07
 }
 
@@ -473,8 +475,9 @@ test "compact economy matches full snapshots with side changes and missing ident
             reason_name: "", is_knife_round: i == 3,
         })
         for tick in [t, t+10, t+20] {
+            let inv_map: Map<str, u32> = Map.new()
             let inv_cache: Vec<CachedSnapInv> = []
-            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names, false, mut full.inventory, mut inv_cache)
+            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names, false, mut full.inv_idx, mut full.inv_dict, mut inv_map, mut inv_cache)
             flush_snapshot_rows(mut full, mut batch)
             let pending: Vec<BoundaryEconomy> = []
             capture_boundary_economy(world, tick, true, mut pending)
@@ -731,7 +734,8 @@ test "reload status bit helpers match Option<bool> semantics" {
     assert m.snapshots.is_reloading_at(0) == .Some(true)
     assert m.snapshots.is_silent_reloading_at(0) == .Some(false)
 
-    m.snapshots.inventory.push("m4a1_silencer,usp_silencer,knife_kukri,flashbang,flashbang")
+    m.snapshots.inv_dict.push("m4a1_silencer,usp_silencer,knife_kukri,flashbang,flashbang")
+    m.snapshots.inv_idx.push(0)
     assert m.snapshots.has_inventory()
     let ps = m.player_state_at(0)
     assert ps.name == .Some("alice")
@@ -754,24 +758,33 @@ test "snapshot merge preserves opt-in inventory order and duplicates" {
     }
     let a = bloodhound.datasets.PlayerTickSoA.with_capacity(2)
     a.push(base)
-    a.inventory.push("ak47,glock,knife_skeleton")
+    a.inv_dict.push("ak47,glock,knife_skeleton")
+    a.inv_idx.push(0)
     base.tick = 2
     a.push(base)
-    a.inventory.push("flashbang,flashbang")
+    a.inv_dict.push("flashbang,flashbang")
+    a.inv_idx.push(1)
 
-    let b = bloodhound.datasets.PlayerTickSoA.with_capacity(1)
+    let b = bloodhound.datasets.PlayerTickSoA.with_capacity(2)
     base.tick = 3
     b.push(base)
-    b.inventory.push("knife_kukri,c4")
+    b.inv_dict.push("knife_kukri,c4")
+    b.inv_idx.push(0)
+    base.tick = 4
+    b.push(base)
+    b.inv_dict.push("flashbang,flashbang")
+    b.inv_idx.push(1)
 
-    let dst = bloodhound.datasets.PlayerTickSoA.with_capacity(3)
+    let dst = bloodhound.datasets.PlayerTickSoA.with_capacity(4)
     dst.append_move_remapped(move a, [0])
     dst.append_move_remapped(move b, [0])
     assert dst.has_inventory()
-    assert dst.inventory.len() == 3
+    assert dst.inv_idx.len() == 4
+    assert dst.inv_dict.len() == 3
     assert dst.inventory_at(0) == "ak47,glock,knife_skeleton"
     assert dst.inventory_at(1) == "flashbang,flashbang"
     assert dst.inventory_at(2) == "knife_kukri,c4"
+    assert dst.inventory_at(3) == "flashbang,flashbang"
 }
 
 priv fn add_test_weapon(mut w: bloodhound.entity.EntityWorld, slot: u64, pool: i16, wid: u8) {
@@ -805,28 +818,120 @@ test "snapshot inventory cache tracks additions, in-place swaps, and empties" {
     let rows: Vec<bloodhound.datasets.PlayerTick> = []
     let ids: Map<str, u16> = Map.new()
     let names: Vec<str> = []
-    let inv: Vec<str> = []
+    let inv_idx: Vec<u32> = []
+    let inv_dict: Vec<str> = []
+    let inv_map: Map<str, u32> = Map.new()
     let cache: Vec<CachedSnapInv> = []
 
     // Initial build
-    emit_player_tick(w, 1, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    emit_player_tick(w, 1, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
     // Cache hit with identical loadout
-    emit_player_tick(w, 2, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    emit_player_tick(w, 2, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
     // Weapon added
     w.pawns[0].weapon_count = 3
     w.pawns[0].weapons[2] = 4 | (1 << 14)
-    emit_player_tick(w, 3, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    emit_player_tick(w, 3, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
     // In-place weapon ID swap with same count
     w.weapons[1].base_wpn_id = bloodhound.tables.WPN_AWP
-    emit_player_tick(w, 4, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    emit_player_tick(w, 4, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
     // Empty inventory
     w.pawns[0].weapon_count = 0
-    emit_player_tick(w, 5, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    emit_player_tick(w, 5, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    // Re-equip initial loadout — must reuse existing dictionary entry
+    w.pawns[0].weapon_count = 2
+    w.weapons[1].base_wpn_id = bloodhound.tables.WPN_AK47
+    emit_player_tick(w, 6, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
 
-    assert inv.len() == 5
-    assert inv[0] == "glock,ak47"
-    assert inv[1] == "glock,ak47"
-    assert inv[2] == "glock,ak47,smokegrenade"
-    assert inv[3] == "glock,awp,smokegrenade"
-    assert inv[4] == ""
+    assert inv_idx.len() == 6
+    assert inv_dict.len() == 4
+    assert inv_idx[0] == inv_idx[1] && inv_idx[0] == inv_idx[5]
+    assert inv_dict[inv_idx[0].to_u64()] == "glock,ak47"
+    assert inv_dict[inv_idx[1].to_u64()] == "glock,ak47"
+    assert inv_dict[inv_idx[2].to_u64()] == "glock,ak47,smokegrenade"
+    assert inv_dict[inv_idx[3].to_u64()] == "glock,awp,smokegrenade"
+    assert inv_dict[inv_idx[4].to_u64()] == ""
+    assert inv_dict[inv_idx[5].to_u64()] == "glock,ak47"
+}
+
+test "chat decoder handles SayText, SayText2, and SayTextChannel edge cases" {
+    // 117 = UM_SayText and 305 = CS_UM_SayText with trailing newline and missing entity_index.
+    let st_types: [u32; 2] = [117, 305]
+    for mt in st_types {
+        let .Some(cm) = decode_chat_raw(42, mt, b"\x12\x09hi\nthere\n") else { assert false; return }
+        assert cm.tick == 42 && cm.entity_index.is_none()
+        assert cm.name.is_none() && cm.channel.is_none()
+        assert cm.message == "hi\nthere\n"
+
+        // Positive entity_index and tab/carriage return/backslash preservation.
+        let .Some(cm2) = decode_chat_raw(43, mt, b"\x08\x05\x12\x04a\tb\\") else { assert false; return }
+        assert cm2.entity_index == .Some(5) && cm2.message == "a\tb\\"
+
+        // Truncated varint length returns None rather than panicking.
+        assert decode_chat_raw(44, mt, b"\x12\x05ab").is_none()
+    }
+
+    // 118 = UM_SayText2 and 306 = CS_UM_SayText2.
+    let st2_types: [u32; 2] = [118, 306]
+    for mt in st2_types {
+        let payload = b"\x08\x09\x10\x01\x1a\x10Cstrike_Chat_All\x22\x05Alice\x2a\x05gg\r\n!"
+        let .Some(cm) = decode_chat_raw(100, mt, payload) else { assert false; return }
+        assert cm.tick == 100 && cm.entity_index == .Some(9)
+        assert cm.channel == .Some("Cstrike_Chat_All")
+        assert cm.name == .Some("Alice")
+        assert cm.message == "gg\r\n!"
+
+        // Empty optional string fields collapse to None.
+        let empty_opts = b"\x08\x03\x1a\x00\x22\x00\x2a\x02ok"
+        let .Some(cm_e) = decode_chat_raw(101, mt, empty_opts) else { assert false; return }
+        assert cm_e.entity_index == .Some(3) && cm_e.channel.is_none()
+        assert cm_e.name.is_none() && cm_e.message == "ok"
+
+        // Malformed payload returns None.
+        assert decode_chat_raw(102, mt, b"\x2a\x0ashort").is_none()
+    }
+
+    // 119 = UM_SayTextChannel.
+    let .Some(ch) = decode_chat_raw(200, 119, b"\x08\x07\x10\x02\x1a\x04team") else { assert false; return }
+    assert ch.tick == 200 && ch.entity_index == .Some(7)
+    assert ch.channel == .Some("2") && ch.name.is_none() && ch.message == "team"
+    assert decode_chat_raw(201, 119, b"\x1a\x08bad").is_none()
+
+    // Non-chat message type is ignored.
+    assert decode_chat_raw(202, 40, b"\x12\x02hi").is_none()
+}
+
+test "round rollback during overtime drops rolled-back rounds and resets freeze" {
+    let rows: Vec<bloodhound.datasets.Round> = []
+    let start: Option<i32> = .Some(2400)
+    let freeze_end: Option<i32> = .Some(2450)
+    // Complete OT round 25, enter round 26 freeze, complete round 26.
+    assert !reconcile_round_edge(mut rows, keyframe_rules(2500, 25, false), 24, false, mut start, mut freeze_end)
+    assert reconcile_round_edge(mut rows, keyframe_rules(2520, 25, true), 25, false, mut start, mut freeze_end)
+    assert reconcile_round_edge(mut rows, keyframe_rules(2560, 25, false), 25, true, mut start, mut freeze_end)
+    assert !reconcile_round_edge(mut rows, keyframe_rules(2700, 26, false), 25, false, mut start, mut freeze_end)
+    assert rows.len() == 2 && rows[0].round_num == 25 && rows[1].round_num == 26
+
+    // mp_backup_restore rolls total_rounds back to 24 inside freeze period.
+    assert reconcile_round_edge(mut rows, keyframe_rules(2750, 24, true), 26, true, mut start, mut freeze_end)
+    assert rows.is_empty()
+    assert start == .Some(2750) && freeze_end.is_none()
+
+    // Replay round 25 cleanly after backup restore.
+    assert reconcile_round_edge(mut rows, keyframe_rules(2800, 24, false), 24, true, mut start, mut freeze_end)
+    assert !reconcile_round_edge(mut rows, keyframe_rules(2950, 25, false), 24, false, mut start, mut freeze_end)
+    assert rows.len() == 1 && rows[0].round_num == 25
+    assert rows[0].start_tick == .Some(2750) && rows[0].freeze_end_tick == .Some(2800)
+    assert rows[0].end_tick == 2950
+}
+
+test "demo preparation rejects truncated headers and invalid magic" {
+    provide { std.tasks.PoolTasks } {
+        let short: [u8; 4] = [80, 66, 68, 69]
+        let .Err(e1) = try prepare_demo_par(short) else { assert false; return }
+        assert e1 is bloodhound.error.Error.Parse { .. }
+
+        let bad_magic: [u8; 16] = [0; 16]
+        let .Err(e2) = try prepare_demo_par(bad_magic) else { assert false; return }
+        assert e2 is bloodhound.error.Error.InvalidMagic { .. }
+    }
 }

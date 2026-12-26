@@ -82,15 +82,12 @@ priv fn write_selected_tables(
     if datasets.is_empty() {
         return .Ok(())
     }
-    let inv: [str] = if with_inventory && m.snapshots.has_inventory() {
-        m.snapshots.inventory.view_of()
-    } else {
-        []
-    }
+    let inv: [str] = []
     let opts = bloodhound.export.ExportOptions {
         format: exp_fmt,
         datasets: move datasets,
         include_header: true,
+        include_inventory: with_inventory,
     }
     let res = try bloodhound.export.write_match(out_dir, m, st, inv, opts)
     match res {
@@ -122,15 +119,12 @@ priv fn write_selected_tables_par(
     if datasets.is_empty() {
         return .Ok(())
     }
-    let inv: [str] = if with_inventory && m.snapshots.has_inventory() {
-        m.snapshots.inventory.view_of()
-    } else {
-        []
-    }
+    let inv: [str] = []
     let opts = bloodhound.export.ExportOptions {
         format: exp_fmt,
         datasets: move datasets,
         include_header: true,
+        include_inventory: with_inventory,
     }
     let res = try bloodhound.export.write_match_par(out_dir, m, st, inv, opts)
     match res {
@@ -438,17 +432,14 @@ priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.S
                     match items[job.item_idx].result {
                         .Err(_) => std.Result<(), bloodhound.export.ExportError>.Ok { value: () }
                         .Ok(m) => {
-                            let inv: [str] = if opts.with_inventory && m.snapshots.has_inventory() {
-                                m.snapshots.inventory.view_of()
-                            } else {
-                                []
-                            }
-                            try bloodhound.export.write_dataset_direct(
+                            let inv: [str] = []
+                            try bloodhound.export.write_dataset_direct_opt(
                                 targets[job.item_idx],
                                 job.dataset,
                                 m,
                                 stats_by_item[job.item_idx].view_of(),
                                 inv,
+                                opts.with_inventory,
                                 exp_fmt,
                                 arrow_opts,
                                 true,

@@ -170,8 +170,9 @@ priv fn dump_chat(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sy
     for i in 0..m.chat.len() {
         let c = m.chat[i]
         bch.push_str("${c.tick}\t"); push_opt_i32(mut bch, c.entity_index); bch.push_str("\t")
-        push_opt_str(mut bch, c.name); bch.push_str("\t${c.message}\t")
-        push_opt_str(mut bch, c.channel); bch.push_str("\n")
+        push_tsv_escaped_opt_str(mut bch, c.name); bch.push_str("\t")
+        push_tsv_escaped_str(mut bch, c.message); bch.push_str("\t")
+        push_tsv_escaped_opt_str(mut bch, c.channel); bch.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/chat.tsv", std.bytes.Bytes.into_vec(move bch))?
 }

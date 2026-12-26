@@ -1769,16 +1769,26 @@ priv fn flush_snapshot_rows(
     rows.clear()
 }
 
-// Per-pawn-slot cached comma-separated inventory string for DS_SNAP_INVENTORY.
+// Per-pawn-slot cached inventory dictionary index for DS_SNAP_INVENTORY.
 // Invalidated whenever the slot's resolved weapon-ID sequence changes.
+// `dict_idx == std.u32.MAX` marks an unpopulated slot.
 priv struct CachedSnapInv {
     len: u8
     wids: [u8; 64]
-    text: str
+    dict_idx: u32
 }
 
 priv fn CachedSnapInv.empty() -> CachedSnapInv {
-    CachedSnapInv { len: 0, wids: [0; 64], text: "" }
+    CachedSnapInv { len: 0, wids: [0; 64], dict_idx: std.u32.MAX }
+}
+
+@inline(always)
+priv fn intern_inv_str(move s: str, mut ids: Map<str, u32>, mut dict: Vec<str>) -> u32 {
+    if ids.lookup(s) is .Some(id) { return id }
+    let id = dict.len().to_u32()
+    ids.insert(s.clone(), id)
+    dict.push(move s)
+    id
 }
 
 priv fn emit_player_tick(
@@ -1788,7 +1798,9 @@ priv fn emit_player_tick(
     mut name_map: Map<str, u16>,
     mut names: Vec<str>,
     want_inv: bool,
-    mut inv_out: Vec<str>,
+    mut inv_idx_out: Vec<u32>,
+    mut inv_dict: Vec<str>,
+    mut inv_map: Map<str, u32>,
     mut inv_cache: Vec<CachedSnapInv>,
 ) {
     let pawns = w.pawns.view_of()
@@ -1847,7 +1859,7 @@ priv fn emit_player_tick(
         let inv_mask: u64 = 0
         let w_len: u8 = 0
         let cur_wids: [u8; 64] = [0; 64]
-        let inv_match = want_inv && pi < inv_cache.len()
+        let inv_match = want_inv && pi < inv_cache.len() && inv_cache[pi].dict_idx != std.u32.MAX
         let wcnt = p.weapon_count.to_u64()
         for k in 0..wcnt {
             let wh = p.weapons[k]
@@ -1883,23 +1895,28 @@ priv fn emit_player_tick(
                 inv_cache.push(CachedSnapInv.empty())
             }
             if !inv_match || inv_cache[pi].len != w_len {
-                let buf = std.bytes.Bytes.with_capacity(96)
-                for k in 0..w_len.to_u64() {
-                    let wname = bloodhound.tables.weapon_name_by_id(cur_wids[k])
-                    if !wname.is_empty() {
-                        if !buf.is_empty() { buf.push_byte(',') }
-                        buf.push_str(wname)
+                let text: str = if w_len == 0 {
+                    ""
+                } else {
+                    let buf = std.bytes.Bytes.with_capacity(96)
+                    for k in 0..w_len.to_u64() {
+                        let wname = bloodhound.tables.weapon_name_by_id(cur_wids[k])
+                        if !wname.is_empty() {
+                            if !buf.is_empty() { buf.push_byte(',') }
+                            buf.push_str(wname)
+                        }
+                        inv_cache[pi].wids[k] = cur_wids[k]
                     }
-                    inv_cache[pi].wids[k] = cur_wids[k]
+                    let tr = try buf.to_str()
+                    match move tr {
+                        .Ok(s) => move s
+                        .Err(std.Malformed { .. }) => ""
+                    }
                 }
                 inv_cache[pi].len = w_len
-                let tr = try buf.to_str()
-                inv_cache[pi].text = match move tr {
-                    .Ok(s) => move s
-                    .Err(std.Malformed { .. }) => ""
-                }
+                inv_cache[pi].dict_idx = intern_inv_str(move text, mut inv_map, mut inv_dict)
             }
-            inv_out.push(inv_cache[pi].text.clone())
+            inv_idx_out.push(inv_cache[pi].dict_idx)
         }
         if p.has_grenade_ammo[0] { he_g = p.grenade_ammo[0] }
         if p.has_grenade_ammo[1] { fl_g = p.grenade_ammo[1] }
@@ -2021,6 +2038,7 @@ priv struct SegState {
     name_map: Map<str, u16>
     snapshot_rows: Vec<bloodhound.datasets.PlayerTick>
     player_names: Vec<str>
+    inv_map: Map<str, u32>
     snap_inv_cache: Vec<CachedSnapInv>
 
     prev_flash: Map<bloodhound.entity.EntityId, f32>
@@ -2757,7 +2775,11 @@ priv fn flush_tick(
 
     // 7. Player snapshots
     if take_snapshot {
-        emit_player_tick(s.world, tick, mut s.snapshot_rows, mut s.name_map, mut s.player_names, s.want_snap_inv, mut s.snapshots.inventory, mut s.snap_inv_cache)
+        emit_player_tick(
+            s.world, tick, mut s.snapshot_rows, mut s.name_map, mut s.player_names,
+            s.want_snap_inv, mut s.snapshots.inv_idx, mut s.snapshots.inv_dict,
+            mut s.inv_map, mut s.snap_inv_cache,
+        )
         if s.snapshot_rows.len() >= SNAPSHOT_BLOCK {
             flush_snapshot_rows(mut s.snapshots, mut s.snapshot_rows)
         }
@@ -2885,6 +2907,7 @@ pub fn decode_segment_worker(
         // A tick contributes up to 64 actors before the next flush.
         snapshot_rows: Vec.with_capacity(std.num.min(snap_reserve, SNAPSHOT_BLOCK + 64)),
         player_names: [],
+        inv_map: Map.new(),
         snap_inv_cache: [],
 
         prev_flash: Map.new(),
@@ -2914,7 +2937,7 @@ pub fn decode_segment_worker(
         tick_dets: Vec.with_capacity(8),
     }
     if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
-        st.snapshots.inventory = Vec.with_capacity(snap_reserve)
+        st.snapshots.inv_idx = Vec.with_capacity(snap_reserve)
     }
 
     let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
@@ -3153,6 +3176,8 @@ priv fn join_column<T: std.Copy>(
 priv fn join_snapshots(
     parts: [bloodhound.datasets.PlayerTickSoA], total: u64,
 ) -> bloodhound.datasets.PlayerTickSoA needs { std.tasks.Tasks } {
+    let inv_total: u64 = 0
+    for p in parts { inv_total += p.inv_idx.len() }
     scope {
         let tick = fork { join_column<i32>(parts, total, { p => p.tick }) }
         let steamid = fork { join_column<u64>(parts, total, { p => p.steamid }) }
@@ -3186,6 +3211,9 @@ priv fn join_snapshots(
         let flash_duration = fork { join_column<f32>(parts, total, { p => p.flash_duration }) }
         let name_idx = fork { join_column<u16>(parts, total, { p => p.name_idx }) }
         let inventory_mask = fork { join_column<u64>(parts, total, { p => p.inventory_mask }) }
+        let inv_idx = fork {
+            if inv_total == 0 { [] } else { join_column<u32>(parts, inv_total, { p => p.inv_idx }) }
+        }
         bloodhound.datasets.PlayerTickSoA {
             tick: std.tasks.Task.join_ok(move tick),
             steamid: std.tasks.Task.join_ok(move steamid),
@@ -3219,7 +3247,8 @@ priv fn join_snapshots(
             flash_duration: std.tasks.Task.join_ok(move flash_duration),
             name_idx: std.tasks.Task.join_ok(move name_idx),
             inventory_mask: std.tasks.Task.join_ok(move inventory_mask),
-            inventory: [],
+            inv_dict: [],
+            inv_idx: std.tasks.Task.join_ok(move inv_idx),
         }
     }
 }
@@ -3567,7 +3596,6 @@ pub fn merge_segment_outs(
     // samples use the ordinary serial path and release each part early.
     let parallel_snaps = !single && max_workers > 1 && tot_snaps >= 65_536 && std.tasks.Tasks.width() > 1
     let snapshot_parts: Vec<bloodhound.datasets.PlayerTickSoA> = Vec.with_capacity(if parallel_snaps { n_plan } else { 0 })
-    let snap_inv: Vec<str> = if parallel_snaps && want_inv { Vec.with_capacity(tot_snaps) } else { [] }
     let out = bloodhound.datasets.MatchData.empty()
     if !single {
         out.grenades = Vec.with_capacity(tot_grenades)
@@ -3576,7 +3604,7 @@ pub fn merge_segment_outs(
         out.damages = Vec.with_capacity(tot_damages)
         if !parallel_snaps {
             out.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(tot_snaps)
-            if want_inv { out.snapshots.inventory = Vec.with_capacity(tot_snaps) }
+            if want_inv { out.snapshots.inv_idx = Vec.with_capacity(tot_snaps) }
         }
     }
     out.map_name = prep.header.map_name.clone()
@@ -3586,6 +3614,8 @@ pub fn merge_segment_outs(
     let merged_weapon: Map<u32, u8> = Map.new()
     let merged_players: Map<bloodhound.entity.EntityId, bloodhound.datasets.Player> = Map.new()
     let global_name_map: Map<str, u16> = Map.new()
+    let global_inv_map: Map<str, u32> = Map.new()
+    let global_inv_dict: Vec<str> = []
     let all_econ_samples: Vec<bloodhound.datasets.EconomySample> = Vec.with_capacity(tot_econ)
 
     // Cross-segment boundary tracking
@@ -3858,23 +3888,39 @@ pub fn merge_segment_outs(
         append_rows(mut out.shots, move part.shots, single)
         out.chat.append_move(move part.chat)
 
-        if parallel_snaps {
-            if want_inv && !part.snapshots.inventory.is_empty() {
-                snap_inv.append_move(std.mem.take(mut part.snapshots.inventory))
+        let inv_remap: Vec<u32> = []
+        if want_inv && !part.snapshots.inv_dict.is_empty() {
+            if global_inv_dict.is_empty() {
+                global_inv_dict = std.mem.take(mut part.snapshots.inv_dict)
+                if !single {
+                    for di in 0..global_inv_dict.len() {
+                        global_inv_map.insert(global_inv_dict[di].clone(), di.to_u32())
+                    }
+                }
+            } else {
+                let src_dict = std.mem.take(mut part.snapshots.inv_dict)
+                inv_remap = Vec.with_capacity(src_dict.len())
+                for s in move src_dict {
+                    inv_remap.push(intern_inv_str(move s, mut global_inv_map, mut global_inv_dict))
+                }
             }
-            // An empty destination remaps names in place and takes
+        }
+        if parallel_snaps {
+            // An empty destination remaps names and inventory indices in place and takes
             // ownership of the columns without copying their contents.
             let rows = bloodhound.datasets.PlayerTickSoA.new()
-            rows.append_move_remapped(move part.snapshots, remap.view_of())
+            rows.append_move_remapped_with_inv(move part.snapshots, remap.view_of(), inv_remap.view_of())
             snapshot_parts.push(move rows)
         } else {
-            out.snapshots.append_move_remapped(move part.snapshots, remap.view_of())
+            out.snapshots.append_move_remapped_with_inv(move part.snapshots, remap.view_of(), inv_remap.view_of())
         }
         si += 1
     }
     if parallel_snaps {
         out.snapshots = join_snapshots(snapshot_parts.view_of(), tot_snaps)
-        if want_inv { out.snapshots.inventory = move snap_inv }
+    }
+    if want_inv {
+        out.snapshots.inv_dict = move global_inv_dict
     }
     order_item_events(mut out.item_events)
 

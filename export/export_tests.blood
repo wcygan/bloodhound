@@ -220,7 +220,7 @@ test "snapshots Arrow IPC preserves reload flags, nulls, and inventory" {
     assert(inv_col.null_count() == 0u64)
     assert(side_col.null_count() == 1u64)
 
-    // Without inventories, inventory column is all null while schema stays 40 cols
+    // Without explicit override or dict column, inventory is all null while schema stays 40 cols
     let empty_inv: Vec<str> = []
     let .Ok(raw2) = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), empty_inv.view_of(), arrow.IpcWriteOptions {}) else {
         assert(false)
@@ -231,10 +231,86 @@ test "snapshots Arrow IPC preserves reload flags, nulls, and inventory" {
     let .Some(inv_col2) = b2[0u64].column_by_name("inventory") else { assert(false); return }
     assert(inv_col2.null_count() == 2u64)
 
+    // With dictionary-encoded inv_dict/inv_idx and empty override, exporters read directly from dict
+    m.snapshots.inv_dict.push("ak47,usp_silencer,knife,hegrenade,flashbang,flashbang")
+    m.snapshots.inv_dict.push("")
+    m.snapshots.inv_idx.push(0u32)
+    m.snapshots.inv_idx.push(1u32)
+    let .Ok(raw_dict) = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), empty_inv.view_of(), arrow.IpcWriteOptions {}) else {
+        assert(false)
+        return
+    }
+    let .Ok((_, b_dict)) = try arrow.read_file(raw_dict.view_of()) else { assert(false); return }
+    let .Some(inv_col_dict) = b_dict[0u64].column_by_name("inventory") else { assert(false); return }
+    assert(inv_col_dict.null_count() == 0u64)
+    let csv_dict = encode_dataset_csv(.Snapshots, m, st.view_of(), empty_inv.view_of(), true)
+    let .Ok(csv_s) = try std.text.from_utf8(csv_dict) else { assert(false); return }
+    assert(csv_s.contains("ak47,usp_silencer,knife,hegrenade,flashbang,flashbang"))
+    let jsonl_dict = encode_dataset_jsonl(.Snapshots, m, st.view_of(), empty_inv.view_of())
+    let .Ok(jsonl_s) = try std.text.from_utf8(jsonl_dict) else { assert(false); return }
+    assert(jsonl_s.contains("\"inventory\":\"ak47,usp_silencer,knife,hegrenade,flashbang,flashbang\""))
+    assert(jsonl_s.contains("\"inventory\":\"\""))
+
     // Mismatched inventory length fails closed
     let short_inv: Vec<str> = ["ak47"]
     let bad = try encode_snapshots_ipc(m.snapshots, m.player_names.view_of(), short_inv.view_of(), arrow.IpcWriteOptions {})
     assert(bad.is_err())
+}
+
+test "include_inventory false suppresses dict inventory in Arrow, JSONL, CSV, TSV, and bundles" {
+    let (m, st, _) = sample_match()
+    m.snapshots.inv_dict.push("ak47,usp_silencer,knife,hegrenade,flashbang,flashbang")
+    m.snapshots.inv_dict.push("")
+    m.snapshots.inv_idx.push(0u32)
+    m.snapshots.inv_idx.push(1u32)
+    assert(m.snapshots.has_inventory())
+    let empty_inv: Vec<str> = []
+
+    // Arrow direct
+    let .Ok(raw_arrow) = try encode_dataset_ipc_opt(
+        .Snapshots, m, st.view_of(), empty_inv.view_of(), false, arrow.IpcWriteOptions {},
+    ) else { assert(false); return }
+    let .Ok((_, ba)) = try arrow.read_file(raw_arrow.view_of()) else { assert(false); return }
+    let .Some(inv_a) = ba[0u64].column_by_name("inventory") else { assert(false); return }
+    assert(inv_a.null_count() == 2u64)
+
+    // JSONL
+    let jsonl_bytes = encode_dataset_jsonl_opt(.Snapshots, m, st.view_of(), empty_inv.view_of(), false)
+    let .Ok(jsonl_s) = try std.text.from_utf8(jsonl_bytes) else { assert(false); return }
+    assert(jsonl_s.contains("\"inventory\":null"))
+    assert(!jsonl_s.contains("usp_silencer,knife"))
+
+    // CSV & TSV emit empty inventory field
+    let csv_bytes = encode_dataset_csv_opt(.Snapshots, m, st.view_of(), empty_inv.view_of(), false, true)
+    let .Ok(csv_s) = try std.text.from_utf8(csv_bytes) else { assert(false); return }
+    let csv_lines = csv_s.lines()
+    assert(csv_lines.len() == 3u64 && csv_lines[1u64].ends_with(","))
+    assert(!csv_s.contains("usp_silencer,knife"))
+
+    let tsv_bytes = encode_dataset_tsv_opt(.Snapshots, m, st.view_of(), empty_inv.view_of(), false, true)
+    let .Ok(tsv_s) = try std.text.from_utf8(tsv_bytes) else { assert(false); return }
+    let tsv_lines = tsv_s.lines()
+    assert(tsv_lines.len() == 3u64 && tsv_lines[1u64].ends_with("\t"))
+    assert(!tsv_s.contains("usp_silencer,knife"))
+
+    // Bundle encoders (serial and parallel) honor ExportOptions.include_inventory = false
+    let no_inv_opts = ExportOptions { format: .Arrow, include_inventory: false }
+    let .Ok(bundle_seq) = try encode_match_bundle_ipc_with(
+        m, st.view_of(), [.Snapshots], empty_inv.view_of(), no_inv_opts,
+    ) else { assert(false); return }
+    let bv = bundle_seq.view_of()
+    let data_off = std.bytes.load_u64_le(bv, 20u64)
+    let data_len = std.bytes.load_u64_le(bv, 28u64)
+    let .Ok((_, bb)) = try arrow.read_file(bv[data_off..data_off + data_len]) else { assert(false); return }
+    let .Some(inv_b) = bb[0u64].column_by_name("inventory") else { assert(false); return }
+    assert(inv_b.null_count() == 2u64)
+
+    provide { std.tasks.PoolTasks } {
+        let .Ok(bundle_par) = try encode_match_bundle_ipc_with_par(
+            m, st.view_of(), [.Snapshots], empty_inv.view_of(), no_inv_opts,
+        ) else { assert(false); return }
+        assert(bundle_par == bundle_seq)
+    }
 }
 
 test "Arrow IPC stream format and LZ4 compression round-trip" {

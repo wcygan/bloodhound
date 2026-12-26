@@ -405,8 +405,10 @@ pub struct PlayerTickSoA {
     pub flash_duration: Vec<f32>
     pub name_idx: Vec<u16>
     pub inventory_mask: Vec<u64>
-    /// Opt-in exact slot-ordered comma-separated inventory strings (empty unless DS_SNAP_INVENTORY is set).
-    pub inventory: Vec<str>
+    /// Dictionary of unique slot-ordered inventory strings (empty unless DS_SNAP_INVENTORY is set).
+    pub inv_dict: Vec<str>
+    /// Per-snapshot index into `inv_dict` (empty unless DS_SNAP_INVENTORY is set).
+    pub inv_idx: Vec<u32>
 }
 
 pub struct PlayerTickSoAView {
@@ -442,7 +444,8 @@ pub struct PlayerTickSoAView {
     pub flash_duration: [f32]
     pub name_idx: [u16]
     pub inventory_mask: [u64]
-    pub inventory: [str]
+    pub inv_dict: [str]
+    pub inv_idx: [u32]
 }
 
 pub fn PlayerTickSoA.new() -> PlayerTickSoA {
@@ -454,7 +457,7 @@ pub fn PlayerTickSoA.new() -> PlayerTickSoA {
         active_weapon: [], primary_weapon: [], secondary_weapon: [],
         he_grenades: [], flashbangs: [], smoke_grenades: [], fire_grenades: [], decoy_grenades: [],
         status_bits: [], flash_duration: [], name_idx: [], inventory_mask: [],
-        inventory: [],
+        inv_dict: [], inv_idx: [],
     }
 }
 
@@ -476,7 +479,7 @@ pub fn PlayerTickSoA.with_capacity(cap: u64) -> PlayerTickSoA {
         decoy_grenades: Vec.with_capacity(cap),
         status_bits: Vec.with_capacity(cap), flash_duration: Vec.with_capacity(cap),
         name_idx: Vec.with_capacity(cap), inventory_mask: Vec.with_capacity(cap),
-        inventory: [],
+        inv_dict: [], inv_idx: [],
     }
 }
 
@@ -532,7 +535,7 @@ pub fn PlayerTickSoA.view_of(s: PlayerTickSoA) -> PlayerTickSoAView {
         decoy_grenades: s.decoy_grenades.view_of(),
         status_bits: s.status_bits.view_of(), flash_duration: s.flash_duration.view_of(),
         name_idx: s.name_idx.view_of(), inventory_mask: s.inventory_mask.view_of(),
-        inventory: s.inventory.view_of(),
+        inv_dict: s.inv_dict.view_of(), inv_idx: s.inv_idx.view_of(),
     }
 }
 
@@ -588,22 +591,28 @@ pub fn PlayerTickSoAView.is_silent_reloading_at(v: PlayerTickSoAView, i: u64) ->
 
 @inline(always)
 pub fn PlayerTickSoA.has_inventory(s: PlayerTickSoA) -> bool {
-    !s.tick.is_empty() && s.inventory.len() == s.tick.len()
+    !s.tick.is_empty() && s.inv_idx.len() == s.tick.len()
 }
 
 @inline(always)
 pub fn PlayerTickSoAView.has_inventory(v: PlayerTickSoAView) -> bool {
-    !v.tick.is_empty() && v.inventory.len() == v.tick.len()
+    !v.tick.is_empty() && v.inv_idx.len() == v.tick.len()
 }
 
 @inline(always)
 pub fn PlayerTickSoA.inventory_at(s: PlayerTickSoA, i: u64) -> str {
-    if i < s.inventory.len() { s.inventory[i].clone() } else { "" }
+    if i < s.inv_idx.len() {
+        let di = s.inv_idx[i].to_u64()
+        if di < s.inv_dict.len() { s.inv_dict[di].clone() } else { "" }
+    } else { "" }
 }
 
 @inline(always)
 pub fn PlayerTickSoAView.inventory_at(v: PlayerTickSoAView, i: u64) -> str {
-    if i < v.inventory.len() { v.inventory[i].clone() } else { "" }
+    if i < v.inv_idx.len() {
+        let di = v.inv_idx[i].to_u64()
+        if di < v.inv_dict.len() { v.inv_dict[di].clone() } else { "" }
+    } else { "" }
 }
 
 priv fn identity_name_remap(remap: [u16]) -> bool {
@@ -613,8 +622,22 @@ priv fn identity_name_remap(remap: [u16]) -> bool {
     true
 }
 
-/// Remap names once, then append whole columns to the reserved destination.
-pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: PlayerTickSoA, name_remap: [u16]) {
+priv fn identity_inv_remap(remap: [u32]) -> bool {
+    for i in 0..remap.len() {
+        if remap[i] != i.to_u32() { return false }
+    }
+    true
+}
+
+/// Remap names (and optionally inventory dictionary indices) once in place,
+/// then append whole columns to the reserved destination.
+/// Caller owns merging `src.inv_dict` into the destination dictionary.
+pub fn PlayerTickSoA.append_move_remapped_with_inv(
+    mut dst: PlayerTickSoA,
+    move src: PlayerTickSoA,
+    name_remap: [u16],
+    inv_remap: [u32],
+) {
     if src.tick.is_empty() { return }
     if !identity_name_remap(name_remap) {
         for index in mut src.name_idx {
@@ -624,10 +647,22 @@ pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: Play
             } else { 0xFFFF }
         }
     }
+    if !src.inv_idx.is_empty() && !inv_remap.is_empty() && !identity_inv_remap(inv_remap) {
+        for idx in mut src.inv_idx {
+            let ii = idx.to_u64()
+            if ii < inv_remap.len() {
+                idx = inv_remap[ii]
+            }
+        }
+    }
     // Keep the reservation for the full match when one is available.
     // Otherwise take ownership of all columns in a single move.
     if dst.tick.is_empty() && dst.tick.cap() <= src.tick.len() {
+        let keep_dict = std.mem.take(mut dst.inv_dict)
         dst = move src
+        if !keep_dict.is_empty() {
+            dst.inv_dict = move keep_dict
+        }
         return
     }
     dst.tick.append_copy(src.tick)
@@ -662,9 +697,44 @@ pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: Play
     dst.flash_duration.append_copy(src.flash_duration)
     dst.inventory_mask.append_copy(src.inventory_mask)
     dst.name_idx.append_copy(src.name_idx)
-    if !src.inventory.is_empty() {
-        dst.inventory.append_move(move src.inventory)
+    if !src.inv_idx.is_empty() {
+        dst.inv_idx.append_copy(src.inv_idx)
     }
+}
+
+/// Remap names (and merge `src.inv_dict` / `src.inv_idx` when present),
+/// then append whole columns to the reserved destination.
+pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: PlayerTickSoA, name_remap: [u16]) {
+    if src.tick.is_empty() { return }
+    if src.inv_idx.is_empty() {
+        let empty_inv: [u32] = []
+        dst.append_move_remapped_with_inv(move src, name_remap, empty_inv)
+        return
+    }
+    if dst.inv_idx.is_empty() && dst.inv_dict.is_empty() {
+        let moved_dict = std.mem.take(mut src.inv_dict)
+        let empty_inv: [u32] = []
+        dst.append_move_remapped_with_inv(move src, name_remap, empty_inv)
+        dst.inv_dict = move moved_dict
+        return
+    }
+    let src_dict = std.mem.take(mut src.inv_dict)
+    let inv_remap: Vec<u32> = Vec.with_capacity(src_dict.len())
+    let dmap: Map<str, u32> = Map.new()
+    for di in 0..dst.inv_dict.len() {
+        dmap.insert(dst.inv_dict[di].clone(), di.to_u32())
+    }
+    for s in move src_dict {
+        if dmap.lookup(s) is .Some(id) {
+            inv_remap.push(id)
+        } else {
+            let nid = dst.inv_dict.len().to_u32()
+            dmap.insert(s.clone(), nid)
+            dst.inv_dict.push(move s)
+            inv_remap.push(nid)
+        }
+    }
+    dst.append_move_remapped_with_inv(move src, name_remap, inv_remap.view_of())
 }
 
 /// Full awpy-compatible owned PlayerState view (materialized on demand).

@@ -303,7 +303,8 @@ test "info formatter emits readable text and escaped JSON" {
 test "export writes escaped TSV, CSV, JSONL, Arrow, and BHC round-trip under MemFs" {
     provide { std.sys.MemFs } {
         let m = make_sample_match()
-        m.snapshots.inventory.push("ak47")
+        m.snapshots.inv_dict.push("ak47")
+        m.snapshots.inv_idx.push(0)
         let st: Vec<bloodhound.stats.PlayerStats> = []
         let sel = DatasetSelection.all()
 
@@ -406,7 +407,8 @@ test "batch discovery finds sorted demos and deduplicates output stems" {
 test "parallel export matches sequential output byte-for-byte under MemFs" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let m = make_sample_match()
-        m.snapshots.inventory.push("ak47")
+        m.snapshots.inv_dict.push("ak47")
+        m.snapshots.inv_idx.push(0)
         let st: Vec<bloodhound.stats.PlayerStats> = []
         let sel = DatasetSelection.all()
 
@@ -429,10 +431,10 @@ test "parallel export matches sequential output byte-for-byte under MemFs" {
 
         let opts = bloodhound.export.ExportOptions { format: .Arrow }
         let b_seq = try bloodhound.export.encode_match_bundle_ipc_with(
-            m, st.view_of(), [], m.snapshots.inventory.view_of(), opts,
+            m, st.view_of(), [], [], opts,
         )
         let b_par = try bloodhound.export.encode_match_bundle_ipc_with_par(
-            m, st.view_of(), [], m.snapshots.inventory.view_of(), opts,
+            m, st.view_of(), [], [], opts,
         )
         let .Ok(seq_bytes) = b_seq else { assert false; return }
         let .Ok(par_bytes) = b_par else { assert false; return }

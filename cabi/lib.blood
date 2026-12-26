@@ -290,11 +290,7 @@ priv fn encode_one_dataset(
     want_inv: bool,
     arrow_opts: arrow.IpcWriteOptions,
 ) -> Result<Vec<u8>, str> {
-    let inv: [str] = if want_inv && m.snapshots.has_inventory() {
-        m.snapshots.inventory.view_of()
-    } else {
-        []
-    }
+    let inv: [str] = []
     match d {
         .PlayerStats => {
             let st = bloodhound.stats.player_stats(
@@ -302,14 +298,14 @@ priv fn encode_one_dataset(
                 m.shots.view_of(), m.rounds.view_of(),
                 bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
             )
-            match (try bloodhound.export.encode_dataset_ipc(d, m, st.view_of(), inv, arrow_opts)) {
+            match (try bloodhound.export.encode_dataset_ipc_opt(d, m, st.view_of(), inv, want_inv, arrow_opts)) {
                 .Ok(buf) => .Ok(move buf)
                 .Err(e) => .Err("arrow IPC encode failed: ${e}")
             }
         }
         _ => {
             let empty_st: [bloodhound.stats.PlayerStats] = []
-            match (try bloodhound.export.encode_dataset_ipc(d, m, empty_st, inv, arrow_opts)) {
+            match (try bloodhound.export.encode_dataset_ipc_opt(d, m, empty_st, inv, want_inv, arrow_opts)) {
                 .Ok(buf) => .Ok(move buf)
                 .Err(e) => .Err("arrow IPC encode failed: ${e}")
             }
