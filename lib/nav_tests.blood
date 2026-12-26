@@ -553,3 +553,362 @@ test "cached polygon weights and centers use the reference f32 operation order" 
     assert std.f32.to_bits(area.area_size) == 0x3F866665
     assert std.f32.to_bits(area.centroid[0]) == 0x40555555
 }
+
+// ── Exact Directed ALT & `.blnav` Binary Cache Tests ──
+
+// One-way ledge/drop graph where undirected ALT |d(u, L) - d(goal, L)| is
+// inadmissible: going 0 -> 1 -> 2 costs 2, dropping 2 -> 3 costs 1 (one-way!),
+// while returning 3 -> 0 goes around a long 1000-unit detour through 4.
+priv fn one_way_drop_graph() -> Nav {
+    let areas: Vec<NavArea> = [
+        point_area(10, 0.0, [20]),
+        point_area(20, 1.0, [30]),
+        point_area(30, 2.0, [40, 20]),
+        point_area(40, 3.0, [50]),
+        point_area(50, 503.0, [10]),
+        // One-way sink: reachable from 40, cannot return anywhere.
+        point_area(60, 4.0, []),
+        // Disconnected island.
+        point_area(70, 900.0, [80]),
+        point_area(80, 901.0, []),
+    ]
+    // Add edge 40 -> 60 cleanly.
+    areas[3].connections.push(60)
+    Nav.from_areas(move areas)
+}
+
+test "nav directed ALT is admissible on one-way drops and matches every path" {
+    let nav = one_way_drop_graph()
+    let n = nav.area_count()
+    let apd = provide { std.tasks.PoolTasks } { AllPairsDist.build(nav) }
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build_all_with(nav, 4) }
+    let weights: [PathWeight; 4] = [.Distance, .TravelTime, .Hops, .Size]
+    let sc = DijkstraScratch.new(n)
+
+    // Verify exact admissibility and sound reachability pruning on ALL pairs.
+    let .Some(dist_tab) = alt.tables_for(.Distance) else { assert false; return }
+    assert dist_tab.exact_reach
+    for u in 0..n {
+        for g in 0..n {
+            let lb = dist_tab.lower_bound(u, g)
+            let truth = apd.dist[u * n + g]
+            if std.f64.is_finite(truth) {
+                assert lb <= truth + 1e-6
+            } else if lb == std.f64.INFINITY {
+                assert !std.f64.is_finite(truth)
+            }
+        }
+    }
+
+    // Confirm a concrete pair where naive undirected |d(u, L) - d(g, L)| fails:
+    // on a one-way graph d_from/d_to must never overestimate.
+    for w in weights {
+        for i in 0..n {
+            for j in 0..n {
+                let s = nav.areas[i].area_id
+                let t = nav.areas[j].area_id
+                let expected = nav.find_path_with(s, t, w, mut sc)
+                let actual = nav.find_path_alt_with(alt, s, t, w, mut sc)
+                assert actual.view_of() == expected.view_of()
+                if w == PathWeight.TravelTime {
+                    assert nav.travel_time_alt(alt, s, t) == nav.travel_time(s, t)
+                }
+            }
+        }
+    }
+    // Sink -> start must remain unreachable, start -> sink must succeed.
+    assert nav.find_path_alt(alt, 60, 10, .Distance).is_empty()
+    assert nav.find_path_alt(alt, 10, 60, .Distance).len() == 5
+    // Disconnected island.
+    assert nav.find_path_alt(alt, 10, 70, .Distance).is_empty()
+    assert nav.find_path_alt(alt, 70, 80, .Distance).len() == 2
+    assert nav.find_path_alt(alt, 80, 70, .Distance).is_empty()
+}
+
+test "nav directed ALT preserves exact tie-breaking across all weights" {
+    let nav = padded_graph([
+        point_area(1, 0.0, [2, 3, 4, 5]),
+        point_area(2, 1.0, []),
+        point_area(3, 1.0, [6]),
+        point_area(4, 1.0, [6]),
+        point_area(5, 1.0, [6]),
+        point_area(6, 2.0, [7]),
+        point_area(7, 3.0, []),
+    ])
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build(nav) }
+    let weights: [PathWeight; 4] = [.Distance, .Hops, .Size, .TravelTime]
+    let pairs: Vec<(u32, u32)> = []
+    for _ in 0..24 {
+        pairs.push((1, 6))
+        pairs.push((1, 7))
+        pairs.push((7, 1))
+    }
+    for w in weights {
+        let expected = nav.find_path(1, 7, w)
+        let actual = nav.find_path_alt(alt, 1, 7, w)
+        assert actual.view_of() == expected.view_of()
+        assert actual.len() == 4 && actual[1] == 4 && actual[2] == 6
+        let batch = provide { std.tasks.PoolTasks } { nav.find_paths_alt_par(alt, pairs.view_of(), w) }
+        let base_batch = provide { std.tasks.PoolTasks } { nav.find_paths_par(pairs.view_of(), w) }
+        assert batch.len() == base_batch.len()
+        for i in 0..pairs.len() {
+            assert batch[i].view_of() == base_batch[i].view_of()
+        }
+    }
+}
+
+test "nav directed ALT handles zero-weight edges and overflowing deltas" {
+    // Zero-weight cycle/diamond.
+    let zero_nav = padded_graph([
+        test_patch(1, 0.0, 0.0, [2, 3]),
+        test_patch(2, 1.0, 0.0, [4]),
+        test_patch(3, 1.0, 4.0, [4]),
+        test_patch(4, 2.0, 0.0, [5]),
+        test_patch(5, 2.0, 0.0, [4, 6]),
+        test_patch(6, 3.0, 0.0, []),
+    ])
+    let zalt = provide { std.tasks.PoolTasks } { NavAlt.build(zero_nav) }
+    let .Some(zdist) = zalt.tables_for(.Distance) else { assert false; return }
+    assert zdist.has_zero_edge
+    assert zero_nav.find_path_alt(zalt, 1, 6, .Distance).view_of() == zero_nav.find_path(1, 6, .Distance).view_of()
+    assert zero_nav.find_path_alt(zalt, 1, 5, .Distance).view_of() == zero_nav.find_path(1, 5, .Distance).view_of()
+
+    // Overflowing f32 delta edge.
+    let large = std.f32.from_bits(0x7F7FFFFF)
+    let ov_nav = Nav.from_areas([point_area(1, -large, [2]), point_area(2, large, [])])
+    let ovals = provide { std.tasks.PoolTasks } { NavAlt.build(ov_nav) }
+    let .Some(odist) = ovals.tables_for(.Distance) else { assert false; return }
+    assert !odist.exact_reach
+    assert ov_nav.find_path_alt(ovals, 1, 2, .Distance).is_empty()
+    assert ov_nav.find_path_alt(ovals, 1, 2, .Hops).len() == 2
+    assert ov_nav.travel_time_alt(ovals, 1, 2) == ov_nav.travel_time(1, 2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_alt_zero_alloc(nav: Nav, tab: AltTables, mut sc: DijkstraScratch) -> bool {
+    ensure_scratch(mut sc, nav.areas.len())
+    astar_alt_search(nav, tab, 0, 5, .Distance, mut sc)
+}
+
+test "nav ALT inner A* search performs zero heap allocations" {
+    let nav = one_way_drop_graph()
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build_weight(nav, .Distance) }
+    let .Some(tab) = alt.tables_for(.Distance) else { assert false; return }
+    let sc = DijkstraScratch.new(nav.area_count())
+    // Prime heap capacity once outside the budget check.
+    let _ = nav.find_path_alt_with(alt, 10, 50, .Distance, mut sc)
+    let ok = check_alt_zero_alloc(nav, tab, mut sc)
+    assert ok
+    assert sc.seen[5] == sc.gen
+}
+
+test "nav .blnav binary cache round-trips bit-exact with ALT, AllPairsDist, and sparse IDs" {
+    let nav = query_mesh()
+    let n = nav.area_count()
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build(nav) }
+    let apd = provide { std.tasks.PoolTasks } { AllPairsDist.build(nav) }
+
+    // Core-only round-trip.
+    let core_bytes = Nav.encode_cache(nav)
+    assert core_bytes.len() >= BLNV_HEADER_BYTES
+    assert std.bytes.load_u32_le(core_bytes.view_of(), 0) == BLNV_MAGIC
+    assert std.bytes.load_u32_le(core_bytes.view_of(), 4) == BLNV_VERSION
+    let core = Nav.from_cache_bytes(core_bytes.view_of())?
+    assert core.area_count() == n
+    assert core.id_to_idx.len() == nav.id_to_idx.len()
+
+    // Full round-trip including NavAlt + AllPairsDist.
+    let full_bytes = Nav.encode_cache_with(nav, .Some(alt), .Some(apd))
+    let full = Nav.decode_cache_full(full_bytes.view_of())?
+    let loaded = full.nav
+    let .Some(loaded_alt) = full.alt else { assert false; return }
+    let .Some(loaded_apd) = full.apd else { assert false; return }
+
+    // Bit-exact check on areas, CSR, grid, morton, find_area, neighbors, paths.
+    assert loaded.version == nav.version && loaded.sub_version == nav.sub_version
+    assert loaded.is_analyzed == nav.is_analyzed && loaded.area_count() == n
+    assert loaded.adj_off.view_of() == nav.adj_off.view_of()
+    assert loaded.adj_dst.view_of() == nav.adj_dst.view_of()
+    assert loaded.morton_order.view_of() == nav.morton_order.view_of()
+    assert loaded.grid.dim == nav.grid.dim
+    assert loaded.grid.cell_off.view_of() == nav.grid.cell_off.view_of()
+    assert loaded.grid.cell_areas.view_of() == nav.grid.cell_areas.view_of()
+    for e in 0..nav.adj_dst.len() {
+        assert std.f64.to_bits(loaded.adj_dist[e]) == std.f64.to_bits(nav.adj_dist[e])
+        assert std.f64.to_bits(loaded.adj_size[e]) == std.f64.to_bits(nav.adj_size[e])
+        assert std.f64.to_bits(loaded.adj_time[e]) == std.f64.to_bits(nav.adj_time[e])
+    }
+    for i in 0..n {
+        let a = nav.areas[i]
+        let b = loaded.areas[i]
+        assert a.area_id == b.area_id && a.hull_index == b.hull_index
+        assert a.dynamic_attribute_flags == b.dynamic_attribute_flags
+        assert std.f32.to_bits(a.area_size) == std.f32.to_bits(b.area_size)
+        for c in 0..3 { assert std.f32.to_bits(a.centroid[c]) == std.f32.to_bits(b.centroid[c]) }
+        assert a.connections.view_of() == b.connections.view_of()
+        assert loaded.find_area(a.centroid) == nav.find_area(a.centroid)
+        assert loaded.neighbors(a.area_id).view_of() == nav.neighbors(a.area_id).view_of()
+    }
+    // Bit-exact check on AllPairsDist.
+    assert loaded_apd.n == apd.n && loaded_apd.dist.len() == apd.dist.len()
+    for i in 0..apd.dist.len() {
+        assert std.f64.to_bits(loaded_apd.dist[i]) == std.f64.to_bits(apd.dist[i])
+    }
+    // Bit-exact check on NavAlt tables and queries.
+    let weights: [PathWeight; 4] = [.Distance, .TravelTime, .Hops, .Size]
+    for w in weights {
+        let .Some(ta) = alt.tables_for(w) else { assert false; return }
+        let .Some(tb) = loaded_alt.tables_for(w) else { assert false; return }
+        assert ta.num_landmarks == tb.num_landmarks && ta.pad_k == tb.pad_k && ta.stride == tb.stride
+        assert ta.landmarks.view_of() == tb.landmarks.view_of()
+        assert ta.table.len() == tb.table.len()
+        for i in 0..ta.table.len() {
+            assert std.f32.to_bits(ta.table[i]) == std.f32.to_bits(tb.table[i])
+        }
+        for i in 0..10 {
+            let s = nav.areas[(i * 7) % n].area_id
+            let t = nav.areas[(i * 19 + 3) % n].area_id
+            assert loaded.find_path_alt(loaded_alt, s, t, w).view_of() == nav.find_path(s, t, w).view_of()
+        }
+    }
+    assert loaded.travel_time(70000, 70010) == nav.travel_time(70000, 70010)
+
+    // File save/load round-trip using TempDir.
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blnav-test-")?
+        let path = std.path.join(td.path(), "map.blnav")
+        let res = try {
+            Nav.save_cache_with(nav, .Some(alt), .Some(apd), path)?
+            let from_disk = Nav.load_cache_full(path)?
+            assert from_disk.nav.area_count() == n
+            assert from_disk.alt.is_some() && from_disk.apd.is_some()
+            let core_disk = Nav.load_cache(path)?
+            assert core_disk.area_count() == n
+        }
+        std.r#test.TempDir.close(move td)?
+        res?
+    }
+}
+
+test "nav .blnav rejects bad magic, version, truncation, trailing bytes, and bit flips" {
+    let nav = one_way_drop_graph()
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build(nav) }
+    let bytes = Nav.encode_cache_with(nav, .Some(alt), .None)
+    let len = bytes.len()
+
+    // Truncated header & payload.
+    let trunc_hdr: Option<Nav> = try Nav.from_cache_bytes(bytes.view_of()[0..16])
+    assert trunc_hdr.is_none()
+    let trunc_body: Option<Nav> = try Nav.from_cache_bytes(bytes.view_of()[0..len - 1])
+    assert trunc_body.is_none()
+
+    // Trailing extra byte.
+    let extra = bytes.clone()
+    extra.push_byte(0)
+    let bad_extra: Option<Nav> = try Nav.from_cache_bytes(extra.view_of())
+    assert bad_extra.is_none()
+
+    // Bad magic.
+    let bad_magic = bytes.clone()
+    bad_magic[0] ^= 0xFF
+    let r_magic: Option<Nav> = try Nav.from_cache_bytes(bad_magic.view_of())
+    assert r_magic.is_none()
+
+    // Bad version.
+    let bad_ver = bytes.clone()
+    bad_ver[4] = 99
+    let r_ver: Option<Nav> = try Nav.from_cache_bytes(bad_ver.view_of())
+    assert r_ver.is_none()
+
+    // Single-bit flip in payload (caught by checksum).
+    let flipped = bytes.clone()
+    flipped[len / 2] ^= 0x01
+    let r_flip: Option<NavCache> = try Nav.decode_cache_full(flipped.view_of())
+    assert r_flip.is_none()
+
+    // Bad flags with recomputed checksum.
+    let bad_flags = bytes.clone()
+    bad_flags[8] = 0x80
+    let bf_csum = blnv_checksum(bad_flags.view_of()[32..len])
+    for k in 0..8 { bad_flags[24 + k] = ((bf_csum >> (k * 8)) & 0xFF).to_u8() }
+    let r_flags: Option<NavCache> = try Nav.decode_cache_full(bad_flags.view_of())
+    assert r_flags.is_none()
+
+    // Section out-of-bounds with recomputed checksum.
+    let bad_sec = bytes.clone()
+    for k in 0..8 { bad_sec[40 + k] = 0xFF }
+    let bs_csum = blnv_checksum(bad_sec.view_of()[32..len])
+    for k in 0..8 { bad_sec[24 + k] = ((bs_csum >> (k * 8)) & 0xFF).to_u8() }
+    let r_sec: Option<Nav> = try Nav.from_cache_bytes(bad_sec.view_of())
+    assert r_sec.is_none()
+}
+
+test "nav directed ALT preserves exact tie-breaking under extreme positive weight ratios" {
+    // 0 -> 1 (1e12) -> 3 (1.0) ties 0 -> 2 (1e12) -> 3 (1.0). In IEEE 754 f64,
+    // 1e12 + 1.0 * ALT_DISCOUNT rounds to 1e12 + 1.0 == OPT, so A* must still
+    // drain-check open heap entries with f <= OPT and fall back to heap_search.
+    let nav = padded_graph([
+        point_area(1, 0.0, [2, 3]),
+        point_area(2, 1e12, [4]),
+        point_area(3, 1e12, [4]),
+        point_area(4, 1e12 + 1.0, []),
+    ])
+    // Ensure exact f64 edge costs of 1e12 and 1.0 (avoiding f32 rounding of 1e12+1.0).
+    nav.adj_dist[0] = 1e12
+    nav.adj_dist[1] = 1e12
+    nav.adj_dist[2] = 1.0
+    nav.adj_dist[3] = 1.0
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build_weight(nav, .Distance) }
+    let sc = DijkstraScratch.new(nav.area_count())
+    let expected = nav.find_path_with(1, 4, .Distance, mut sc)
+    let actual = nav.find_path_alt_with(alt, 1, 4, .Distance, mut sc)
+    assert actual.view_of() == expected.view_of()
+    // Also check negative/subnormal guards disable ALT cleanly.
+    nav.adj_dist[2] = 1e-32
+    let sub_alt = provide { std.tasks.PoolTasks } { NavAlt.build_weight(nav, .Distance) }
+    let .Some(sub_tab) = sub_alt.tables_for(.Distance) else { assert false; return }
+    assert sub_tab.num_landmarks == 0 && !sub_tab.exact_reach
+    assert nav.find_path_alt(sub_alt, 1, 4, .Distance).view_of() == nav.find_path(1, 4, .Distance).view_of()
+}
+
+test "nav .blnav rejects mismatched ALT slot weight and non-zero CSR/grid start offsets" {
+    let nav = one_way_drop_graph()
+    let alt = provide { std.tasks.PoolTasks } { NavAlt.build(nav) }
+    let bytes = Nav.encode_cache_with(nav, .Some(alt), .None)
+    let len = bytes.len()
+
+    // Corrupt sec1's first AltTables weight tag (Distance=1 -> TravelTime=3).
+    let sec1_off = std.bytes.load_u64_le(bytes.view_of(), 48)
+    let bad_slot = bytes.clone()
+    // NavAlt header is 16 bytes (n: u64, mask: u32, reserved: u32), followed by weight tag u32.
+    bad_slot[sec1_off + 16] = 3
+    let csum1 = blnv_checksum(bad_slot.view_of()[32..len])
+    for k in 0..8 { bad_slot[24 + k] = ((csum1 >> (k * 8)) & 0xFF).to_u8() }
+    let r1: Option<NavCache> = try Nav.decode_cache_full(bad_slot.view_of())
+    assert r1.is_none()
+
+    // Corrupt core adj_off[0] from 0 to 1 (recomputing checksum).
+    let sec0_off = std.bytes.load_u64_le(bytes.view_of(), 32)
+    let n = nav.area_count()
+    let total_corners = 0u64
+    let total_conns = 0u64
+    let total_la = 0u64
+    let total_lb = 0u64
+    for i in 0..n {
+        let a = nav.areas[i]
+        total_corners += a.corners.len()
+        total_conns += a.connections.len()
+        total_la += a.ladders_above.len()
+        total_lb += a.ladders_below.len()
+    }
+    let id_map_pos = sec0_off + 56 + n * 72 + total_corners * 12 + (total_conns + total_la + total_lb) * 4
+    let dense_cnt = std.bytes.load_u64_le(bytes.view_of(), id_map_pos)
+    let map_cnt = std.bytes.load_u64_le(bytes.view_of(), id_map_pos + 8 + dense_cnt * 4)
+    let adj_off_first = id_map_pos + 8 + dense_cnt * 4 + 8 + map_cnt * 8 + 8
+    let bad_off = bytes.clone()
+    bad_off[adj_off_first] = 1
+    let csum2 = blnv_checksum(bad_off.view_of()[32..len])
+    for k in 0..8 { bad_off[24 + k] = ((csum2 >> (k * 8)) & 0xFF).to_u8() }
+    let r2: Option<Nav> = try Nav.from_cache_bytes(bad_off.view_of())
+    assert r2.is_none()
+}

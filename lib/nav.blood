@@ -13,6 +13,9 @@ const MAX_VERSION: u32 = 36
 const GRID_DIM: u64 = 64
 
 const RUN_SPEED: f64 = 250.0
+const INV_RUN_SPEED: f64 = 1.0 / 250.0
+const INV_WALK_SPEED: f64 = 1.0 / 130.0
+const INV_LOW_SPEED: f64 = 1.0 / 85.0
 const GRAVITY: f32 = 800.0
 const IMPULSE: f32 = 301.993
 const MAX_DROP: f32 = 128.0
@@ -250,29 +253,43 @@ priv fn ground_speed(version: u32, a: NavArea) -> f64 {
 }
 
 @inline(always)
+priv fn inv_ground_speed(version: u32, a: NavArea) -> f64 {
+    let flags: i64 = if version >= 35 { a.dynamic_attribute_flags } else { 0 }
+    if (flags & LOW_CLEARANCE) != 0 { INV_LOW_SPEED }
+    else if (flags & WALK_FLAG) != 0 { INV_WALK_SPEED }
+    else { INV_RUN_SPEED }
+}
+
+@inline(always)
 priv fn grid_coord(v: f32, dim: u64) -> u64 {
     let i = std.f32.floor(v).to_i64()
     if i < 0 { 0 } else if i >= dim.to_i64() { dim - 1 } else { i.to_u64() }
 }
 
-priv fn build_grid(areas: [NavArea]) -> NavGrid {
-    let n = areas.len()
-    // Small meshes need fewer cells. Keep offsets representable even if
-    // every polygon spans the whole grid.
-    let dim = if n <= 256 { 16u64 } else if n <= 1024 { 32u64 } else { GRID_DIM }
-    while dim > 1 && n > std.u32.MAX.to_u64() / (dim * dim) { dim /= 2 }
-    if n == 0 {
-        let off: Vec<u32> = Vec.filled(dim * dim + 1, 0u32)
-        return NavGrid { origin_x: 0.0, origin_y: 0.0, inv_cell_x: 0.0, inv_cell_y: 0.0, dim, cell_off: move off, cell_areas: [] }
-    }
+priv struct AreaBounds {
+    min_x: f32
+    max_x: f32
+    min_y: f32
+    max_y: f32
+    widths: f32
+    heights: f32
+    max_id: u32
+    total_conns: u64
+}
+
+priv fn scan_areas(areas: [NavArea]) -> AreaBounds {
     let min_x = std.f32.INFINITY
     let max_x = std.f32.NEG_INFINITY
     let min_y = std.f32.INFINITY
     let max_y = std.f32.NEG_INFINITY
     let widths: f32 = 0.0
     let heights: f32 = 0.0
-    for i in 0..n {
+    let max_id: u32 = 0
+    let total_conns: u64 = 0
+    for i in 0..areas.len() {
         let a = areas[i]
+        if a.area_id > max_id { max_id = a.area_id }
+        total_conns += a.connections.len()
         if a.corners.len() < 3 { continue }
         widths += a.max_x - a.min_x
         heights += a.max_y - a.min_y
@@ -281,25 +298,61 @@ priv fn build_grid(areas: [NavArea]) -> NavGrid {
         if a.min_y < min_y { min_y = a.min_y }
         if a.max_y > max_y { max_y = a.max_y }
     }
+    AreaBounds { min_x, max_x, min_y, max_y, widths, heights, max_id, total_conns }
+}
+
+priv fn build_grid_and_morton(areas: [NavArea], b: AreaBounds) -> (NavGrid, Vec<u32>) {
+    let n = areas.len()
+    // Small meshes need fewer cells. Keep offsets representable even if
+    // every polygon spans the whole grid.
+    let dim = if n <= 256 { 16u64 } else if n <= 1024 { 32u64 } else { GRID_DIM }
+    while dim > 1 && n > std.u32.MAX.to_u64() / (dim * dim) { dim /= 2 }
+    if n == 0 {
+        let off: Vec<u32> = Vec.filled(dim * dim + 1, 0u32)
+        return (
+            NavGrid { origin_x: 0.0, origin_y: 0.0, inv_cell_x: 0.0, inv_cell_y: 0.0, dim, cell_off: move off, cell_areas: [] },
+            [],
+        )
+    }
+    let min_x = b.min_x
+    let max_x = b.max_x
+    let min_y = b.min_y
+    let max_y = b.max_y
     if min_x > max_x { min_x = 0.0; max_x = 1.0; min_y = 0.0; max_y = 1.0 }
     let span_x = max_x - min_x
     let span_y = max_y - min_y
     // A finer grid duplicates wide polygons without much extra pruning.
     // Keep 32 cells per side if the mean span would exceed eight fine cells.
     let threshold = n.to_f32() * 0.125
-    if dim > 32 && (widths > span_x * threshold || heights > span_y * threshold) { dim = 32 }
+    if dim > 32 && (b.widths > span_x * threshold || b.heights > span_y * threshold) { dim = 32 }
     let ncells = dim * dim
     let inv_x: f32 = if span_x > 1e-3 { dim.to_f32() / span_x } else { 0.0 }
     let inv_y: f32 = if span_y > 1e-3 { dim.to_f32() / span_y } else { 0.0 }
 
+    // Keep the original 16×16 Morton ordering independent of grid density.
+    let sx = inv_x * (16.0 / dim.to_f32())
+    let sy = inv_y * (16.0 / dim.to_f32())
+    let buckets: Vec<u8> = Vec.with_capacity(n)
+    let cnt: [u32; 256] = [0; 256]
+
     let stride = dim + 1
-    let rows: Vec<i64> = Vec.filled(stride * stride, 0i64)
+    let rows: Vec<i32> = Vec.filled(stride * stride, 0i32)
     // A rectangle contributes four signed updates to the 2D difference
     // array, independent of the number of cells it covers. The extra row
     // and column accept updates at the exclusive grid bounds.
     let spans: Vec<[u16; 4]> = Vec.with_capacity(n)
     for i in 0..n {
         let a = areas[i]
+        // Compute Morton bucket in the same pass over areas.
+        let c = a.centroid
+        let xi = ((c[0] - min_x) * sx).to_i64()
+        let yi = ((c[1] - min_y) * sy).to_i64()
+        let ux: u32 = if xi < 0 { 0 } else if xi > 15 { 15 } else { xi.to_u32() }
+        let uy: u32 = if yi < 0 { 0 } else if yi > 15 { 15 } else { yi.to_u32() }
+        let code = (part1by1(ux) | (part1by1(uy) << 1)).to_u8()
+        buckets.push(code)
+        cnt[code.to_u64()] += 1
+
         if a.corners.len() < 3 { spans.push([0; 4]); continue }
         let x0 = grid_coord((a.min_x - min_x) * inv_x, dim)
         let x1 = grid_coord((a.max_x - min_x) * inv_x, dim) + 1
@@ -315,11 +368,12 @@ priv fn build_grid(areas: [NavArea]) -> NavGrid {
     let cell_off: Vec<u32> = Vec.with_capacity(ncells + 1)
     let total: u32 = 0
     // Integrate down each column and across each row to get cell counts.
-    let vertical: [i64; 64] = [0; 64]
+    let vertical: [i32; 64] = [0; 64]
     for y in 0..dim {
-        let count: i64 = 0
+        let count: i32 = 0
+        let rbase = y * stride
         for x in 0..dim {
-            vertical[x] += rows[y * stride + x]
+            vertical[x] += rows[rbase + x]
             count += vertical[x]
             total += count.to_u32()
             cell_off.push(total)
@@ -333,9 +387,11 @@ priv fn build_grid(areas: [NavArea]) -> NavGrid {
     while i > 0 {
         i -= 1
         let span = spans[i]
+        let x0 = span[0].to_u64()
+        let x1 = span[1].to_u64()
         for cy in span[2].to_u64()..span[3].to_u64() {
             let row = cy * dim
-            for cx in span[0].to_u64()..span[1].to_u64() {
+            for cx in x0..x1 {
                 let slot = cell_off[row + cx] - 1
                 cell_areas[slot.to_u64()] = i.to_u32()
                 cell_off[row + cx] = slot
@@ -343,11 +399,28 @@ priv fn build_grid(areas: [NavArea]) -> NavGrid {
         }
     }
 
-    NavGrid {
-        origin_x: min_x, origin_y: min_y,
-        inv_cell_x: inv_x, inv_cell_y: inv_y,
-        dim, cell_off: move cell_off, cell_areas: move cell_areas,
+    let moff: [u32; 256] = [0; 256]
+    let sum: u32 = 0
+    for k in 0..256 {
+        moff[k] = sum
+        sum += cnt[k]
     }
+    let morton_order: Vec<u32> = Vec.filled(n, 0u32)
+    for k in 0..n {
+        let bk = buckets[k].to_u64()
+        let pos = moff[bk]
+        morton_order[pos.to_u64()] = k.to_u32()
+        moff[bk] = pos + 1
+    }
+
+    (
+        NavGrid {
+            origin_x: min_x, origin_y: min_y,
+            inv_cell_x: inv_x, inv_cell_y: inv_y,
+            dim, cell_off: move cell_off, cell_areas: move cell_areas,
+        },
+        move morton_order,
+    )
 }
 
 priv fn compute_edge_seconds(
@@ -396,7 +469,7 @@ priv fn compute_edge_seconds(
     best
 }
 
-priv fn rebuild_csr(mut nav: Nav) {
+priv fn rebuild_csr_with_cap(mut nav: Nav, est_edges: u64) {
     let n = nav.areas.len()
     nav.adj_off.clear()
     nav.adj_dst.clear()
@@ -404,40 +477,55 @@ priv fn rebuild_csr(mut nav: Nav) {
     nav.adj_size.clear()
     nav.adj_time.clear()
     nav.adj_off.reserve(n + 1)
-    let est_edges = n * 6
     nav.adj_dst.reserve(est_edges)
     nav.adj_dist.reserve(est_edges)
     nav.adj_size.reserve(est_edges)
     nav.adj_time.reserve(est_edges)
 
     let has_jumps = !nav.jumps.is_empty()
+    let has_ladders_any = !nav.ladders.is_empty()
+    let dense = nav.dense_id_to_idx.view_of()
+    let dense_len = dense.len()
+    let use_dense = dense_len != 0
     // Mark each dense destination with the source index. This retains
     // the first edge in file order without scanning earlier destinations.
     let seen: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let areas = nav.areas.view_of()
     for i in 0..n {
         nav.adj_off.push(nav.adj_dst.len().to_u32())
         let source = i.to_u32()
-        let a = nav.areas[i]
-        let has_ladders = !a.ladders_above.is_empty() || !a.ladders_below.is_empty()
-        let sa = ground_speed(nav.version, a)
-        for k in 0..a.connections.len() {
-            let cid = a.connections[k]
-            if nav.area_idx(cid) is .Some(didx) && seen[didx.to_u64()] != source {
+        let a = areas[i]
+        let has_ladders = has_ladders_any && (!a.ladders_above.is_empty() || !a.ladders_below.is_empty())
+        let inv_sa = inv_ground_speed(nav.version, a)
+        let ac = a.centroid
+        let asz = a.area_size.to_f64()
+        let conns = a.connections.view_of()
+        let fast_edges = !has_ladders && !has_jumps
+        for k in 0..conns.len() {
+            let cid = conns[k]
+            let didx: u32 = if use_dense {
+                let u = cid.to_u64()
+                if u < dense_len { dense[u] } else { std.u32.MAX }
+            } else {
+                nav.id_to_idx.lookup(cid) ?? std.u32.MAX
+            }
+            if didx != std.u32.MAX && seen[didx.to_u64()] != source {
                 seen[didx.to_u64()] = source
-                let b = nav.areas[didx.to_u64()]
+                let b = areas[didx.to_u64()]
+                let bc = b.centroid
                 nav.adj_dst.push(didx)
-                nav.adj_dist.push(path_distance(a.centroid, b.centroid))
-                nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
-                if !has_ladders && !has_jumps {
-                    let d = dist3_f64(a.centroid, b.centroid)
-                    let sb = ground_speed(nav.version, b)
-                    nav.adj_time.push(d * 0.5 * (1.0 / sa + 1.0 / sb))
+                nav.adj_dist.push(path_distance(ac, bc))
+                nav.adj_size.push(asz + b.area_size.to_f64())
+                if fast_edges {
+                    let d = dist3_f64(ac, bc)
+                    let inv_sb = inv_ground_speed(nav.version, b)
+                    nav.adj_time.push(d * 0.5 * (inv_sa + inv_sb))
                 } else {
                     nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                 }
             }
         }
-        if !has_ladders && !has_jumps { continue }
+        if fast_edges { continue }
         // Ladders above
         for k in 0..a.ladders_above.len() {
             if nav.ladders.get_view(a.ladders_above[k]) is .Some(l) {
@@ -446,10 +534,10 @@ priv fn rebuild_csr(mut nav: Nav) {
                     if exit != 0 && exit != a.area_id {
                         if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
                             seen[didx.to_u64()] = source
-                            let b = nav.areas[didx.to_u64()]
+                            let b = areas[didx.to_u64()]
                             nav.adj_dst.push(didx)
-                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
-                            nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                            nav.adj_dist.push(path_distance(ac, b.centroid))
+                            nav.adj_size.push(asz + b.area_size.to_f64())
                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                         }
                     }
@@ -464,10 +552,10 @@ priv fn rebuild_csr(mut nav: Nav) {
                     if exit != 0 && exit != a.area_id {
                         if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
                             seen[didx.to_u64()] = source
-                            let b = nav.areas[didx.to_u64()]
+                            let b = areas[didx.to_u64()]
                             nav.adj_dst.push(didx)
-                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
-                            nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                            nav.adj_dist.push(path_distance(ac, b.centroid))
+                            nav.adj_size.push(asz + b.area_size.to_f64())
                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                         }
                     }
@@ -480,16 +568,22 @@ priv fn rebuild_csr(mut nav: Nav) {
                 let exit = js[j].target
                 if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
                     seen[didx.to_u64()] = source
-                    let b = nav.areas[didx.to_u64()]
+                    let b = areas[didx.to_u64()]
                     nav.adj_dst.push(didx)
-                    nav.adj_dist.push(path_distance(a.centroid, b.centroid))
-                    nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                    nav.adj_dist.push(path_distance(ac, b.centroid))
+                    nav.adj_size.push(asz + b.area_size.to_f64())
                     nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                 }
             }
         }
     }
     nav.adj_off.push(nav.adj_dst.len().to_u32())
+}
+
+priv fn rebuild_csr(mut nav: Nav) {
+    let est: u64 = 0
+    for i in 0..nav.areas.len() { est += nav.areas[i].connections.len() }
+    rebuild_csr_with_cap(mut nav, est)
 }
 
 // ── Binary `.nav` Reader (v30–v36 + KV3 v2–v5 skip) ──
@@ -629,15 +723,24 @@ priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { bloodh
     let poly_count = r.u32()?.to_u64()
     r.ensure(poly_count)?
     let off: Vec<u64> = Vec.with_capacity(poly_count)
+    let tail = if version >= 35 { 4u64 } else { 0u64 }
+    let data = r.data
+    let dlen = data.len()
+    let pos = r.pos
     for _ in 0..poly_count {
-        off.push(r.pos)
-        let n = r.u8()?.to_u64()
-        for _ in 0..n {
-            let ci = r.u32()?.to_u64()
+        if pos >= dlen { fail bloodhound.error.parse_err("nav: unexpected EOF at ${pos}") }
+        off.push(pos)
+        let n = data[pos].to_u64()
+        pos += 1
+        let need = n * 4 + tail
+        if pos + need > dlen { fail bloodhound.error.parse_err("nav: unexpected EOF at ${pos}") }
+        for k in 0..n {
+            let ci = std.bytes.load_u32_le(data, pos + 4 * k).to_u64()
             if ci >= corner_count { fail bloodhound.error.parse_err("nav: corner index ${ci} out of range") }
         }
-        if version >= 35 { r.skip(4)? }
+        pos += need
     }
+    r.pos = pos
     PolyPool { off, corner_base }
 }
 
@@ -746,55 +849,18 @@ priv fn part1by1(v: u32) -> u32 {
     x
 }
 
-/// Arrange areas in Morton order with 256 buckets.
-priv fn build_morton_order(areas: [NavArea], grid: NavGrid) -> Vec<u32> {
-    let n = areas.len()
-    let buckets: Vec<u8> = Vec.with_capacity(n)
-    let cnt: [u32; 256] = [0; 256]
-    // Keep the original 16×16 Morton ordering independent of grid density.
-    let sx = grid.inv_cell_x * (16.0 / grid.dim.to_f32())
-    let sy = grid.inv_cell_y * (16.0 / grid.dim.to_f32())
-    for i in 0..n {
-        let c = areas[i].centroid
-        let xi = ((c[0] - grid.origin_x) * sx).to_i64()
-        let yi = ((c[1] - grid.origin_y) * sy).to_i64()
-        let ux: u32 = if xi < 0 { 0 } else if xi > 15 { 15 } else { xi.to_u32() }
-        let uy: u32 = if yi < 0 { 0 } else if yi > 15 { 15 } else { yi.to_u32() }
-        let code = (part1by1(ux) | (part1by1(uy) << 1)).to_u8()
-        buckets.push(code)
-        cnt[code.to_u64()] += 1
-    }
-    let off: [u32; 256] = [0; 256]
-    let sum: u32 = 0
-    for b in 0..256 {
-        off[b] = sum
-        sum += cnt[b]
-    }
-    let out: Vec<u32> = Vec.filled(n, 0u32)
-    for i in 0..n {
-        let b = buckets[i].to_u64()
-        let pos = off[b]
-        out[pos.to_u64()] = i.to_u32()
-        off[b] = pos + 1
-    }
-    out
-}
-
-pub fn Nav.build(
+priv fn build_nav_with_bounds(
     move areas: Vec<NavArea>,
     move ladders_opt: Option<Map<u32, LadderEnds>>,
+    bounds: AreaBounds,
     version: u32,
     sub_version: u32,
     is_analyzed: bool,
 ) -> Nav {
-    let max_id: u32 = 0
-    for i in 0..areas.len() {
-        if areas[i].area_id > max_id { max_id = areas[i].area_id }
-    }
     let dense_id_to_idx: Vec<u32> = []
     let id_to_idx: Map<u32, u32> = Map.new()
-    if max_id < 65536 {
-        let cap = max_id.to_u64() + 1
+    if bounds.max_id < 65536 {
+        let cap = bounds.max_id.to_u64() + 1
         dense_id_to_idx = Vec.filled(cap, std.u32.MAX)
         for i in 0..areas.len() {
             dense_id_to_idx[areas[i].area_id.to_u64()] = i.to_u32()
@@ -836,8 +902,7 @@ pub fn Nav.build(
             move m
         }
     }
-    let grid = build_grid(areas.view_of())
-    let morton_order = build_morton_order(areas.view_of(), grid)
+    let (grid, morton_order) = build_grid_and_morton(areas.view_of(), bounds)
     let nav = Nav {
         version, sub_version, is_analyzed,
         areas: move areas, dense_id_to_idx: move dense_id_to_idx, id_to_idx: move id_to_idx,
@@ -847,8 +912,19 @@ pub fn Nav.build(
         ladders: move ladders,
         jumps: Map.new(),
     }
-    rebuild_csr(mut nav)
+    rebuild_csr_with_cap(mut nav, bounds.total_conns)
     nav
+}
+
+pub fn Nav.build(
+    move areas: Vec<NavArea>,
+    move ladders_opt: Option<Map<u32, LadderEnds>>,
+    version: u32,
+    sub_version: u32,
+    is_analyzed: bool,
+) -> Nav {
+    let bounds = scan_areas(areas.view_of())
+    build_nav_with_bounds(move areas, move ladders_opt, bounds, version, sub_version, is_analyzed)
 }
 
 pub fn Nav.from_areas(move areas: Vec<NavArea>) -> Nav {
@@ -886,22 +962,43 @@ pub fn Nav.from_bytes(data: [u8]) -> Nav fails { bloodhound.error.Error } {
     // Every area has 34 fixed bytes even with zero corners and ladders.
     r.ensure(area_count * 34)?
     let areas: Vec<NavArea> = Vec.with_capacity(area_count)
+    let min_x = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let min_y = std.f32.INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    let widths: f32 = 0.0
+    let heights: f32 = 0.0
+    let max_id: u32 = 0
+    let total_conns: u64 = 0
     for _ in 0..area_count {
-        areas.push(read_area(mut r, has_polys, polys)?)
+        let a = read_area(mut r, has_polys, polys)?
+        if a.area_id > max_id { max_id = a.area_id }
+        total_conns += a.connections.len()
+        if a.corners.len() >= 3 {
+            widths += a.max_x - a.min_x
+            heights += a.max_y - a.min_y
+            if a.min_x < min_x { min_x = a.min_x }
+            if a.max_x > max_x { max_x = a.max_x }
+            if a.min_y < min_y { min_y = a.min_y }
+            if a.max_y > max_y { max_y = a.max_y }
+        }
+        areas.push(move a)
     }
+    let bounds = AreaBounds { min_x, max_x, min_y, max_y, widths, heights, max_id, total_conns }
 
     let ladders_opt: Option<Map<u32, LadderEnds>> = if r.pos == data.len() {
         .None
     } else {
         .Some(read_ladders(mut r, version)?)
     }
-    Nav.build(move areas, move ladders_opt, version, sub_version, is_analyzed)
+    build_nav_with_bounds(move areas, move ladders_opt, bounds, version, sub_version, is_analyzed)
 }
 
 pub fn Nav.from_file(path: str) -> Nav needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         _ => fail bloodhound.error.parse_err("nav: open failed: ${path}")
     }
+    let _ = try map.advise(std.MmapAdvice.Sequential)
     let res = try Nav.from_bytes(map.view_of())
     let _ = try std.ReadMap.close(move map)
     match move res { .Ok(v) => move v, .Err(e) => fail e }
@@ -2079,4 +2176,1733 @@ pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs
 pub fn Nav.infer_jumps_par(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
     let world = bloodhound.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
     infer_parallel(mut nav, world)
+}
+
+
+// ── Exact Directed ALT Pathfinding (A* + Landmarks + Triangle Inequality) ──
+//
+// CS2 navigation graphs are directed (one-way drops, jumps, ledges), so
+// undirected |d(u, L) - d(goal, L)| is INADMISSIBLE. For each landmark L we
+// store BOTH:
+//   - d_from[L][u]: shortest directed distance L ~> u on the forward graph
+//   - d_to[L][u]:   shortest directed distance u ~> L on the transposed graph
+//
+// Exact admissible directed lower bound:
+//   h_alt(u, goal) = max_L(max(d_from[L][goal] - d_from[L][u],
+//                              d_to[L][u] - d_to[L][goal]))
+// clamped at 0, skipping (INF, INF) pairs. When exact_reach is true:
+//   - d_from[L][u] finite && d_from[L][goal] == INF => u cannot reach goal
+//   - d_to[L][goal] finite && d_to[L][u] == INF     => u cannot reach goal
+// yielding +INF to prune u immediately.
+//
+// Exact tie-breaking parity with `heap_search` / Rust awpy 3.7.0:
+//   Scaling h by ALT_DISCOUNT (1 - 2^-20) ensures every strict internal vertex
+//   on any optimal path has f(x) < opt (when all edge weights > 0). Walking
+//   predecessors checks that no vertex on the returned path has TIED set;
+//   whenever a tie or zero-length edge exists, A* falls back to the exact
+//   ordered `heap_search` / `hop_search`.
+
+pub const DEFAULT_ALT_LANDMARKS: u64 = 8
+const MAX_ALT_LANDMARKS: u64 = 16
+const ALT_POPPED: u32 = 0x4000_0000
+const ALT_DISCOUNT: f64 = 1.0 - 1.0 / 1048576.0
+// Exact in IEEE 754 f32 (1 - 2^-20 and 1 + 2^-20): covers f32 rounding of both
+// endpoints (2^-24 each) plus f32 multiply rounding with >4x safety margin while
+// preserving +INF and 0.0.
+const ALT_F32_LO: f32 = 0.9999990463256836
+const ALT_F32_HI: f32 = 1.0000009536743164
+const ALT_F32_SAFE_MAX: f64 = 1e30
+
+/// Precomputed directed ALT landmark tables for a single `PathWeight`.
+/// Stored vertex-major in f32 (`table[u * stride .. u * stride + stride]`):
+///   first `pad_k` f32 lanes  = `d_from[L][u]` (forward L ~> u)
+///   second `pad_k` f32 lanes = `d_to[L][u]`   (reverse u ~> L)
+/// For the default 8 landmarks this is 64 bytes per vertex (one cache line).
+/// Unused lanes are padded with `+INF` so SIMD `f32x4` masks them to 0.
+pub struct AltTables {
+    pub weight: PathWeight
+    pub num_landmarks: u64
+    pub pad_k: u64
+    pub stride: u64
+    pub n: u64
+    pub landmarks: Vec<u32>
+    pub table: Vec<f32>
+    pub max_speed: f64
+    pub has_zero_edge: bool
+    pub exact_reach: bool
+}
+
+@inline(always)
+priv fn heap4_push(mut h: Vec<HeapNode>, item: HeapNode) {
+    let i = h.len()
+    h.push(item)
+    while i > 0 {
+        let p = (i - 1) >> 2
+        if h[p].g <= item.g { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = item
+}
+
+@inline(always)
+priv fn heap4_pop(mut h: Vec<HeapNode>) -> HeapNode {
+    let top = h[0]
+    let last = try { h.pop()? } catch { std.NotFound { .. } => top }
+    let n = h.len()
+    if n == 0 { return top }
+    let i = 0u64
+    while true {
+        let c0 = (i << 2) + 1
+        if c0 >= n { break }
+        let best = c0
+        let best_g = h[c0].g
+        if c0 + 1 < n && h[c0 + 1].g < best_g { best = c0 + 1; best_g = h[c0 + 1].g }
+        if c0 + 2 < n && h[c0 + 2].g < best_g { best = c0 + 2; best_g = h[c0 + 2].g }
+        if c0 + 3 < n && h[c0 + 3].g < best_g { best = c0 + 3; best_g = h[c0 + 3].g }
+        if last.g <= best_g { break }
+        h[i] = h[best]
+        i = best
+    }
+    h[i] = last
+    top
+}
+
+/// Optional directed ALT tables covering all four `PathWeight` modes.
+pub struct NavAlt {
+    pub n: u64
+    pub distance: Option<AltTables>
+    pub travel_time: Option<AltTables>
+    pub hops: Option<AltTables>
+    pub size: Option<AltTables>
+}
+
+priv struct RevGraph {
+    off: Vec<u32>
+    dst: Vec<u32>
+    w: Vec<f64>
+}
+
+priv fn weight_tag(w: PathWeight) -> u32 {
+    match w {
+        .Hops => 0
+        .Distance => 1
+        .Size => 2
+        .TravelTime => 3
+    }
+}
+
+priv fn weight_from_tag(tag: u32) -> Option<PathWeight> {
+    match tag {
+        0 => .Some(.Hops)
+        1 => .Some(.Distance)
+        2 => .Some(.Size)
+        3 => .Some(.TravelTime)
+        _ => .None
+    }
+}
+
+priv fn build_rev_graph(nav: Nav, weight: PathWeight) -> RevGraph {
+    let n = nav.areas.len()
+    let m = nav.adj_dst.len()
+    let off: Vec<u32> = Vec.filled(n + 1, 0u32)
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+    for e in 0..m {
+        off[adj_dst[e].to_u64() + 1] += 1
+    }
+    for i in 0..n {
+        off[i + 1] += off[i]
+    }
+    let cursor: Vec<u32> = off.clone()
+    let dst: Vec<u32> = Vec.filled(m, 0u32)
+    let w: Vec<f64> = Vec.filled(m, 0.0)
+    let is_hops = weight == PathWeight.Hops
+    for u in 0..n {
+        let lo = adj_off[u].to_u64()
+        let hi = adj_off[u + 1].to_u64()
+        let uu = u.to_u32()
+        for e in lo..hi {
+            let v = adj_dst[e].to_u64()
+            let pos = cursor[v].to_u64()
+            cursor[v] += 1
+            dst[pos] = uu
+            w[pos] = if is_hops { 1.0 } else { weights[e] }
+        }
+    }
+    RevGraph { off: move off, dst: move dst, w: move w }
+}
+
+/// Exact single-source Dijkstra on an arbitrary CSR graph, filling `out[0..n]`.
+/// Returns `true` if every finite path stayed finite (no +INF overflow).
+priv fn csr_sssp_into(
+    n: u64,
+    off: [u32],
+    dst: [u32],
+    w: [f64],
+    is_hops: bool,
+    src: u32,
+    mut out: [f64],
+    mut heap: Vec<HeapNode>,
+) -> bool {
+    let inf = std.f64.INFINITY
+    for i in 0..n { out[i] = inf }
+    heap.clear()
+    let su = src.to_u64()
+    if su >= n { return true }
+    out[su] = 0.0
+    heap_push(mut heap, HeapNode { g: 0.0, node: src })
+    let clean = true
+    while !heap.is_empty() {
+        let cur = heap_pop(mut heap)
+        let u = cur.node.to_u64()
+        if cur.g > out[u] { continue }
+        let lo = off[u].to_u64()
+        let hi = off[u + 1].to_u64()
+        for e in lo..hi {
+            let v = dst[e].to_u64()
+            let ew = if is_hops { 1.0 } else { w[e] }
+            if !std.f64.is_finite(ew) || ew < 0.0 { continue }
+            let ng = cur.g + ew
+            if !std.f64.is_finite(ng) {
+                clean = false
+                continue
+            }
+            if ng < out[v] {
+                out[v] = ng
+                heap_push(mut heap, HeapNode { g: ng, node: v.to_u32() })
+            }
+        }
+    }
+    clean
+}
+
+priv fn alt_pad_k(k: u64) -> u64 {
+    if k <= 4 { 4 } else if k <= 8 { 8 } else if k <= 12 { 12 } else { 16 }
+}
+
+/// Build directed ALT tables for a single `PathWeight`.
+pub fn AltTables.build(nav: Nav, weight: PathWeight, num_landmarks: u64) -> AltTables needs { std.tasks.Tasks } {
+    let n = nav.areas.len()
+    let k = if n == 0 || num_landmarks == 0 {
+        0u64
+    } else if num_landmarks > MAX_ALT_LANDMARKS {
+        std.num.min(n, MAX_ALT_LANDMARKS)
+    } else {
+        std.num.min(n, num_landmarks)
+    }
+    let pad_k = if k == 0 { 4 } else { alt_pad_k(k) }
+    let stride = pad_k * 2
+    let inf = std.f64.INFINITY
+
+    if k == 0 {
+        return AltTables {
+            weight, num_landmarks: 0, pad_k, stride, n,
+            landmarks: [], table: [], max_speed: std.f64.INFINITY,
+            has_zero_edge: false, exact_reach: true,
+        }
+    }
+
+    let is_hops = weight == PathWeight.Hops
+    let fwd_off = nav.adj_off.view_of()
+    let fwd_dst = nav.adj_dst.view_of()
+    let fwd_w = edge_weights(nav, weight)
+
+    // Inspect edges once for zero-weight edges, overflow safety, and TravelTime max_speed.
+    let has_zero_edge = false
+    let exact_reach = true
+    let disable_alt = false
+    let max_speed: f64 = if weight == PathWeight.TravelTime { RUN_SPEED } else { std.f64.INFINITY }
+    let areas = nav.areas.view_of()
+    if !is_hops {
+        for u in 0..n {
+            let lo = fwd_off[u].to_u64()
+            let hi = fwd_off[u + 1].to_u64()
+            let ac = areas[u].centroid
+            for e in lo..hi {
+                let ew = fwd_w[e]
+                if ew == 0.0 { has_zero_edge = true }
+                if ew < 0.0 { disable_alt = true; exact_reach = false }
+                else if !std.f64.is_finite(ew) { exact_reach = false }
+                if weight == PathWeight.TravelTime && std.f64.is_finite(max_speed) {
+                    let d = dist3_f64(ac, areas[fwd_dst[e].to_u64()].centroid)
+                    if ew <= 0.0 {
+                        if d > 0.0 { max_speed = inf }
+                    } else {
+                        let sp = d / ew
+                        if std.f64.is_finite(sp) {
+                            if sp > max_speed { max_speed = sp }
+                        } else {
+                            max_speed = inf
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if disable_alt {
+        return AltTables {
+            weight, num_landmarks: 0, pad_k, stride, n,
+            landmarks: [], table: [], max_speed,
+            has_zero_edge, exact_reach: false,
+        }
+    }
+
+    let rev = build_rev_graph(nav, weight)
+
+    // Pick initial seed with at least one outgoing edge if possible.
+    let seed: u32 = 0
+    for i in 0..n {
+        if fwd_off[i + 1] > fwd_off[i] { seed = i.to_u32(); break }
+    }
+
+    let d_from_buf: Vec<f64> = Vec.filled(n, inf)
+    let d_to_buf: Vec<f64> = Vec.filled(n, inf)
+    let tmp_heap: Vec<HeapNode> = Vec.with_capacity(256)
+    let _ = csr_sssp_into(n, fwd_off, fwd_dst, fwd_w, is_hops, seed, mut d_from_buf.view_of_mut(), mut tmp_heap)
+    let first_lm = seed
+    let best_seed_d: f64 = -1.0
+    for i in 0..n {
+        let d = d_from_buf[i]
+        if std.f64.is_finite(d) && d > best_seed_d {
+            best_seed_d = d
+            first_lm = i.to_u32()
+        }
+    }
+
+    // Store row-major temporarily for cache-linear Dijkstra writes, then transpose.
+    let chosen: Vec<u8> = Vec.filled(n, 0u8)
+    let landmarks: Vec<u32> = Vec.with_capacity(k)
+    let min_both: Vec<f64> = Vec.filled(n, inf)
+    let min_any: Vec<f64> = Vec.filled(n, inf)
+    let table: Vec<f32> = Vec.filled(n * stride, std.f32.INFINITY)
+
+    let next_lm = first_lm
+    let use_par = std.tasks.Tasks.width() > 1 && n >= 256
+    for l in 0..k {
+        landmarks.push(next_lm)
+        chosen[next_lm.to_u64()] = 1
+
+        let clean_f = true
+        let clean_r = true
+        if use_par {
+            let jobs: [u64; 2] = [0, 1]
+            let res = std.tasks.par_map_dynamic(jobs, 1, { dir =>
+                let buf: Vec<f64> = Vec.filled(n, inf)
+                let h: Vec<HeapNode> = Vec.with_capacity(256)
+                let ok = if dir == 0 {
+                    csr_sssp_into(n, fwd_off, fwd_dst, fwd_w, is_hops, next_lm, mut buf.view_of_mut(), mut h)
+                } else {
+                    csr_sssp_into(n, rev.off.view_of(), rev.dst.view_of(), rev.w.view_of(), is_hops, next_lm, mut buf.view_of_mut(), mut h)
+                }
+                (ok, move buf)
+            })
+            clean_f = res[0].0
+            clean_r = res[1].0
+            let df = res[0].1.view_of()
+            let dt = res[1].1.view_of()
+            for u in 0..n {
+                let fu = df[u]
+                let tu = dt[u]
+                if (fu > 0.0 && fu < 1e-30) || (tu > 0.0 && tu < 1e-30) { disable_alt = true }
+                if std.f64.is_finite(fu) && fu > ALT_F32_SAFE_MAX { exact_reach = false }
+                if std.f64.is_finite(tu) && tu > ALT_F32_SAFE_MAX { exact_reach = false }
+                let slot = u * stride
+                table[slot + l] = fu.to_f32()
+                table[slot + pad_k + l] = tu.to_f32()
+            }
+            if l + 1 < k {
+                for u in 0..n {
+                    let fu = df[u]
+                    let tu = dt[u]
+                    if std.f64.is_finite(fu) && std.f64.is_finite(tu) {
+                        let s = fu + tu
+                        if s < min_both[u] { min_both[u] = s }
+                    }
+                    let mn = std.f64.min(fu, tu)
+                    if std.f64.is_finite(mn) && mn < min_any[u] { min_any[u] = mn }
+                }
+            }
+        } else {
+            clean_f = csr_sssp_into(n, fwd_off, fwd_dst, fwd_w, is_hops, next_lm, mut d_from_buf.view_of_mut(), mut tmp_heap)
+            clean_r = csr_sssp_into(n, rev.off.view_of(), rev.dst.view_of(), rev.w.view_of(), is_hops, next_lm, mut d_to_buf.view_of_mut(), mut tmp_heap)
+            for u in 0..n {
+                let fu = d_from_buf[u]
+                let tu = d_to_buf[u]
+                if (fu > 0.0 && fu < 1e-30) || (tu > 0.0 && tu < 1e-30) { disable_alt = true }
+                if std.f64.is_finite(fu) && fu > ALT_F32_SAFE_MAX { exact_reach = false }
+                if std.f64.is_finite(tu) && tu > ALT_F32_SAFE_MAX { exact_reach = false }
+                let slot = u * stride
+                table[slot + l] = fu.to_f32()
+                table[slot + pad_k + l] = tu.to_f32()
+                if l + 1 < k {
+                    if std.f64.is_finite(fu) && std.f64.is_finite(tu) {
+                        let s = fu + tu
+                        if s < min_both[u] { min_both[u] = s }
+                    }
+                    let mn = std.f64.min(fu, tu)
+                    if std.f64.is_finite(mn) && mn < min_any[u] { min_any[u] = mn }
+                }
+            }
+        }
+        if !clean_f || !clean_r { exact_reach = false }
+
+        // Select next farthest-point landmark (prefer strongly connected, farthest min sum).
+        if l + 1 < k {
+            let pick: u32 = 0
+            let best_both: f64 = -1.0
+            for u in 0..n {
+                if chosen[u] != 0 { continue }
+                let s = min_both[u]
+                if std.f64.is_finite(s) && s > best_both {
+                    best_both = s
+                    pick = u.to_u32()
+                }
+            }
+            if best_both < 0.0 {
+                let best_any: f64 = -1.0
+                for u in 0..n {
+                    if chosen[u] != 0 { continue }
+                    let s = min_any[u]
+                    if std.f64.is_finite(s) && s > best_any {
+                        best_any = s
+                        pick = u.to_u32()
+                    }
+                }
+                if best_any < 0.0 {
+                    for u in 0..n {
+                        if chosen[u] == 0 { pick = u.to_u32(); break }
+                    }
+                }
+            }
+            next_lm = pick
+        }
+    }
+
+    if disable_alt {
+        return AltTables {
+            weight, num_landmarks: 0, pad_k, stride, n,
+            landmarks: [], table: [], max_speed,
+            has_zero_edge, exact_reach: false,
+        }
+    }
+
+    AltTables {
+        weight, num_landmarks: k, pad_k, stride, n,
+        landmarks: move landmarks, table: move table,
+        max_speed, has_zero_edge, exact_reach,
+    }
+}
+
+/// Build directed ALT tables for a single `PathWeight` wrapped in `NavAlt`.
+pub fn NavAlt.build_with(nav: Nav, weight: PathWeight, num_landmarks: u64) -> NavAlt needs { std.tasks.Tasks } {
+    let t = AltTables.build(nav, weight, num_landmarks)
+    let n = nav.areas.len()
+    match weight {
+        .Distance => NavAlt { n, distance: .Some(move t), travel_time: .None, hops: .None, size: .None }
+        .TravelTime => NavAlt { n, distance: .None, travel_time: .Some(move t), hops: .None, size: .None }
+        .Hops => NavAlt { n, distance: .None, travel_time: .None, hops: .Some(move t), size: .None }
+        .Size => NavAlt { n, distance: .None, travel_time: .None, hops: .None, size: .Some(move t) }
+    }
+}
+
+pub fn NavAlt.build_weight(nav: Nav, weight: PathWeight) -> NavAlt needs { std.tasks.Tasks } {
+    NavAlt.build_with(nav, weight, DEFAULT_ALT_LANDMARKS)
+}
+
+/// Build directed ALT tables for all four `PathWeight` modes in parallel.
+pub fn NavAlt.build_all_with(nav: Nav, num_landmarks: u64) -> NavAlt needs { std.tasks.Tasks } {
+    let weights: [PathWeight; 4] = [.Distance, .TravelTime, .Hops, .Size]
+    let built = if std.tasks.Tasks.width() > 1 {
+        std.tasks.par_map_dynamic(weights, 1, { w => AltTables.build(nav, w, num_landmarks) })
+    } else {
+        let out: Vec<AltTables> = Vec.with_capacity(4)
+        for w in weights { out.push(AltTables.build(nav, w, num_landmarks)) }
+        move out
+    }
+    let d_opt: Option<AltTables> = .None
+    let t_opt: Option<AltTables> = .None
+    let h_opt: Option<AltTables> = .None
+    let s_opt: Option<AltTables> = .None
+    for tab in move built {
+        match tab.weight {
+            .Distance => d_opt = .Some(move tab)
+            .TravelTime => t_opt = .Some(move tab)
+            .Hops => h_opt = .Some(move tab)
+            .Size => s_opt = .Some(move tab)
+        }
+    }
+    NavAlt { n: nav.areas.len(), distance: move d_opt, travel_time: move t_opt, hops: move h_opt, size: move s_opt }
+}
+
+/// Build directed ALT tables with 8 farthest-point landmarks for all four weights.
+pub fn NavAlt.build(nav: Nav) -> NavAlt needs { std.tasks.Tasks } {
+    NavAlt.build_all_with(nav, DEFAULT_ALT_LANDMARKS)
+}
+
+pub fn NavAlt.tables_for(alt: NavAlt, weight: PathWeight) -> Option<view AltTables> {
+    match weight {
+        .Distance => match alt.distance { .Some(t) => .Some(t), .None => .None }
+        .TravelTime => match alt.travel_time { .Some(t) => .Some(t), .None => .None }
+        .Hops => match alt.hops { .Some(t) => .Some(t), .None => .None }
+        .Size => match alt.size { .Some(t) => .Some(t), .None => .None }
+    }
+}
+
+@inline(always)
+priv fn alt_h_generic(tbl: [f32], pad_k: u64, stride: u64, ui: u64, gi: u64) -> f64 {
+    let us = ui * stride
+    let gs = gi * stride
+    let inf32 = std.f32.INFINITY
+    let zero = std.simd.f32x4.splat(0.0)
+    let vinf = std.simd.f32x4.splat(inf32)
+    let vlo = std.simd.f32x4.splat(ALT_F32_LO)
+    let vhi = std.simd.f32x4.splat(ALT_F32_HI)
+    let acc = zero
+    let off = 0u64
+    while off < pad_k {
+        let fg = std.simd.f32x4.load_slice(tbl, gs + off)
+        let fu = std.simd.f32x4.load_slice(tbl, us + off)
+        let tg = std.simd.f32x4.load_slice(tbl, gs + pad_k + off)
+        let tu = std.simd.f32x4.load_slice(tbl, us + pad_k + off)
+        let df = std.simd.f32x4.select((fg < vinf) | (fu < vinf), fg * vlo - fu * vhi, zero)
+        let dt = std.simd.f32x4.select((tu < vinf) | (tg < vinf), tu * vlo - tg * vhi, zero)
+        acc = std.simd.f32x4.max(acc, std.simd.f32x4.max(df, dt))
+        off += 4
+    }
+    std.simd.f32x4.reduce_max(acc).to_f64()
+}
+
+/// Directed ALT lower bound for vertex `ui -> goal`. Returns `+INF` when
+/// `exact_reach` proves `goal` is unreachable from `ui`.
+@inline(always)
+pub fn AltTables.lower_bound(alt: AltTables, ui: u64, gi: u64) -> f64 {
+    if alt.num_landmarks == 0 || ui == gi { return 0.0 }
+    let h = alt_h_generic(alt.table.view_of(), alt.pad_k, alt.stride, ui, gi)
+    if h == std.f64.INFINITY && !alt.exact_reach { 0.0 } else { h }
+}
+
+// Fast specialized inner loop for the common 8-landmark (pad_k == 8) layout.
+// Reads exactly 64 bytes (one cache line) per neighbor vertex.
+@inline(always)
+priv fn alt_h8_preloaded(
+    tbl: [f32],
+    ui: u64,
+    fg0_lo: simd<f32, 4>,
+    fg1_lo: simd<f32, 4>,
+    tg0_hi: simd<f32, 4>,
+    tg1_hi: simd<f32, 4>,
+    vlo: simd<f32, 4>,
+    vhi: simd<f32, 4>,
+    vinf: simd<f32, 4>,
+    zero: simd<f32, 4>,
+) -> f32 {
+    let us = ui * 16
+    let fu0 = std.simd.f32x4.load_slice(tbl, us)
+    let fu1 = std.simd.f32x4.load_slice(tbl, us + 4)
+    let tu0 = std.simd.f32x4.load_slice(tbl, us + 8)
+    let tu1 = std.simd.f32x4.load_slice(tbl, us + 12)
+    let df0 = std.simd.f32x4.select((fg0_lo < vinf) | (fu0 < vinf), fg0_lo - fu0 * vhi, zero)
+    let df1 = std.simd.f32x4.select((fg1_lo < vinf) | (fu1 < vinf), fg1_lo - fu1 * vhi, zero)
+    let dt0 = std.simd.f32x4.select((tu0 < vinf) | (tg0_hi < vinf), tu0 * vlo - tg0_hi, zero)
+    let dt1 = std.simd.f32x4.select((tu1 < vinf) | (tg1_hi < vinf), tu1 * vlo - tg1_hi, zero)
+    let m0 = std.simd.f32x4.max(df0, dt0)
+    let m1 = std.simd.f32x4.max(df1, dt1)
+    std.simd.f32x4.reduce_max(std.simd.f32x4.max(zero, std.simd.f32x4.max(m0, m1)))
+}
+
+/// Exact directed ALT A* search. Returns `true` when `sc` holds a verified
+/// unique shortest path (or proven unreachable). Returns `false` when a tie,
+/// zero-weight edge, or negative delta requires exact `heap_search`/`hop_search`.
+priv fn astar_alt_search(
+    nav: Nav,
+    alt: AltTables,
+    s_idx: u32,
+    e_idx: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+) -> bool {
+    let n = nav.areas.len()
+    if alt.n != n || alt.num_landmarks == 0 { return false }
+    let inf = std.f64.INFINITY
+    let inf32 = std.f32.INFINITY
+    let si = s_idx.to_u64()
+    let gi = e_idx.to_u64()
+    let tbl = alt.table.view_of()
+    let pad_k = alt.pad_k
+    let stride = alt.stride
+    let exact_reach = alt.exact_reach
+
+    let h0 = alt_h_generic(tbl, pad_k, stride, si, gi)
+    if h0 == inf && exact_reach {
+        // Proven unreachable in O(1) without touching the heap.
+        return true
+    }
+
+    let g = sc.gen
+    let is_hops = weight == PathWeight.Hops
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+
+    // Preload scaled goal landmark rows for the pad_k == 8 SIMD fast path.
+    let fast8 = pad_k == 8
+    let zero = std.simd.f32x4.splat(0.0)
+    let vinf = std.simd.f32x4.splat(inf32)
+    let vlo = std.simd.f32x4.splat(ALT_F32_LO)
+    let vhi = std.simd.f32x4.splat(ALT_F32_HI)
+    let gs8 = gi * 16
+    let fg0_lo = if fast8 { std.simd.f32x4.load_slice(tbl, gs8) * vlo } else { zero }
+    let fg1_lo = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 4) * vlo } else { zero }
+    let tg0_hi = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 8) * vhi } else { zero }
+    let tg1_hi = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 12) * vhi } else { zero }
+
+    sc.seen[si] = g
+    sc.dist[si] = 0.0
+    sc.pred[si] = NO_NEXT
+    sc.next[si] = 0
+    heap4_push(mut sc.heap, HeapNode { g: 0.0, node: s_idx })
+
+    let found = false
+    while !sc.heap.is_empty() {
+        let cur = heap4_pop(mut sc.heap)
+        let u = cur.node
+        let ui = u.to_u64()
+        let flags = sc.next[ui]
+        if (flags & ALT_POPPED) != 0 { continue }
+        sc.next[ui] = flags | ALT_POPPED
+        if u == e_idx {
+            found = true
+            break
+        }
+        let d = sc.dist[ui]
+        let lo = adj_off[ui].to_u64()
+        let hi = adj_off[ui + 1].to_u64()
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            let ng = if is_hops { d + 1.0 } else { d + weights[e] }
+            let fresh = sc.seen[vi] != g
+            if !fresh {
+                let prev_d = sc.dist[vi]
+                if ng > prev_d { continue }
+                if ng == prev_d {
+                    if sc.pred[vi] != u { sc.next[vi] |= TIED }
+                    continue
+                }
+            }
+            if !std.f64.is_finite(ng) || ng < d { return false }
+            let h: f64 = if v == e_idx {
+                0.0
+            } else if fast8 {
+                let hv = alt_h8_preloaded(tbl, vi, fg0_lo, fg1_lo, tg0_hi, tg1_hi, vlo, vhi, vinf, zero)
+                if hv == inf32 {
+                    if exact_reach { continue }
+                    0.0
+                } else {
+                    hv.to_f64()
+                }
+            } else {
+                let hv = alt_h_generic(tbl, pad_k, stride, vi, gi)
+                if hv == inf {
+                    if exact_reach { continue }
+                    0.0
+                } else {
+                    hv
+                }
+            }
+            let f = ng + h * ALT_DISCOUNT
+            if !std.f64.is_finite(f) { return false }
+            if sc.seen[gi] == g && f > sc.dist[gi] { continue }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            sc.pred[vi] = u
+            sc.next[vi] = 0
+            heap4_push(mut sc.heap, HeapNode { g: f, node: v })
+        }
+    }
+
+    if !found {
+        // No path exists (verified under exact admissible lower bound).
+        return true
+    }
+    // Always drain-check equal-f entries remaining in the open set: even with
+    // strictly positive edge weights, huge weight ratios (e.g. 1e12 + 1.0) can
+    // round `ng + h * ALT_DISCOUNT` to exact OPT in IEEE 754 f64.
+    if !sc.heap.is_empty() && sc.heap[0].g <= sc.dist[gi] {
+        return false
+    }
+    // Verify uniqueness along the returned path: because all positive edge
+    // weights and discounted h keep every strict prefix vertex of any alternate
+    // optimal path at f < opt, a unique shortest path has no TIED vertex.
+    let v = e_idx
+    while v != s_idx {
+        if (sc.next[v.to_u64()] & TIED) != 0 { return false }
+        v = sc.pred[v.to_u64()]
+    }
+    true
+}
+
+priv fn Nav.path_between_alt(
+    nav: Nav,
+    alt: NavAlt,
+    s: u32,
+    t: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+) -> Vec<u32> {
+    // On real CS2 maps 84–93% of shortest hop paths have equal-length ties,
+    // so run the exact unit-cost search directly to avoid wasted A* work.
+    if weight == PathWeight.Hops {
+        ensure_scratch(mut sc, nav.areas.len())
+        hop_search(nav, s, t, mut sc)
+        return reconstruct(nav, t, sc)
+    }
+    if alt.tables_for(weight) is .Some(tab) {
+        ensure_scratch(mut sc, nav.areas.len())
+        if astar_alt_search(nav, tab, s, t, weight, mut sc) {
+            return reconstruct(nav, t, sc)
+        }
+        // Tie, zero-weight edge, or numeric fallback: run exact ordered search.
+        ensure_scratch(mut sc, nav.areas.len())
+        let sources: [u32; 1] = [s]
+        heap_search(nav, sources, t, 0, weight, 0, mut sc)
+        return reconstruct(nav, t, sc)
+    }
+    nav.path_between(s, t, weight, mut sc)
+}
+
+/// Shortest path using precomputed directed ALT tables with exact parity fallback.
+pub fn Nav.find_path_alt_with(
+    nav: Nav,
+    alt: NavAlt,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+) -> Vec<u32> {
+    let .Some(s_idx) = nav.area_idx(start_id) else { return [] }
+    let .Some(e_idx) = nav.area_idx(end_id) else { return [] }
+    if s_idx == e_idx { return [start_id] }
+    if nav.sole_edge(s_idx, e_idx, weight) is .Some(edge) {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        let t = e_idx.to_u64()
+        sc.seen[s] = sc.gen
+        sc.seen[t] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.pred[t] = s_idx
+        sc.dist[s] = 0.0
+        sc.dist[t] = if weight == PathWeight.Hops { 1.0 } else { 0.0 + edge_weights(nav, weight)[edge] }
+        return [start_id, end_id]
+    }
+    nav.path_between_alt(alt, s_idx, e_idx, weight, mut sc)
+}
+
+pub fn Nav.find_path_alt(
+    nav: Nav,
+    alt: NavAlt,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+) -> Vec<u32> {
+    let .Some(s) = nav.area_idx(start_id) else { return [] }
+    let .Some(t) = nav.area_idx(end_id) else { return [] }
+    if s == t { return [start_id] }
+    if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
+    let sc = DijkstraScratch.new(nav.areas.len())
+    nav.path_between_alt(alt, s, t, weight, mut sc)
+}
+
+/// Batch shortest paths in input order using precomputed directed ALT tables.
+pub fn Nav.find_paths_alt_par(
+    nav: Nav,
+    alt: NavAlt,
+    pairs: [(u32, u32)],
+    weight: PathWeight,
+) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let total = pairs.len()
+    if total == 0 { return [] }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(total)
+    for _ in 0..total { out.push([]) }
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || total < 16 {
+        let sc = DijkstraScratch.new(nav.areas.len())
+        for k in 0..total {
+            out[k] = nav.find_path_alt_with(alt, pairs[k].0, pairs[k].1, weight, mut sc)
+        }
+        return out
+    }
+    let chunk = std.num.max(4u64, (total - 1) / (w * 8) + 1)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), chunk, { ci, mut paths =>
+        let lo = ci * chunk
+        let sc = DijkstraScratch.new(nav.areas.len())
+        for j in 0..paths.len() {
+            let p = pairs[lo + j]
+            paths[j] = nav.find_path_alt_with(alt, p.0, p.1, weight, mut sc)
+        }
+    })
+    out
+}
+
+/// Fastest travel time in seconds using directed ALT tables (falls back to exact search).
+pub fn Nav.travel_time_alt(nav: Nav, alt: NavAlt, start_id: u32, end_id: u32) -> Option<f64> {
+    let .Some(s_idx) = nav.area_idx(start_id) else { return .None }
+    let .Some(e_idx) = nav.area_idx(end_id) else { return .None }
+    if s_idx == e_idx { return .Some(0.0) }
+    if nav.sole_edge(s_idx, e_idx, .TravelTime) is .Some(edge) { return .Some(0.0 + nav.adj_time[edge]) }
+    let sc = DijkstraScratch.new(nav.areas.len())
+    if alt.tables_for(.TravelTime) is .Some(tab) {
+        ensure_scratch(mut sc, nav.areas.len())
+        if astar_alt_search(nav, tab, s_idx, e_idx, .TravelTime, mut sc) {
+            return if sc.seen[e_idx.to_u64()] == sc.gen { .Some(sc.dist[e_idx.to_u64()]) } else { .None }
+        }
+    }
+    ensure_scratch(mut sc, nav.areas.len())
+    let sources: [u32; 1] = [s_idx]
+    heap_search(nav, sources, e_idx, 0, .TravelTime, 0, mut sc)
+    if sc.seen[e_idx.to_u64()] == sc.gen { .Some(sc.dist[e_idx.to_u64()]) } else { .None }
+}
+
+// ── Prebuilt Binary `.blnav` Spatial Cache (BLNV v1) ──
+//
+// Layout (little-endian, 80-byte header):
+//   0..4    magic `BLNV`
+//   4..8    version `1u32`
+//   8..12   flags (bit 0 = has NavAlt, bit 1 = has AllPairsDist)
+//   12..16  reserved (0)
+//   16..24  total_len (u64, must equal buffer length)
+//   24..32  checksum (u64, fast word-unrolled hash of bytes 32..total_len)
+//   32..48  sec0 (Nav core):   off (u64), len (u64)
+//   48..64  sec1 (NavAlt):     off (u64), len (u64)
+//   64..80  sec2 (AllPairs):   off (u64), len (u64)
+//
+// Serializes prebuilt NavArea metadata, flat bulk corners/connections,
+// dense/sparse ID maps, CSR adjacency & weights, NavGrid, morton_order,
+// ladders, jumps, plus optional NavAlt and AllPairsDist sections.
+
+const BLNV_MAGIC: u32 = 0x564E_4C42 // "BLNV" LE
+const BLNV_VERSION: u32 = 1
+const BLNV_HEADER_BYTES: u64 = 80
+const BLNV_FLAG_ALT: u32 = 1
+const BLNV_FLAG_APD: u32 = 2
+
+/// Result of decoding a `.blnav` cache containing core `Nav` plus optional
+/// prebuilt `NavAlt` and `AllPairsDist` sections.
+pub struct NavCache {
+    pub nav: Nav
+    pub alt: Option<NavAlt>
+    pub apd: Option<AllPairsDist>
+}
+
+@overflow(wrap)
+priv fn blnv_mix(h: u64, x: u64) -> u64 {
+    let v = h ^ x
+    v *= 0x9E37_79B9_7F4A_7C15
+    v ^ (v >> 30)
+}
+
+@overflow(wrap)
+priv fn blnv_checksum(data: [u8]) -> u64 {
+    let len = data.len()
+    let h0: u64 = 0x243F_6A88_85A3_08D3 ^ (len * 0xBF58_476D_1CE4_E5B9)
+    let h1: u64 = 0x1319_8A2E_0370_7344
+    let h2: u64 = 0xA409_3822_299F_31D0
+    let h3: u64 = 0x082E_FA98_EC4E_6C89
+    let i = 0u64
+    while i + 32 <= len {
+        h0 = (h0 ^ std.bytes.load_u64_le(data, i)) * 0x9E37_79B9_7F4A_7C15
+        h1 = (h1 ^ std.bytes.load_u64_le(data, i + 8)) * 0xBF58_476D_1CE4_E5B9
+        h2 = (h2 ^ std.bytes.load_u64_le(data, i + 16)) * 0x94D0_49BB_1331_11EB
+        h3 = (h3 ^ std.bytes.load_u64_le(data, i + 24)) * 0x517C_C1B7_2722_0A95
+        i += 32
+    }
+    let h = h0 ^ h1 ^ h2 ^ h3
+    while i + 8 <= len {
+        h = (h ^ std.bytes.load_u64_le(data, i)) * 0x9E37_79B9_7F4A_7C15
+        i += 8
+    }
+    let tail: u64 = 0
+    let shift: u64 = 0
+    while i < len {
+        tail |= data[i].to_u64() << shift
+        shift += 8
+        i += 1
+    }
+    h = blnv_mix(h, tail)
+    blnv_mix(h, len)
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn push_f64_le(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn push_u32_slice(mut b: std.bytes.Bytes, xs: [u32]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { b.push_u32_le(xs[i]) }
+}
+
+priv fn push_f32_slice(mut b: std.bytes.Bytes, xs: [f32]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { push_f32_le(mut b, xs[i]) }
+}
+
+priv fn push_f64_slice(mut b: std.bytes.Bytes, xs: [f64]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { push_f64_le(mut b, xs[i]) }
+}
+
+priv fn encode_core_nav(mut b: std.bytes.Bytes, nav: Nav) {
+    let n = nav.areas.len()
+    b.push_u32_le(nav.version)
+    b.push_u32_le(nav.sub_version)
+    b.push_u32_le(if nav.is_analyzed { 1 } else { 0 })
+    b.push_u32_le(0) // reserved
+    b.push_u64_le(n)
+
+    // Precompute flat bulk totals for corners, connections, ladders.
+    let areas = nav.areas.view_of()
+    let total_corners = 0u64
+    let total_conns = 0u64
+    let total_la = 0u64
+    let total_lb = 0u64
+    for i in 0..n {
+        let a = areas[i]
+        total_corners += a.corners.len()
+        total_conns += a.connections.len()
+        total_la += a.ladders_above.len()
+        total_lb += a.ladders_below.len()
+    }
+    b.push_u64_le(total_corners)
+    b.push_u64_le(total_conns)
+    b.push_u64_le(total_la)
+    b.push_u64_le(total_lb)
+
+    // Area fixed headers (72 bytes each).
+    for i in 0..n {
+        let a = areas[i]
+        b.push_u32_le(a.area_id)
+        b.push_byte(a.hull_index)
+        b.push_byte(0)
+        b.push_u16_le(0)
+        b.push_u64_le(a.dynamic_attribute_flags.to_u64())
+        b.push_u32_le(a.corners.len().to_u32())
+        b.push_u32_le(a.connections.len().to_u32())
+        b.push_u32_le(a.ladders_above.len().to_u32())
+        b.push_u32_le(a.ladders_below.len().to_u32())
+        push_f32_le(mut b, a.centroid[0])
+        push_f32_le(mut b, a.centroid[1])
+        push_f32_le(mut b, a.centroid[2])
+        push_f32_le(mut b, a.area_size)
+        push_f32_le(mut b, a.min_x)
+        push_f32_le(mut b, a.max_x)
+        push_f32_le(mut b, a.min_y)
+        push_f32_le(mut b, a.max_y)
+        push_f32_le(mut b, a.min_z)
+        push_f32_le(mut b, a.max_z)
+    }
+
+    // Flat bulk corners, connections, ladder refs.
+    for i in 0..n {
+        let cs = areas[i].corners.view_of()
+        for k in 0..cs.len() {
+            push_f32_le(mut b, cs[k][0])
+            push_f32_le(mut b, cs[k][1])
+            push_f32_le(mut b, cs[k][2])
+        }
+    }
+    for i in 0..n {
+        let cs = areas[i].connections.view_of()
+        for k in 0..cs.len() { b.push_u32_le(cs[k]) }
+    }
+    for i in 0..n {
+        let cs = areas[i].ladders_above.view_of()
+        for k in 0..cs.len() { b.push_u32_le(cs[k]) }
+    }
+    for i in 0..n {
+        let cs = areas[i].ladders_below.view_of()
+        for k in 0..cs.len() { b.push_u32_le(cs[k]) }
+    }
+
+    // ID maps.
+    push_u32_slice(mut b, nav.dense_id_to_idx.view_of())
+    let id_keys = nav.id_to_idx.keys_view()
+    b.push_u64_le(id_keys.len())
+    for i in 0..id_keys.len() {
+        let k = id_keys[i]
+        let v = nav.id_to_idx.lookup(k) ?? 0
+        b.push_u32_le(k)
+        b.push_u32_le(v)
+    }
+
+    // Prebuilt CSR adjacency & weights.
+    push_u32_slice(mut b, nav.adj_off.view_of())
+    push_u32_slice(mut b, nav.adj_dst.view_of())
+    push_f64_slice(mut b, nav.adj_dist.view_of())
+    push_f64_slice(mut b, nav.adj_size.view_of())
+    push_f64_slice(mut b, nav.adj_time.view_of())
+
+    // Prebuilt spatial grid & morton order.
+    let g = nav.grid
+    push_f32_le(mut b, g.origin_x)
+    push_f32_le(mut b, g.origin_y)
+    push_f32_le(mut b, g.inv_cell_x)
+    push_f32_le(mut b, g.inv_cell_y)
+    b.push_u64_le(g.dim)
+    push_u32_slice(mut b, g.cell_off.view_of())
+    push_u32_slice(mut b, g.cell_areas.view_of())
+    push_u32_slice(mut b, nav.morton_order.view_of())
+
+    // Ladders.
+    let lkeys = nav.ladders.keys_view()
+    b.push_u64_le(lkeys.len())
+    for i in 0..lkeys.len() {
+        let lid = lkeys[i]
+        if nav.ladders.get_view(lid) is .Some(le) {
+            b.push_u32_le(lid)
+            b.push_byte(if le.has_geom { 1 } else { 0 })
+            b.push_byte(0)
+            b.push_u16_le(0)
+            push_f32_le(mut b, le.top_pos[0])
+            push_f32_le(mut b, le.top_pos[1])
+            push_f32_le(mut b, le.top_pos[2])
+            push_f32_le(mut b, le.bottom_pos[0])
+            push_f32_le(mut b, le.bottom_pos[1])
+            push_f32_le(mut b, le.bottom_pos[2])
+            push_f32_le(mut b, le.length)
+            push_u32_slice(mut b, le.top.view_of())
+            push_u32_slice(mut b, le.bottom.view_of())
+        }
+    }
+
+    // Inferred jumps.
+    let jkeys = nav.jumps.keys_view()
+    b.push_u64_le(jkeys.len())
+    for i in 0..jkeys.len() {
+        let src_id = jkeys[i]
+        if nav.jumps.get_view(src_id) is .Some(js) {
+            b.push_u32_le(src_id)
+            b.push_u32_le(js.len().to_u32())
+            for k in 0..js.len() {
+                let jc = js[k]
+                b.push_u32_le(jc.target)
+                push_f32_le(mut b, jc.takeoff[0])
+                push_f32_le(mut b, jc.takeoff[1])
+                push_f32_le(mut b, jc.takeoff[2])
+                push_f32_le(mut b, jc.landing[0])
+                push_f32_le(mut b, jc.landing[1])
+                push_f32_le(mut b, jc.landing[2])
+                push_f32_le(mut b, jc.airtime)
+                push_f64_le(mut b, jc.seconds)
+            }
+        }
+    }
+}
+
+priv fn encode_alt_tables(mut b: std.bytes.Bytes, t: AltTables) {
+    b.push_u32_le(weight_tag(t.weight))
+    let flags: u32 = (if t.has_zero_edge { 1u32 } else { 0 }) | (if t.exact_reach { 2u32 } else { 0 })
+    b.push_u32_le(flags)
+    b.push_u64_le(t.num_landmarks)
+    b.push_u64_le(t.pad_k)
+    b.push_u64_le(t.stride)
+    b.push_u64_le(t.n)
+    push_f64_le(mut b, t.max_speed)
+    push_u32_slice(mut b, t.landmarks.view_of())
+    push_f32_slice(mut b, t.table.view_of())
+}
+
+priv fn encode_nav_alt(mut b: std.bytes.Bytes, alt: NavAlt) {
+    b.push_u64_le(alt.n)
+    let mask: u32 = 0
+    if alt.distance.is_some() { mask |= 1 }
+    if alt.travel_time.is_some() { mask |= 2 }
+    if alt.hops.is_some() { mask |= 4 }
+    if alt.size.is_some() { mask |= 8 }
+    b.push_u32_le(mask)
+    b.push_u32_le(0)
+    if alt.distance is .Some(t) { encode_alt_tables(mut b, t) }
+    if alt.travel_time is .Some(t) { encode_alt_tables(mut b, t) }
+    if alt.hops is .Some(t) { encode_alt_tables(mut b, t) }
+    if alt.size is .Some(t) { encode_alt_tables(mut b, t) }
+}
+
+priv fn encode_apd(mut b: std.bytes.Bytes, apd: AllPairsDist) {
+    b.push_u64_le(apd.n)
+    push_f64_slice(mut b, apd.dist.view_of())
+}
+
+/// Encode a `Nav` along with optional `NavAlt` and `AllPairsDist` into `.blnav` bytes.
+pub fn Nav.encode_cache_with(
+    nav: Nav,
+    alt: Option<view NavAlt>,
+    apd: Option<view AllPairsDist>,
+) -> Vec<u8> {
+    let est = 1024 + nav.areas.len() * 144 + nav.adj_dst.len() * 28 + nav.grid.cell_areas.len() * 4
+    let b = std.bytes.Bytes.with_capacity(est)
+    // Reserve header.
+    for _ in 0..(BLNV_HEADER_BYTES / 8) { b.push_u64_le(0) }
+
+    let sec0_off = b.len()
+    encode_core_nav(mut b, nav)
+    let sec0_len = b.len() - sec0_off
+
+    let flags: u32 = 0
+    let sec1_off: u64 = 0
+    let sec1_len: u64 = 0
+    if alt is .Some(a) {
+        flags |= BLNV_FLAG_ALT
+        sec1_off = b.len()
+        encode_nav_alt(mut b, a)
+        sec1_len = b.len() - sec1_off
+    }
+
+    let sec2_off: u64 = 0
+    let sec2_len: u64 = 0
+    if apd is .Some(d) {
+        flags |= BLNV_FLAG_APD
+        sec2_off = b.len()
+        encode_apd(mut b, d)
+        sec2_len = b.len() - sec2_off
+    }
+
+    let total_len = b.len()
+    b.put_u32_le(0, BLNV_MAGIC)
+    b.put_u32_le(4, BLNV_VERSION)
+    b.put_u32_le(8, flags)
+    b.put_u32_le(12, 0)
+    b.put_u64_le(16, total_len)
+    b.put_u64_le(32, sec0_off)
+    b.put_u64_le(40, sec0_len)
+    b.put_u64_le(48, sec1_off)
+    b.put_u64_le(56, sec1_len)
+    b.put_u64_le(64, sec2_off)
+    b.put_u64_le(72, sec2_len)
+    let csum = blnv_checksum(b.view_of()[32..total_len])
+    b.put_u64_le(24, csum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a `Nav` (without ALT or AllPairsDist) into `.blnav` bytes.
+pub fn Nav.encode_cache(nav: Nav) -> Vec<u8> {
+    Nav.encode_cache_with(nav, .None, .None)
+}
+
+priv struct CacheCursor {
+    data: [u8]
+    pos: u64
+}
+
+@inline(always)
+priv fn CacheCursor.need(r: CacheCursor, n: u64) fails { bloodhound.error.Error } {
+    if n > r.data.len() || r.pos > r.data.len() - n {
+        fail bloodhound.error.parse_err("blnav: truncated section at ${r.pos}")
+    }
+}
+
+@inline(always)
+priv fn CacheCursor.u8(mut r: CacheCursor) -> u8 fails { bloodhound.error.Error } {
+    r.need(1)?
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+@inline(always)
+priv fn CacheCursor.u32(mut r: CacheCursor) -> u32 fails { bloodhound.error.Error } {
+    r.need(4)?
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4
+    v
+}
+
+@inline(always)
+priv fn CacheCursor.u64(mut r: CacheCursor) -> u64 fails { bloodhound.error.Error } {
+    r.need(8)?
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8
+    v
+}
+
+@inline(always)
+priv fn CacheCursor.f32(mut r: CacheCursor) -> f32 fails { bloodhound.error.Error } {
+    std.f32.from_bits(r.u32()?)
+}
+
+@inline(always)
+priv fn CacheCursor.f64(mut r: CacheCursor) -> f64 fails { bloodhound.error.Error } {
+    std.f64.from_bits(r.u64()?)
+}
+
+priv fn read_u32_vec(mut r: CacheCursor) -> Vec<u32> fails { bloodhound.error.Error } {
+    let cnt = r.u64()?
+    if cnt > r.data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad u32 count ${cnt}") }
+    let bytes = cnt * 4
+    r.need(bytes)?
+    let start = r.pos
+    r.pos += bytes
+    let out: Vec<u32> = Vec.filled(cnt, 0u32)
+    let data = r.data
+    let i = 0u64
+    while i + 4 <= cnt {
+        let off = start + i * 4
+        let a = std.bytes.load_u64_le(data, off)
+        let b = std.bytes.load_u64_le(data, off + 8)
+        out[i] = a.to_u32()
+        out[i + 1] = (a >> 32).to_u32()
+        out[i + 2] = b.to_u32()
+        out[i + 3] = (b >> 32).to_u32()
+        i += 4
+    }
+    while i < cnt {
+        out[i] = std.bytes.load_u32_le(data, start + i * 4)
+        i += 1
+    }
+    out
+}
+
+priv fn read_u32_vec_lt(mut r: CacheCursor, bound: u64, allow_max: bool) -> Vec<u32> fails { bloodhound.error.Error } {
+    let cnt = r.u64()?
+    if cnt > r.data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad u32 count ${cnt}") }
+    let bytes = cnt * 4
+    r.need(bytes)?
+    let start = r.pos
+    r.pos += bytes
+    let out: Vec<u32> = Vec.filled(cnt, 0u32)
+    let data = r.data
+    let b32 = bound.to_u32()
+    for i in 0..cnt {
+        let v = std.bytes.load_u32_le(data, start + i * 4)
+        if v >= b32 && (!allow_max || v != std.u32.MAX) {
+            fail bloodhound.error.parse_err("blnav: u32 index out of range")
+        }
+        out[i] = v
+    }
+    out
+}
+
+priv fn read_f32_vec(mut r: CacheCursor) -> Vec<f32> fails { bloodhound.error.Error } {
+    let cnt = r.u64()?
+    if cnt > r.data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad f32 count ${cnt}") }
+    let bytes = cnt * 4
+    r.need(bytes)?
+    let start = r.pos
+    r.pos += bytes
+    let out: Vec<f32> = Vec.filled(cnt, 0.0)
+    let dst = out.view_of_mut()
+    let data = r.data
+    let i = 0u64
+    while i + 4 <= cnt {
+        let v = std.simd.f32x4.load(data, start + i * 4)
+        std.simd.f32x4.store_slice(v, mut dst, i)
+        i += 4
+    }
+    while i < cnt {
+        dst[i] = std.f32.from_bits(std.bytes.load_u32_le(data, start + i * 4))
+        i += 1
+    }
+    out
+}
+
+priv fn read_f64_vec(mut r: CacheCursor) -> Vec<f64> fails { bloodhound.error.Error } {
+    let cnt = r.u64()?
+    if cnt > r.data.len() / 8 { fail bloodhound.error.parse_err("blnav: bad f64 count ${cnt}") }
+    let bytes = cnt * 8
+    r.need(bytes)?
+    let start = r.pos
+    r.pos += bytes
+    let out: Vec<f64> = Vec.filled(cnt, 0.0)
+    let dst = out.view_of_mut()
+    let data = r.data
+    let i = 0u64
+    while i + 4 <= cnt {
+        let v = std.simd.f64x4.load(data, start + i * 8)
+        std.simd.f64x4.store_slice(v, mut dst, i)
+        i += 4
+    }
+    while i < cnt {
+        dst[i] = std.f64.from_bits(std.bytes.load_u64_le(data, start + i * 8))
+        i += 1
+    }
+    out
+}
+
+priv fn decode_core_nav(data: [u8]) -> Nav fails { bloodhound.error.Error } {
+    let r = CacheCursor { data, pos: 0 }
+    let version = r.u32()?
+    let sub_version = r.u32()?
+    let analyzed_raw = r.u32()?
+    let _ = r.u32()?
+    if analyzed_raw > 1 { fail bloodhound.error.parse_err("blnav: invalid analyzed flag") }
+    let is_analyzed = analyzed_raw != 0
+    let n = r.u64()?
+    let total_corners = r.u64()?
+    let total_conns = r.u64()?
+    let total_la = r.u64()?
+    let total_lb = r.u64()?
+
+    // Validate header table bounds before allocating.
+    if n > data.len() / 72 { fail bloodhound.error.parse_err("blnav: bad area count ${n}") }
+    let hdr_start = r.pos
+    let hdr_bytes = n * 72
+    r.need(hdr_bytes)?
+    r.pos += hdr_bytes
+
+    if total_corners > data.len() / 12 { fail bloodhound.error.parse_err("blnav: bad corner total") }
+    let corner_base = r.pos
+    let corner_bytes = total_corners * 12
+    r.need(corner_bytes)?
+    r.pos += corner_bytes
+
+    if total_conns > data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad conn total") }
+    let conn_base = r.pos
+    let conn_bytes = total_conns * 4
+    r.need(conn_bytes)?
+    r.pos += conn_bytes
+
+    if total_la > data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad ladder_above total") }
+    let la_base = r.pos
+    let la_bytes = total_la * 4
+    r.need(la_bytes)?
+    r.pos += la_bytes
+
+    if total_lb > data.len() / 4 { fail bloodhound.error.parse_err("blnav: bad ladder_below total") }
+    let lb_base = r.pos
+    let lb_bytes = total_lb * 4
+    r.need(lb_bytes)?
+    r.pos += lb_bytes
+
+    let areas: Vec<NavArea> = Vec.with_capacity(n)
+    let c_off = corner_base
+    let k_off = conn_base
+    let la_off = la_base
+    let lb_off = lb_base
+    let c_end = corner_base + corner_bytes
+    let k_end = conn_base + conn_bytes
+    let la_end = la_base + la_bytes
+    let lb_end = lb_base + lb_bytes
+
+    for i in 0..n {
+        let hp = hdr_start + i * 72
+        let area_id = std.bytes.load_u32_le(data, hp)
+        let hull_index = data[hp + 4]
+        let dyn_flags = std.bytes.load_u64_le(data, hp + 8).to_i64()
+        let cc = std.bytes.load_u32_le(data, hp + 16).to_u64()
+        let kc = std.bytes.load_u32_le(data, hp + 20).to_u64()
+        let lac = std.bytes.load_u32_le(data, hp + 24).to_u64()
+        let lbc = std.bytes.load_u32_le(data, hp + 28).to_u64()
+
+        if cc * 12 > c_end - c_off { fail bloodhound.error.parse_err("blnav: corner overflow") }
+        let corners: Vec<[f32; 3]> = if cc == 4 {
+            [
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 4)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 8)),
+                ],
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 12)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 16)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 20)),
+                ],
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 24)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 28)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 32)),
+                ],
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 36)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 40)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 44)),
+                ],
+            ]
+        } else if cc == 3 {
+            [
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 4)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 8)),
+                ],
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 12)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 16)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 20)),
+                ],
+                [
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 24)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 28)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, c_off + 32)),
+                ],
+            ]
+        } else {
+            let v: Vec<[f32; 3]> = Vec.with_capacity(cc)
+            for j in 0..cc {
+                let p = c_off + j * 12
+                v.push([
+                    std.f32.from_bits(std.bytes.load_u32_le(data, p)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, p + 4)),
+                    std.f32.from_bits(std.bytes.load_u32_le(data, p + 8)),
+                ])
+            }
+            move v
+        }
+        c_off += cc * 12
+
+        if kc * 4 > k_end - k_off { fail bloodhound.error.parse_err("blnav: conn overflow") }
+        let conns: Vec<u32> = if kc == 0 {
+            []
+        } else {
+            let v: Vec<u32> = Vec.filled(kc, 0u32)
+            for j in 0..kc { v[j] = std.bytes.load_u32_le(data, k_off + j * 4) }
+            move v
+        }
+        k_off += kc * 4
+
+        if lac * 4 > la_end - la_off { fail bloodhound.error.parse_err("blnav: la overflow") }
+        let la: Vec<u32> = if lac == 0 { [] } else {
+            let v: Vec<u32> = Vec.with_capacity(lac)
+            for j in 0..lac { v.push(std.bytes.load_u32_le(data, la_off + j * 4)) }
+            move v
+        }
+        la_off += lac * 4
+
+        if lbc * 4 > lb_end - lb_off { fail bloodhound.error.parse_err("blnav: lb overflow") }
+        let lb: Vec<u32> = if lbc == 0 { [] } else {
+            let v: Vec<u32> = Vec.with_capacity(lbc)
+            for j in 0..lbc { v.push(std.bytes.load_u32_le(data, lb_off + j * 4)) }
+            move v
+        }
+        lb_off += lbc * 4
+
+        let cx = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 32))
+        let cy = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 36))
+        let cz = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 40))
+        let area_size = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 44))
+        let min_x = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 48))
+        let max_x = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 52))
+        let min_y = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 56))
+        let max_y = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 60))
+        let min_z = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 64))
+        let max_z = std.f32.from_bits(std.bytes.load_u32_le(data, hp + 68))
+
+        areas.push(NavArea {
+            area_id, hull_index, dynamic_attribute_flags: dyn_flags,
+            corners: move corners, connections: move conns,
+            ladders_above: move la, ladders_below: move lb,
+            centroid: [cx, cy, cz], area_size,
+            min_x, max_x, min_y, max_y, min_z, max_z,
+        })
+    }
+    if c_off != c_end || k_off != k_end || la_off != la_end || lb_off != lb_end {
+        fail bloodhound.error.parse_err("blnav: trailing bulk data")
+    }
+
+    // ID maps (validated inline during load).
+    let dense_id_to_idx = read_u32_vec_lt(mut r, n, true)?
+    let map_cnt = r.u64()?
+    if map_cnt > data.len() / 8 { fail bloodhound.error.parse_err("blnav: bad id map count") }
+    r.need(map_cnt * 8)?
+    let id_to_idx: Map<u32, u32> = Map.new()
+    for _ in 0..map_cnt {
+        let k = r.u32()?
+        let v = r.u32()?
+        if v.to_u64() >= n { fail bloodhound.error.parse_err("blnav: id_to_idx out of range") }
+        id_to_idx.insert(k, v)
+    }
+
+    // CSR adjacency & weights (dst validated inline).
+    let adj_off = read_u32_vec(mut r)?
+    let adj_dst = read_u32_vec_lt(mut r, n, false)?
+    let adj_dist = read_f64_vec(mut r)?
+    let adj_size = read_f64_vec(mut r)?
+    let adj_time = read_f64_vec(mut r)?
+    let m = adj_dst.len()
+    if adj_off.len() != n + 1 || adj_dist.len() != m || adj_size.len() != m || adj_time.len() != m {
+        fail bloodhound.error.parse_err("blnav: inconsistent CSR lengths")
+    }
+    if adj_off[0] != 0 || adj_off[n].to_u64() != m { fail bloodhound.error.parse_err("blnav: CSR offset bounds mismatch") }
+    for i in 0..n {
+        if adj_off[i] > adj_off[i + 1] { fail bloodhound.error.parse_err("blnav: non-monotonic adj_off") }
+    }
+
+    // Spatial grid & morton order (indices validated inline).
+    let origin_x = r.f32()?
+    let origin_y = r.f32()?
+    let inv_cell_x = r.f32()?
+    let inv_cell_y = r.f32()?
+    let dim = r.u64()?
+    if dim == 0 || dim > GRID_DIM { fail bloodhound.error.parse_err("blnav: invalid grid dim ${dim}") }
+    let cell_off = read_u32_vec(mut r)?
+    let cell_areas = read_u32_vec_lt(mut r, n, false)?
+    let ncells = dim * dim
+    if cell_off.len() != ncells + 1 || cell_off[0] != 0 || cell_off[ncells].to_u64() != cell_areas.len() {
+        fail bloodhound.error.parse_err("blnav: invalid grid offsets")
+    }
+    for i in 0..ncells {
+        if cell_off[i] > cell_off[i + 1] { fail bloodhound.error.parse_err("blnav: non-monotonic cell_off") }
+    }
+    let morton_order = read_u32_vec_lt(mut r, n, false)?
+    if morton_order.len() != n { fail bloodhound.error.parse_err("blnav: bad morton_order length") }
+
+    // Ladders.
+    let lcnt = r.u64()?
+    let ladders: Map<u32, LadderEnds> = Map.new()
+    for _ in 0..lcnt {
+        let lid = r.u32()?
+        let hg_raw = r.u8()?
+        let _ = r.u8()?
+        let _ = r.u8()?
+        let _ = r.u8()?
+        if hg_raw > 1 { fail bloodhound.error.parse_err("blnav: bad ladder flag") }
+        let tx = r.f32()?; let ty = r.f32()?; let tz = r.f32()?
+        let bx = r.f32()?; let by = r.f32()?; let bz = r.f32()?
+        let len = r.f32()?
+        let top = read_u32_vec(mut r)?
+        let bottom = read_u32_vec(mut r)?
+        ladders.insert(lid, LadderEnds {
+            top: move top, bottom: move bottom, has_geom: hg_raw != 0,
+            top_pos: [tx, ty, tz], bottom_pos: [bx, by, bz], length: len,
+        })
+    }
+
+    // Inferred jumps.
+    let jcnt = r.u64()?
+    let jumps: Map<u32, Vec<JumpConnection>> = Map.new()
+    for _ in 0..jcnt {
+        let src_id = r.u32()?
+        let cnt = r.u32()?.to_u64()
+        if cnt > data.len() / 40 { fail bloodhound.error.parse_err("blnav: bad jump count") }
+        r.need(cnt * 40)?
+        let list: Vec<JumpConnection> = Vec.with_capacity(cnt)
+        for _ in 0..cnt {
+            let target = r.u32()?
+            let ax = r.f32()?; let ay = r.f32()?; let az = r.f32()?
+            let lx = r.f32()?; let ly = r.f32()?; let lz = r.f32()?
+            let airtime = r.f32()?
+            let seconds = r.f64()?
+            list.push(JumpConnection { target, takeoff: [ax, ay, az], landing: [lx, ly, lz], airtime, seconds })
+        }
+        jumps.insert(src_id, move list)
+    }
+    if r.pos != data.len() { fail bloodhound.error.parse_err("blnav: trailing core bytes") }
+
+    Nav {
+        version, sub_version, is_analyzed,
+        areas: move areas, dense_id_to_idx: move dense_id_to_idx, id_to_idx: move id_to_idx,
+        adj_off: move adj_off, adj_dst: move adj_dst,
+        adj_dist: move adj_dist, adj_size: move adj_size, adj_time: move adj_time,
+        grid: NavGrid { origin_x, origin_y, inv_cell_x, inv_cell_y, dim, cell_off: move cell_off, cell_areas: move cell_areas },
+        morton_order: move morton_order,
+        ladders: move ladders,
+        jumps: move jumps,
+    }
+}
+
+priv fn decode_alt_tables(mut r: CacheCursor, expected_n: u64) -> AltTables fails { bloodhound.error.Error } {
+    let wtag = r.u32()?
+    let .Some(weight) = weight_from_tag(wtag) else {
+        fail bloodhound.error.parse_err("blnav: invalid ALT weight tag ${wtag}")
+    }
+    let flags = r.u32()?
+    if (flags & (~3u32)) != 0 { fail bloodhound.error.parse_err("blnav: invalid ALT flags") }
+    let num_landmarks = r.u64()?
+    let pad_k = r.u64()?
+    let stride = r.u64()?
+    let n = r.u64()?
+    let max_speed = r.f64()?
+    if n != expected_n || num_landmarks > MAX_ALT_LANDMARKS || stride != pad_k * 2 {
+        fail bloodhound.error.parse_err("blnav: invalid ALT dimensions")
+    }
+    if pad_k == 0 || (pad_k & 3) != 0 || pad_k > MAX_ALT_LANDMARKS || num_landmarks > pad_k {
+        fail bloodhound.error.parse_err("blnav: invalid ALT padding")
+    }
+    let landmarks = read_u32_vec_lt(mut r, n, false)?
+    if landmarks.len() != num_landmarks { fail bloodhound.error.parse_err("blnav: bad ALT landmark len") }
+    let table = read_f32_vec(mut r)?
+    let expected_len = if num_landmarks == 0 { 0 } else { n * stride }
+    if table.len() != expected_len { fail bloodhound.error.parse_err("blnav: bad ALT table len") }
+    AltTables {
+        weight, num_landmarks, pad_k, stride, n,
+        landmarks: move landmarks, table: move table,
+        max_speed,
+        has_zero_edge: (flags & 1) != 0,
+        exact_reach: (flags & 2) != 0,
+    }
+}
+
+priv fn decode_nav_alt(data: [u8], expected_n: u64) -> NavAlt fails { bloodhound.error.Error } {
+    let r = CacheCursor { data, pos: 0 }
+    let n = r.u64()?
+    let mask = r.u32()?
+    let _ = r.u32()?
+    if n != expected_n || (mask & (~15u32)) != 0 {
+        fail bloodhound.error.parse_err("blnav: invalid NavAlt header")
+    }
+    let d_opt: Option<AltTables> = if (mask & 1) != 0 {
+        let t = decode_alt_tables(mut r, expected_n)?
+        if t.weight != PathWeight.Distance { fail bloodhound.error.parse_err("blnav: ALT Distance slot mismatch") }
+        .Some(move t)
+    } else { .None }
+    let t_opt: Option<AltTables> = if (mask & 2) != 0 {
+        let t = decode_alt_tables(mut r, expected_n)?
+        if t.weight != PathWeight.TravelTime { fail bloodhound.error.parse_err("blnav: ALT TravelTime slot mismatch") }
+        .Some(move t)
+    } else { .None }
+    let h_opt: Option<AltTables> = if (mask & 4) != 0 {
+        let t = decode_alt_tables(mut r, expected_n)?
+        if t.weight != PathWeight.Hops { fail bloodhound.error.parse_err("blnav: ALT Hops slot mismatch") }
+        .Some(move t)
+    } else { .None }
+    let s_opt: Option<AltTables> = if (mask & 8) != 0 {
+        let t = decode_alt_tables(mut r, expected_n)?
+        if t.weight != PathWeight.Size { fail bloodhound.error.parse_err("blnav: ALT Size slot mismatch") }
+        .Some(move t)
+    } else { .None }
+    if r.pos != data.len() { fail bloodhound.error.parse_err("blnav: trailing NavAlt bytes") }
+    NavAlt { n, distance: move d_opt, travel_time: move t_opt, hops: move h_opt, size: move s_opt }
+}
+
+priv fn decode_apd(data: [u8], expected_n: u64) -> AllPairsDist fails { bloodhound.error.Error } {
+    let r = CacheCursor { data, pos: 0 }
+    let n = r.u64()?
+    if n != expected_n { fail bloodhound.error.parse_err("blnav: AllPairsDist size mismatch") }
+    let dist = read_f64_vec(mut r)?
+    if dist.len() != n * n { fail bloodhound.error.parse_err("blnav: AllPairsDist length mismatch") }
+    if r.pos != data.len() { fail bloodhound.error.parse_err("blnav: trailing AllPairsDist bytes") }
+    AllPairsDist { n, dist: move dist }
+}
+
+priv fn check_section(total_len: u64, off: u64, len: u64) fails { bloodhound.error.Error } {
+    if off < BLNV_HEADER_BYTES || off > total_len || len > total_len - off {
+        fail bloodhound.error.parse_err("blnav: section out of bounds")
+    }
+}
+
+/// Decode a `.blnav` binary cache including optional `NavAlt` and `AllPairsDist`.
+pub fn Nav.decode_cache_full(data: [u8]) -> NavCache fails { bloodhound.error.Error } {
+    if data.len() < BLNV_HEADER_BYTES {
+        fail bloodhound.error.parse_err("blnav: truncated header")
+    }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != BLNV_MAGIC {
+        fail bloodhound.error.parse_err("blnav: invalid magic")
+    }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version != BLNV_VERSION {
+        fail bloodhound.error.parse_err("blnav: unsupported version ${version}")
+    }
+    let flags = std.bytes.load_u32_le(data, 8)
+    let reserved = std.bytes.load_u32_le(data, 12)
+    if (flags & (~(BLNV_FLAG_ALT | BLNV_FLAG_APD))) != 0 || reserved != 0 {
+        fail bloodhound.error.parse_err("blnav: invalid header flags")
+    }
+    let total_len = std.bytes.load_u64_le(data, 16)
+    if total_len != data.len() {
+        fail bloodhound.error.parse_err("blnav: length mismatch")
+    }
+    let stored_csum = std.bytes.load_u64_le(data, 24)
+    let actual_csum = blnv_checksum(data[32..total_len])
+    if stored_csum != actual_csum {
+        fail bloodhound.error.parse_err("blnav: checksum mismatch")
+    }
+
+    let sec0_off = std.bytes.load_u64_le(data, 32)
+    let sec0_len = std.bytes.load_u64_le(data, 40)
+    check_section(total_len, sec0_off, sec0_len)?
+    let nav = decode_core_nav(data[sec0_off..sec0_off + sec0_len])?
+    let n = nav.areas.len()
+
+    let alt_opt: Option<NavAlt> = if (flags & BLNV_FLAG_ALT) != 0 {
+        let off = std.bytes.load_u64_le(data, 48)
+        let len = std.bytes.load_u64_le(data, 56)
+        check_section(total_len, off, len)?
+        .Some(decode_nav_alt(data[off..off + len], n)?)
+    } else { .None }
+
+    let apd_opt: Option<AllPairsDist> = if (flags & BLNV_FLAG_APD) != 0 {
+        let off = std.bytes.load_u64_le(data, 64)
+        let len = std.bytes.load_u64_le(data, 72)
+        check_section(total_len, off, len)?
+        .Some(decode_apd(data[off..off + len], n)?)
+    } else { .None }
+
+    NavCache { nav: move nav, alt: move alt_opt, apd: move apd_opt }
+}
+
+/// Decode only the core `Nav` from `.blnav` bytes (validating header & checksum).
+pub fn Nav.from_cache_bytes(data: [u8]) -> Nav fails { bloodhound.error.Error } {
+    if data.len() < BLNV_HEADER_BYTES {
+        fail bloodhound.error.parse_err("blnav: truncated header")
+    }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != BLNV_MAGIC {
+        fail bloodhound.error.parse_err("blnav: invalid magic")
+    }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version != BLNV_VERSION {
+        fail bloodhound.error.parse_err("blnav: unsupported version ${version}")
+    }
+    let total_len = std.bytes.load_u64_le(data, 16)
+    if total_len != data.len() {
+        fail bloodhound.error.parse_err("blnav: length mismatch")
+    }
+    let stored_csum = std.bytes.load_u64_le(data, 24)
+    if stored_csum != blnv_checksum(data[32..total_len]) {
+        fail bloodhound.error.parse_err("blnav: checksum mismatch")
+    }
+    let flags = std.bytes.load_u32_le(data, 8)
+    let reserved = std.bytes.load_u32_le(data, 12)
+    if (flags & (~(BLNV_FLAG_ALT | BLNV_FLAG_APD))) != 0 || reserved != 0 {
+        fail bloodhound.error.parse_err("blnav: invalid header flags")
+    }
+    let sec0_off = std.bytes.load_u64_le(data, 32)
+    let sec0_len = std.bytes.load_u64_le(data, 40)
+    check_section(total_len, sec0_off, sec0_len)?
+    decode_core_nav(data[sec0_off..sec0_off + sec0_len])?
+}
+
+/// Write a `.blnav` cache containing `nav` plus optional `NavAlt` and `AllPairsDist`.
+pub fn Nav.save_cache_with(
+    nav: Nav,
+    alt: Option<view NavAlt>,
+    apd: Option<view AllPairsDist>,
+    path: str,
+) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let bytes = Nav.encode_cache_with(nav, alt, apd)
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blnav: write failed: ${path}" }
+    }
+}
+
+/// Write a `.blnav` cache containing `nav`.
+pub fn Nav.save_cache(nav: Nav, path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    Nav.save_cache_with(nav, .None, .None, path)?
+}
+
+/// Load a full `.blnav` cache via read-only memory mapping with sequential advice.
+pub fn Nav.load_cache_full(path: str) -> NavCache needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blnav: open failed: ${path}" }
+    }
+    let _ = try map.advise(std.MmapAdvice.Sequential)
+    let res = try Nav.decode_cache_full(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+/// Load the core `Nav` from a `.blnav` cache via read-only memory mapping.
+pub fn Nav.load_cache(path: str) -> Nav needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blnav: open failed: ${path}" }
+    }
+    let _ = try map.advise(std.MmapAdvice.Sequential)
+    let res = try Nav.from_cache_bytes(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
 }
