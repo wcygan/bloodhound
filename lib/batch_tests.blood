@@ -1,0 +1,338 @@
+namespace bloodhound.batch
+
+// Unit tests for SchemaCache soundness, cross-demo batch determinism,
+// bounded-window streaming, and error isolation.
+
+priv fn pb_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128 {
+        b.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x >>= 7
+    }
+    b.push_byte(x.to_u8())
+}
+
+priv fn pb_bytes_field(mut b: std.bytes.Bytes, field_num: u64, payload: [u8]) {
+    pb_varint(mut b, (field_num << 3) | 2)
+    pb_varint(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+priv fn pb_varint_field(mut b: std.bytes.Bytes, field_num: u64, v: u64) {
+    pb_varint(mut b, field_num << 3)
+    pb_varint(mut b, v)
+}
+
+priv fn make_send_tables(field_name: str, var_type: str) -> Vec<u8> {
+    let st = std.bytes.Bytes.new()
+    // symbols: 0 = ser name, 1 = var_type, 2 = var_name
+    pb_bytes_field(mut st, 2, "CBaseEntity")
+    pb_bytes_field(mut st, 2, var_type)
+    pb_bytes_field(mut st, 2, field_name)
+
+    let fld = std.bytes.Bytes.new()
+    pb_varint_field(mut fld, 1, 1) // var_type_sym = 1
+    pb_varint_field(mut fld, 2, 2) // var_name_sym = 2
+    pb_bytes_field(mut st, 3, fld.view_of())
+
+    let ser = std.bytes.Bytes.new()
+    pb_varint_field(mut ser, 1, 0) // name_sym = 0
+    pb_varint_field(mut ser, 3, 0) // field index 0
+    pb_bytes_field(mut st, 1, ser.view_of())
+    std.bytes.Bytes.into_vec(move st)
+}
+
+priv fn make_class_info(class_id: u64, net_name: str) -> Vec<u8> {
+    let entry = std.bytes.Bytes.new()
+    pb_varint_field(mut entry, 1, class_id)
+    pb_bytes_field(mut entry, 2, net_name)
+    pb_bytes_field(mut entry, 3, net_name)
+    let out = std.bytes.Bytes.new()
+    pb_bytes_field(mut out, 1, entry.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_cmd(mut d: std.bytes.Bytes, cmd: u64, tick: u64, body: [u8]) {
+    pb_varint(mut d, cmd)
+    pb_varint(mut d, tick)
+    pb_varint(mut d, body.len())
+    d.push_bytes(body)
+}
+
+priv fn put_bits_local(mut bytes: [u8], pos: u64, value: u64, len: u64) {
+    for i in 0..len {
+        if ((value >> i) & 1) != 0 {
+            let bit = pos + i
+            bytes[bit >> 3] |= 1u8 << (bit & 7).to_u8()
+        }
+    }
+}
+
+priv fn push_chat_cmd(mut d: std.bytes.Bytes, cmd: u64, tick: u64, msg: str) {
+    let payload = std.bytes.Bytes.new()
+    pb_bytes_field(mut payload, 2, msg)
+    let pv = payload.view_of()
+
+    let packet = std.bytes.Bytes.with_capacity(pv.len() + 4)
+    packet.resize(pv.len() + 4, 0)
+    let buf = packet.slice_mut(0, packet.len())
+    // msg_type = 117 (UM_SayText), 10-bit ubitvar encoding
+    put_bits_local(mut buf, 0, (117 & 15) | 16 | ((117 >> 4) << 6), 10)
+    put_bits_local(mut buf, 10, pv.len(), 8)
+    for i in 0..pv.len() {
+        put_bits_local(mut buf, 18 + i * 8, pv[i].to_u64(), 8)
+    }
+    let pkt_len = (18 + pv.len() * 8 + 7) / 8
+
+    let body = std.bytes.Bytes.new()
+    if cmd == bloodhound.wire.DEM_FULL_PACKET.to_u64() {
+        let pkt_wrap = std.bytes.Bytes.new()
+        pb_bytes_field(mut pkt_wrap, 3, packet.view_of()[0..pkt_len])
+        pb_bytes_field(mut body, 2, pkt_wrap.view_of())
+    } else {
+        pb_bytes_field(mut body, 3, packet.view_of()[0..pkt_len])
+    }
+    push_cmd(mut d, cmd, tick, body.view_of())
+}
+
+priv fn build_synthetic_demo(build_num: u64, map_name: str, field_name: str, msg1: str, msg2: str) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"PBDEMS2\x00")
+    d.resize(16, 0)
+
+    let fh = std.bytes.Bytes.new()
+    pb_bytes_field(mut fh, 1, "PBDEMS2")
+    pb_bytes_field(mut fh, 5, map_name)
+    pb_varint_field(mut fh, 8, build_num)
+    push_cmd(mut d, bloodhound.wire.DEM_FILE_HEADER.to_u64(), 0, fh.view_of())
+
+    let st = make_send_tables(field_name, "int32")
+    let st_inner = std.bytes.Bytes.new()
+    pb_varint(mut st_inner, st.len())
+    st_inner.push_bytes(st.view_of())
+    let st_wrap = std.bytes.Bytes.new()
+    pb_bytes_field(mut st_wrap, 1, st_inner.view_of())
+    push_cmd(mut d, bloodhound.wire.DEM_SEND_TABLES.to_u64(), 0, st_wrap.view_of())
+
+    let ci = make_class_info(7, "CBaseEntity")
+    push_cmd(mut d, bloodhound.wire.DEM_CLASS_INFO.to_u64(), 0, ci.view_of())
+
+    push_cmd(mut d, bloodhound.wire.DEM_SYNC_TICK.to_u64(), 0, b"")
+    push_chat_cmd(mut d, bloodhound.wire.DEM_PACKET.to_u64(), 10, msg1)
+    push_chat_cmd(mut d, bloodhound.wire.DEM_FULL_PACKET.to_u64(), 20, msg2)
+    push_cmd(mut d, bloodhound.wire.DEM_STOP.to_u64(), 20, b"")
+    std.bytes.Bytes.into_vec(move d)
+}
+
+test "SchemaCache hits on identical schema and misses on build_num, SendTables, or ClassInfo drift" {
+    let cache = SchemaCache.new()
+    assert cache.is_empty()
+
+    let st_a = make_send_tables("m_iHealth", "int32")
+    let st_b = make_send_tables("m_ArmorValue", "int32")
+    let ci_a = make_class_info(7, "CBaseEntity")
+    let ci_b = make_class_info(9, "CBaseEntity")
+
+    // First insert: ST miss + CI miss
+    let (s1, h1) = cache.resolve_schema(14000, st_a.view_of(), ci_a.view_of())?
+    assert s1.classes.len() == 1 && s1.classes[0].class_id == 7
+    assert s1.serializers[0].fields[0].var_name == "m_iHealth"
+    let st1 = cache.stats()
+    assert st1.entries == 1 && st1.class_variants == 1
+    assert st1.send_table_misses == 1 && st1.send_table_hits == 0
+    assert st1.class_info_misses == 1 && st1.class_info_hits == 0
+
+    // Exact match: ST hit + CI hit
+    let (s2, h2) = cache.resolve_schema(14000, st_a.view_of(), ci_a.view_of())?
+    assert s2.classes[0].class_id == 7
+    assert h2.entry_idx == h1.entry_idx && h2.variant_idx == h1.variant_idx
+    let st2 = cache.stats()
+    assert st2.send_table_hits == 1 && st2.class_info_hits == 1
+
+    // Same SendTables, different ClassInfo: ST hit + CI miss
+    let (s3, h3) = cache.resolve_schema(14000, st_a.view_of(), ci_b.view_of())?
+    assert s3.classes[0].class_id == 9
+    assert h3.entry_idx == h1.entry_idx && h3.variant_idx != h1.variant_idx
+    let st3 = cache.stats()
+    assert st3.send_table_hits == 2 && st3.class_info_misses == 2 && st3.class_variants == 2
+
+    // Same SendTables bytes, different build_num: ST miss!
+    let (s4, h4) = cache.resolve_schema(14001, st_a.view_of(), ci_a.view_of())?
+    assert s4.classes[0].class_id == 7
+    assert h4.entry_idx != h1.entry_idx
+    assert cache.stats().entries == 2 && cache.stats().send_table_misses == 2
+
+    // Same build_num, different SendTables bytes: ST miss!
+    let (s5, _) = cache.resolve_schema(14000, st_b.view_of(), ci_a.view_of())?
+    assert s5.serializers[0].fields[0].var_name == "m_ArmorValue"
+    assert cache.stats().entries == 3 && cache.stats().send_table_misses == 3
+
+    // CompiledPlan cache hit/miss
+    let _ = cache.get_or_compile_plan(h1, s1, bloodhound.entity.MASK_PAWN, 0)
+    assert cache.stats().plan_misses == 1 && cache.stats().plan_hits == 0
+    let _ = cache.get_or_compile_plan(h1, s1, bloodhound.entity.MASK_PAWN, 0)
+    assert cache.stats().plan_misses == 1 && cache.stats().plan_hits == 1
+    let _ = cache.get_or_compile_plan(h3, s3, bloodhound.entity.MASK_PAWN, 0)
+    assert cache.stats().plan_misses == 2 && cache.stats().compiled_plans == 2
+
+    // clear() invalidates old handles safely (no panic, falls back to direct compile)
+    cache.clear()
+    assert cache.is_empty()
+    let _ = cache.get_or_compile_plan(h1, s1, bloodhound.entity.MASK_PAWN, 0)
+    assert cache.stats().plan_misses == 1 && cache.stats().compiled_plans == 0
+}
+
+test "batch buffer parsing matches single-demo parse_match deterministically across windows" {
+    provide { std.tasks.PoolTasks } {
+        let d0 = build_synthetic_demo(14000, "de_mirage", "m_iHealth", "alpha1", "alpha2")
+        let d1 = build_synthetic_demo(14000, "de_inferno", "m_iHealth", "beta1", "beta2")
+        let d2 = build_synthetic_demo(14001, "de_nuke", "m_ArmorValue", "gamma1", "gamma2")
+
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+        let ref0 = bloodhound.demo.parse_match(d0.view_of(), bloodhound.demo.prepare_demo_par(d0.view_of())?, mask, .Some(64))?
+        let ref1 = bloodhound.demo.parse_match(d1.view_of(), bloodhound.demo.prepare_demo_par(d1.view_of())?, mask, .Some(64))?
+        let ref2 = bloodhound.demo.parse_match(d2.view_of(), bloodhound.demo.prepare_demo_par(d2.view_of())?, mask, .Some(64))?
+
+        let bufs: Vec<Vec<u8>> = []
+        bufs.push(move d0)
+        bufs.push(move d1)
+        bufs.push(move d2)
+
+        let cache = SchemaCache.new()
+        let opts = BatchOptions.default()
+        opts.window_size = 2
+        let (results, stats) = parse_batch_buffers(bufs.view_of(), opts, mut cache)
+        assert stats.demos_total == 3 && stats.demos_ok == 3 && stats.demos_err == 0
+        assert stats.schema_stats.send_table_misses == 2 && stats.schema_stats.send_table_hits == 1
+        assert stats.schema_stats.class_info_misses == 2 && stats.schema_stats.class_info_hits == 1
+        assert stats.schema_stats.plan_misses == 2 && stats.schema_stats.plan_hits == 1
+        assert results.len() == 3
+
+        let .Ok(m0) = results[0] else { assert false; return }
+        let .Ok(m1) = results[1] else { assert false; return }
+        let .Ok(m2) = results[2] else { assert false; return }
+        assert m0.map_name == ref0.map_name && m0.chat.len() == ref0.chat.len() && m0.chat.len() == 2
+        assert m1.map_name == ref1.map_name && m1.chat.len() == ref1.chat.len() && m1.chat.len() == 2
+        assert m2.map_name == ref2.map_name && m2.chat.len() == ref2.chat.len() && m2.chat.len() == 2
+        assert m0.chat[0].message == ref0.chat[0].message && m0.chat[1].message == ref0.chat[1].message
+        assert m1.chat[0].message == ref1.chat[0].message && m1.chat[1].message == ref1.chat[1].message
+        assert m2.chat[0].message == ref2.chat[0].message && m2.chat[1].message == ref2.chat[1].message
+    }
+}
+
+test "batch isolates corrupt and missing demos without aborting or leaking mappings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bh_batch_test")?
+        let good_path = std.path.join(dir.path(), "good.dem")
+        let bad_path = std.path.join(dir.path(), "corrupt.dem")
+        let missing_path = std.path.join(dir.path(), "missing.dem")
+
+        let good = build_synthetic_demo(14000, "de_dust2", "m_iHealth", "hi", "bye")
+        let w1 = try std.sys.Fs.write(good_path, good)
+        let cb = std.bytes.Bytes.new()
+        cb.push_bytes(b"NOTADEMO_INVALID_DATA_123456")
+        let w2 = try std.sys.Fs.write(bad_path, std.bytes.Bytes.into_vec(move cb))
+        if w1.is_err() || w2.is_err() {
+            dir.close()?
+            assert false
+            return
+        }
+
+        let paths: Vec<str> = []
+        paths.push(good_path.clone())
+        paths.push(bad_path.clone())
+        paths.push(missing_path.clone())
+        paths.push(good_path.clone())
+
+        let cache = SchemaCache.new()
+        let opts = BatchOptions.default()
+        opts.window_size = 2
+        let (results, stats) = parse_batch(paths.view_of(), opts, mut cache)
+        assert stats.demos_total == 4 && stats.demos_ok == 2 && stats.demos_err == 2
+        assert stats.schema_stats.send_table_misses == 1 && stats.schema_stats.send_table_hits == 1
+        assert results.len() == 4
+        assert results[0].result.is_ok()
+        assert results[1].result.is_err()
+        assert results[2].result.is_err()
+        assert results[3].result.is_ok()
+
+        // Verify streaming early-stop closes mappings cleanly
+        let seen: u64 = 0
+        let stop_stats = parse_batch_streaming(paths.view_of(), opts, mut cache, { _, _, _, _ =>
+            seen += 1
+            false
+        })
+        assert seen == 1 && stop_stats.demos_total == 1
+
+        // Verify fail_fast stops on first error
+        let ff_opts = BatchOptions.default()
+        ff_opts.window_size = 4
+        ff_opts.fail_fast = true
+        let (ff_results, ff_stats) = parse_batch(paths.view_of(), ff_opts, mut cache)
+        assert ff_results.len() == 2 && ff_stats.demos_ok == 1 && ff_stats.demos_err == 1
+
+        dir.close()?
+    }
+}
+
+test "resolve_schema_handle avoids cloning and preserves exact drift isolation" {
+    let cache = SchemaCache.new()
+    let st_a = make_send_tables("m_iHealth", "int32")
+    let st_b = make_send_tables("m_iHealth", "int64")
+    let ci_a = make_class_info(7, "CBaseEntity")
+    let ci_b = make_class_info(11, "CBaseEntity")
+
+    let (h1, fb1) = cache.resolve_schema_handle(14000, st_a.view_of(), ci_a.view_of())?
+    assert fb1.is_none() && h1.entry_idx == 0 && h1.variant_idx == 0
+
+    let (h2, fb2) = cache.resolve_schema_handle(14000, st_a.view_of(), ci_a.view_of())?
+    assert fb2.is_none() && h2.entry_idx == h1.entry_idx && h2.variant_idx == h1.variant_idx
+
+    let (h3, fb3) = cache.resolve_schema_handle(14000, st_a.view_of(), ci_b.view_of())?
+    assert fb3.is_none() && h3.entry_idx == h1.entry_idx && h3.variant_idx != h1.variant_idx
+
+    let (h4, fb4) = cache.resolve_schema_handle(14000, st_b.view_of(), ci_a.view_of())?
+    assert fb4.is_none() && h4.entry_idx != h1.entry_idx
+
+    let (h5, fb5) = cache.resolve_schema_handle(14000, b"", ci_a.view_of())?
+    assert h5.entry_idx < 0 && fb5.is_some()
+
+    let st = cache.stats()
+    assert st.entries == 2 && st.class_variants == 3
+    assert st.send_table_misses == 2 && st.send_table_hits == 2
+    assert st.class_info_misses == 3 && st.class_info_hits == 1
+}
+
+test "batch skip_entities chat-only path closes mappings cleanly and matches single demo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bh_batch_chat")?
+        let p0 = std.path.join(dir.path(), "c0.dem")
+        let p1 = std.path.join(dir.path(), "c1.dem")
+        let d0 = build_synthetic_demo(14000, "de_mirage", "m_iHealth", "hello0", "world0")
+        let d1 = build_synthetic_demo(14000, "de_nuke", "m_iHealth", "hello1", "world1")
+        let w0 = try std.sys.Fs.write(p0, d0)
+        let w1 = try std.sys.Fs.write(p1, d1)
+        if w0.is_err() || w1.is_err() {
+            dir.close()?
+            assert false
+            return
+        }
+        let paths: Vec<str> = []
+        paths.push(p0.clone())
+        paths.push(p1.clone())
+
+        let cache = SchemaCache.new()
+        let opts = BatchOptions.default()
+        opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_CHAT)
+        opts.snap_every = .None
+        opts.window_size = 2
+        let (items, stats) = parse_batch(paths.view_of(), opts, mut cache)
+        assert stats.demos_total == 2 && stats.demos_ok == 2 && stats.demos_err == 0
+        assert items.len() == 2
+        let .Ok(m0) = items[0].result else { dir.close()?; assert false; return }
+        let .Ok(m1) = items[1].result else { dir.close()?; assert false; return }
+        assert m0.chat.len() == 2 && m0.chat[0].message == "hello0" && m0.chat[1].message == "world0"
+        assert m1.chat.len() == 2 && m1.chat[0].message == "hello1" && m1.chat[1].message == "world1"
+        dir.close()?
+    }
+}

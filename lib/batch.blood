@@ -1,0 +1,2016 @@
+namespace bloodhound.batch
+
+// Multi-demo batch ingestion engine with reusable schema/plan caching and
+// shared-pool cross-demo LPT segment scheduling.
+//
+// Design invariants:
+// - Zero `unsafe`, zero host wiring inside `lib/` (`needs { std.sys.Fs, std.tasks.Tasks }`).
+// - `SchemaCache` keys compiled SendTables on `(build_num, st_len, xxh64)` AND verifies
+//   exact raw `DEM_SEND_TABLES` bytes so stale or mismatched schema reuse is impossible.
+// - `DEM_CLASS_INFO` variants are independently keyed and byte-verified under each
+//   SendTable entry, and `CompiledPlan` entries are keyed by `(cls_mask, field_groups)`.
+// - Demos are processed in bounded concurrency windows (`BatchOptions.window_size`) so
+//   open mappings and live `SegmentOut` buffers remain bounded on large batches (50-500 demos).
+// - Within each window, all segments across all demos share ONE `std.tasks.Tasks` pool
+//   sorted longest-byte-range-first (LPT) to eliminate per-demo straggler tail idle time.
+// - Merging delegates to `bloodhound.demo.merge_segment_outs` in exact file order so every
+//   demo produces deterministic, byte-identical output relative to single-demo `parse_match`.
+
+pub struct CachedPlan {
+    pub cls_mask: u8
+    pub fg: u32
+    pub plan: bloodhound.entity.CompiledPlan
+}
+
+pub struct ClassInfoVariant {
+    pub ci_len: u64
+    pub ci_hash: u64
+    pub raw_class_info: Vec<u8>
+    pub schema: bloodhound.serializer.Schema
+    pub plans: Vec<CachedPlan>
+}
+
+pub struct SendTableEntry {
+    pub build_num: i32
+    pub st_len: u64
+    pub st_hash: u64
+    pub raw_send_tables: Vec<u8>
+    pub serializers: Vec<bloodhound.serializer.Serializer>
+    pub ser_by_name: Map<str, i32>
+    pub qfloats: Vec<bloodhound.quantized.QuantizedFloat>
+    pub class_variants: Vec<ClassInfoVariant>
+}
+
+@derive(Copy, Eq)
+pub struct SchemaCacheStats {
+    pub entries: u64
+    pub class_variants: u64
+    pub compiled_plans: u64
+    pub send_table_hits: u64
+    pub send_table_misses: u64
+    pub class_info_hits: u64
+    pub class_info_misses: u64
+    pub plan_hits: u64
+    pub plan_misses: u64
+}
+
+pub fn SchemaCacheStats.zero() -> SchemaCacheStats {
+    SchemaCacheStats {
+        entries: 0,
+        class_variants: 0,
+        compiled_plans: 0,
+        send_table_hits: 0,
+        send_table_misses: 0,
+        class_info_hits: 0,
+        class_info_misses: 0,
+        plan_hits: 0,
+        plan_misses: 0,
+    }
+}
+
+/// Identifies a cached `(send_table, class_info)` entry inside a `SchemaCache`.
+@derive(Copy, Eq)
+pub struct SchemaHandle {
+    pub generation: u64
+    pub entry_idx: i64
+    pub variant_idx: i64
+}
+
+pub fn SchemaHandle.none() -> SchemaHandle {
+    SchemaHandle { generation: 0, entry_idx: -1, variant_idx: -1 }
+}
+
+/// Reusable cross-demo cache for compiled Source 2 SendTables, ClassInfo bindings,
+/// `FieldPathTables`, and projected `CompiledPlan` tables.
+pub struct SchemaCache {
+    pub entries: Vec<SendTableEntry>
+    pub fpt: Option<bloodhound.field_path.FieldPathTables>
+    pub stats: SchemaCacheStats
+    pub generation: u64
+}
+
+pub fn SchemaCache.new() -> SchemaCache {
+    SchemaCache {
+        entries: [],
+        fpt: .None,
+        stats: SchemaCacheStats.zero(),
+        generation: 1,
+    }
+}
+
+pub fn SchemaCache.len(c: SchemaCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn SchemaCache.is_empty(c: SchemaCache) -> bool {
+    c.entries.is_empty()
+}
+
+pub fn SchemaCache.stats(c: SchemaCache) -> SchemaCacheStats {
+    c.stats
+}
+
+pub fn SchemaCache.clear(mut c: SchemaCache) {
+    c.entries.clear()
+    c.stats = SchemaCacheStats.zero()
+    c.generation += 1
+}
+
+priv fn clone_bytes_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+priv fn empty_fpt() -> bloodhound.field_path.FieldPathTables {
+    bloodhound.field_path.FieldPathTables { nodes: [], root: -1, prefix: [] }
+}
+
+priv fn ensure_fpt_cached(mut c: SchemaCache) {
+    if c.fpt.is_none() {
+        c.fpt = .Some(bloodhound.field_path.FieldPathTables.build())
+    }
+}
+
+priv fn is_valid_handle(c: SchemaCache, h: SchemaHandle) -> bool {
+    if h.generation != c.generation || h.entry_idx < 0 || h.variant_idx < 0 { return false }
+    let uei = h.entry_idx.to_u64()
+    if uei >= c.entries.len() { return false }
+    h.variant_idx.to_u64() < c.entries[uei].class_variants.len()
+}
+
+priv fn base_schema_from_entry(e: SendTableEntry) -> bloodhound.serializer.Schema {
+    bloodhound.serializer.Schema {
+        serializers: e.serializers.clone(),
+        ser_by_name: e.ser_by_name.clone(),
+        qfloats: e.qfloats.clone(),
+        classes: [],
+        class_id_bits: 1,
+        max_class_id: 0,
+        class_to_ser: [],
+        class_to_entry: [],
+    }
+}
+
+priv fn ensure_fpt(mut c: SchemaCache) -> bloodhound.field_path.FieldPathTables {
+    if c.fpt is .Some(t) { return t.clone() }
+    let t = bloodhound.field_path.FieldPathTables.build()
+    c.fpt = .Some(t.clone())
+    t
+}
+
+/// Build a `FieldPathIndex` (`full = true` when `MASK_PAWN` is decoded) borrowing `fpt`.
+pub fn build_field_path_index(fpt: bloodhound.field_path.FieldPathTables, full: bool) -> bloodhound.field_path.FieldPathIndex {
+    if full {
+        bloodhound.field_path.FieldPathIndex.build(fpt)
+    } else {
+        bloodhound.field_path.FieldPathIndex.basic(fpt)
+    }
+}
+
+/// Resolve or compile a `Schema` entry for `(build_num, send_tables_bytes, class_info_bytes)`
+/// WITHOUT cloning `Schema` on cache hits (or misses).
+/// Returns `(handle, fallback_schema)` where `fallback_schema` is `.Some(...)` only when
+/// `st_bytes` is empty (so no cache entry is created).
+pub fn SchemaCache.resolve_schema_handle(
+    mut c: SchemaCache,
+    build_num: i32,
+    st_bytes: [u8],
+    ci_bytes: [u8],
+) -> (SchemaHandle, Option<bloodhound.serializer.Schema>) fails { bloodhound.error.Error } {
+    if st_bytes.is_empty() {
+        let s = bloodhound.serializer.Schema.empty()
+        if !ci_bytes.is_empty() { s.install_class_info(ci_bytes)? }
+        return (SchemaHandle.none(), .Some(move s))
+    }
+
+    let st_len = st_bytes.len()
+    let st_hash = std.hash.xxh64(st_bytes, 0)
+    let entry_idx: i64 = -1
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.build_num == build_num
+            && e.st_len == st_len
+            && e.st_hash == st_hash
+            && bytes_eq(e.raw_send_tables.view_of(), st_bytes)
+        {
+            entry_idx = i.to_i64()
+            break
+        }
+    }
+
+    if entry_idx < 0 {
+        c.stats.send_table_misses += 1
+        let s = bloodhound.serializer.Schema.empty()
+        s.install_send_tables(st_bytes)?
+        let base_sers = s.serializers.clone()
+        let base_map = s.ser_by_name.clone()
+        let base_qf = s.qfloats.clone()
+
+        let variants: Vec<ClassInfoVariant> = []
+        let var_idx: i64 = -1
+        let fallback: Option<bloodhound.serializer.Schema> = .None
+        if !ci_bytes.is_empty() {
+            c.stats.class_info_misses += 1
+            s.install_class_info(ci_bytes)?
+            let ci_hash = std.hash.xxh64(ci_bytes, 0)
+            variants.push(ClassInfoVariant {
+                ci_len: ci_bytes.len(),
+                ci_hash,
+                raw_class_info: clone_bytes_vec(ci_bytes),
+                schema: move s,
+                plans: [],
+            })
+            c.stats.class_variants += 1
+            var_idx = 0
+        } else {
+            fallback = .Some(move s)
+        }
+
+        let new_idx = c.entries.len().to_i64()
+        c.entries.push(SendTableEntry {
+            build_num,
+            st_len,
+            st_hash,
+            raw_send_tables: clone_bytes_vec(st_bytes),
+            serializers: move base_sers,
+            ser_by_name: move base_map,
+            qfloats: move base_qf,
+            class_variants: move variants,
+        })
+        c.stats.entries += 1
+        return (SchemaHandle { generation: c.generation, entry_idx: new_idx, variant_idx: var_idx }, move fallback)
+    }
+
+    c.stats.send_table_hits += 1
+    let uei = entry_idx.to_u64()
+    if ci_bytes.is_empty() {
+        let s = base_schema_from_entry(c.entries[uei])
+        return (SchemaHandle { generation: c.generation, entry_idx, variant_idx: -1 }, .Some(move s))
+    }
+
+    let ci_len = ci_bytes.len()
+    let ci_hash = std.hash.xxh64(ci_bytes, 0)
+    let v_idx: i64 = -1
+    let vars = c.entries[uei].class_variants.view_of()
+    for vi in 0..vars.len() {
+        let v = vars[vi]
+        if v.ci_len == ci_len && v.ci_hash == ci_hash && bytes_eq(v.raw_class_info.view_of(), ci_bytes) {
+            v_idx = vi.to_i64()
+            break
+        }
+    }
+    if v_idx >= 0 {
+        c.stats.class_info_hits += 1
+        return (SchemaHandle { generation: c.generation, entry_idx, variant_idx: v_idx }, .None)
+    }
+
+    c.stats.class_info_misses += 1
+    let s = base_schema_from_entry(c.entries[uei])
+    s.install_class_info(ci_bytes)?
+    let new_vi = c.entries[uei].class_variants.len().to_i64()
+    c.entries[uei].class_variants.push(ClassInfoVariant {
+        ci_len,
+        ci_hash,
+        raw_class_info: clone_bytes_vec(ci_bytes),
+        schema: move s,
+        plans: [],
+    })
+    c.stats.class_variants += 1
+    (SchemaHandle { generation: c.generation, entry_idx, variant_idx: new_vi }, .None)
+}
+
+/// Resolve or compile a `CompiledPlan` for `(handle, cls_mask, fg)` WITHOUT cloning it.
+/// Returns the plan index inside `c.entries[handle.entry_idx].class_variants[handle.variant_idx].plans`,
+/// or `-1` if `handle` is empty/invalid.
+priv fn ensure_plan_idx(
+    mut c: SchemaCache,
+    handle: SchemaHandle,
+    cls_mask: u8,
+    fg: u32,
+) -> i64 {
+    if !is_valid_handle(c, handle) { return -1 }
+    let uei = handle.entry_idx.to_u64()
+    let uvi = handle.variant_idx.to_u64()
+    let plans = c.entries[uei].class_variants[uvi].plans.view_of()
+    for pi in 0..plans.len() {
+        if plans[pi].cls_mask == cls_mask && plans[pi].fg == fg {
+            c.stats.plan_hits += 1
+            return pi.to_i64()
+        }
+    }
+    c.stats.plan_misses += 1
+    let compiled = bloodhound.entity.CompiledPlan.build_projected(
+        c.entries[uei].class_variants[uvi].schema,
+        cls_mask,
+        fg,
+    )
+    let new_pi = c.entries[uei].class_variants[uvi].plans.len().to_i64()
+    c.entries[uei].class_variants[uvi].plans.push(CachedPlan { cls_mask, fg, plan: move compiled })
+    c.stats.compiled_plans += 1
+    new_pi
+}
+
+/// Resolve or compile a `Schema` for `(build_num, send_tables_bytes, class_info_bytes)`.
+/// Verifies exact raw bytes in addition to `(build_num, len, xxh64)` so hash collisions
+/// or cross-build schema drift can never return a stale `Schema`.
+pub fn SchemaCache.resolve_schema(
+    mut c: SchemaCache,
+    build_num: i32,
+    st_bytes: [u8],
+    ci_bytes: [u8],
+) -> (bloodhound.serializer.Schema, SchemaHandle) fails { bloodhound.error.Error } {
+    let (h, fallback) = c.resolve_schema_handle(build_num, st_bytes, ci_bytes)?
+    if fallback is .Some(s) {
+        return (move s, h)
+    }
+    let s = c.entries[h.entry_idx.to_u64()].class_variants[h.variant_idx.to_u64()].schema.clone()
+    (move s, h)
+}
+
+/// Resolve or compile a `CompiledPlan` for `(handle, cls_mask, fg)`.
+/// Falls back cleanly to direct compilation if `handle` is empty or invalidated by `clear()`.
+pub fn SchemaCache.get_or_compile_plan(
+    mut c: SchemaCache,
+    handle: SchemaHandle,
+    schema: bloodhound.serializer.Schema,
+    cls_mask: u8,
+    fg: u32,
+) -> bloodhound.entity.CompiledPlan {
+    if handle.generation == c.generation && handle.entry_idx >= 0 && handle.variant_idx >= 0 {
+        let uei = handle.entry_idx.to_u64()
+        if uei < c.entries.len() {
+            let uvi = handle.variant_idx.to_u64()
+            if uvi < c.entries[uei].class_variants.len() {
+                let plans = c.entries[uei].class_variants[uvi].plans.view_of()
+                for pi in 0..plans.len() {
+                    if plans[pi].cls_mask == cls_mask && plans[pi].fg == fg {
+                        c.stats.plan_hits += 1
+                        return plans[pi].plan.clone()
+                    }
+                }
+                c.stats.plan_misses += 1
+                let compiled = bloodhound.entity.CompiledPlan.build_projected(schema, cls_mask, fg)
+                c.entries[uei].class_variants[uvi].plans.push(CachedPlan { cls_mask, fg, plan: compiled.clone() })
+                c.stats.compiled_plans += 1
+                return compiled
+            }
+        }
+    }
+    c.stats.plan_misses += 1
+    bloodhound.entity.CompiledPlan.build_projected(schema, cls_mask, fg)
+}
+
+/// Configuration for multi-demo batch parsing.
+pub struct BatchOptions {
+    pub mask: bloodhound.datasets.DatasetMask
+    pub snap_every: Option<i32>
+    pub snap_ticks: Set<i32>
+    pub snap_start: i32
+    pub snap_end: i32
+    /// Maximum demos mapped and decoded concurrently per shared-pool wave (0 => 1).
+    pub window_size: u64
+    /// Worker count hint (0 => `std.tasks.Tasks.width()`).
+    pub max_workers: u64
+    /// If true, uses selective dataset planning (matches `parse_match_selective`).
+    pub selective: bool
+    /// If true, stop remaining demos after the first error.
+    pub fail_fast: bool
+}
+
+pub fn BatchOptions.default() -> BatchOptions {
+    BatchOptions {
+        mask: bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL),
+        snap_every: .Some(64),
+        snap_ticks: Set.new(),
+        snap_start: 0,
+        snap_end: 2_147_483_647,
+        window_size: 6,
+        max_workers: 0,
+        selective: false,
+        fail_fast: false,
+    }
+}
+
+/// Aggregate telemetry returned by batch parsing APIs.
+@derive(Copy, Eq)
+pub struct BatchStats {
+    pub demos_total: u64
+    pub demos_ok: u64
+    pub demos_err: u64
+    pub bytes_total: u64
+    pub bytes_ok: u64
+    pub segments_total: u64
+    pub prep_ns: u64
+    pub decode_ns: u64
+    pub merge_ns: u64
+    pub total_ns: u64
+    pub schema_stats: SchemaCacheStats
+}
+
+pub fn BatchStats.zero() -> BatchStats {
+    BatchStats {
+        demos_total: 0,
+        demos_ok: 0,
+        demos_err: 0,
+        bytes_total: 0,
+        bytes_ok: 0,
+        segments_total: 0,
+        prep_ns: 0,
+        decode_ns: 0,
+        merge_ns: 0,
+        total_ns: 0,
+        schema_stats: SchemaCacheStats.zero(),
+    }
+}
+
+/// Collected outcome for one demo in `parse_batch`.
+pub struct BatchItemResult {
+    pub index: u64
+    pub path: str
+    pub bytes: u64
+    pub result: Result<bloodhound.datasets.MatchData, bloodhound.error.Error>
+}
+
+priv struct CachedSignonOut {
+    header: bloodhound.wire.DemoFileHeader
+    tick_interval: f32
+    events: bloodhound.demo.EventRegistry
+    signon_tables: bloodhound.string_table.StringTables
+    st_bytes: Vec<u8>
+    ci_bytes: Vec<u8>
+}
+
+priv fn parse_signon_raw(data: [u8], signon_end_offset: u64) -> CachedSignonOut fails { bloodhound.error.Error } {
+    let events = bloodhound.demo.EventRegistry.new()
+    let signon_tables = bloodhound.string_table.StringTables.new()
+    let header = bloodhound.wire.DemoFileHeader {
+        demo_file_stamp: "", server_name: "", client_name: "", map_name: "",
+        game_directory: "", fullpackets_version: 0, build_num: 0, game: "", server_start_tick: 0,
+    }
+    let tick_interval: f32 = bloodhound.demo.DEFAULT_TICK_INTERVAL
+    let st_bytes: Vec<u8> = []
+    let ci_bytes: Vec<u8> = []
+
+    let cur = bloodhound.bits.ByteCursor.new(data[bloodhound.demo.HEADER_SIZE..signon_end_offset])
+    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
+
+    while !cur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
+            cur.skip(hdr.body_size.to_u64())?
+            break
+        }
+        let (a, b) = cur.read_span(hdr.body_size.to_u64())?
+        let raw = data[bloodhound.demo.HEADER_SIZE + a..bloodhound.demo.HEADER_SIZE + b]
+        let body: [u8] = if hdr.compressed {
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            cmd_scratch.view_of()[0..ulen]
+        } else {
+            raw
+        }
+
+        if hdr.cmd == bloodhound.wire.DEM_FILE_HEADER {
+            header = bloodhound.wire.decode_file_header(body)?
+        } else if hdr.cmd == bloodhound.wire.DEM_SEND_TABLES {
+            let slice = bloodhound.wire.decode_send_tables_slice(body)?
+            st_bytes = clone_bytes_vec(slice)
+        } else if hdr.cmd == bloodhound.wire.DEM_CLASS_INFO {
+            ci_bytes = clone_bytes_vec(body)
+        } else if hdr.cmd == bloodhound.wire.DEM_SIGNON_PACKET || hdr.cmd == bloodhound.wire.DEM_PACKET {
+            bloodhound.demo.parse_signon_packet(body, mut signon_tables, mut tick_interval, mut events, mut pkt_scratch)?
+        }
+    }
+
+    CachedSignonOut { header, tick_interval, events, signon_tables, st_bytes, ci_bytes }
+}
+
+priv enum CachedPrepPart {
+    Signon { res: Result<CachedSignonOut, bloodhound.error.Error> }
+    Scan { res: Result<bloodhound.demo.IndexScanOut, bloodhound.error.Error> }
+}
+
+priv fn prepare_demo_cached_inner(
+    data: [u8],
+    mut cache: SchemaCache,
+) -> (bloodhound.demo.PreparedDemo, SchemaHandle) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    bloodhound.demo.verify_magic(data)?
+    let finfo_res = try bloodhound.demo.read_file_info(data)
+    let finfo = match finfo_res {
+        .Ok(v) => v
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+    }
+    let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
+        let r = finfo.playback_ticks.to_f32() / finfo.playback_time
+        if std.f32.is_finite(r) && r > 0.0 { r } else { bloodhound.demo.DEFAULT_TICKRATE }
+    } else { bloodhound.demo.DEFAULT_TICKRATE }
+
+    let signon_end_offset: u64 = data.len()
+    let scur = bloodhound.bits.ByteCursor.new(data[bloodhound.demo.HEADER_SIZE..data.len()])
+    while !scur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut scur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+        scur.skip(hdr.body_size.to_u64())?
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+    }
+
+    let pb_ticks = finfo.playback_ticks
+    let parts = std.tasks.run_workers(2, { wid =>
+        if wid == 0 {
+            CachedPrepPart.Signon { res: try parse_signon_raw(data, signon_end_offset) }
+        } else {
+            CachedPrepPart.Scan { res: try bloodhound.demo.scan_demo_index_fast(data, signon_end_offset, pb_ticks) }
+        }
+    })
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
+    let scan_part = match move p_scan {
+        .Scan { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+    let signon_part = match move p_signon {
+        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+
+    let (schema, handle) = cache.resolve_schema(
+        signon_part.header.build_num,
+        signon_part.st_bytes.view_of(),
+        signon_part.ci_bytes.view_of(),
+    )?
+    let fpt = ensure_fpt(mut cache)
+
+    let running_tables = signon_part.signon_tables.clone()
+    let kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> = Vec.with_capacity(scan_part.kf_string_tables.len())
+    for ki in 0..scan_part.kf_string_tables.len() {
+        let off = scan_part.kf_string_tables[ki].0
+        running_tables.apply_full_tables(scan_part.kf_string_tables[ki].1.view_of())?
+        kf_tables_pre.push((off, running_tables.clone()))
+    }
+
+    let prep = bloodhound.demo.PreparedDemo {
+        header: move signon_part.header,
+        file_info: finfo,
+        tickrate,
+        tick_interval: signon_part.tick_interval,
+        schema: move schema,
+        events: move signon_part.events,
+        fpt: move fpt,
+        signon_tables: move signon_part.signon_tables,
+        kf_string_tables: move scan_part.kf_string_tables,
+        kf_tables_pre: move kf_tables_pre,
+        signon_end_offset,
+        stop_offset: scan_part.stop_offset,
+        keyframes: move scan_part.keyframes,
+        distinct_ticks: move scan_part.distinct_ticks,
+        has_schema_changes: scan_part.has_schema_changes,
+    }
+    (move prep, handle)
+}
+
+/// Prepare a demo reusing compiled SendTables, ClassInfo bindings, and FieldPath tables
+/// from `cache`. Produces an identical `PreparedDemo` to `bloodhound.demo.prepare_demo_par`.
+pub fn prepare_demo_cached(
+    data: [u8],
+    mut cache: SchemaCache,
+) -> bloodhound.demo.PreparedDemo needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let (prep, _) = prepare_demo_cached_inner(data, mut cache)?
+    move prep
+}
+
+priv struct SignonAndScanOut {
+    header: bloodhound.wire.DemoFileHeader
+    file_info: bloodhound.wire.DemoFileInfo
+    tickrate: f32
+    tick_interval: f32
+    events: bloodhound.demo.EventRegistry
+    signon_tables: bloodhound.string_table.StringTables
+    st_bytes: Vec<u8>
+    ci_bytes: Vec<u8>
+    kf_string_tables: Vec<(u64, Vec<u8>)>
+    signon_end_offset: u64
+    stop_offset: u64
+    keyframes: Vec<bloodhound.demo.KeyframePos>
+    distinct_ticks: Vec<i32>
+    has_schema_changes: bool
+}
+
+priv fn scan_and_signon_fast(data: [u8]) -> SignonAndScanOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    bloodhound.demo.verify_magic(data)?
+    let finfo_res = try bloodhound.demo.read_file_info(data)
+    let finfo = match finfo_res {
+        .Ok(v) => v
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+    }
+    let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
+        let r = finfo.playback_ticks.to_f32() / finfo.playback_time
+        if std.f32.is_finite(r) && r > 0.0 { r } else { bloodhound.demo.DEFAULT_TICKRATE }
+    } else { bloodhound.demo.DEFAULT_TICKRATE }
+
+    let signon_end_offset: u64 = data.len()
+    let scur = bloodhound.bits.ByteCursor.new(data[bloodhound.demo.HEADER_SIZE..data.len()])
+    while !scur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut scur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+        scur.skip(hdr.body_size.to_u64())?
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+    }
+
+    let signon_part = parse_signon_raw(data, signon_end_offset)?
+    let scan_part = bloodhound.demo.scan_demo_index_fast(data, signon_end_offset, finfo.playback_ticks)?
+    SignonAndScanOut {
+        header: move signon_part.header,
+        file_info: finfo,
+        tickrate,
+        tick_interval: signon_part.tick_interval,
+        events: move signon_part.events,
+        signon_tables: move signon_part.signon_tables,
+        st_bytes: move signon_part.st_bytes,
+        ci_bytes: move signon_part.ci_bytes,
+        kf_string_tables: move scan_part.kf_string_tables,
+        signon_end_offset,
+        stop_offset: scan_part.stop_offset,
+        keyframes: move scan_part.keyframes,
+        distinct_ticks: move scan_part.distinct_ticks,
+        has_schema_changes: scan_part.has_schema_changes,
+    }
+}
+
+priv fn build_kf_tables_pre(
+    signon_tables: bloodhound.string_table.StringTables,
+    kf_string_tables: [(u64, Vec<u8>)],
+) -> Vec<(u64, bloodhound.string_table.StringTables)> fails { bloodhound.error.Error } {
+    let running_tables = signon_tables.clone()
+    let kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> = Vec.with_capacity(kf_string_tables.len())
+    for ki in 0..kf_string_tables.len() {
+        let off = kf_string_tables[ki].0
+        running_tables.apply_full_tables(kf_string_tables[ki].1.view_of())?
+        kf_tables_pre.push((off, running_tables.clone()))
+    }
+    kf_tables_pre
+}
+
+/// Parse a single demo buffer while reusing compiled schemas and plans from `cache`
+/// with zero `Schema`, `CompiledPlan`, or `FieldPathTables` deep-cloning on cache hits.
+pub fn parse_match_cached(
+    data: [u8],
+    mut cache: SchemaCache,
+    opts: BatchOptions,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let mask = bloodhound.demo.normalize_mask(opts.mask)
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    bloodhound.demo.verify_magic(data)?
+    let finfo_res = try bloodhound.demo.read_file_info(data)
+    let finfo = match finfo_res {
+        .Ok(v) => v
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+    }
+    let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
+        let r = finfo.playback_ticks.to_f32() / finfo.playback_time
+        if std.f32.is_finite(r) && r > 0.0 { r } else { bloodhound.demo.DEFAULT_TICKRATE }
+    } else { bloodhound.demo.DEFAULT_TICKRATE }
+
+    let signon_end_offset: u64 = data.len()
+    let scur = bloodhound.bits.ByteCursor.new(data[bloodhound.demo.HEADER_SIZE..data.len()])
+    while !scur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut scur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+        scur.skip(hdr.body_size.to_u64())?
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
+            signon_end_offset = bloodhound.demo.HEADER_SIZE + scur.pos
+            break
+        }
+    }
+
+    let pb_ticks = finfo.playback_ticks
+    let parts = std.tasks.run_workers(2, { wid =>
+        if wid == 0 {
+            CachedPrepPart.Signon { res: try parse_signon_raw(data, signon_end_offset) }
+        } else {
+            CachedPrepPart.Scan { res: try bloodhound.demo.scan_demo_index_fast(data, signon_end_offset, pb_ticks) }
+        }
+    })
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
+    let scan_part = match move p_scan {
+        .Scan { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+    let signon_part = match move p_signon {
+        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+
+    let (handle, fallback_opt) = cache.resolve_schema_handle(
+        signon_part.header.build_num,
+        signon_part.st_bytes.view_of(),
+        signon_part.ci_bytes.view_of(),
+    )?
+    ensure_fpt_cached(mut cache)
+    let kf_tables_pre = build_kf_tables_pre(signon_part.signon_tables, scan_part.kf_string_tables.view_of())?
+
+    // Temporarily move cached Schema into `prep` (zero clone) and restore it unconditionally after decode.
+    let swapped = false
+    let swap_ei: u64 = 0
+    let swap_vi: u64 = 0
+    let schema: bloodhound.serializer.Schema = if fallback_opt is .Some(fs) {
+        move fs
+    } else if is_valid_handle(cache, handle) {
+        swapped = true
+        swap_ei = handle.entry_idx.to_u64()
+        swap_vi = handle.variant_idx.to_u64()
+        std.mem.replace(mut cache.entries[swap_ei].class_variants[swap_vi].schema, bloodhound.serializer.Schema.empty())
+    } else {
+        bloodhound.serializer.Schema.empty()
+    }
+
+    let prep = bloodhound.demo.PreparedDemo {
+        header: move signon_part.header,
+        file_info: finfo,
+        tickrate,
+        tick_interval: signon_part.tick_interval,
+        schema: move schema,
+        events: move signon_part.events,
+        fpt: empty_fpt(),
+        signon_tables: move signon_part.signon_tables,
+        kf_string_tables: move scan_part.kf_string_tables,
+        kf_tables_pre: move kf_tables_pre,
+        signon_end_offset,
+        stop_offset: scan_part.stop_offset,
+        keyframes: move scan_part.keyframes,
+        distinct_ticks: move scan_part.distinct_ticks,
+        has_schema_changes: scan_part.has_schema_changes,
+    }
+    let req = bloodhound.demo.plan_parse_request(
+        prep, mask, opts.snap_every, opts.snap_ticks,
+        opts.snap_start, opts.snap_end, workers, opts.selective,
+    )
+    if req.skip_entities {
+        if swapped {
+            cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
+        }
+        let out = bloodhound.datasets.MatchData.empty()
+        out.map_name = prep.header.map_name.clone()
+        out.tickrate = prep.tickrate
+        if mask.has(bloodhound.datasets.DS_CHAT) {
+            out.chat = bloodhound.demo.read_chat(data, prep, workers)?
+        }
+        return out
+    }
+    let n_plan = req.plan.len()
+    if n_plan == 0 {
+        if swapped {
+            cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
+        }
+        let empty = bloodhound.datasets.MatchData.empty()
+        empty.map_name = prep.header.map_name.clone()
+        empty.tickrate = prep.tickrate
+        return empty
+    }
+
+    // Ensure plan while cached schema is temporarily restored if missing.
+    let plan_idx: i64 = -1
+    let inline_plan: Option<bloodhound.entity.CompiledPlan> = .None
+    if swapped {
+        let plans = cache.entries[swap_ei].class_variants[swap_vi].plans.view_of()
+        for pi in 0..plans.len() {
+            if plans[pi].cls_mask == req.cls_mask && plans[pi].fg == req.fg {
+                cache.stats.plan_hits += 1
+                plan_idx = pi.to_i64()
+                break
+            }
+        }
+        if plan_idx < 0 {
+            cache.stats.plan_misses += 1
+            let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+            plan_idx = cache.entries[swap_ei].class_variants[swap_vi].plans.len().to_i64()
+            cache.entries[swap_ei].class_variants[swap_vi].plans.push(CachedPlan { cls_mask: req.cls_mask, fg: req.fg, plan: move compiled })
+            cache.stats.compiled_plans += 1
+        }
+    } else {
+        cache.stats.plan_misses += 1
+        inline_plan = .Some(bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg))
+    }
+
+    let ordered: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
+    for _ in 0..n_plan { ordered.push(.None) }
+    if cache.fpt is .Some(fpt_ref) {
+        let index = build_field_path_index(fpt_ref, (req.cls_mask & bloodhound.entity.MASK_PAWN) != 0)
+        let sbits_view = req.sampled_bits.view_of()
+        let limits = req.limits.view_of()
+        let snap_all = req.snap_all
+        let snap_reserve = req.snap_reserve
+
+        if swapped && plan_idx >= 0 {
+            let compiled_ref = cache.entries[swap_ei].class_variants[swap_vi].plans[plan_idx.to_u64()].plan
+            if n_plan == 1 || workers <= 1 {
+                for i in 0..n_plan {
+                    let stop = if limits.is_empty() { std.i32.MAX } else { limits[i] }
+                    ordered[i] = .Some(try bloodhound.demo.decode_segment_worker(
+                        data, req.plan[i], prep, compiled_ref, index, mask,
+                        sbits_view, snap_all, opts.snap_start, opts.snap_end, snap_reserve, stop,
+                    ))
+                }
+            } else {
+                let scheduled = move req.plan
+                scheduled.sort_by { a, b =>
+                    let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
+                    let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
+                    lb.cmp(la)
+                }
+                let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
+                    let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
+                    try bloodhound.demo.decode_segment_worker(
+                        data, seg, prep, compiled_ref, index, mask,
+                        sbits_view, snap_all, opts.snap_start, opts.snap_end, snap_reserve, stop,
+                    )
+                })
+                let ki = n_plan
+                while ki > 0 {
+                    ki -= 1
+                    let .Ok(res_item) = try raw_res.pop() else { break }
+                    ordered[scheduled[ki].seg_idx] = .Some(move res_item)
+                }
+            }
+        } else if inline_plan is .Some(compiled_ref) {
+            if n_plan == 1 || workers <= 1 {
+                for i in 0..n_plan {
+                    let stop = if limits.is_empty() { std.i32.MAX } else { limits[i] }
+                    ordered[i] = .Some(try bloodhound.demo.decode_segment_worker(
+                        data, req.plan[i], prep, compiled_ref, index, mask,
+                        sbits_view, snap_all, opts.snap_start, opts.snap_end, snap_reserve, stop,
+                    ))
+                }
+            } else {
+                let scheduled = move req.plan
+                scheduled.sort_by { a, b =>
+                    let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
+                    let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
+                    lb.cmp(la)
+                }
+                let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
+                    let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
+                    try bloodhound.demo.decode_segment_worker(
+                        data, seg, prep, compiled_ref, index, mask,
+                        sbits_view, snap_all, opts.snap_start, opts.snap_end, snap_reserve, stop,
+                    )
+                })
+                let ki = n_plan
+                while ki > 0 {
+                    ki -= 1
+                    let .Ok(res_item) = try raw_res.pop() else { break }
+                    ordered[scheduled[ki].seg_idx] = .Some(move res_item)
+                }
+            }
+        }
+    }
+
+    if swapped {
+        cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
+    }
+    bloodhound.demo.merge_segment_outs(prep, mask, workers, move ordered)?
+}
+
+@derive(Copy)
+priv struct BatchSegTask {
+    demo_slot: u64
+    seg: bloodhound.demo.SegmentPlan
+    stop_tick: i32
+    len_bytes: u64
+}
+
+priv struct PreparedWaveDemo {
+    global_idx: u64
+    path: str
+    bytes: u64
+    buf_idx: u64
+    early_err: Option<bloodhound.error.Error>
+    prep: Option<bloodhound.demo.PreparedDemo>
+    req: Option<bloodhound.demo.ParseRequestPlan>
+    handle: SchemaHandle
+    plan_idx: i64
+    inline_plan: Option<bloodhound.entity.CompiledPlan>
+    use_full_index: bool
+    n_plan: u64
+}
+
+priv fn effective_window(opts: BatchOptions, total: u64) -> u64 {
+    let w = if opts.window_size == 0 { 1 } else { opts.window_size }
+    if w > total { total } else { w }
+}
+
+priv fn io_err(detail: str) -> bloodhound.error.Error {
+    bloodhound.error.Error.Io { detail: detail.clone() }
+}
+
+priv struct PreparedWave {
+    demos: Vec<PreparedWaveDemo>
+    all_tasks: Vec<BatchSegTask>
+}
+
+priv struct PrepStage2Slot {
+    ok: bool
+    err: Option<bloodhound.error.Error>
+    kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)>
+    schema: Option<bloodhound.serializer.Schema>
+    req: Option<bloodhound.demo.ParseRequestPlan>
+}
+
+priv fn prepare_wave(
+    wave_meta: [(u64, str, u64, Option<bloodhound.error.Error>)],
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut cache: SchemaCache,
+    mut stats: BatchStats,
+) -> PreparedWave needs { std.tasks.Tasks } {
+    let nw = wave_meta.len()
+    let tp0 = std.perf.now_ns()
+    let mask = bloodhound.demo.normalize_mask(opts.mask)
+
+    // Pass 1: Scan + signon parse across ALL demos in the window in parallel.
+    let raw_outs: Vec<Option<Result<SignonAndScanOut, bloodhound.error.Error>>> = if nw <= 1 || workers <= 1 {
+        let v: Vec<Option<Result<SignonAndScanOut, bloodhound.error.Error>>> = Vec.with_capacity(nw)
+        for slot in 0..nw {
+            if wave_meta[slot].3.is_some() {
+                v.push(.None)
+            } else {
+                let r = try scan_and_signon_fast(data_slices[slot])
+                v.push(.Some(move r))
+            }
+        }
+        v
+    } else {
+        std.tasks.run_workers(nw, { slot =>
+            if wave_meta[slot].3.is_some() {
+                .None
+            } else {
+                .Some(try scan_and_signon_fast(data_slices[slot]))
+            }
+        })
+    }
+
+    // Pass 2: Fast sequential SchemaCache resolution (std.bytes.eq, zero Schema clone on hits).
+    let handles: Vec<SchemaHandle> = Vec.with_capacity(nw)
+    let fallbacks: Vec<Option<bloodhound.serializer.Schema>> = Vec.with_capacity(nw)
+    let stage1_errs: Vec<Option<bloodhound.error.Error>> = Vec.with_capacity(nw)
+    let valid_flags: Vec<bool> = Vec.with_capacity(nw)
+    let raw_ok: Vec<Option<SignonAndScanOut>> = Vec.with_capacity(nw)
+
+    for slot in 0..nw {
+        let err_opt = wave_meta[slot].3.clone()
+        if err_opt is .Some(e) {
+            handles.push(SchemaHandle.none())
+            fallbacks.push(.None)
+            stage1_errs.push(.Some(e))
+            valid_flags.push(false)
+            raw_ok.push(.None)
+            continue
+        }
+        let sopt = std.mem.replace(mut raw_outs[slot], .None)
+        let res: Result<SignonAndScanOut, bloodhound.error.Error> = match move sopt {
+            .Some(r) => move r
+            .None => .Err(bloodhound.error.parse_err("missing wave prep output"))
+        }
+        match move res {
+            .Err(e) => {
+                handles.push(SchemaHandle.none())
+                fallbacks.push(.None)
+                stage1_errs.push(.Some(e))
+                valid_flags.push(false)
+                raw_ok.push(.None)
+            }
+            .Ok(so) => {
+                let hres = try cache.resolve_schema_handle(
+                    so.header.build_num,
+                    so.st_bytes.view_of(),
+                    so.ci_bytes.view_of(),
+                )
+                match move hres {
+                    .Err(e) => {
+                        handles.push(SchemaHandle.none())
+                        fallbacks.push(.None)
+                        stage1_errs.push(.Some(e))
+                        valid_flags.push(false)
+                        raw_ok.push(.None)
+                    }
+                    .Ok((h, fb)) => {
+                        handles.push(h)
+                        fallbacks.push(move fb)
+                        stage1_errs.push(.None)
+                        valid_flags.push(true)
+                        raw_ok.push(.Some(move so))
+                    }
+                }
+            }
+        }
+    }
+
+    ensure_fpt_cached(mut cache)
+
+    // Pass 3: Parallel kf_tables_pre + parallel Schema clone (for PreparedDemo) + parallel plan_parse_request.
+    let cache_view = cache
+    let h_view = handles.view_of()
+    let v_view = valid_flags.view_of()
+    let raw_view = raw_ok.view_of()
+    let fb_view = fallbacks.view_of()
+
+    let stage2: Vec<PrepStage2Slot> = if nw <= 1 || workers <= 1 {
+        let out: Vec<PrepStage2Slot> = Vec.with_capacity(nw)
+        for slot in 0..nw {
+            if !v_view[slot] {
+                out.push(PrepStage2Slot { ok: false, err: .None, kf_tables_pre: [], schema: .None, req: .None })
+                continue
+            }
+            let .Some(so) = raw_view[slot] else {
+                out.push(PrepStage2Slot { ok: false, err: .Some(bloodhound.error.parse_err("missing signon output")), kf_tables_pre: [], schema: .None, req: .None })
+                continue
+            }
+            let kf_res = try build_kf_tables_pre(so.signon_tables, so.kf_string_tables.view_of())
+            match move kf_res {
+                .Err(e) => {
+                    out.push(PrepStage2Slot { ok: false, err: .Some(e), kf_tables_pre: [], schema: .None, req: .None })
+                }
+                .Ok(kfp) => {
+                    let h = h_view[slot]
+                    let sch_opt: Option<bloodhound.serializer.Schema> = if is_valid_handle(cache_view, h) {
+                        .Some(cache_view.entries[h.entry_idx.to_u64()].class_variants[h.variant_idx.to_u64()].schema.clone())
+                    } else if fb_view[slot] is .Some(fs) {
+                        .Some(fs.clone())
+                    } else {
+                        .Some(bloodhound.serializer.Schema.empty())
+                    }
+                    let dummy_prep = bloodhound.demo.PreparedDemo {
+                        header: so.header.clone(),
+                        file_info: so.file_info,
+                        tickrate: so.tickrate,
+                        tick_interval: so.tick_interval,
+                        schema: bloodhound.serializer.Schema.empty(),
+                        events: bloodhound.demo.EventRegistry.new(),
+                        fpt: empty_fpt(),
+                        signon_tables: bloodhound.string_table.StringTables.new(),
+                        kf_string_tables: [],
+                        kf_tables_pre: [],
+                        signon_end_offset: so.signon_end_offset,
+                        stop_offset: so.stop_offset,
+                        keyframes: so.keyframes.clone(),
+                        distinct_ticks: so.distinct_ticks.clone(),
+                        has_schema_changes: so.has_schema_changes,
+                    }
+                    let req = bloodhound.demo.plan_parse_request(
+                        dummy_prep, mask, opts.snap_every, opts.snap_ticks,
+                        opts.snap_start, opts.snap_end, workers, opts.selective,
+                    )
+                    out.push(PrepStage2Slot { ok: true, err: .None, kf_tables_pre: move kfp, schema: move sch_opt, req: .Some(move req) })
+                }
+            }
+        }
+        out
+    } else {
+        std.tasks.run_workers(nw, { slot =>
+            if !v_view[slot] {
+                return PrepStage2Slot { ok: false, err: .None, kf_tables_pre: [], schema: .None, req: .None }
+            }
+            let .Some(so) = raw_view[slot] else {
+                return PrepStage2Slot { ok: false, err: .Some(bloodhound.error.parse_err("missing signon output")), kf_tables_pre: [], schema: .None, req: .None }
+            }
+            let kf_res = try build_kf_tables_pre(so.signon_tables, so.kf_string_tables.view_of())
+            match move kf_res {
+                .Err(e) => {
+                    PrepStage2Slot { ok: false, err: .Some(e), kf_tables_pre: [], schema: .None, req: .None }
+                }
+                .Ok(kfp) => {
+                    let h = h_view[slot]
+                    let sch_opt: Option<bloodhound.serializer.Schema> = if is_valid_handle(cache_view, h) {
+                        .Some(cache_view.entries[h.entry_idx.to_u64()].class_variants[h.variant_idx.to_u64()].schema.clone())
+                    } else if fb_view[slot] is .Some(fs) {
+                        .Some(fs.clone())
+                    } else {
+                        .Some(bloodhound.serializer.Schema.empty())
+                    }
+                    let dummy_prep = bloodhound.demo.PreparedDemo {
+                        header: so.header.clone(),
+                        file_info: so.file_info,
+                        tickrate: so.tickrate,
+                        tick_interval: so.tick_interval,
+                        schema: bloodhound.serializer.Schema.empty(),
+                        events: bloodhound.demo.EventRegistry.new(),
+                        fpt: empty_fpt(),
+                        signon_tables: bloodhound.string_table.StringTables.new(),
+                        kf_string_tables: [],
+                        kf_tables_pre: [],
+                        signon_end_offset: so.signon_end_offset,
+                        stop_offset: so.stop_offset,
+                        keyframes: so.keyframes.clone(),
+                        distinct_ticks: so.distinct_ticks.clone(),
+                        has_schema_changes: so.has_schema_changes,
+                    }
+                    let req = bloodhound.demo.plan_parse_request(
+                        dummy_prep, mask, opts.snap_every, opts.snap_ticks,
+                        opts.snap_start, opts.snap_end, workers, opts.selective,
+                    )
+                    PrepStage2Slot { ok: true, err: .None, kf_tables_pre: move kfp, schema: move sch_opt, req: .Some(move req) }
+                }
+            }
+        })
+    }
+
+    // Pass 4: Assemble PreparedWaveDemo + resolve plan_idx (zero CompiledPlan clone).
+    let demos: Vec<PreparedWaveDemo> = Vec.with_capacity(nw)
+    let all_tasks: Vec<BatchSegTask> = []
+
+    for slot in 0..nw {
+        let gidx = wave_meta[slot].0
+        let path = wave_meta[slot].1.clone()
+        let nbytes = wave_meta[slot].2
+        if stage1_errs[slot] is .Some(e) {
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .Some(e.clone()), prep: .None, req: .None,
+                handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        if !stage2[slot].ok {
+            let e = stage2[slot].err.clone() ?? bloodhound.error.parse_err("wave prep stage2 failed")
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .Some(e), prep: .None, req: .None,
+                handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        let so_opt = std.mem.replace(mut raw_ok[slot], .None)
+        let .Some(so) = move so_opt else {
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .Some(bloodhound.error.parse_err("missing signon state")), prep: .None, req: .None,
+                handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        let kfp = std.mem.take(mut stage2[slot].kf_tables_pre)
+        let sch_opt = std.mem.replace(mut stage2[slot].schema, .None)
+        let req_opt = std.mem.replace(mut stage2[slot].req, .None)
+        let .Some(schema) = move sch_opt else {
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .Some(bloodhound.error.parse_err("missing resolved schema")), prep: .None, req: .None,
+                handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        let .Some(req) = move req_opt else {
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .Some(bloodhound.error.parse_err("missing parse request")), prep: .None, req: .None,
+                handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        let prep = bloodhound.demo.PreparedDemo {
+            header: move so.header,
+            file_info: so.file_info,
+            tickrate: so.tickrate,
+            tick_interval: so.tick_interval,
+            schema: move schema,
+            events: move so.events,
+            fpt: empty_fpt(),
+            signon_tables: move so.signon_tables,
+            kf_string_tables: move so.kf_string_tables,
+            kf_tables_pre: move kfp,
+            signon_end_offset: so.signon_end_offset,
+            stop_offset: so.stop_offset,
+            keyframes: move so.keyframes,
+            distinct_ticks: move so.distinct_ticks,
+            has_schema_changes: so.has_schema_changes,
+        }
+        let n_plan = req.plan.len()
+        if req.skip_entities || n_plan == 0 {
+            demos.push(PreparedWaveDemo {
+                global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+                early_err: .None, prep: .Some(move prep), req: .Some(move req),
+                handle: handles[slot], plan_idx: -1, inline_plan: .None,
+                use_full_index: false, n_plan: 0,
+            })
+            continue
+        }
+        let h = handles[slot]
+        let plan_idx = ensure_plan_idx(mut cache, h, req.cls_mask, req.fg)
+        let inline_plan: Option<bloodhound.entity.CompiledPlan> = if plan_idx < 0 {
+            .Some(bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg))
+        } else {
+            .None
+        }
+        let use_full_index = (req.cls_mask & bloodhound.entity.MASK_PAWN) != 0
+        for si in 0..n_plan {
+            let seg = req.plan[si]
+            let stop_tick = if req.limits.is_empty() { std.i32.MAX } else { req.limits[si] }
+            let len_bytes = if seg.end_offset >= seg.pre_tick_offset { seg.end_offset - seg.pre_tick_offset } else { 0 }
+            all_tasks.push(BatchSegTask { demo_slot: slot, seg, stop_tick, len_bytes })
+        }
+        stats.segments_total += n_plan
+        demos.push(PreparedWaveDemo {
+            global_idx: gidx, path, bytes: nbytes, buf_idx: slot,
+            early_err: .None, prep: .Some(move prep), req: .Some(move req),
+            handle: h, plan_idx, inline_plan: move inline_plan,
+            use_full_index, n_plan,
+        })
+    }
+    stats.prep_ns += std.perf.now_ns() - tp0
+    PreparedWave { demos, all_tasks }
+}
+
+priv fn decode_wave(
+    mut wave: PreparedWave,
+    cache: SchemaCache,
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut stats: BatchStats,
+) -> Vec<Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>> needs { std.tasks.Tasks } {
+    let nw = wave.demos.len()
+    let ordered_all: Vec<Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>> = Vec.with_capacity(nw)
+    for slot in 0..nw {
+        let n_plan = wave.demos[slot].n_plan
+        let slots: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
+        for _ in 0..n_plan { slots.push(.None) }
+        ordered_all.push(move slots)
+    }
+
+    let mask = bloodhound.demo.normalize_mask(opts.mask)
+    let td0 = std.perf.now_ns()
+    if !wave.all_tasks.is_empty() {
+        if cache.fpt is .Some(fpt_ref) {
+            let index_basic = bloodhound.field_path.FieldPathIndex.basic(fpt_ref)
+            let index_full = bloodhound.field_path.FieldPathIndex.build(fpt_ref)
+            let dview = wave.demos.view_of()
+            if workers <= 1 || wave.all_tasks.len() == 1 {
+                for ti in 0..wave.all_tasks.len() {
+                    let task = wave.all_tasks[ti]
+                    let dm = dview[task.demo_slot]
+                    let .Some(prep) = dm.prep else { continue }
+                    let .Some(req) = dm.req else { continue }
+                    let index = if dm.use_full_index { index_full } else { index_basic }
+                    let res: Result<bloodhound.demo.SegmentOut, bloodhound.error.Error> = if dm.plan_idx >= 0 && is_valid_handle(cache, dm.handle) {
+                        let c_ref = cache.entries[dm.handle.entry_idx.to_u64()].class_variants[dm.handle.variant_idx.to_u64()].plans[dm.plan_idx.to_u64()].plan
+                        try bloodhound.demo.decode_segment_worker(
+                            data_slices[dm.buf_idx], task.seg, prep, c_ref, index,
+                            mask, req.sampled_bits.view_of(), req.snap_all,
+                            opts.snap_start, opts.snap_end, req.snap_reserve, task.stop_tick,
+                        )
+                    } else if dm.inline_plan is .Some(c_ref) {
+                        try bloodhound.demo.decode_segment_worker(
+                            data_slices[dm.buf_idx], task.seg, prep, c_ref, index,
+                            mask, req.sampled_bits.view_of(), req.snap_all,
+                            opts.snap_start, opts.snap_end, req.snap_reserve, task.stop_tick,
+                        )
+                    } else {
+                        .Err(bloodhound.error.parse_err("missing compiled plan"))
+                    }
+                    ordered_all[task.demo_slot][task.seg.seg_idx] = .Some(move res)
+                }
+            } else {
+                // Longest-byte-range-first (LPT) across ALL demos in the window
+                wave.all_tasks.sort_by { a, b => b.len_bytes.cmp(a.len_bytes) }
+                let raw_res = std.tasks.par_map_dynamic(wave.all_tasks.view_of(), 1, { task =>
+                    let dm = dview[task.demo_slot]
+                    let .Some(prep) = dm.prep else {
+                        return Result.Err(bloodhound.error.parse_err("missing prepared demo"))
+                    }
+                    let .Some(req) = dm.req else {
+                        return Result.Err(bloodhound.error.parse_err("missing parse request"))
+                    }
+                    let index = if dm.use_full_index { index_full } else { index_basic }
+                    if dm.plan_idx >= 0 && is_valid_handle(cache, dm.handle) {
+                        let c_ref = cache.entries[dm.handle.entry_idx.to_u64()].class_variants[dm.handle.variant_idx.to_u64()].plans[dm.plan_idx.to_u64()].plan
+                        try bloodhound.demo.decode_segment_worker(
+                            data_slices[dm.buf_idx], task.seg, prep, c_ref, index,
+                            mask, req.sampled_bits.view_of(), req.snap_all,
+                            opts.snap_start, opts.snap_end, req.snap_reserve, task.stop_tick,
+                        )
+                    } else if dm.inline_plan is .Some(c_ref) {
+                        try bloodhound.demo.decode_segment_worker(
+                            data_slices[dm.buf_idx], task.seg, prep, c_ref, index,
+                            mask, req.sampled_bits.view_of(), req.snap_all,
+                            opts.snap_start, opts.snap_end, req.snap_reserve, task.stop_tick,
+                        )
+                    } else {
+                        Result.Err(bloodhound.error.parse_err("missing compiled plan"))
+                    }
+                })
+                let ki = wave.all_tasks.len()
+                while ki > 0 {
+                    ki -= 1
+                    let .Ok(res_item) = try raw_res.pop() else { break }
+                    let t = wave.all_tasks[ki]
+                    ordered_all[t.demo_slot][t.seg.seg_idx] = .Some(move res_item)
+                }
+            }
+        }
+    }
+    stats.decode_ns += std.perf.now_ns() - td0
+    ordered_all
+}
+
+priv struct WaveMergeSlot {
+    dm: PreparedWaveDemo
+    segs: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>
+    out_res: Option<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>>
+}
+
+priv fn merge_one_demo_pure(
+    dm: PreparedWaveDemo,
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    merge_workers: u64,
+    move segs: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>,
+) -> Result<bloodhound.datasets.MatchData, bloodhound.error.Error> needs { std.tasks.Tasks } {
+    if dm.early_err is .Some(e) {
+        return Result.Err(e.clone())
+    }
+    if dm.prep is .Some(prep) && dm.req is .Some(req) {
+        if req.skip_entities {
+            return try {
+                let out = bloodhound.datasets.MatchData.empty()
+                out.map_name = prep.header.map_name.clone()
+                out.tickrate = prep.tickrate
+                if opts.mask.has(bloodhound.datasets.DS_CHAT) {
+                    out.chat = bloodhound.demo.read_chat(data_slices[dm.buf_idx], prep, merge_workers)?
+                }
+                out
+            }
+        }
+        if dm.n_plan == 0 {
+            let empty = bloodhound.datasets.MatchData.empty()
+            empty.map_name = prep.header.map_name.clone()
+            empty.tickrate = prep.tickrate
+            return Result.Ok(move empty)
+        }
+        return try bloodhound.demo.merge_segment_outs(prep, bloodhound.demo.normalize_mask(opts.mask), merge_workers, move segs)
+    }
+    Result.Err(bloodhound.error.parse_err("internal batch state missing"))
+}
+
+priv fn merge_wave_parallel(
+    move wave: PreparedWave,
+    move ordered_all: Vec<Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>>,
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut stats: BatchStats,
+) -> Vec<WaveMergeSlot> needs { std.tasks.Tasks } {
+    let nw = wave.demos.len()
+    let tm0 = std.perf.now_ns()
+    let slots: Vec<WaveMergeSlot> = Vec.with_capacity(nw)
+    for slot in 0..nw {
+        let dm = std.mem.replace(mut wave.demos[slot], PreparedWaveDemo {
+            global_idx: 0, path: "", bytes: 0, buf_idx: 0,
+            early_err: .None, prep: .None, req: .None,
+            handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+            use_full_index: false, n_plan: 0,
+        })
+        let segs = std.mem.take(mut ordered_all[slot])
+        slots.push(WaveMergeSlot { dm: move dm, segs: move segs, out_res: .None })
+    }
+    let merge_workers = if nw >= 4 && workers > 1 { 1 } else { workers }
+    if nw <= 1 || workers <= 1 {
+        for slot in 0..nw {
+            let segs = std.mem.take(mut slots[slot].segs)
+            slots[slot].out_res = .Some(merge_one_demo_pure(slots[slot].dm, data_slices, opts, merge_workers, move segs))
+        }
+    } else {
+        std.tasks.par_for_chunks_mut(mut slots.items.slice_mut(0, nw), 1, { _, mut chunk =>
+            let segs = std.mem.take(mut chunk[0].segs)
+            chunk[0].out_res = .Some(merge_one_demo_pure(chunk[0].dm, data_slices, opts, merge_workers, move segs))
+        })
+    }
+    stats.merge_ns += std.perf.now_ns() - tm0
+    slots
+}
+
+priv fn merge_and_close_parallel(
+    move wave: PreparedWave,
+    move ordered_all: Vec<Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>>>,
+    move maps: Vec<std.ReadMap>,
+    opts: BatchOptions,
+    workers: u64,
+    mut stats: BatchStats,
+) -> Vec<WaveMergeSlot> needs { std.tasks.Tasks } {
+    let nw = wave.demos.len()
+    let tm0 = std.perf.now_ns()
+    let slots: Vec<WaveMergeSlot> = Vec.with_capacity(nw)
+    for slot in 0..nw {
+        let dm = std.mem.replace(mut wave.demos[slot], PreparedWaveDemo {
+            global_idx: 0, path: "", bytes: 0, buf_idx: 0,
+            early_err: .None, prep: .None, req: .None,
+            handle: SchemaHandle.none(), plan_idx: -1, inline_plan: .None,
+            use_full_index: false, n_plan: 0,
+        })
+        let segs = std.mem.take(mut ordered_all[slot])
+        slots.push(WaveMergeSlot { dm: move dm, segs: move segs, out_res: .None })
+    }
+    let ch: std.sync.Channel<std.ReadMap> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    maps.drain_with { move m =>
+        let sres = sink.send(move m)
+        match move sres {
+            .Ok(()) => ()
+            .Err(se) => {
+                match move se {
+                    .Full { item } => { let _ = try std.ReadMap.close(move item) }
+                    .Closed { item } => { let _ = try std.ReadMap.close(move item) }
+                }
+            }
+        }
+    }
+    sink.close()
+    sink.release()
+
+    let empty_slices: Vec<[u8]> = []
+    let es = empty_slices.view_of()
+    let merge_workers = if nw >= 4 && workers > 1 { 1 } else { workers }
+    if nw <= 1 || workers <= 1 {
+        for slot in 0..nw {
+            let segs = std.mem.take(mut slots[slot].segs)
+            slots[slot].out_res = .Some(merge_one_demo_pure(slots[slot].dm, es, opts, merge_workers, move segs))
+        }
+        ch.close_drain { move m => let _ = try std.ReadMap.close(move m) }
+    } else {
+        ch.with_receiver { rx =>
+            let merge_t = std.tasks.par_for_chunks_mut(mut slots.items.slice_mut(0, nw), 1, { _, mut chunk =>
+                let segs = std.mem.take(mut chunk[0].segs)
+                chunk[0].out_res = .Some(merge_one_demo_pure(chunk[0].dm, es, opts, merge_workers, move segs))
+                let r = rx.share()
+                // Help drain closed mappings once this demo's merge finishes.
+                let closed_any = 0u64
+                while closed_any < 2u64 {
+                    let item = r.try_recv()
+                    match move item {
+                        .Ok(m) => {
+                            let _ = try std.ReadMap.close(move m)
+                            closed_any += 1
+                        }
+                        .Err(_) => break
+                    }
+                }
+                r.release()
+            })
+            let _ = merge_t
+        }
+        ch.close_drain { move m => let _ = try std.ReadMap.close(move m) }
+    }
+    stats.merge_ns += std.perf.now_ns() - tm0
+    slots
+}
+
+priv fn wave_has_skip_entities(wave: PreparedWave) -> bool {
+    for dm in wave.demos {
+        if dm.req is .Some(r) && r.skip_entities { return true }
+    }
+    false
+}
+
+/// Core shared-pool wave scheduler returning merged slots for file-backed waves,
+/// overlapping parallel `std.ReadMap.close` with parallel `merge_segment_outs` whenever
+/// no demo requires `read_chat` after decode.
+priv fn run_wave_files_merged(
+    wave_meta: [(u64, str, u64, Option<bloodhound.error.Error>)],
+    move maps: Vec<std.ReadMap>,
+    map_slots: [i64],
+    opts: BatchOptions,
+    workers: u64,
+    mut cache: SchemaCache,
+    mut stats: BatchStats,
+) -> Vec<WaveMergeSlot> needs { std.tasks.Tasks } {
+    let dummy_vec: Vec<u8> = []
+    let dummy = dummy_vec.view_of()
+    let (wave, ordered_all, any_skip) = {
+        let mview = maps.view_linear()
+        let data_slices: Vec<[u8]> = Vec.with_capacity(map_slots.len())
+        for i in 0..map_slots.len() {
+            let ms = map_slots[i]
+            if ms >= 0 { data_slices.push(mview[ms.to_u64()].view_of()) }
+            else { data_slices.push(dummy) }
+        }
+        let dsv = data_slices.view_of()
+        let w = prepare_wave(wave_meta, dsv, opts, workers, mut cache, mut stats)
+        let o = decode_wave(mut w, cache, dsv, opts, workers, mut stats)
+        let skip = wave_has_skip_entities(w)
+        (move w, move o, skip)
+    }
+    if !any_skip {
+        return merge_and_close_parallel(move wave, move ordered_all, move maps, opts, workers, mut stats)
+    }
+    let slots = {
+        let mview = maps.view_linear()
+        let data_slices: Vec<[u8]> = Vec.with_capacity(map_slots.len())
+        for i in 0..map_slots.len() {
+            let ms = map_slots[i]
+            if ms >= 0 { data_slices.push(mview[ms.to_u64()].view_of()) }
+            else { data_slices.push(dummy) }
+        }
+        merge_wave_parallel(move wave, move ordered_all, data_slices.view_of(), opts, workers, mut stats)
+    }
+    close_maps_par(move maps, workers)
+    slots
+}
+
+priv fn deliver_slots_streaming(
+    mut slots: Vec<WaveMergeSlot>,
+    opts: BatchOptions,
+    mut stats: BatchStats,
+    on_demo: (u64, str, u64, Result<bloodhound.datasets.MatchData, bloodhound.error.Error>) -> bool,
+) -> bool {
+    let stopped = false
+    for slot in 0..slots.len() {
+        let out_opt = std.mem.replace(mut slots[slot].out_res, .None)
+        let out_res = out_opt ?? Result.Err(bloodhound.error.parse_err("missing merged demo result"))
+        let is_err = out_res.is_err()
+        stats.demos_total += 1
+        stats.bytes_total += slots[slot].dm.bytes
+        if is_err { stats.demos_err += 1 }
+        else { stats.demos_ok += 1; stats.bytes_ok += slots[slot].dm.bytes }
+        let keep_going = on_demo(slots[slot].dm.global_idx, slots[slot].dm.path.clone(), slots[slot].dm.bytes, out_res)
+        if !keep_going || (is_err && opts.fail_fast) {
+            stopped = true
+            break
+        }
+    }
+    stopped
+}
+
+priv fn deliver_slots_items(
+    mut slots: Vec<WaveMergeSlot>,
+    opts: BatchOptions,
+    mut stats: BatchStats,
+    mut out: Vec<BatchItemResult>,
+) -> bool {
+    let stopped = false
+    for slot in 0..slots.len() {
+        let out_opt = std.mem.replace(mut slots[slot].out_res, .None)
+        let out_res = out_opt ?? Result.Err(bloodhound.error.parse_err("missing merged demo result"))
+        let is_err = out_res.is_err()
+        stats.demos_total += 1
+        stats.bytes_total += slots[slot].dm.bytes
+        if is_err { stats.demos_err += 1 }
+        else { stats.demos_ok += 1; stats.bytes_ok += slots[slot].dm.bytes }
+        out.push(BatchItemResult { index: slots[slot].dm.global_idx, path: slots[slot].dm.path.clone(), bytes: slots[slot].dm.bytes, result: move out_res })
+        if is_err && opts.fail_fast {
+            stopped = true
+            break
+        }
+    }
+    stopped
+}
+
+/// Core shared-pool wave scheduler invoking `on_demo` as each demo finishes merging.
+priv fn run_wave_buffers(
+    wave_meta: [(u64, str, u64, Option<bloodhound.error.Error>)],
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut cache: SchemaCache,
+    mut stats: BatchStats,
+    on_demo: (u64, str, u64, Result<bloodhound.datasets.MatchData, bloodhound.error.Error>) -> bool,
+) -> bool needs { std.tasks.Tasks } {
+    let wave = prepare_wave(wave_meta, data_slices, opts, workers, mut cache, mut stats)
+    let ordered_all = decode_wave(mut wave, cache, data_slices, opts, workers, mut stats)
+    let slots = merge_wave_parallel(move wave, move ordered_all, data_slices, opts, workers, mut stats)
+    let stopped = false
+    for slot in 0..slots.len() {
+        let out_opt = std.mem.replace(mut slots[slot].out_res, .None)
+        let out_res = out_opt ?? Result.Err(bloodhound.error.parse_err("missing merged demo result"))
+        let is_err = out_res.is_err()
+        stats.demos_total += 1
+        stats.bytes_total += slots[slot].dm.bytes
+        if is_err { stats.demos_err += 1 }
+        else { stats.demos_ok += 1; stats.bytes_ok += slots[slot].dm.bytes }
+        let keep_going = on_demo(slots[slot].dm.global_idx, slots[slot].dm.path.clone(), slots[slot].dm.bytes, out_res)
+        if !keep_going || (is_err && opts.fail_fast) {
+            stopped = true
+            break
+        }
+    }
+    stopped
+}
+
+/// Core shared-pool wave scheduler moving finished `BatchItemResult`s into `out` (zero-clone).
+priv fn run_wave_collect_items(
+    wave_meta: [(u64, str, u64, Option<bloodhound.error.Error>)],
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut cache: SchemaCache,
+    mut stats: BatchStats,
+    mut out: Vec<BatchItemResult>,
+) -> bool needs { std.tasks.Tasks } {
+    let wave = prepare_wave(wave_meta, data_slices, opts, workers, mut cache, mut stats)
+    let ordered_all = decode_wave(mut wave, cache, data_slices, opts, workers, mut stats)
+    let slots = merge_wave_parallel(move wave, move ordered_all, data_slices, opts, workers, mut stats)
+    let stopped = false
+    for slot in 0..slots.len() {
+        let out_opt = std.mem.replace(mut slots[slot].out_res, .None)
+        let out_res = out_opt ?? Result.Err(bloodhound.error.parse_err("missing merged demo result"))
+        let is_err = out_res.is_err()
+        stats.demos_total += 1
+        stats.bytes_total += slots[slot].dm.bytes
+        if is_err { stats.demos_err += 1 }
+        else { stats.demos_ok += 1; stats.bytes_ok += slots[slot].dm.bytes }
+        out.push(BatchItemResult { index: slots[slot].dm.global_idx, path: slots[slot].dm.path.clone(), bytes: slots[slot].dm.bytes, result: move out_res })
+        if is_err && opts.fail_fast {
+            stopped = true
+            break
+        }
+    }
+    stopped
+}
+
+/// Core shared-pool wave scheduler moving finished results into `out` (zero-clone).
+priv fn run_wave_collect_results(
+    wave_meta: [(u64, str, u64, Option<bloodhound.error.Error>)],
+    data_slices: [[u8]],
+    opts: BatchOptions,
+    workers: u64,
+    mut cache: SchemaCache,
+    mut stats: BatchStats,
+    mut out: Vec<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>>,
+) -> bool needs { std.tasks.Tasks } {
+    let wave = prepare_wave(wave_meta, data_slices, opts, workers, mut cache, mut stats)
+    let ordered_all = decode_wave(mut wave, cache, data_slices, opts, workers, mut stats)
+    let slots = merge_wave_parallel(move wave, move ordered_all, data_slices, opts, workers, mut stats)
+    let stopped = false
+    for slot in 0..slots.len() {
+        let out_opt = std.mem.replace(mut slots[slot].out_res, .None)
+        let out_res = out_opt ?? Result.Err(bloodhound.error.parse_err("missing merged demo result"))
+        let is_err = out_res.is_err()
+        stats.demos_total += 1
+        stats.bytes_total += slots[slot].dm.bytes
+        if is_err { stats.demos_err += 1 }
+        else { stats.demos_ok += 1; stats.bytes_ok += slots[slot].dm.bytes }
+        out.push(move out_res)
+        if is_err && opts.fail_fast {
+            stopped = true
+            break
+        }
+    }
+    stopped
+}
+
+priv struct MappedFileMsg {
+    slot: u64
+    path: str
+    nbytes: u64
+    map_opt: Option<std.ReadMap>
+    err_msg: str
+    has_err: bool
+}
+
+priv fn close_maps(move maps: Vec<std.ReadMap>) {
+    maps.drain_with { move m =>
+        let _ = try std.ReadMap.close(move m)
+    }
+}
+
+priv fn close_maps_par(move maps: Vec<std.ReadMap>, workers: u64) needs { std.tasks.Tasks } {
+    let n = maps.len_linear()
+    if n <= 1 || workers <= 1 {
+        close_maps(move maps)
+        return
+    }
+    let ch: std.sync.Channel<std.ReadMap> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    maps.drain_with { move m =>
+        let sres = sink.send(move m)
+        match move sres {
+            .Ok(()) => ()
+            .Err(se) => {
+                match move se {
+                    .Full { item } => { let _ = try std.ReadMap.close(move item) }
+                    .Closed { item } => { let _ = try std.ReadMap.close(move item) }
+                }
+            }
+        }
+    }
+    sink.close()
+    sink.release()
+
+    ch.with_receiver { rx =>
+        let _ = std.tasks.run_workers(n, { _ =>
+            let r = rx.share()
+            while true {
+                let item = r.try_recv()
+                match move item {
+                    .Ok(m) => {
+                        let _ = try std.ReadMap.close(move m)
+                    }
+                    .Err(_) => break
+                }
+            }
+            r.release()
+            0u64
+        })
+    }
+    ch.close_drain { move m =>
+        let _ = try std.ReadMap.close(move m)
+    }
+}
+
+priv fn map_wave_files(
+    paths: [str],
+    start: u64,
+    end: u64,
+    dummy: [u8],
+) -> (Vec<std.ReadMap>, Vec<(u64, str, u64, Option<bloodhound.error.Error>)>, Vec<i64>) needs { std.sys.Fs } {
+    let _ = dummy
+    let nw = end - start
+    let maps: Vec<std.ReadMap> = Vec.new_linear()
+    let wave_meta: Vec<(u64, str, u64, Option<bloodhound.error.Error>)> = Vec.with_capacity(nw)
+    let map_slots: Vec<i64> = Vec.with_capacity(nw)
+    for i in 0..nw {
+        let gidx = start + i
+        let path = paths[gidx]
+        let mres = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+        match move mres {
+            .Ok(m) => {
+                let nbytes = m.len()
+                let slot = maps.len_linear().to_i64()
+                maps.push_linear(move m)
+                wave_meta.push((gidx, path.clone(), nbytes, .None))
+                map_slots.push(slot)
+            }
+            .Err(e) => {
+                let msg = "failed to mmap '${path}': ${e}"
+                wave_meta.push((gidx, path.clone(), 0, .Some(io_err(msg))))
+                map_slots.push(-1)
+            }
+        }
+    }
+    (move maps, move wave_meta, move map_slots)
+}
+
+priv fn map_wave_files_par(
+    paths: [str],
+    start: u64,
+    end: u64,
+    workers: u64,
+    dummy: [u8],
+) -> (Vec<std.ReadMap>, Vec<(u64, str, u64, Option<bloodhound.error.Error>)>, Vec<i64>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let nw = end - start
+    if nw <= 1 || workers <= 1 {
+        return map_wave_files(paths, start, end, dummy)
+    }
+    let ch: std.sync.Channel<MappedFileMsg> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    let _ = std.tasks.run_workers(nw, { i =>
+        let s = sink.share()
+        let gidx = start + i
+        let path = paths[gidx]
+        let mres = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+        let msg: MappedFileMsg = match move mres {
+            .Ok(m) => {
+                let nbytes = m.len()
+                MappedFileMsg { slot: i, path: path.clone(), nbytes, map_opt: .Some(move m), err_msg: "", has_err: false }
+            }
+            .Err(e) => {
+                MappedFileMsg { slot: i, path: path.clone(), nbytes: 0, map_opt: .None, err_msg: "failed to mmap '${path}': ${e}", has_err: true }
+            }
+        }
+        let sres = s.send(move msg)
+        match move sres {
+            .Ok(()) => ()
+            .Err(se) => {
+                let leftover = match move se {
+                    .Full { item } => move item
+                    .Closed { item } => move item
+                }
+                if move leftover.map_opt is .Some(m) {
+                    let _ = try std.ReadMap.close(move m)
+                }
+            }
+        }
+        s.release()
+        0u64
+    })
+    sink.close()
+    sink.release()
+
+    let maps: Vec<std.ReadMap> = Vec.new_linear()
+    let wave_meta: Vec<(u64, str, u64, Option<bloodhound.error.Error>)> = Vec.with_capacity(nw)
+    let map_slots: Vec<i64> = Vec.with_capacity(nw)
+    for i in 0..nw {
+        let gidx = start + i
+        wave_meta.push((gidx, paths[gidx].clone(), 0, .Some(io_err("missing mapped file result"))))
+        map_slots.push(-1)
+    }
+
+    ch.close_drain { move msg =>
+        let idx = msg.slot
+        let gidx = start + idx
+        if msg.has_err {
+            wave_meta[idx] = (gidx, move msg.path, 0, .Some(io_err(msg.err_msg)))
+            map_slots[idx] = -1
+            if move msg.map_opt is .Some(m) {
+                let _ = try std.ReadMap.close(move m)
+            }
+        } else if move msg.map_opt is .Some(m) {
+            let mslot = maps.len_linear().to_i64()
+            maps.push_linear(move m)
+            wave_meta[idx] = (gidx, move msg.path, msg.nbytes, .None)
+            map_slots[idx] = mslot
+        }
+    }
+    (move maps, move wave_meta, move map_slots)
+}
+
+/// Stream a batch of `.dem` file paths through bounded concurrency windows on ONE shared
+/// `std.tasks.Tasks` pool, invoking `on_demo(index, path, bytes, result)` as demos complete.
+/// Return `true` from `on_demo` to continue or `false` to stop early.
+/// Every `std.ReadMap` mapping is closed immediately when its window completes (including errors).
+pub fn parse_batch_streaming(
+    paths: [str],
+    opts: BatchOptions,
+    mut cache: SchemaCache,
+    on_demo: (u64, str, u64, Result<bloodhound.datasets.MatchData, bloodhound.error.Error>) -> bool,
+) -> BatchStats needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let stats = BatchStats.zero()
+    let total = paths.len()
+    if total == 0 {
+        stats.schema_stats = cache.stats()
+        stats.total_ns = std.perf.now_ns() - t0
+        return stats
+    }
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let win = effective_window(opts, total)
+    let dummy_vec: Vec<u8> = []
+    let dummy = dummy_vec.view_of()
+    let start: u64 = 0
+
+    while start < total {
+        let end = start + win
+        if end > total { end = total }
+        let (maps, wave_meta, map_slots) = map_wave_files_par(paths, start, end, workers, dummy)
+        let slots = run_wave_files_merged(
+            wave_meta.view_of(), move maps, map_slots.view_of(), opts, workers, mut cache, mut stats,
+        )
+        let stop_early = deliver_slots_streaming(mut slots, opts, mut stats, on_demo)
+        if stop_early { break }
+        start = end
+    }
+
+    stats.schema_stats = cache.stats()
+    stats.total_ns = std.perf.now_ns() - t0
+    stats
+}
+
+/// Convenience wrapper collecting all `BatchItemResult`s in exact input order `0..paths.len()` (zero-clone).
+pub fn parse_batch(
+    paths: [str],
+    opts: BatchOptions,
+    mut cache: SchemaCache,
+) -> (Vec<BatchItemResult>, BatchStats) needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let stats = BatchStats.zero()
+    let total = paths.len()
+    let results: Vec<BatchItemResult> = Vec.with_capacity(total)
+    if total == 0 {
+        stats.schema_stats = cache.stats()
+        stats.total_ns = std.perf.now_ns() - t0
+        return (move results, stats)
+    }
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let win = effective_window(opts, total)
+    let dummy_vec: Vec<u8> = []
+    let dummy = dummy_vec.view_of()
+    let start: u64 = 0
+
+    while start < total {
+        let end = start + win
+        if end > total { end = total }
+        let (maps, wave_meta, map_slots) = map_wave_files_par(paths, start, end, workers, dummy)
+        let slots = run_wave_files_merged(
+            wave_meta.view_of(), move maps, map_slots.view_of(), opts, workers, mut cache, mut stats,
+        )
+        let stop_early = deliver_slots_items(mut slots, opts, mut stats, mut results)
+        if stop_early { break }
+        start = end
+    }
+
+    stats.schema_stats = cache.stats()
+    stats.total_ns = std.perf.now_ns() - t0
+    (move results, stats)
+}
+
+/// Parse a batch of in-memory `.dem` buffers through bounded concurrency windows on ONE
+/// shared `std.tasks.Tasks` pool (requires no `std.sys.Fs`).
+/// Return `true` from `on_demo` to continue or `false` to stop early.
+pub fn parse_batch_buffers_streaming(
+    buffers: [Vec<u8>],
+    opts: BatchOptions,
+    mut cache: SchemaCache,
+    on_demo: (u64, str, u64, Result<bloodhound.datasets.MatchData, bloodhound.error.Error>) -> bool,
+) -> BatchStats needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let stats = BatchStats.zero()
+    let total = buffers.len()
+    if total == 0 {
+        stats.schema_stats = cache.stats()
+        stats.total_ns = std.perf.now_ns() - t0
+        return stats
+    }
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let win = effective_window(opts, total)
+    let start: u64 = 0
+
+    while start < total {
+        let end = start + win
+        if end > total { end = total }
+        let nw = end - start
+        let wave_meta: Vec<(u64, str, u64, Option<bloodhound.error.Error>)> = Vec.with_capacity(nw)
+        let data_slices: Vec<[u8]> = Vec.with_capacity(nw)
+        for i in 0..nw {
+            let gidx = start + i
+            let v = buffers[gidx].view_of()
+            wave_meta.push((gidx, "buffer[${gidx}]", v.len(), .None))
+            data_slices.push(v)
+        }
+        let stopped = run_wave_buffers(
+            wave_meta.view_of(), data_slices.view_of(), opts, workers, mut cache, mut stats, on_demo,
+        )
+        if stopped { break }
+        start = end
+    }
+
+    stats.schema_stats = cache.stats()
+    stats.total_ns = std.perf.now_ns() - t0
+    stats
+}
+
+/// Convenience wrapper over `parse_batch_buffers_streaming` collecting results in input order (zero-clone).
+pub fn parse_batch_buffers(
+    buffers: [Vec<u8>],
+    opts: BatchOptions,
+    mut cache: SchemaCache,
+) -> (Vec<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>>, BatchStats) needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let stats = BatchStats.zero()
+    let total = buffers.len()
+    let results: Vec<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>> = Vec.with_capacity(total)
+    if total == 0 {
+        stats.schema_stats = cache.stats()
+        stats.total_ns = std.perf.now_ns() - t0
+        return (move results, stats)
+    }
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let win = effective_window(opts, total)
+    let start: u64 = 0
+
+    while start < total {
+        let end = start + win
+        if end > total { end = total }
+        let nw = end - start
+        let wave_meta: Vec<(u64, str, u64, Option<bloodhound.error.Error>)> = Vec.with_capacity(nw)
+        let data_slices: Vec<[u8]> = Vec.with_capacity(nw)
+        for i in 0..nw {
+            let gidx = start + i
+            let v = buffers[gidx].view_of()
+            wave_meta.push((gidx, "buffer[${gidx}]", v.len(), .None))
+            data_slices.push(v)
+        }
+        let stopped = run_wave_collect_results(
+            wave_meta.view_of(), data_slices.view_of(), opts, workers, mut cache, mut stats, mut results,
+        )
+        if stopped { break }
+        start = end
+    }
+
+    stats.schema_stats = cache.stats()
+    stats.total_ns = std.perf.now_ns() - t0
+    (move results, stats)
+}
