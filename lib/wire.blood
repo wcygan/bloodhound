@@ -47,8 +47,8 @@ pub fn skip_field(mut cur: bloodhound.bits.ByteCursor, wire_type: u64) fails { b
 /// so the compiler can reuse those checks.
 @inline(never)
 @overflow(wrap)
-priv fn decode_packet_block(src: [u8], mut dst: [u8]) -> bool {
-    let ip: u64 = 2
+priv fn decode_packet_block(src: [u8], ip_start: u64, mut dst: [u8]) -> bool {
+    let ip: u64 = ip_start
     let op: u64 = 0
     let n = src.len()
     let m = dst.len()
@@ -58,9 +58,15 @@ priv fn decode_packet_block(src: [u8], mut dst: [u8]) -> bool {
         if (tag & 3) == 0 {
             let size = (tag >> 2) + 1
             // For 1..32 bytes, copy a whole vector when both slices have room.
+            // For 33..60 bytes, two overlapping vector copies avoid copy_bytes.
             // Any excess bytes will be overwritten before a successful return.
             if tag < 128 && ip <= n && n - ip >= 32 && op <= m && m - op >= 32 {
                 std.simd.u8x32.store(std.simd.u8x32.load(src, ip), mut dst, op)
+            } else if tag < 240 && ip <= n && n - ip >= 64 && op <= m && m - op >= 64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, ip), mut dst, op)
+                std.simd.u8x32.store(std.simd.u8x32.load(src, ip + 32), mut dst, op + 32)
+            } else if size <= 16 && ip <= n && n - ip >= 16 && op <= m && m - op >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, ip), mut dst, op)
             } else {
                 if tag == 240 {
                     if ip >= n { return false }
@@ -102,6 +108,11 @@ priv fn decode_packet_block(src: [u8], mut dst: [u8]) -> bool {
             off = std.bytes.load_u16_le(src, ip).to_u64()
             size = (tag >> 2) + 1
             ip += 2
+            if size <= 16 && off <= op && off >= size && op <= m && m - op >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
+                op += size
+                continue
+            }
         }
         if off == 0 || off > op || op + size > m { return false }
         let end = op + size
@@ -122,10 +133,45 @@ priv fn decode_packet_block(src: [u8], mut dst: [u8]) -> bool {
 /// Returns the byte length written into `out` when compressed, or `0` when uncompressed
 /// (callers slice `raw` directly if `!compressed`, or `out.view_of()[0..len]` if `compressed`).
 @inline(always)
+@overflow(wrap)
 pub fn decompress_cmd_body_into(
     raw: [u8],
     mut out: std.bytes.Bytes,
 ) -> u64 fails { bloodhound.error.Error } {
+    // Fast path for 1-, 2-, and 3-byte Snappy length varints.
+    let rn = raw.len()
+    if rn >= 2 && rn < 131_072 {
+        let b0 = raw[0]
+        let ulen: u64 = 0
+        let ip_start: u64 = 0
+        if b0 < 128 {
+            ulen = b0.to_u64()
+            ip_start = 1
+        } else {
+            let b1 = raw[1]
+            if b1 < 128 {
+                ulen = (b0 & 0x7F).to_u64() | (b1.to_u64() << 7)
+                ip_start = 2
+            } else if rn >= 3 && raw[2] < 128 {
+                ulen = (b0 & 0x7F).to_u64() | ((b1 & 0x7F).to_u64() << 7) | (raw[2].to_u64() << 14)
+                ip_start = 3
+            }
+        }
+        if ip_start != 0 && ulen <= 131_072 {
+            if out.len() < ulen {
+                out.resize(ulen, 0)
+            }
+            let dst = out.slice_mut(0, ulen)
+            if decode_packet_block(raw, ip_start, mut dst) {
+                return ulen
+            }
+            return try {
+                snappy.decompress_slice(raw, mut dst)?
+            } catch {
+                _ => fail bloodhound.error.Error.Decompress { detail: "snappy decompress failed" }
+            }
+        }
+    }
     let ulen = try {
         snappy.uncompressed_length(raw)?
     } catch {
@@ -135,11 +181,6 @@ pub fn decompress_cmd_body_into(
         out.resize(ulen, 0)
     }
     let dst = out.slice_mut(0, ulen)
-    // A two-byte length bounds the output to 16 KiB and fixes the first tag at byte 2.
-    if raw.len() < 16_384 && raw.len() >= 2 && raw[0] >= 128 && raw[1] < 128 &&
-        decode_packet_block(raw, mut dst) {
-        return ulen
-    }
     try {
         snappy.decompress_slice(raw, mut dst)?
     } catch {

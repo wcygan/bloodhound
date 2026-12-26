@@ -34,6 +34,7 @@ pub const DS_ITEM_EVENTS: u32 = 1 << 11
 pub const DS_CHAT: u32 = 1 << 12
 pub const DS_SNAPSHOTS: u32 = 1 << 13
 pub const DS_ECONOMY: u32 = 1 << 14
+pub const DS_SNAP_INVENTORY: u32 = 1 << 15 // opt-in slot-ordered inventory strings (NOT in DS_ALL)
 
 pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
 pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
@@ -404,6 +405,8 @@ pub struct PlayerTickSoA {
     pub flash_duration: Vec<f32>
     pub name_idx: Vec<u16>
     pub inventory_mask: Vec<u64>
+    /// Opt-in exact slot-ordered comma-separated inventory strings (empty unless DS_SNAP_INVENTORY is set).
+    pub inventory: Vec<str>
 }
 
 pub struct PlayerTickSoAView {
@@ -439,6 +442,7 @@ pub struct PlayerTickSoAView {
     pub flash_duration: [f32]
     pub name_idx: [u16]
     pub inventory_mask: [u64]
+    pub inventory: [str]
 }
 
 pub fn PlayerTickSoA.new() -> PlayerTickSoA {
@@ -450,6 +454,7 @@ pub fn PlayerTickSoA.new() -> PlayerTickSoA {
         active_weapon: [], primary_weapon: [], secondary_weapon: [],
         he_grenades: [], flashbangs: [], smoke_grenades: [], fire_grenades: [], decoy_grenades: [],
         status_bits: [], flash_duration: [], name_idx: [], inventory_mask: [],
+        inventory: [],
     }
 }
 
@@ -471,6 +476,7 @@ pub fn PlayerTickSoA.with_capacity(cap: u64) -> PlayerTickSoA {
         decoy_grenades: Vec.with_capacity(cap),
         status_bits: Vec.with_capacity(cap), flash_duration: Vec.with_capacity(cap),
         name_idx: Vec.with_capacity(cap), inventory_mask: Vec.with_capacity(cap),
+        inventory: [],
     }
 }
 
@@ -526,7 +532,78 @@ pub fn PlayerTickSoA.view_of(s: PlayerTickSoA) -> PlayerTickSoAView {
         decoy_grenades: s.decoy_grenades.view_of(),
         status_bits: s.status_bits.view_of(), flash_duration: s.flash_duration.view_of(),
         name_idx: s.name_idx.view_of(), inventory_mask: s.inventory_mask.view_of(),
+        inventory: s.inventory.view_of(),
     }
+}
+
+/// Decode `is_reloading: Option<bool>` from `PlayerTick.status_bits` (bits 10=known, 11=value).
+@inline(always)
+pub fn reload_flag(status_bits: u16) -> Option<bool> {
+    if (status_bits & (1 << 10)) != 0 {
+        .Some((status_bits & (1 << 11)) != 0)
+    } else {
+        .None
+    }
+}
+
+/// Decode `is_silent_reloading: Option<bool>` from `PlayerTick.status_bits` (bits 12=known, 13=value).
+@inline(always)
+pub fn silent_reload_flag(status_bits: u16) -> Option<bool> {
+    if (status_bits & (1 << 12)) != 0 {
+        .Some((status_bits & (1 << 13)) != 0)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn PlayerTick.is_reloading(r: PlayerTick) -> Option<bool> {
+    reload_flag(r.status_bits)
+}
+
+@inline(always)
+pub fn PlayerTick.is_silent_reloading(r: PlayerTick) -> Option<bool> {
+    silent_reload_flag(r.status_bits)
+}
+
+@inline(always)
+pub fn PlayerTickSoA.is_reloading_at(s: PlayerTickSoA, i: u64) -> Option<bool> {
+    reload_flag(s.status_bits[i])
+}
+
+@inline(always)
+pub fn PlayerTickSoA.is_silent_reloading_at(s: PlayerTickSoA, i: u64) -> Option<bool> {
+    silent_reload_flag(s.status_bits[i])
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.is_reloading_at(v: PlayerTickSoAView, i: u64) -> Option<bool> {
+    reload_flag(v.status_bits[i])
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.is_silent_reloading_at(v: PlayerTickSoAView, i: u64) -> Option<bool> {
+    silent_reload_flag(v.status_bits[i])
+}
+
+@inline(always)
+pub fn PlayerTickSoA.has_inventory(s: PlayerTickSoA) -> bool {
+    !s.tick.is_empty() && s.inventory.len() == s.tick.len()
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.has_inventory(v: PlayerTickSoAView) -> bool {
+    !v.tick.is_empty() && v.inventory.len() == v.tick.len()
+}
+
+@inline(always)
+pub fn PlayerTickSoA.inventory_at(s: PlayerTickSoA, i: u64) -> str {
+    if i < s.inventory.len() { s.inventory[i].clone() } else { "" }
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.inventory_at(v: PlayerTickSoAView, i: u64) -> str {
+    if i < v.inventory.len() { v.inventory[i].clone() } else { "" }
 }
 
 priv fn identity_name_remap(remap: [u16]) -> bool {
@@ -585,6 +662,9 @@ pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: Play
     dst.flash_duration.append_copy(src.flash_duration)
     dst.inventory_mask.append_copy(src.inventory_mask)
     dst.name_idx.append_copy(src.name_idx)
+    if !src.inventory.is_empty() {
+        dst.inventory.append_move(move src.inventory)
+    }
 }
 
 /// Full awpy-compatible owned PlayerState view (materialized on demand).
@@ -671,6 +751,69 @@ pub fn MatchData.empty() -> MatchData {
         round_economy: [],
         snapshots: PlayerTickSoA.new(),
         player_names: [],
+    }
+}
+
+/// Materialize an owned awpy-compatible `PlayerState` row from columnar snapshots.
+pub fn MatchData.player_state_at(m: MatchData, i: u64) -> PlayerState {
+    let v = m.snapshots.view_of()
+    let sb = v.status_bits[i]
+    let ni = v.name_idx[i]
+    let name: Option<str> = if ni != 0xFFFF && ni.to_u64() < m.player_names.len() {
+        .Some(m.player_names[ni.to_u64()].clone())
+    } else { .None }
+    let side: Option<str> = match v.side[i] {
+        1 => .Some("spectator")
+        2 => .Some("terrorist")
+        3 => .Some("counter-terrorist")
+        _ => .None
+    }
+    let has_pos = v.has_pos[i]
+    let has_vel = v.has_vel[i]
+    let aw = v.active_weapon[i]
+    let pw = v.primary_weapon[i]
+    let sw = v.secondary_weapon[i]
+    PlayerState {
+        tick: v.tick[i],
+        steamid: if v.has_steamid[i] { .Some(v.steamid[i]) } else { .None },
+        name,
+        side,
+        x: if has_pos { .Some(v.x[i]) } else { .None },
+        y: if has_pos { .Some(v.y[i]) } else { .None },
+        z: if has_pos { .Some(v.z[i]) } else { .None },
+        velocity_x: if has_vel { .Some(v.vx[i]) } else { .None },
+        velocity_y: if has_vel { .Some(v.vy[i]) } else { .None },
+        velocity_z: if has_vel { .Some(v.vz[i]) } else { .None },
+        velocity: if has_vel { .Some(v.velocity[i]) } else { .None },
+        pitch: v.pitch[i],
+        yaw: v.yaw[i],
+        health: v.health[i],
+        armor: v.armor[i],
+        has_helmet: (sb & (1 << 0)) != 0,
+        has_defuser: (sb & (1 << 1)) != 0,
+        has_bomb: (sb & (1 << 2)) != 0,
+        active_weapon: if aw != 0 { .Some(bloodhound.tables.weapon_name_by_id(aw)) } else { .None },
+        primary_weapon: if pw != 0 { .Some(bloodhound.tables.weapon_name_by_id(pw)) } else { .None },
+        secondary_weapon: if sw != 0 { .Some(bloodhound.tables.weapon_name_by_id(sw)) } else { .None },
+        fire_grenades: v.fire_grenades[i],
+        smoke_grenades: v.smoke_grenades[i],
+        he_grenades: v.he_grenades[i],
+        flashbangs: v.flashbangs[i],
+        decoy_grenades: v.decoy_grenades[i],
+        equipment_value: v.equipment_value[i],
+        equipment_value_round_start: v.equipment_value_round_start[i],
+        money: v.money[i],
+        is_crouched: (sb & (1 << 3)) != 0,
+        is_walking: (sb & (1 << 4)) != 0,
+        is_jumping: (sb & (1 << 5)) != 0,
+        is_in_bomb_zone: (sb & (1 << 6)) != 0,
+        is_scoped: (sb & (1 << 7)) != 0,
+        is_reloading: reload_flag(sb),
+        is_silent_reloading: silent_reload_flag(sb),
+        is_defusing: (sb & (1 << 8)) != 0,
+        is_blinded: (sb & (1 << 9)) != 0,
+        flash_duration: v.flash_duration[i],
+        inventory: v.inventory_at(i),
     }
 }
 

@@ -98,3 +98,35 @@ test "read_op rejects a truncated prefix table without indexing past it" {
     let .Err(err) = try read_op(mut br, index) else { assert false; return }
     assert err == bloodhound.error.parse_err("field_path prefix table truncated")
 }
+
+test "fast non-topo and pop ops match apply_rare_op across depths and overflow" {
+    let cases: [[u8; 8]; 4] = [
+        [0xFF, 0x04, 0x06, 0x02, 0, 0, 0, 0],
+        [0x03, 0x02, 0x04, 0x01, 0, 0, 0, 0],
+        [0x05, 0x80, 0x80, 0x80, 0x80, 0x0F, 0, 0],
+        [0x07, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 0, 0],
+    ]
+    for op in [27u32, 29, 35, 36] {
+        for raw in cases {
+            for depth in 0u8..4u8 {
+                let fast = FieldPath {
+                    d0: 5,
+                    d1: if depth >= 1 { 7 } else { 0 },
+                    d2: if depth >= 2 { 9 } else { 0 },
+                    d3: if depth >= 3 { 2 } else { 0 },
+                    d4: 0, d5: 0, d6: 0, last: depth,
+                }
+                let slow = fast
+                let a = bloodhound.bits.BitCursor.new(raw)
+                let b = a
+                let fr = try fast.advance(op, mut a)
+                let sr = try apply_rare_op(op, mut slow, mut b)
+                assert fr.is_ok() == sr.is_ok()
+                if fr.is_ok() {
+                    assert fast == slow
+                    assert a.bit_pos() == b.bit_pos()
+                }
+            }
+        }
+    }
+}

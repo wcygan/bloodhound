@@ -427,7 +427,9 @@ test "snapshot velocity preserves both fused multiply-add roundings" {
     let rows: Vec<bloodhound.datasets.PlayerTick> = []
     let ids: Map<str, u16> = Map.new()
     let names: Vec<str> = []
-    emit_player_tick(world, 0, mut rows, mut ids, mut names)
+    let inv: Vec<str> = []
+    let inv_cache: Vec<CachedSnapInv> = []
+    emit_player_tick(world, 0, mut rows, mut ids, mut names, false, mut inv, mut inv_cache)
     assert std.f32.to_bits(rows[0].velocity) == 0x435EEA07
 }
 
@@ -471,7 +473,8 @@ test "compact economy matches full snapshots with side changes and missing ident
             reason_name: "", is_knife_round: i == 3,
         })
         for tick in [t, t+10, t+20] {
-            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names)
+            let inv_cache: Vec<CachedSnapInv> = []
+            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names, false, mut full.inventory, mut inv_cache)
             flush_snapshot_rows(mut full, mut batch)
             let pending: Vec<BoundaryEconomy> = []
             capture_boundary_economy(world, tick, true, mut pending)
@@ -695,4 +698,135 @@ test "blocked snapshot writes and parallel merge preserve every column and name 
         actual.snapshots = join_snapshots(parts.view_of(), expected.snapshots.len())
     }
     assert bloodhound.cache.encode_match(actual) == bloodhound.cache.encode_match(expected)
+}
+
+test "reload status bit helpers match Option<bool> semantics" {
+    assert bloodhound.datasets.reload_flag(0) == .None
+    assert bloodhound.datasets.reload_flag(1 << 11) == .None
+    assert bloodhound.datasets.reload_flag(1 << 10) == .Some(false)
+    assert bloodhound.datasets.reload_flag((1 << 10) | (1 << 11)) == .Some(true)
+    assert bloodhound.datasets.silent_reload_flag(0) == .None
+    assert bloodhound.datasets.silent_reload_flag(1 << 13) == .None
+    assert bloodhound.datasets.silent_reload_flag(1 << 12) == .Some(false)
+    assert bloodhound.datasets.silent_reload_flag((1 << 12) | (1 << 13)) == .Some(true)
+
+    let bits: u16 = (1 << 10) | (1 << 11) | (1 << 12)
+    let row = bloodhound.datasets.PlayerTick {
+        tick: 64, steamid: 7, has_steamid: true, side: 3,
+        has_pos: true, x: 1.0, y: 2.0, z: 3.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+        velocity: 0.0, pitch: 4.0, yaw: 5.0, health: 100, armor: 100, equipment_value: 3900,
+        equipment_value_round_start: 3900, money: 1600, active_weapon: 10, primary_weapon: 10,
+        secondary_weapon: 34, he_grenades: 0, flashbangs: 2, smoke_grenades: 1,
+        fire_grenades: 0, decoy_grenades: 0, status_bits: bits, flash_duration: 0.0,
+        name_idx: 0, inventory_mask: 0,
+    }
+    assert row.is_reloading() == .Some(true)
+    assert row.is_silent_reloading() == .Some(false)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.player_names.push("alice")
+    m.snapshots.push(row)
+    assert !m.snapshots.has_inventory()
+    assert m.snapshots.inventory_at(0) == ""
+    assert m.snapshots.is_reloading_at(0) == .Some(true)
+    assert m.snapshots.is_silent_reloading_at(0) == .Some(false)
+
+    m.snapshots.inventory.push("m4a1_silencer,usp_silencer,knife_kukri,flashbang,flashbang")
+    assert m.snapshots.has_inventory()
+    let ps = m.player_state_at(0)
+    assert ps.name == .Some("alice")
+    assert ps.side == .Some("counter-terrorist")
+    assert ps.is_reloading == .Some(true)
+    assert ps.is_silent_reloading == .Some(false)
+    assert ps.inventory == "m4a1_silencer,usp_silencer,knife_kukri,flashbang,flashbang"
+    assert (bloodhound.datasets.DS_ALL & bloodhound.datasets.DS_SNAP_INVENTORY) == 0
+}
+
+test "snapshot merge preserves opt-in inventory order and duplicates" {
+    let base = bloodhound.datasets.PlayerTick {
+        tick: 1, steamid: 1, has_steamid: true, side: 2,
+        has_pos: false, x: 0.0, y: 0.0, z: 0.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+        velocity: 0.0, pitch: 0.0, yaw: 0.0, health: 100, armor: 0, equipment_value: 0,
+        equipment_value_round_start: 0, money: 800, active_weapon: 0, primary_weapon: 0,
+        secondary_weapon: 0, he_grenades: 0, flashbangs: 0, smoke_grenades: 0,
+        fire_grenades: 0, decoy_grenades: 0, status_bits: 0, flash_duration: 0.0,
+        name_idx: 0, inventory_mask: 0,
+    }
+    let a = bloodhound.datasets.PlayerTickSoA.with_capacity(2)
+    a.push(base)
+    a.inventory.push("ak47,glock,knife_skeleton")
+    base.tick = 2
+    a.push(base)
+    a.inventory.push("flashbang,flashbang")
+
+    let b = bloodhound.datasets.PlayerTickSoA.with_capacity(1)
+    base.tick = 3
+    b.push(base)
+    b.inventory.push("knife_kukri,c4")
+
+    let dst = bloodhound.datasets.PlayerTickSoA.with_capacity(3)
+    dst.append_move_remapped(move a, [0])
+    dst.append_move_remapped(move b, [0])
+    assert dst.has_inventory()
+    assert dst.inventory.len() == 3
+    assert dst.inventory_at(0) == "ak47,glock,knife_skeleton"
+    assert dst.inventory_at(1) == "flashbang,flashbang"
+    assert dst.inventory_at(2) == "knife_kukri,c4"
+}
+
+priv fn add_test_weapon(mut w: bloodhound.entity.EntityWorld, slot: u64, pool: i16, wid: u8) {
+    w.slot_kind[slot] = bloodhound.entity.CLS_WEAPON
+    w.slot_pool[slot] = pool
+    w.slot_serial[slot] = 1
+    w.slot_active[slot] = true
+    let wp = bloodhound.entity.WeaponState.empty()
+    wp.occupied = true; wp.active = true; wp.entity_idx = slot.to_i32(); wp.serial = 1
+    wp.base_wpn_id = wid
+    w.weapons.push(wp)
+}
+
+test "snapshot inventory cache tracks additions, in-place swaps, and empties" {
+    let w = bloodhound.entity.EntityWorld.new(DEFAULT_TICK_INTERVAL)
+    w.slot_kind[1] = bloodhound.entity.CLS_PAWN
+    w.slot_pool[1] = 0
+    w.slot_serial[1] = 1
+    w.slot_active[1] = true
+    let pw = bloodhound.entity.PawnState.empty()
+    pw.occupied = true; pw.active = true; pw.entity_idx = 1; pw.serial = 1; pw.team = 2
+    pw.weapon_count = 2
+    pw.weapons[0] = 2 | (1 << 14)
+    pw.weapons[1] = 3 | (1 << 14)
+    w.pawns.push(pw)
+
+    add_test_weapon(mut w, 2, 0, bloodhound.tables.WPN_GLOCK)
+    add_test_weapon(mut w, 3, 1, bloodhound.tables.WPN_AK47)
+    add_test_weapon(mut w, 4, 2, bloodhound.tables.WPN_SMOKEGRENADE)
+
+    let rows: Vec<bloodhound.datasets.PlayerTick> = []
+    let ids: Map<str, u16> = Map.new()
+    let names: Vec<str> = []
+    let inv: Vec<str> = []
+    let cache: Vec<CachedSnapInv> = []
+
+    // Initial build
+    emit_player_tick(w, 1, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    // Cache hit with identical loadout
+    emit_player_tick(w, 2, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    // Weapon added
+    w.pawns[0].weapon_count = 3
+    w.pawns[0].weapons[2] = 4 | (1 << 14)
+    emit_player_tick(w, 3, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    // In-place weapon ID swap with same count
+    w.weapons[1].base_wpn_id = bloodhound.tables.WPN_AWP
+    emit_player_tick(w, 4, mut rows, mut ids, mut names, true, mut inv, mut cache)
+    // Empty inventory
+    w.pawns[0].weapon_count = 0
+    emit_player_tick(w, 5, mut rows, mut ids, mut names, true, mut inv, mut cache)
+
+    assert inv.len() == 5
+    assert inv[0] == "glock,ak47"
+    assert inv[1] == "glock,ak47"
+    assert inv[2] == "glock,ak47,smokegrenade"
+    assert inv[3] == "glock,awp,smokegrenade"
+    assert inv[4] == ""
 }

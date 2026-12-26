@@ -81,7 +81,7 @@ test "packet decoder handles adjacent literals and copies at an exact vector bou
     for i in 0..13 { raw[i] = prefix[i] }
     for i in 13..45 { raw[i] = i.to_u8() }
     let output: [u8; 128] = [0; 128]
-    assert decode_packet_block(raw, mut output)
+    assert decode_packet_block(raw, 2, mut output)
     for i in 0..96 { assert output[i] == raw[3 + (i & 1) * 2] }
     for i in 96..128 { assert output[i] == raw[i - 83] }
     let scratch = std.bytes.Bytes.with_capacity(129)
@@ -113,4 +113,24 @@ test "delta packet fast path validates all fields through the end of the frame" 
     assert extended.updated_entries == 9 && extended.has_pvs_vis_bits == 3
     buf[169] = 155 // An unsupported wire type after both payloads.
     assert (try decode_packet_entities(buf[0..179])) is .Err(_)
+}
+
+test "decompress_cmd_body_into fast paths agree with Snappy for 1-byte lengths and 33..60-byte literals" {
+    let b = std.bytes.Bytes.new()
+    // 1-byte length (80 bytes): 40-byte literal + COPY_2(off=40, len=40)
+    b.push_byte(80)
+    b.push_byte(39u8 << 2)
+    for i in 0..40 { b.push_byte(i.to_u8()) }
+    b.push_byte((39u8 << 2) | 2)
+    b.push_u16_le(40)
+    let raw1 = b.view_of()
+    let expected: [u8; 80] = [0; 80]
+    assert snappy.decompress_slice(raw1, mut expected)? == 80
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    assert decompress_cmd_body_into(raw1, mut scratch)? == 80
+    for i in 0..80 { assert scratch.view_of()[i] == expected[i] }
+
+    // Corrupt 3-byte varint claiming > 128 KiB safely fails via snappy
+    let bad3: [u8; 6] = [0x80, 0x80, 0x10, 0, 0, 0]
+    assert (try decompress_cmd_body_into(bad3, mut scratch)) is .Err(_)
 }

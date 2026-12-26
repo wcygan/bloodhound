@@ -97,13 +97,18 @@ pub fn FieldPath.set(mut fp: FieldPath, i: u8, v: i16) {
     }
 }
 
+@cold
+priv fn fp_parse_err(msg: str) fails { bloodhound.error.Error } {
+    fail bloodhound.error.parse_err(msg)
+}
+
 @inline(always)
 pub fn FieldPath.inc_at(mut fp: FieldPath, i: u8, delta: i32) fails { bloodhound.error.Error } {
     // Check the sum before narrowing, even for a maximum-width PlusN.
     let val = fp.get(i).to_i64() + delta.to_i64()
     let max = COMPONENT_MASKS[i.to_u64()].to_i64()
     if val < 0 || val > max {
-        fail bloodhound.error.parse_err("field path component out of range")
+        fp_parse_err("field path component out of range")?
     }
     fp.set(i, val.to_i16())
 }
@@ -116,12 +121,12 @@ pub fn FieldPath.inc_last(mut fp: FieldPath, delta: i32) fails { bloodhound.erro
 @inline(always)
 pub fn FieldPath.push(mut fp: FieldPath, val: i32) fails { bloodhound.error.Error } {
     if fp.last >= 6 {
-        fail bloodhound.error.parse_err("field path exceeds depth 7")
+        fp_parse_err("field path exceeds depth 7")?
     }
     let next = fp.last + 1
     let max = COMPONENT_MASKS[next.to_u64()].to_i32()
     if val < 0 || val > max {
-        fail bloodhound.error.parse_err("field path pushed value out of range")
+        fp_parse_err("field path pushed value out of range")?
     }
     fp.set(next, val.to_i16())
     fp.last = next
@@ -130,7 +135,7 @@ pub fn FieldPath.push(mut fp: FieldPath, val: i32) fails { bloodhound.error.Erro
 @inline(always)
 pub fn FieldPath.pop(mut fp: FieldPath, n: u32) fails { bloodhound.error.Error } {
     if n > fp.last.to_u32() {
-        fail bloodhound.error.parse_err("cannot pop past root of field path")
+        fp_parse_err("cannot pop past root of field path")?
     }
     let new_last = (fp.last.to_u32() - n).to_u8()
     let i = new_last + 1
@@ -409,9 +414,39 @@ pub fn read_op_tree(mut br: bloodhound.bits.BitCursor, tables: FieldPathTables) 
 }
 
 // A full-width unsigned increment must never become a negative delta.
+@cold
+priv fn read_ubitvarfp_slow(mut br: bloodhound.bits.BitCursor) -> u32 fails { bloodhound.error.Error } {
+    br.read_ubitvarfp()?
+}
+
+@cold
+priv fn read_varint32_slow(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
+    br.read_varint32()?
+}
+
+@inline(never)
+priv fn rare_ubitvarfp(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
+    br.read_ubitvarfp()?.to_i32()
+}
+
+@inline(never)
+priv fn rare_varint32(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
+    br.read_varint32()?
+}
+
+@inline(never)
+priv fn rare_bits(mut br: bloodhound.bits.BitCursor, n: u32) -> i32 fails { bloodhound.error.Error } {
+    br.read_bits(n)?.to_i32()
+}
+
+@inline(never)
+priv fn rare_ubitvar(mut br: bloodhound.bits.BitCursor) -> u32 fails { bloodhound.error.Error } {
+    br.read_ubitvar()?
+}
+
 priv fn read_unsigned_increment(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
-    let value = br.read_ubitvar()?
-    if value > 4095 { fail bloodhound.error.parse_err("field path component out of range") }
+    let value = rare_ubitvar(mut br)?
+    if value > 4095 { fp_parse_err("field path component out of range")? }
     value.to_i32()
 }
 
@@ -421,120 +456,120 @@ priv fn read_unsigned_increment(mut br: bloodhound.bits.BitCursor) -> i32 fails 
 @overflow(wrap)
 pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCursor) fails { bloodhound.error.Error } {
     match op {
-        4 => { fp.inc_last(br.read_ubitvarfp()?.to_i32() + 5)? }
+        4 => { fp.inc_last(rare_ubitvarfp(mut br)? + 5)? }
         5 => { fp.push(0)? }
-        6 => { fp.push(br.read_ubitvarfp()?.to_i32())? }
+        6 => { fp.push(rare_ubitvarfp(mut br)?)? }
         7 => { fp.inc_last(1)?; fp.push(0)? }
-        8 => { fp.inc_last(1)?; fp.push(br.read_ubitvarfp()?.to_i32())? }
-        9 => { fp.inc_last(br.read_ubitvarfp()?.to_i32())?; fp.push(0)? }
+        8 => { fp.inc_last(1)?; fp.push(rare_ubitvarfp(mut br)?)? }
+        9 => { fp.inc_last(rare_ubitvarfp(mut br)?)?; fp.push(0)? }
         10 => {
-            fp.inc_last(br.read_ubitvarfp()?.to_i32() + 2)?
-            fp.push(br.read_ubitvarfp()?.to_i32() + 1)?
+            fp.inc_last(rare_ubitvarfp(mut br)? + 2)?
+            fp.push(rare_ubitvarfp(mut br)? + 1)?
         }
         11 => {
-            fp.inc_last(br.read_bits(3)?.to_i32() + 2)?
-            fp.push(br.read_bits(3)?.to_i32() + 1)?
+            fp.inc_last(rare_bits(mut br, 3)? + 2)?
+            fp.push(rare_bits(mut br, 3)? + 1)?
         }
         12 => {
-            fp.inc_last(br.read_bits(4)?.to_i32() + 2)?
-            fp.push(br.read_bits(4)?.to_i32() + 1)?
+            fp.inc_last(rare_bits(mut br, 4)? + 2)?
+            fp.push(rare_bits(mut br, 4)? + 1)?
         }
         13 => {
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         14 => {
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         15 => {
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         16 => {
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         17 => {
             fp.inc_last(1)?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         18 => {
             fp.inc_last(1)?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         19 => {
             fp.inc_last(1)?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         20 => {
             fp.inc_last(1)?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         21 => {
             fp.inc_last(read_unsigned_increment(mut br)? + 2)?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         22 => {
             fp.inc_last(read_unsigned_increment(mut br)? + 2)?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         23 => {
             fp.inc_last(read_unsigned_increment(mut br)? + 2)?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
+            fp.push(rare_ubitvarfp(mut br)?)?
         }
         24 => {
             fp.inc_last(read_unsigned_increment(mut br)? + 2)?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
-            fp.push(br.read_bits(5)?.to_i32())?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
+            fp.push(rare_bits(mut br, 5)?)?
         }
         25 => {
-            let n = br.read_ubitvar()?
+            let n = rare_ubitvar(mut br)?
             fp.inc_last(read_unsigned_increment(mut br)?)?
             for _ in 0..n {
-                fp.push(br.read_ubitvarfp()?.to_i32())?
+                fp.push(rare_ubitvarfp(mut br)?)?
             }
         }
         26 => {
             let i: u8 = 0
             while i <= fp.last {
                 if br.read_bool()? {
-                    fp.inc_at(i, br.read_varint32()? + 1)?
+                    fp.inc_at(i, rare_varint32(mut br)? + 1)?
                 }
                 i += 1
             }
-            let n = br.read_ubitvar()?
+            let n = rare_ubitvar(mut br)?
             for _ in 0..n {
-                fp.push(br.read_ubitvarfp()?.to_i32())?
+                fp.push(rare_ubitvarfp(mut br)?)?
             }
         }
         27 => { fp.pop(1)?; fp.inc_last(1)? }
-        28 => { fp.pop(1)?; fp.inc_last(br.read_ubitvarfp()?.to_i32() + 1)? }
+        28 => { fp.pop(1)?; fp.inc_last(rare_ubitvarfp(mut br)? + 1)? }
         29 => { fp.pop(fp.last.to_u32())?; fp.inc_last(1)? }
-        30 => { fp.pop(fp.last.to_u32())?; fp.inc_last(br.read_ubitvarfp()?.to_i32() + 1)? }
-        31 => { fp.pop(fp.last.to_u32())?; fp.inc_last(br.read_bits(3)?.to_i32() + 1)? }
-        32 => { fp.pop(fp.last.to_u32())?; fp.inc_last(br.read_bits(6)?.to_i32() + 1)? }
-        33 => { fp.pop(br.read_ubitvarfp()?)?; fp.inc_last(1)? }
-        34 => { fp.pop(br.read_ubitvarfp()?)?; fp.inc_last(br.read_varint32()?)? }
+        30 => { fp.pop(fp.last.to_u32())?; fp.inc_last(rare_ubitvarfp(mut br)? + 1)? }
+        31 => { fp.pop(fp.last.to_u32())?; fp.inc_last(rare_bits(mut br, 3)? + 1)? }
+        32 => { fp.pop(fp.last.to_u32())?; fp.inc_last(rare_bits(mut br, 6)? + 1)? }
+        33 => { fp.pop(rare_ubitvarfp(mut br)?.to_u32())?; fp.inc_last(1)? }
+        34 => { fp.pop(rare_ubitvarfp(mut br)?.to_u32())?; fp.inc_last(rare_varint32(mut br)?)? }
         35 => {
-            fp.pop(br.read_ubitvarfp()?)?
+            fp.pop(rare_ubitvarfp(mut br)?.to_u32())?
             let i: u8 = 0
             while i <= fp.last {
                 if br.read_bool()? {
-                    fp.inc_at(i, br.read_varint32()?)?
+                    fp.inc_at(i, rare_varint32(mut br)?)?
                 }
                 i += 1
             }
@@ -543,14 +578,14 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCurs
             let i: u8 = 0
             while i <= fp.last {
                 if br.read_bool()? {
-                    fp.inc_at(i, br.read_varint32()?)?
+                    fp.inc_at(i, rare_varint32(mut br)?)?
                 }
                 i += 1
             }
         }
         37 => {
             if fp.last == 0 {
-                fail bloodhound.error.parse_err("field path has no parent")
+                fp_parse_err("field path has no parent")?
             }
             fp.inc_at(fp.last - 1, 1)?
         }
@@ -558,12 +593,125 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCurs
             let i: u8 = 0
             while i <= fp.last {
                 if br.read_bool()? {
-                    fp.inc_at(i, br.read_bits(4)?.to_i32() - 7)?
+                    fp.inc_at(i, rare_bits(mut br, 4)? - 7)?
                 }
                 i += 1
             }
         }
         _ => { fail bloodhound.error.parse_err("unknown field op ${op}") }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_ubitvarfp_fast(mut br: bloodhound.bits.BitCursor) -> u32 fails { bloodhound.error.Error } {
+    if br.avail < 13 { br.refill() }
+    if br.avail >= 3 {
+        let b = br.buf
+        if (b & 1) != 0 {
+            let v = ((b >> 1) & 3).to_u32()
+            br.consume_unchecked(3)
+            return v
+        }
+        if br.avail >= 6 && (b & 2) != 0 {
+            let v = ((b >> 2) & 15).to_u32()
+            br.consume_unchecked(6)
+            return v
+        }
+        if br.avail >= 13 && (b & 4) != 0 {
+            let v = ((b >> 3) & 1023).to_u32()
+            br.consume_unchecked(13)
+            return v
+        }
+    }
+    read_ubitvarfp_slow(mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_varint32_fast(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
+    if br.avail < 16 { br.refill() }
+    if br.avail >= 8 && (br.buf & 0x80) == 0 {
+        let n = (br.buf & 0x7F).to_u32()
+        br.consume_unchecked(8)
+        return ((n >> 1).to_i32()) ^ (-((n & 1).to_i32()))
+    }
+    if br.avail >= 16 && (br.buf & 0x8000) == 0 {
+        let n = ((br.buf & 0x7F) | (((br.buf >> 8) & 0x7F) << 7)).to_u32()
+        br.consume_unchecked(16)
+        return ((n >> 1).to_i32()) ^ (-((n & 1).to_i32()))
+    }
+    read_varint32_slow(mut br)?
+}
+
+// CS2 emits op 35 (11%), op 36 (8%), and op 27 (2%) far more often than
+// Valve's Dota-2 empirical Huffman weights suggest. Keep them together in a
+// tiny out-of-line function so `read_and_resolve_fields` stays compact in
+// L1 I-cache while avoiding the giant `apply_rare_op` cold table.
+@inline(never)
+@overflow(wrap)
+priv fn apply_non_topo_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCursor) fails { bloodhound.error.Error } {
+    if op == 35 {
+        fp.pop(read_ubitvarfp_fast(mut br)?)?
+    } else if op == 27 {
+        fp.pop(1)?
+        fp.inc_last(1)?
+        return
+    } else if op == 29 {
+        let root = fp.d0
+        fp = FieldPath.init()
+        fp.d0 = root
+        fp.inc_at(0, 1)?
+        return
+    }
+    let last = fp.last
+    if br.avail < last.to_u32() + 1 { br.refill() }
+    if last <= 2 && br.avail >= 3 {
+        let b0 = (br.buf & 1) != 0
+        br.consume_unchecked(1)
+        if b0 {
+            let v = fp.d0.to_i64() + read_varint32_fast(mut br)?.to_i64()
+            if v < 0 || v > 2047 { fp_parse_err("field path component out of range")? }
+            fp.d0 = v.to_i16()
+        }
+        if last >= 1 {
+            if br.avail == 0 { br.refill() }
+            if br.avail == 0 { fail bloodhound.error.Error.Overflow { needed: 1, available: 0 } }
+            let b1 = (br.buf & 1) != 0
+            br.consume_unchecked(1)
+            if b1 {
+                let v = fp.d1.to_i64() + read_varint32_fast(mut br)?.to_i64()
+                if v < 0 || v > 4095 { fp_parse_err("field path component out of range")? }
+                fp.d1 = v.to_i16()
+            }
+        }
+        if last == 2 {
+            if br.avail == 0 { br.refill() }
+            if br.avail == 0 { fail bloodhound.error.Error.Overflow { needed: 1, available: 0 } }
+            let b2 = (br.buf & 1) != 0
+            br.consume_unchecked(1)
+            if b2 {
+                let v = fp.d2.to_i64() + read_varint32_fast(mut br)?.to_i64()
+                if v < 0 || v > 2047 { fp_parse_err("field path component out of range")? }
+                fp.d2 = v.to_i16()
+            }
+        }
+        return
+    }
+    let i: u8 = 0
+    while i <= last {
+        if br.avail == 0 {
+            br.refill()
+            if br.avail == 0 {
+                fail bloodhound.error.Error.Overflow { needed: 1, available: 0 }
+            }
+        }
+        let bit = (br.buf & 1) != 0
+        br.consume_unchecked(1)
+        if bit {
+            fp.inc_at(i, read_varint32_fast(mut br)?)?
+        }
+        i += 1
     }
 }
 
@@ -575,17 +723,19 @@ pub fn FieldPath.advance(
     mut fp: FieldPath, op: u32, mut br: bloodhound.bits.BitCursor,
 ) fails { bloodhound.error.Error } {
     if op <= 4 {
-        let delta = if op == 4 { br.read_ubitvarfp()?.to_i32() + 5 } else { (op + 1).to_i32() }
+        let delta = if op == 4 { read_ubitvarfp_fast(mut br)?.to_i32() + 5 } else { (op + 1).to_i32() }
         fp.inc_last(delta)?
-    } else if op == 9 && fp.last == 1 {
-        fp.inc_at(1, br.read_ubitvarfp()?.to_i32())?
-        fp.last = 2
-        fp.d2 = 0
     } else if op == 30 {
         let root = fp.d0
         fp = FieldPath.init()
         fp.d0 = root
-        fp.inc_at(0, br.read_ubitvarfp()?.to_i32() + 1)?
+        fp.inc_at(0, read_ubitvarfp_fast(mut br)?.to_i32() + 1)?
+    } else if op == 35 || op == 36 || op == 27 || op == 29 {
+        apply_non_topo_op(op, mut fp, mut br)?
+    } else if op == 9 && fp.last == 1 {
+        fp.inc_at(1, read_ubitvarfp_fast(mut br)?.to_i32())?
+        fp.last = 2
+        fp.d2 = 0
     } else if (op == 11 || op == 12) && fp.last == 0 && br.avail >= 8 {
         let width: u32 = if op == 11 { 3 } else { 4 }
         let mask: u64 = (1 << width.to_u64()) - 1

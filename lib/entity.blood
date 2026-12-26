@@ -755,8 +755,8 @@ pub fn SegmentDecoder.new(
         }
     }
     if fpt.increment_runs().is_empty() { return SegmentDecoder { compiled, schema, fpt, prefixes: [], heartbeat_class } }
-    let prefixes: Vec<PawnPrefix> = Vec.with_capacity(64)
-    for _ in 0..64 {
+    let prefixes: Vec<PawnPrefix> = Vec.with_capacity(256)
+    for _ in 0..256 {
         prefixes.push(PawnPrefix {
             key: 0, mask: 0, bits: 0, count: 0, limit: 0, class_id: 0,
             path: bloodhound.field_path.FieldPath.init(),
@@ -780,7 +780,7 @@ priv fn read_byte_run(
     loop {
         // Decode several prefixes from one register before updating
         // the cursor. Avoid a shift by 64 on the last refill.
-        if br.avail < 48 { br.refill_wide() }
+        if br.avail < 24 { br.refill_wide() }
         let end = std.num.min(br.avail, 63u32)
         let bits = 0u32
         let done = false
@@ -823,12 +823,12 @@ priv fn read_and_resolve_fields(
     let limit: u64 = 0
     let start = br.bit_pos()
     let key: u64 = 0
-    let idx: u64 = 64
+    let idx: u64 = 256
     if !prefixes.is_empty() && out.len() > 6 {
         if br.avail < 56 { br.refill_wide() }
         if br.avail >= 56 {
             key = br.buf
-            idx = ((key & 0xFFFF_FFFF) * 0x9E3779B97F4A7C15) >> 58
+            idx = ((key & 0xFFFF_FFFF) * 0x9E3779B97F4A7C15) >> 56
             let cached = prefixes[idx]
             if cached.bits != 0 && cached.class_id == class_id && (key & cached.mask) == cached.key {
                 br.consume_unchecked(cached.bits)
@@ -840,21 +840,140 @@ priv fn read_and_resolve_fields(
                 fp = cached.path
                 out[count] = read_byte_run(mut br, fpt, mut fp)?
                 count += 1
-                idx = 64
+                idx = 256
             }
         }
     }
 
+    let d0 = plan.d0.view_of()
+    let d1o = plan.d1_off.view_of()
+    let d1l = plan.d1_len.view_of()
+    let d1 = plan.d1.view_of()
+    let d2o = plan.d2_off.view_of()
+    let d2l = plan.d2_len.view_of()
+    let d2 = plan.d2.view_of()
+    let runs = fpt.increment_runs()
+    let prefix = fpt.prefix
+
     loop {
-        let op = bloodhound.field_path.read_op(mut br, fpt)?
+        // Inline read_op with hoisted prefix slice and lazy 12-bit refill.
+        if br.avail < 12 { br.refill() }
+        let op: u32 = 0
+        if br.avail >= 12 {
+            let word = br.buf & (bloodhound.field_path.PREFIX_SIZE - 1)
+            let entry = prefix[word]
+            if entry.bits != 0 {
+                br.consume_unchecked(entry.bits.to_u32())
+                op = entry.op.to_u32()
+            } else {
+                op = bloodhound.field_path.read_op(mut br, fpt)?
+            }
+        } else {
+            op = bloodhound.field_path.read_op(mut br, fpt)?
+        }
         if op == 39 {
             return (count, limit)
         }
 
-        fp.advance(op, mut br)?
-        let ff = fast_resolve_ff(plan, schema, ser_id, fp)?
-        if ff.raw == FF_BYTE_RUN && !fpt.increment_runs().is_empty() {
-            if idx < 64 && count <= 6 {
+        let ff = FastField { raw: 0 }
+        let resolved = false
+        if op <= 4 {
+            let delta: i64 = if op == 4 {
+                bloodhound.field_path.read_ubitvarfp_fast(mut br)?.to_i64() + 5
+            } else {
+                (op + 1).to_i64()
+            }
+            let last = fp.last
+            if last == 0 {
+                let n0 = fp.d0.to_i64() + delta
+                if n0 >= 0 && n0.to_u64() < d0.len() {
+                    fp.d0 = n0.to_i16()
+                    ff = d0[n0.to_u64()]
+                    resolved = true
+                }
+            } else if last == 1 {
+                let i0 = fp.d0.to_u64()
+                if i0 < d1o.len() {
+                    let b1 = d1o[i0]
+                    if b1 != FF_SENTINEL {
+                        if (b1 & FF_DYN_FLAG) != 0 {
+                            let n1 = fp.d1.to_i64() + delta
+                            if n1 >= 0 && n1 <= 4095 {
+                                fp.d1 = n1.to_i16()
+                                ff = d1[(b1 & FF_DYN_MASK).to_u64()]
+                                resolved = true
+                            }
+                        } else {
+                            let n1 = fp.d1.to_i64() + delta
+                            if n1 >= 0 && n1.to_u64() < d1l[i0].to_u64() {
+                                fp.d1 = n1.to_i16()
+                                ff = d1[b1.to_u64() + n1.to_u64()]
+                                resolved = true
+                            }
+                        }
+                    }
+                }
+            } else if last == 2 {
+                let i0 = fp.d0.to_u64()
+                if i0 < d1o.len() {
+                    let b1 = d1o[i0]
+                    if b1 != FF_SENTINEL && (b1 & FF_DYN_FLAG) == 0 {
+                        let i1 = fp.d1.to_u64()
+                        if i1 < d1l[i0].to_u64() {
+                            let d1_idx = b1.to_u64() + i1
+                            let b2 = d2o[d1_idx]
+                            if b2 != FF_SENTINEL {
+                                let n2 = fp.d2.to_i64() + delta
+                                if (b2 & FF_DYN_FLAG) != 0 {
+                                    if n2 >= 0 && n2 <= 2047 {
+                                        fp.d2 = n2.to_i16()
+                                        let df = d2[(b2 & FF_DYN_MASK).to_u64()]
+                                        ff = if (df.raw & 0x3FFFF) == 8 { FastField { raw: FF_BYTE_RUN } } else { df }
+                                        resolved = true
+                                    }
+                                } else if n2 >= 0 && n2.to_u64() < d2l[d1_idx].to_u64() {
+                                    fp.d2 = n2.to_i16()
+                                    ff = d2[b2.to_u64() + n2.to_u64()]
+                                    resolved = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !resolved {
+                if delta > 4095 {
+                    fail bloodhound.error.parse_err("field path component out of range")
+                }
+                fp.inc_last(delta.to_i32())?
+                ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+                resolved = true
+            }
+        } else if op == 30 {
+            let delta = bloodhound.field_path.read_ubitvarfp_fast(mut br)?.to_i64() + 1
+            let n0 = fp.d0.to_i64() + delta
+            if n0 >= 0 && n0.to_u64() < d0.len() {
+                fp = bloodhound.field_path.FieldPath { d0: n0.to_i16(), d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, last: 0 }
+                ff = d0[n0.to_u64()]
+                resolved = true
+            } else {
+                if n0 < 0 || n0 > 2047 {
+                    fail bloodhound.error.parse_err("field path component out of range")
+                }
+                let root = fp.d0
+                fp = bloodhound.field_path.FieldPath.init()
+                fp.d0 = root
+                fp.inc_at(0, delta.to_i32())?
+                ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+                resolved = true
+            }
+        }
+        if !resolved {
+            fp.advance(op, mut br)?
+            ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+        }
+        if ff.raw == FF_BYTE_RUN && !runs.is_empty() {
+            if idx < 256 && count <= 6 {
                 let len = br.bit_pos() - start
                 if len <= 56 {
                     let mask: u64 = (1 << len) - 1
@@ -867,7 +986,7 @@ priv fn read_and_resolve_fields(
                     prefixes[idx].path = fp
                     for ci in 0..count { prefixes[idx].fields[ci] = out[ci] }
                 }
-                idx = 64
+                idx = 256
             }
             ff = read_byte_run(mut br, fpt, mut fp)?
         }
@@ -881,6 +1000,87 @@ priv fn read_and_resolve_fields(
     }
 }
 
+@cold
+priv fn slow_uvarint64(mut br: bloodhound.bits.BitCursor) -> u64 fails { bloodhound.error.Error } {
+    br.read_uvarint64()?
+}
+
+@cold
+priv fn slow_varint64(mut br: bloodhound.bits.BitCursor) -> i64 fails { bloodhound.error.Error } {
+    br.read_varint64()?
+}
+
+@cold
+priv fn slow_u64(
+    ff: FastField,
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> u64 fails { bloodhound.error.Error } {
+    bloodhound.serializer.decode_u64_field(ff_to_spec(ff), qfs, mut br)?
+}
+
+@cold
+priv fn slow_i32(
+    ff: FastField,
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> i32 fails { bloodhound.error.Error } {
+    bloodhound.serializer.decode_i64_field(ff_to_spec(ff), qfs, mut br)?.to_i32()
+}
+
+@cold
+priv fn slow_f32(
+    ff: FastField,
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    tick_interval: f32,
+    mut br: bloodhound.bits.BitCursor,
+) -> f32 fails { bloodhound.error.Error } {
+    bloodhound.serializer.decode_f32_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+}
+
+@cold
+priv fn slow_bool(
+    ff: FastField,
+    qfs: [bloodhound.quantized.QuantizedFloat],
+    mut br: bloodhound.bits.BitCursor,
+) -> bool fails { bloodhound.error.Error } {
+    bloodhound.serializer.decode_bool_field(ff_to_spec(ff), qfs, mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_uvarint64(mut br: bloodhound.bits.BitCursor) -> u64 fails { bloodhound.error.Error } {
+    if br.avail < 16 { br.refill() }
+    if br.avail >= 8 && (br.buf & 0x80) == 0 {
+        let v = br.buf & 0x7F
+        br.consume_unchecked(8)
+        return v
+    }
+    if br.avail >= 16 && (br.buf & 0x8000) == 0 {
+        let v = (br.buf & 0x7F) | (((br.buf >> 8) & 0x7F) << 7)
+        br.consume_unchecked(16)
+        return v
+    }
+    slow_uvarint64(mut br)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_varint64(mut br: bloodhound.bits.BitCursor) -> i64 fails { bloodhound.error.Error } {
+    if br.avail < 16 { br.refill() }
+    if br.avail >= 8 && (br.buf & 0x80) == 0 {
+        let n = br.buf & 0x7F
+        br.consume_unchecked(8)
+        return ((n >> 1).to_i64()) ^ (-((n & 1).to_i64()))
+    }
+    if br.avail >= 16 && (br.buf & 0x8000) == 0 {
+        let n = (br.buf & 0x7F) | (((br.buf >> 8) & 0x7F) << 7)
+        br.consume_unchecked(16)
+        return ((n >> 1).to_i64()) ^ (-((n & 1).to_i64()))
+    }
+    slow_varint64(mut br)?
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn fast_u64(
@@ -889,9 +1089,9 @@ priv fn fast_u64(
     mut br: bloodhound.bits.BitCursor,
 ) -> u64 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
-    if k == 2 { return br.read_uvarint64()? }
-    if k == 1 { return br.read_varint64()?.to_u64() }
-    bloodhound.serializer.decode_u64_field(ff_to_spec(ff), qfs, mut br)?
+    if k == 2 { return fast_uvarint64(mut br)? }
+    if k == 1 { return fast_varint64(mut br)?.to_u64() }
+    slow_u64(ff, qfs, mut br)?
 }
 
 @inline(always)
@@ -902,9 +1102,9 @@ priv fn fast_i32(
     mut br: bloodhound.bits.BitCursor,
 ) -> i32 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
-    if k == 2 { return br.read_uvarint64()?.to_i32() }
-    if k == 1 { return br.read_varint64()?.to_i32() }
-    bloodhound.serializer.decode_i64_field(ff_to_spec(ff), qfs, mut br)?.to_i32()
+    if k == 2 { return fast_uvarint64(mut br)?.to_i32() }
+    if k == 1 { return fast_varint64(mut br)?.to_i32() }
+    slow_i32(ff, qfs, mut br)?
 }
 
 @inline(always)
@@ -917,8 +1117,16 @@ priv fn fast_f32(
 ) -> f32 fails { bloodhound.error.Error } {
     let k = ff_kind(ff)
     if k == 10 { return qfs[ff_qf_idx(ff).to_u64()].decode(mut br)? }
-    if k == 6 { return br.read_f32()? }
-    bloodhound.serializer.decode_f32_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+    if k == 6 {
+        if br.avail < 32 { br.refill() }
+        if br.avail >= 32 {
+            let v = std.f32.from_bits((br.buf & 0xFFFF_FFFF).to_u32())
+            br.consume_unchecked(32)
+            return v
+        }
+        return slow_f32(ff, qfs, tick_interval, mut br)?
+    }
+    slow_f32(ff, qfs, tick_interval, mut br)?
 }
 
 @inline(always)
@@ -928,8 +1136,13 @@ priv fn fast_bool(
     qfs: [bloodhound.quantized.QuantizedFloat],
     mut br: bloodhound.bits.BitCursor,
 ) -> bool fails { bloodhound.error.Error } {
-    if ff_kind(ff) == 0 { return br.read_bool()? }
-    bloodhound.serializer.decode_bool_field(ff_to_spec(ff), qfs, mut br)?
+    if ff_kind(ff) == 0 {
+        if br.avail == 0 { return slow_bool(ff, qfs, mut br)? }
+        let b = (br.buf & 1) != 0
+        br.consume_unchecked(1)
+        return b
+    }
+    slow_bool(ff, qfs, mut br)?
 }
 
 @inline(always)
@@ -1990,7 +2203,15 @@ priv fn apply_packet_impl(
             if pkt.has_pvs_vis_bits > 0 && (br.read_bits(2)? & 1) != 0 {
                 continue
             }
-            let blen: Option<u64> = if has_lengths { .Some(len_cur.read_uvarint32()?.to_u64()) } else { .None }
+            let blen: Option<u64> = if has_lengths {
+                if len_cur.pos < len_cur.data.len() && len_cur.data[len_cur.pos] < 128 {
+                    let v = len_cur.data[len_cur.pos].to_u64()
+                    len_cur.pos += 1
+                    .Some(v)
+                } else {
+                    .Some(len_cur.read_uvarint32()?.to_u64())
+                }
+            } else { .None }
             let kind = w.slot_kind[uidx]
             if kind == CLS_IGNORE {
                 if blen is .Some(n) {

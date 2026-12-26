@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Verify 100% row-by-row, column-by-column parity across all 15 awpy datasets."""
+import argparse
 import json
 import math
 import os
+import struct
 import sys
 
 SCHEMAS = {
@@ -55,6 +57,15 @@ SCHEMAS = {
     ],
 }
 
+FULL_SNAPSHOT_EXTRA_COLS = ["is_reloading", "is_silent_reloading", "inventory"]
+
+
+def build_schemas(full_snapshots=False):
+    schemas = {k: list(v) for k, v in SCHEMAS.items()}
+    if full_snapshots:
+        schemas["snapshots_64"].extend(FULL_SNAPSHOT_EXTRA_COLS)
+    return schemas
+
 
 def vals_eq(oval, bstr, exact_floats=False):
     if oval is None:
@@ -77,27 +88,99 @@ def vals_eq(oval, bstr, exact_floats=False):
     return str(oval) == bstr
 
 
-def main():
-    if len(sys.argv) != 4 and not (len(sys.argv) == 5 and sys.argv[4] == "--exact-floats"):
-        print("Usage: verify_parity.py <oracle_dir> <bloodhound_1w_dir> <bloodhound_par_dir> [--exact-floats]", file=sys.stderr)
-        sys.exit(2)
+def arrow_vals_eq(oval, aval, exact_floats=False, is_f32=False):
+    if oval is None:
+        return aval is None
+    if aval is None:
+        return False
+    if isinstance(oval, bool):
+        return isinstance(aval, bool) and aval == oval
+    if isinstance(oval, float):
+        if not isinstance(aval, (int, float)) or isinstance(aval, bool):
+            return False
+        af = float(aval)
+        if math.isnan(oval) and math.isnan(af):
+            return True
+        if exact_floats:
+            if is_f32:
+                try:
+                    return struct.pack("<f", oval) == struct.pack("<f", af)
+                except OverflowError:
+                    return False
+            return oval == af
+        return math.isclose(oval, af, rel_tol=1e-4, abs_tol=1e-3)
+    if isinstance(oval, int):
+        return isinstance(aval, int) and not isinstance(aval, bool) and aval == oval
+    return str(oval) == str(aval)
 
-    exact_floats = len(sys.argv) == 5
-    oracle_dir, d1_dir, dpar_dir = sys.argv[1:4]
+
+def read_arrow_table(path):
+    import pyarrow as pa
+    with pa.memory_map(path, "r") as source:
+        try:
+            return pa.ipc.open_file(source).read_all()
+        except pa.ArrowInvalid:
+            source.seek(0)
+            return pa.ipc.open_stream(source).read_all()
+
+
+def find_arrow_file(arrow_dir, name):
+    primary = os.path.join(arrow_dir, name + ".arrow")
+    if os.path.exists(primary):
+        return primary
+    if name == "snapshots_64":
+        alt = os.path.join(arrow_dir, "snapshots.arrow")
+        if os.path.exists(alt):
+            return alt
+    return primary
+
+
+def unescape_tsv(s):
+    if "\\" not in s:
+        return s
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "t":
+                out.append("\t")
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "r":
+                out.append("\r")
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def verify_tsv(oracle_dir, d1_dir, dpar_dir, schemas, exact_floats=False):
     byte_diffs = 0
-    for name in SCHEMAS:
+    for name in schemas:
         f = name + ".tsv"
         b1 = open(os.path.join(d1_dir, f), "rb").read()
         bp = open(os.path.join(dpar_dir, f), "rb").read()
         if b1 != bp:
             print(f"FAIL: 1w != par in {f} ({len(b1)} vs {len(bp)} bytes)")
             byte_diffs += 1
-    print(f"1w == par byte-identical check: {len(SCHEMAS) - byte_diffs}/{len(SCHEMAS)} TSVs")
+    print(f"1w == par byte-identical check: {len(schemas) - byte_diffs}/{len(schemas)} TSVs")
 
     grand_diffs = 0
     grand_rows = 0
     grand_fields = 0
-    for name, cols in SCHEMAS.items():
+    for name, cols in schemas.items():
         with open(os.path.join(oracle_dir, name + ".json"), "r", encoding="utf-8") as fh:
             o = json.load(fh)
         with open(os.path.join(dpar_dir, name + ".tsv"), "r", encoding="utf-8") as fh:
@@ -119,6 +202,8 @@ def main():
                 bv = brow[ci]
                 try:
                     equal = vals_eq(ov, bv, exact_floats)
+                    if not equal and isinstance(ov, str) and "\\" in bv:
+                        equal = ov == unescape_tsv(bv)
                 except ValueError:
                     equal = False
                 if not equal:
@@ -130,8 +215,106 @@ def main():
         grand_rows += len(lines)
         grand_fields += len(lines) * len(cols)
 
-    print(f"PARITY TOTAL: {grand_rows} rows, {grand_fields} fields across 15 datasets -> {grand_diffs} diffs")
-    sys.exit(0 if (grand_diffs == 0 and byte_diffs == 0) else 1)
+    print(f"PARITY TOTAL: {grand_rows} rows, {grand_fields} fields across {len(schemas)} datasets -> {grand_diffs} diffs")
+    return grand_diffs, byte_diffs
+
+
+def verify_arrow(oracle_dir, arrow_dir, schemas, exact_floats=False):
+    try:
+        import pyarrow as pa
+    except ImportError:
+        print("FAIL: --arrow-dir requires pyarrow to be installed", file=sys.stderr)
+        return 1
+
+    pa_types = getattr(pa, "types", None)
+    grand_diffs = 0
+    grand_rows = 0
+    grand_fields = 0
+    print(f"Arrow IPC parity check: {arrow_dir}")
+    for name, cols in schemas.items():
+        with open(os.path.join(oracle_dir, name + ".json"), "r", encoding="utf-8") as fh:
+            o = json.load(fh)
+        apath = find_arrow_file(arrow_dir, name)
+        if not os.path.exists(apath):
+            print(f"  MISSING {name}: {apath}")
+            grand_diffs += len(o) + 1
+            continue
+        table = read_arrow_table(apath)
+        if table.num_rows != len(o):
+            print(f"  LEN MISMATCH {name}: oracle={len(o)} arrow={table.num_rows}")
+            grand_diffs += abs(len(o) - table.num_rows) + 1
+            continue
+        missing_cols = [c for c in cols if c not in table.column_names]
+        if missing_cols:
+            print(f"  MISSING COLS {name}: {missing_cols}")
+            grand_diffs += len(missing_cols)
+            continue
+        diffs = 0
+        col_data = {}
+        col_is_f32 = {}
+        for c in cols:
+            col = table.column(c)
+            col_data[c] = col.to_pylist()
+            ctype = getattr(col, "type", None)
+            col_is_f32[c] = bool(pa_types is not None and ctype is not None and pa_types.is_float32(ctype))
+        for i, orow in enumerate(o):
+            for c in cols:
+                ov = orow[c]
+                av = col_data[c][i]
+                if not arrow_vals_eq(ov, av, exact_floats, is_f32=col_is_f32[c]):
+                    if diffs < 5:
+                        print(f"  DIFF {name}[{i}].{c}: oracle={ov!r} arrow={av!r}")
+                    diffs += 1
+        print(f"  {name:16s}: rows={table.num_rows:6d}  cols={len(cols):2d}  diffs={diffs}")
+        grand_diffs += diffs
+        grand_rows += table.num_rows
+        grand_fields += table.num_rows * len(cols)
+
+    print(f"ARROW PARITY TOTAL: {grand_rows} rows, {grand_fields} fields across {len(schemas)} datasets -> {grand_diffs} diffs")
+    return grand_diffs
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Verify row-by-row, column-by-column parity across all 15 awpy datasets."
+    )
+    parser.add_argument("oracle_dir", help="Directory containing serial awpy JSON dumps")
+    parser.add_argument("bloodhound_1w_dir", nargs="?", help="Directory containing 1-worker Bloodhound TSV dumps")
+    parser.add_argument("bloodhound_par_dir", nargs="?", help="Directory containing parallel Bloodhound TSV dumps")
+    parser.add_argument("--exact-floats", action="store_true", help="Require exact float equality")
+    parser.add_argument(
+        "--full-snapshots",
+        action="store_true",
+        help="Also verify is_reloading, is_silent_reloading, and inventory on snapshots_64",
+    )
+    parser.add_argument("--arrow-dir", help="Verify Arrow IPC (.arrow) exports in this directory")
+    args = parser.parse_args(argv)
+
+    has_1w = args.bloodhound_1w_dir is not None
+    has_par = args.bloodhound_par_dir is not None
+    if has_1w != has_par:
+        parser.error("bloodhound_1w_dir and bloodhound_par_dir must be provided together")
+    if not has_1w and not args.arrow_dir:
+        parser.error("Provide <bloodhound_1w_dir> <bloodhound_par_dir> and/or --arrow-dir <dir>")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    schemas = build_schemas(full_snapshots=args.full_snapshots)
+
+    total_diffs = 0
+    byte_diffs = 0
+    if args.bloodhound_1w_dir and args.bloodhound_par_dir:
+        d, b = verify_tsv(
+            args.oracle_dir, args.bloodhound_1w_dir, args.bloodhound_par_dir, schemas, args.exact_floats
+        )
+        total_diffs += d
+        byte_diffs += b
+    if args.arrow_dir:
+        total_diffs += verify_arrow(args.oracle_dir, args.arrow_dir, schemas, args.exact_floats)
+
+    sys.exit(0 if (total_diffs == 0 and byte_diffs == 0) else 1)
 
 
 if __name__ == "__main__":

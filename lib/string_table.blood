@@ -250,9 +250,19 @@ pub fn StringTables.apply_full_tables(mut st: StringTables, body: [u8]) fails { 
     }
 }
 
+priv fn is_instancebaseline(name: [u8]) -> bool {
+    if name.len() != 16 { return false }
+    let want: [u8; 16] = b"instancebaseline"
+    for i in 0..16 {
+        if name[i] != want[i] { return false }
+    }
+    true
+}
+
 priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails { bloodhound.error.Error } {
     let cur = bloodhound.bits.ByteCursor.new(sub)
-    let tname: [u8] = sub[0..0]
+    let has_name = false
+    let is_bl = false
     let item_spans: Vec<(u64, u64)> = []
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
@@ -261,16 +271,21 @@ priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails
         if field == 1 && wt == 2 {
             let n = cur.read_uvarint64()?
             let (a, b) = cur.read_span(n)?
-            tname = sub[a..b]
+            has_name = true
+            is_bl = is_instancebaseline(sub[a..b])
+            if !is_bl { return }
         } else if field == 2 && wt == 2 {
             let n = cur.read_uvarint64()?
-            item_spans.push(cur.read_span(n)?)
+            let span = cur.read_span(n)?
+            if !has_name || is_bl {
+                item_spans.push(span)
+            }
         } else {
             bloodhound.wire.skip_field(mut cur, wt)?
         }
     }
     // Only instancebaseline is read during entity decoding
-    if tname.len() != 16 || std.text.from_utf8_lossy(tname) != "instancebaseline" {
+    if !is_bl {
         return
     }
     let tid: i32 = st.baseline_table_id
@@ -332,8 +347,8 @@ priv fn StringTables.apply_one_full_table(mut st: StringTables, sub: [u8]) fails
                 if has_d {
                     set_baseline(mut st, st.tables[utid].entries[i].key, isub[da..db])
                 } else {
-                    let bcopy = slice_to_vec(st.tables[utid].entries[i].data.view_of())
-                    set_baseline(mut st, st.tables[utid].entries[i].key, bcopy.view_of())
+                    let bview = st.tables[utid].entries[i].data.view_of()
+                    set_baseline(mut st, st.tables[utid].entries[i].key, bview)
                 }
             }
         } else {

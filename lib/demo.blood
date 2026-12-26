@@ -502,12 +502,12 @@ priv struct SignonOut {
     signon_tables: bloodhound.string_table.StringTables
 }
 
-priv struct IndexScanOut {
-    keyframes: Vec<KeyframePos>
-    kf_string_tables: Vec<(u64, Vec<u8>)>
-    distinct_ticks: Vec<i32>
-    has_schema_changes: bool
-    stop_offset: u64
+pub struct IndexScanOut {
+    pub keyframes: Vec<KeyframePos>
+    pub kf_string_tables: Vec<(u64, Vec<u8>)>
+    pub distinct_ticks: Vec<i32>
+    pub has_schema_changes: bool
+    pub stop_offset: u64
 }
 
 priv enum PrepPart {
@@ -824,7 +824,7 @@ priv fn chunk_anchors(data: [u8], signon_end_offset: u64, playback_ticks: i32) -
 /// Parallel speculative outer-frame scanner with deterministic exact-boundary induction proof.
 /// Falls back cleanly to `scan_demo_index_seq` on small files or any boundary mismatch.
 @overflow(wrap)
-priv fn scan_demo_index_fast(
+pub fn scan_demo_index_fast(
     data: [u8],
     signon_end_offset: u64,
     playback_ticks: i32,
@@ -924,7 +924,7 @@ priv fn scan_demo_index_fast(
     IndexScanOut { keyframes, kf_string_tables, distinct_ticks, has_schema_changes, stop_offset }
 }
 
-priv fn parse_signon_packet(
+pub fn parse_signon_packet(
     body: [u8],
     mut signon_tables: bloodhound.string_table.StringTables,
     mut tick_interval: f32,
@@ -1595,7 +1595,7 @@ priv struct BoundaryPawnItems {
     weapon_info: Vec<BoundaryWeaponInfo>
 }
 
-priv struct SegmentOut {
+pub struct SegmentOut {
     first_tick: Option<i32>
     rounds_seg: Vec<RoundBoundary>
     player_obs: Vec<(bloodhound.entity.EntityId, bloodhound.datasets.Player)>
@@ -1769,12 +1769,27 @@ priv fn flush_snapshot_rows(
     rows.clear()
 }
 
+// Per-pawn-slot cached comma-separated inventory string for DS_SNAP_INVENTORY.
+// Invalidated whenever the slot's resolved weapon-ID sequence changes.
+priv struct CachedSnapInv {
+    len: u8
+    wids: [u8; 64]
+    text: str
+}
+
+priv fn CachedSnapInv.empty() -> CachedSnapInv {
+    CachedSnapInv { len: 0, wids: [0; 64], text: "" }
+}
+
 priv fn emit_player_tick(
     w: bloodhound.entity.EntityWorld,
     tick: i32,
     mut out: Vec<bloodhound.datasets.PlayerTick>,
     mut name_map: Map<str, u16>,
     mut names: Vec<str>,
+    want_inv: bool,
+    mut inv_out: Vec<str>,
+    mut inv_cache: Vec<CachedSnapInv>,
 ) {
     let pawns = w.pawns.view_of()
     let ctrls = w.controllers.view_of()
@@ -1830,6 +1845,9 @@ priv fn emit_player_tick(
         let dc_g: i32 = 0
         let has_bomb = false
         let inv_mask: u64 = 0
+        let w_len: u8 = 0
+        let cur_wids: [u8; 64] = [0; 64]
+        let inv_match = want_inv && pi < inv_cache.len()
         let wcnt = p.weapon_count.to_u64()
         for k in 0..wcnt {
             let wh = p.weapons[k]
@@ -1838,6 +1856,14 @@ priv fn emit_player_tick(
             let wid = w.weapons[wi.to_u64()].resolved_id()
             if wid == 0 { continue }
             if wid <= 64 { inv_mask |= 1u64 << (wid - 1).to_u64() }
+            if want_inv && w_len < 64 {
+                let idx = w_len.to_u64()
+                cur_wids[idx] = wid
+                if inv_match && (idx >= inv_cache[pi].len.to_u64() || inv_cache[pi].wids[idx] != wid) {
+                    inv_match = false
+                }
+                w_len += 1
+            }
             match bloodhound.tables.weapon_slot_by_id(wid) {
                 .Primary => { primary_wpn = wid }
                 .Secondary => { secondary_wpn = wid }
@@ -1851,6 +1877,29 @@ priv fn emit_player_tick(
                 .C4 => { has_bomb = true }
                 _ => {}
             }
+        }
+        if want_inv {
+            while inv_cache.len() <= pi {
+                inv_cache.push(CachedSnapInv.empty())
+            }
+            if !inv_match || inv_cache[pi].len != w_len {
+                let buf = std.bytes.Bytes.with_capacity(96)
+                for k in 0..w_len.to_u64() {
+                    let wname = bloodhound.tables.weapon_name_by_id(cur_wids[k])
+                    if !wname.is_empty() {
+                        if !buf.is_empty() { buf.push_byte(',') }
+                        buf.push_str(wname)
+                    }
+                    inv_cache[pi].wids[k] = cur_wids[k]
+                }
+                inv_cache[pi].len = w_len
+                let tr = try buf.to_str()
+                inv_cache[pi].text = match move tr {
+                    .Ok(s) => move s
+                    .Err(std.Malformed { .. }) => ""
+                }
+            }
+            inv_out.push(inv_cache[pi].text.clone())
         }
         if p.has_grenade_ammo[0] { he_g = p.grenade_ammo[0] }
         if p.has_grenade_ammo[1] { fl_g = p.grenade_ammo[1] }
@@ -1944,6 +1993,7 @@ priv struct SegState {
     want_items: bool
     want_chat: bool
     want_snaps: bool
+    want_snap_inv: bool
     want_econ: bool
     need_knife_kills: bool
 
@@ -1971,6 +2021,7 @@ priv struct SegState {
     name_map: Map<str, u16>
     snapshot_rows: Vec<bloodhound.datasets.PlayerTick>
     player_names: Vec<str>
+    snap_inv_cache: Vec<CachedSnapInv>
 
     prev_flash: Map<bloodhound.entity.EntityId, f32>
     last_weapon: Map<u32, u8>
@@ -2706,7 +2757,7 @@ priv fn flush_tick(
 
     // 7. Player snapshots
     if take_snapshot {
-        emit_player_tick(s.world, tick, mut s.snapshot_rows, mut s.name_map, mut s.player_names)
+        emit_player_tick(s.world, tick, mut s.snapshot_rows, mut s.name_map, mut s.player_names, s.want_snap_inv, mut s.snapshots.inventory, mut s.snap_inv_cache)
         if s.snapshot_rows.len() >= SNAPSHOT_BLOCK {
             flush_snapshot_rows(mut s.snapshots, mut s.snapshot_rows)
         }
@@ -2760,7 +2811,7 @@ priv fn next_message(mut br: bloodhound.bits.BitCursor) -> Option<(u32, u64)> fa
     .Some((mt, sz))
 }
 
-priv fn decode_segment_worker(
+pub fn decode_segment_worker(
     data: [u8],
     seg: SegmentPlan,
     prep: PreparedDemo,
@@ -2814,6 +2865,7 @@ priv fn decode_segment_worker(
         want_items: mask.has(bloodhound.datasets.DS_ITEM_EVENTS),
         want_chat: mask.has(bloodhound.datasets.DS_CHAT),
         want_snaps: mask.has(bloodhound.datasets.DS_SNAPSHOTS),
+        want_snap_inv: mask.has(bloodhound.datasets.DS_SNAP_INVENTORY),
         want_econ: mask.has(bloodhound.datasets.DS_ECONOMY),
         need_knife_kills: want_rounds && !want_kills,
 
@@ -2833,6 +2885,7 @@ priv fn decode_segment_worker(
         // A tick contributes up to 64 actors before the next flush.
         snapshot_rows: Vec.with_capacity(std.num.min(snap_reserve, SNAPSHOT_BLOCK + 64)),
         player_names: [],
+        snap_inv_cache: [],
 
         prev_flash: Map.new(),
         last_weapon: Map.new(),
@@ -2859,6 +2912,9 @@ priv fn decode_segment_worker(
         tick_events: Vec.with_capacity(32),
         ev_arena: std.bytes.Bytes.with_capacity(4096),
         tick_dets: Vec.with_capacity(8),
+    }
+    if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
+        st.snapshots.inventory = Vec.with_capacity(snap_reserve)
     }
 
     let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
@@ -3163,6 +3219,7 @@ priv fn join_snapshots(
             flash_duration: std.tasks.Task.join_ok(move flash_duration),
             name_idx: std.tasks.Task.join_ok(move name_idx),
             inventory_mask: std.tasks.Task.join_ok(move inventory_mask),
+            inventory: [],
         }
     }
 }
@@ -3198,17 +3255,36 @@ pub fn parse_match_selective(
     parse_datasets(data, prep, mask, snap_every, snap_ticks, snap_start, snap_end, max_workers, true)?
 }
 
-priv fn parse_datasets(
-    data: [u8],
+pub struct ParseRequestPlan {
+    pub cls_mask: u8
+    pub fg: u32
+    pub skip_entities: bool
+    pub sampled_bits: Vec<u64>
+    pub snap_all: bool
+    pub snap_reserve: u64
+    pub plan: Vec<SegmentPlan>
+    pub limits: Vec<i32>
+}
+
+pub fn normalize_mask(req_mask: bloodhound.datasets.DatasetMask) -> bloodhound.datasets.DatasetMask {
+    if req_mask.has(bloodhound.datasets.DS_SNAP_INVENTORY) && !req_mask.has(bloodhound.datasets.DS_SNAPSHOTS) {
+        bloodhound.datasets.DatasetMask.of(req_mask.bits | bloodhound.datasets.DS_SNAPSHOTS)
+    } else {
+        req_mask
+    }
+}
+
+pub fn plan_parse_request(
     prep: PreparedDemo,
-    mask: bloodhound.datasets.DatasetMask,
+    req_mask: bloodhound.datasets.DatasetMask,
     snap_every: Option<i32>,
     snap_ticks: Set<i32>,
     snap_start: i32,
     snap_end: i32,
     max_workers: u64,
     selective: bool,
-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+) -> ParseRequestPlan {
+    let mask = normalize_mask(req_mask)
     let cls_mask: u8 = 0
     if mask.has(bloodhound.datasets.DS_ROUNDS) || mask.has(bloodhound.datasets.DS_ECONOMY) {
         cls_mask |= bloodhound.entity.MASK_GAME_RULES
@@ -3249,13 +3325,10 @@ priv fn parse_datasets(
     }
 
     if selective && cls_mask == 0 {
-        let out = bloodhound.datasets.MatchData.empty()
-        out.map_name = prep.header.map_name.clone()
-        out.tickrate = prep.tickrate
-        if mask.has(bloodhound.datasets.DS_CHAT) {
-            out.chat = read_chat(data, prep, max_workers)?
+        return ParseRequestPlan {
+            cls_mask: 0, fg: 0, skip_entities: true, sampled_bits: [],
+            snap_all: false, snap_reserve: 0, plan: [], limits: [],
         }
-        return out
     }
 
     // Share one sampled-tick bitset across all workers.
@@ -3353,7 +3426,7 @@ priv fn parse_datasets(
     // Dense queries seldom save any work by checking the whole index
     // twice. Keep the single-stream decoder for unrestricted serial scans.
     let dt = prep.distinct_ticks.view_of()
-    let seek = selective && mask.bits == bloodhound.datasets.DS_SNAPSHOTS
+    let seek = selective && (mask.bits & ~bloodhound.datasets.DS_SNAP_INVENTORY) == bloodhound.datasets.DS_SNAPSHOTS
         && snap_start >= 0 && !prep.has_schema_changes
         && (snap_start > 0 || (!dt.is_empty() && snap_end < dt[dt.len() - 1])
             || (!snap_all && sample_count < (prep.keyframes.len() + 1) * 8))
@@ -3362,20 +3435,14 @@ priv fn parse_datasets(
         snapshot_limits(mut plan, dt, sbits_view, snap_all, snap_start, snap_end)
     } else { [] }
     if plan.is_empty() {
-        let empty = bloodhound.datasets.MatchData.empty()
-        empty.map_name = prep.header.map_name.clone()
-        empty.tickrate = prep.tickrate
-        return empty
+        return ParseRequestPlan {
+            cls_mask, fg, skip_entities: false, sampled_bits,
+            snap_all, snap_reserve: 0, plan, limits,
+        }
     }
     // An empty limits vector with a nonempty plan signals a tick rollback.
     if seek && limits.is_empty() && max_workers <= 1 { plan = segment_plan(prep, false) }
     let n_plan = plan.len()
-    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, cls_mask, fg)
-    let index = if (cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
-        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
-    } else {
-        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
-    }
     // Reserve all 32 snapshot columns once per worker segment. An estimate
     // based on a ten-player game keeps this bounded even on sparse windows.
     if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && snap_all && snap_end >= snap_start {
@@ -3392,17 +3459,62 @@ priv fn parse_datasets(
         std.num.min(per_segment + per_segment / 8, 4_096u64)
     }
     let snap_reserve = ((hint + 7) & ~7u64) * 10
+    ParseRequestPlan {
+        cls_mask, fg, skip_entities: false, sampled_bits,
+        snap_all, snap_reserve, plan, limits,
+    }
+}
+
+priv fn parse_datasets(
+    data: [u8],
+    prep: PreparedDemo,
+    req_mask: bloodhound.datasets.DatasetMask,
+    snap_every: Option<i32>,
+    snap_ticks: Set<i32>,
+    snap_start: i32,
+    snap_end: i32,
+    max_workers: u64,
+    selective: bool,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let mask = normalize_mask(req_mask)
+    let req = plan_parse_request(prep, mask, snap_every, snap_ticks, snap_start, snap_end, max_workers, selective)
+    if req.skip_entities {
+        let out = bloodhound.datasets.MatchData.empty()
+        out.map_name = prep.header.map_name.clone()
+        out.tickrate = prep.tickrate
+        if mask.has(bloodhound.datasets.DS_CHAT) {
+            out.chat = read_chat(data, prep, max_workers)?
+        }
+        return out
+    }
+    let n_plan = req.plan.len()
+    if n_plan == 0 {
+        let empty = bloodhound.datasets.MatchData.empty()
+        empty.map_name = prep.header.map_name.clone()
+        empty.tickrate = prep.tickrate
+        return empty
+    }
+    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+    let index = if (req.cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
+        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+    } else {
+        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
+    }
+    let sbits_view = req.sampled_bits.view_of()
     let ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
     for _ in 0..n_plan { ordered.push(.None) }
 
     if n_plan == 1 || max_workers <= 1 {
         for i in 0..n_plan {
-            let stop = if limits.is_empty() { std.i32.MAX } else { limits[i] }
-            ordered[i] = .Some(try decode_segment_worker(data, plan[i], prep, compiled, index, mask, sbits_view, snap_all, snap_start, snap_end, snap_reserve, stop))
+            let stop = if req.limits.is_empty() { std.i32.MAX } else { req.limits[i] }
+            ordered[i] = .Some(try decode_segment_worker(data, req.plan[i], prep, compiled, index, mask, sbits_view, req.snap_all, snap_start, snap_end, req.snap_reserve, stop))
         }
     } else {
         // Schedule longer byte ranges first to reduce the tail.
-        let scheduled = move plan
+        let limits = req.limits.view_of()
+        let snap_all = req.snap_all
+        let snap_reserve = req.snap_reserve
+        let scheduled = move req.plan
         scheduled.sort_by { a, b =>
             let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
             let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
@@ -3420,6 +3532,17 @@ priv fn parse_datasets(
         }
     }
 
+    merge_segment_outs(prep, mask, max_workers, move ordered)?
+}
+
+pub fn merge_segment_outs(
+    prep: PreparedDemo,
+    mask: bloodhound.datasets.DatasetMask,
+    max_workers: u64,
+    move ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>>,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let n_plan = ordered.len()
+    let want_inv = mask.has(bloodhound.datasets.DS_SNAP_INVENTORY)
     // Reserve the final columns before merging segments in file order.
     let tot_grenades: u64 = 0
     let tot_snaps: u64 = 0
@@ -3444,13 +3567,17 @@ priv fn parse_datasets(
     // samples use the ordinary serial path and release each part early.
     let parallel_snaps = !single && max_workers > 1 && tot_snaps >= 65_536 && std.tasks.Tasks.width() > 1
     let snapshot_parts: Vec<bloodhound.datasets.PlayerTickSoA> = Vec.with_capacity(if parallel_snaps { n_plan } else { 0 })
+    let snap_inv: Vec<str> = if parallel_snaps && want_inv { Vec.with_capacity(tot_snaps) } else { [] }
     let out = bloodhound.datasets.MatchData.empty()
     if !single {
         out.grenades = Vec.with_capacity(tot_grenades)
         out.shots = Vec.with_capacity(tot_shots)
         out.item_events = Vec.with_capacity(tot_items)
         out.damages = Vec.with_capacity(tot_damages)
-        if !parallel_snaps { out.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(tot_snaps) }
+        if !parallel_snaps {
+            out.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(tot_snaps)
+            if want_inv { out.snapshots.inventory = Vec.with_capacity(tot_snaps) }
+        }
     }
     out.map_name = prep.header.map_name.clone()
     out.tickrate = prep.tickrate
@@ -3732,6 +3859,9 @@ priv fn parse_datasets(
         out.chat.append_move(move part.chat)
 
         if parallel_snaps {
+            if want_inv && !part.snapshots.inventory.is_empty() {
+                snap_inv.append_move(std.mem.take(mut part.snapshots.inventory))
+            }
             // An empty destination remaps names in place and takes
             // ownership of the columns without copying their contents.
             let rows = bloodhound.datasets.PlayerTickSoA.new()
@@ -3742,7 +3872,10 @@ priv fn parse_datasets(
         }
         si += 1
     }
-    if parallel_snaps { out.snapshots = join_snapshots(snapshot_parts.view_of(), tot_snaps) }
+    if parallel_snaps {
+        out.snapshots = join_snapshots(snapshot_parts.view_of(), tot_snaps)
+        if want_inv { out.snapshots.inventory = move snap_inv }
+    }
     order_item_events(mut out.item_events)
 
     // Locate the affected tick range before correcting grenade end ticks.
@@ -4022,7 +4155,7 @@ priv fn read_chat_range(data: [u8]) -> Vec<bloodhound.datasets.ChatMessage> fail
     out
 }
 
-priv fn read_chat(
+pub fn read_chat(
     data: [u8], prep: PreparedDemo, workers: u64,
 ) -> Vec<bloodhound.datasets.ChatMessage> needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
     let plan = build_segment_plan(prep, workers)
