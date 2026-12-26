@@ -707,3 +707,735 @@ pub fn reachability_control_batch_fast(
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {
     reach_runs(nav, ticks, params, .Some(apd))
 }
+
+// ── Exact conservative volumetric / shaft-culled Area×Area PVS (BLPV\x01) ──
+
+pub const MAGIC_BLPV: [u8; 4] = b"BLPV"
+const BLPV_VERSION: u8 = 1
+const BLPV_HEADER_BYTES: u64 = 80
+const BLPV_BOX_BYTES: u64 = 24
+const BLPV_FLAG_MAX_DIST: u8 = 1
+const BLPV_MAX_AREAS: u64 = 262_144
+const PVS_Z_PAD_BELOW: f32 = 8.0
+const PVS_Z_PAD_ABOVE: f32 = 2.0
+const PVS_DEFAULT_MAX_DEPTH: u32 = 0
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0000_0100_0000_01B3u64
+}
+
+priv fn nav_signature(nav: bloodhound.nav.Nav) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let n = nav.areas.len()
+    let m = nav.morton_order.len()
+    h = fnv_mix(h, n)
+    h = fnv_mix(h, m)
+    if n == 0 { return h }
+    let samples = std.num.min(n, 64u64)
+    let step = std.num.max(1u64, n / samples)
+    let i: u64 = 0
+    while i < n {
+        let a = nav.areas[i]
+        h = fnv_mix(h, a.area_id.to_u64())
+        h = fnv_mix(h, std.f32.to_bits(a.centroid[0]).to_u64())
+        h = fnv_mix(h, std.f32.to_bits(a.centroid[1]).to_u64())
+        h = fnv_mix(h, std.f32.to_bits(a.centroid[2]).to_u64())
+        if i < m { h = fnv_mix(h, nav.morton_order[i].to_u64()) }
+        i += step
+    }
+    let last = n - 1
+    let la = nav.areas[last]
+    h = fnv_mix(h, la.area_id.to_u64())
+    h = fnv_mix(h, std.f32.to_bits(la.centroid[2]).to_u64())
+    h
+}
+
+priv fn mesh_signature(mesh: bloodhound.geometry.VisibilityMesh) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = fnv_mix(h, mesh.tri_count)
+    h = fnv_mix(h, mesh.root_ref.to_u64())
+    h = fnv_mix(h, mesh.nodes4.len())
+    h = fnv_mix(h, mesh.leaf_quads.len())
+    for i in 0..3 {
+        h = fnv_mix(h, std.f32.to_bits(mesh.root_bounds.min[i]).to_u64())
+        h = fnv_mix(h, std.f32.to_bits(mesh.root_bounds.max[i]).to_u64())
+    }
+    h
+}
+
+@inline(always)
+priv fn point_in_box(p: [f32; 3], b: bloodhound.geometry.Aabb) -> bool {
+    p[0] >= b.min[0] && p[0] <= b.max[0]
+        && p[1] >= b.min[1] && p[1] <= b.max[1]
+        && p[2] >= b.min[2] && p[2] <= b.max[2]
+}
+
+@inline(always)
+priv fn box_min_dist_sq(b: bloodhound.geometry.Aabb, pt: [f32; 3]) -> f32 {
+    let dx: f32 = if pt[0] < b.min[0] { b.min[0] - pt[0] } else if pt[0] > b.max[0] { pt[0] - b.max[0] } else { 0.0 }
+    let dy: f32 = if pt[1] < b.min[1] { b.min[1] - pt[1] } else if pt[1] > b.max[1] { pt[1] - b.max[1] } else { 0.0 }
+    let dz: f32 = if pt[2] < b.min[2] { b.min[2] - pt[2] } else if pt[2] > b.max[2] { pt[2] - b.max[2] } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn area_eye_box(a: bloodhound.nav.NavArea, eye_h: f32) -> bloodhound.geometry.Aabb {
+    if a.corners.is_empty() { return bloodhound.geometry.Aabb.empty() }
+    bloodhound.geometry.Aabb {
+        min: [a.min_x, a.min_y, a.min_z + eye_h - PVS_Z_PAD_BELOW],
+        max: [a.max_x, a.max_y, a.max_z + eye_h + PVS_Z_PAD_ABOVE],
+    }
+}
+
+/// Precomputed exact conservative volumetric Area×Area Potentially Visible Set.
+///
+/// For each nav area `i`, `stand_bits` / `crouch_bits` store a compact bitset indexed
+/// in `nav.morton_order`. Bit `m == 0` ONLY when every ray from any eye position inside
+/// `stand_boxes[i]` (or `crouch_boxes[i]`) to target `m` is provably occluded by geometry
+/// (or exceeds `max_distance`). At query time, `point_in_box(eye.pos, box)` is verified
+/// before trusting the bitset, guaranteeing zero false negatives even for airborne players.
+pub struct MapControlPvs {
+    pub area_count: u64
+    pub row_words: u64
+    pub target_height: f32
+    pub max_distance: Option<f32>
+    pub nav_sig: u64
+    pub mesh_sig: u64
+    pub stand_boxes: Vec<bloodhound.geometry.Aabb>
+    pub crouch_boxes: Vec<bloodhound.geometry.Aabb>
+    pub stand_bits: Vec<u64>
+    pub crouch_bits: Vec<u64>
+    pub culled_stand_pairs: u64
+    pub culled_crouch_pairs: u64
+    pub total_pairs: u64
+}
+
+pub fn MapControlPvs.cull_rate_stand(pvs: MapControlPvs) -> f64 {
+    if pvs.total_pairs == 0 { return 0.0 }
+    pvs.culled_stand_pairs.to_f64() / pvs.total_pairs.to_f64()
+}
+
+pub fn MapControlPvs.cull_rate_crouch(pvs: MapControlPvs) -> f64 {
+    if pvs.total_pairs == 0 { return 0.0 }
+    pvs.culled_crouch_pairs.to_f64() / pvs.total_pairs.to_f64()
+}
+
+pub fn MapControlPvs.cull_rate(pvs: MapControlPvs) -> f64 {
+    if pvs.total_pairs == 0 { return 0.0 }
+    (pvs.culled_stand_pairs + pvs.culled_crouch_pairs).to_f64() / (2.0 * pvs.total_pairs.to_f64())
+}
+
+@inline(always)
+priv fn pvs_matches_inputs(
+    pvs: MapControlPvs,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    params: Params,
+) -> bool {
+    if pvs.area_count != nav.areas.len() || nav.morton_order.len() != nav.areas.len() { return false }
+    if std.f32.to_bits(pvs.target_height) != std.f32.to_bits(params.target_height) { return false }
+    if pvs.max_distance is .Some(d_pvs) {
+        if params.max_distance is .Some(d_q) {
+            if !(d_q <= d_pvs) { return false }
+        } else {
+            return false
+        }
+    }
+    pvs.nav_sig == nav_signature(nav) && pvs.mesh_sig == mesh_signature(mesh)
+}
+
+@inline(always)
+priv fn pvs_row_for(pvs: MapControlPvs, nav: bloodhound.nav.Nav, o: Observer, eye_pos: [f32; 3]) -> Option<[u64]> {
+    let rw = pvs.row_words
+    if nav.find_area_idx(o.pos) is .Some(aidx_u32) {
+        let aidx = aidx_u32.to_u64()
+        if aidx < pvs.area_count {
+            let base = aidx * rw
+            let end = base + rw
+            if o.crouched {
+                if point_in_box(eye_pos, pvs.crouch_boxes[aidx]) {
+                    return .Some(pvs.crouch_bits.view_of()[base..end])
+                }
+                if point_in_box(eye_pos, pvs.stand_boxes[aidx]) {
+                    return .Some(pvs.stand_bits.view_of()[base..end])
+                }
+            } else {
+                if point_in_box(eye_pos, pvs.stand_boxes[aidx]) {
+                    return .Some(pvs.stand_bits.view_of()[base..end])
+                }
+                if point_in_box(eye_pos, pvs.crouch_boxes[aidx]) {
+                    return .Some(pvs.crouch_bits.view_of()[base..end])
+                }
+            }
+        }
+    }
+    // Proof-carrying fallback: any area in the same grid cell whose 3D eye AABB
+    // strictly contains `eye_pos` gives an exact sound PVS row (even off-polygon).
+    let g = nav.grid
+    let cx_i = std.f32.floor((eye_pos[0] - g.origin_x) * g.inv_cell_x).to_i64()
+    let cy_i = std.f32.floor((eye_pos[1] - g.origin_y) * g.inv_cell_y).to_i64()
+    let d_i = g.dim.to_i64()
+    if cx_i >= 0 && cx_i < d_i && cy_i >= 0 && cy_i < d_i {
+        let cell_idx = cy_i.to_u64() * g.dim + cx_i.to_u64()
+        let lo = g.cell_off[cell_idx].to_u64()
+        let hi = g.cell_off[cell_idx + 1].to_u64()
+        let careas = g.cell_areas.view_of()
+        let sboxes = pvs.stand_boxes.view_of()
+        let cboxes = pvs.crouch_boxes.view_of()
+        for k in lo..hi {
+            let ai = careas[k].to_u64()
+            if ai >= pvs.area_count { continue }
+            let base = ai * rw
+            let end = base + rw
+            if o.crouched {
+                if point_in_box(eye_pos, cboxes[ai]) { return .Some(pvs.crouch_bits.view_of()[base..end]) }
+                if point_in_box(eye_pos, sboxes[ai]) { return .Some(pvs.stand_bits.view_of()[base..end]) }
+            } else {
+                if point_in_box(eye_pos, sboxes[ai]) { return .Some(pvs.stand_bits.view_of()[base..end]) }
+                if point_in_box(eye_pos, cboxes[ai]) { return .Some(pvs.crouch_bits.view_of()[base..end]) }
+            }
+        }
+    }
+    .None
+}
+
+priv struct PvsRowResult {
+    stand_words: Vec<u64>
+    crouch_words: Vec<u64>
+    culled_stand: u64
+    culled_crouch: u64
+}
+
+priv fn build_pvs_row(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    targets: [Target],
+    stand_box: bloodhound.geometry.Aabb,
+    crouch_box: bloodhound.geometry.Aabb,
+    row_words: u64,
+    max_dist2: Option<f32>,
+    max_depth: u32,
+) -> PvsRowResult {
+    let stand_words: Vec<u64> = Vec.filled(row_words, 0u64)
+    let crouch_words: Vec<u64> = Vec.filled(row_words, 0u64)
+    let stand_ok = stand_box.min[0] <= stand_box.max[0]
+    let crouch_ok = crouch_box.min[0] <= crouch_box.max[0]
+    let cs_cache: [u32; 32] = [0; 32]
+    let cs_len: u64 = 0
+    let cc_cache: [u32; 32] = [0; 32]
+    let cc_len: u64 = 0
+    let culled_stand: u64 = 0
+    let culled_crouch: u64 = 0
+    for ti in 0..targets.len() {
+        let tgt = targets[ti].pos
+        let w = ti >> 6
+        let bit = 1u64 << (ti & 63)
+
+        let stand_culled = false
+        if stand_ok {
+            if max_dist2 is .Some(d2) && box_min_dist_sq(stand_box, tgt) > d2 {
+                stand_culled = true
+            } else if mesh.box_occludes_point_with(stand_box.min, stand_box.max, tgt, mut cs_cache, mut cs_len, max_depth) {
+                stand_culled = true
+            }
+        }
+        if stand_culled {
+            culled_stand += 1
+        } else {
+            stand_words[w] |= bit
+        }
+
+        let crouch_culled = false
+        if crouch_ok {
+            if max_dist2 is .Some(d2) && box_min_dist_sq(crouch_box, tgt) > d2 {
+                crouch_culled = true
+            } else if mesh.box_occludes_point_with(crouch_box.min, crouch_box.max, tgt, mut cc_cache, mut cc_len, max_depth) {
+                crouch_culled = true
+            }
+        }
+        if crouch_culled {
+            culled_crouch += 1
+        } else {
+            crouch_words[w] |= bit
+        }
+    }
+    PvsRowResult { stand_words, crouch_words, culled_stand, culled_crouch }
+}
+
+/// Build an exact conservative volumetric PVS in parallel with configurable box split depth.
+pub fn MapControlPvs.build_with_depth(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    params: Params,
+    max_depth: u32,
+) -> MapControlPvs needs { std.tasks.Tasks } {
+    let n = nav.areas.len()
+    let lines = prepare_sight_lines(nav, params, false)
+    let targets = lines.targets.view_of()
+    let row_words = (targets.len() + 63) >> 6
+    let stand_boxes: Vec<bloodhound.geometry.Aabb> = Vec.with_capacity(n)
+    let crouch_boxes: Vec<bloodhound.geometry.Aabb> = Vec.with_capacity(n)
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = nav.areas[i]
+        stand_boxes.push(area_eye_box(a, params.eye_height))
+        crouch_boxes.push(area_eye_box(a, params.crouch_eye_height))
+        indices.push(i)
+    }
+    let sb = stand_boxes.view_of()
+    let cb = crouch_boxes.view_of()
+    let max_d2 = lines.max_dist2
+    let rows = std.tasks.par_map_dynamic(indices.view_of(), 8, { ai =>
+        build_pvs_row(mesh, targets, sb[ai], cb[ai], row_words, max_d2, max_depth)
+    })
+    let stand_bits: Vec<u64> = Vec.with_capacity(n * row_words)
+    let crouch_bits: Vec<u64> = Vec.with_capacity(n * row_words)
+    let culled_stand: u64 = 0
+    let culled_crouch: u64 = 0
+    for r in move rows {
+        culled_stand += r.culled_stand
+        culled_crouch += r.culled_crouch
+        stand_bits.append_copy(r.stand_words)
+        crouch_bits.append_copy(r.crouch_words)
+    }
+    MapControlPvs {
+        area_count: n,
+        row_words,
+        target_height: params.target_height,
+        max_distance: params.max_distance,
+        nav_sig: nav_signature(nav),
+        mesh_sig: mesh_signature(mesh),
+        stand_boxes: move stand_boxes,
+        crouch_boxes: move crouch_boxes,
+        stand_bits: move stand_bits,
+        crouch_bits: move crouch_bits,
+        culled_stand_pairs: culled_stand,
+        culled_crouch_pairs: culled_crouch,
+        total_pairs: n * targets.len(),
+    }
+}
+
+/// Build an exact conservative volumetric Area×Area PVS in parallel across all nav areas.
+pub fn MapControlPvs.build(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    params: Params,
+) -> MapControlPvs needs { std.tasks.Tasks } {
+    MapControlPvs.build_with_depth(nav, mesh, params, PVS_DEFAULT_MAX_DEPTH)
+}
+
+@inline(always)
+priv fn write_aabb(mut dst: [u8], off: u64, b: bloodhound.geometry.Aabb) {
+    std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(b.min[0]))
+    std.bytes.store_u32_le_slice(mut dst, off + 4, std.f32.to_bits(b.min[1]))
+    std.bytes.store_u32_le_slice(mut dst, off + 8, std.f32.to_bits(b.min[2]))
+    std.bytes.store_u32_le_slice(mut dst, off + 12, std.f32.to_bits(b.max[0]))
+    std.bytes.store_u32_le_slice(mut dst, off + 16, std.f32.to_bits(b.max[1]))
+    std.bytes.store_u32_le_slice(mut dst, off + 20, std.f32.to_bits(b.max[2]))
+}
+
+@inline(always)
+priv fn read_aabb(src: [u8], off: u64) -> bloodhound.geometry.Aabb {
+    bloodhound.geometry.Aabb {
+        min: [
+            std.f32.from_bits(std.bytes.load_u32_le(src, off)),
+            std.f32.from_bits(std.bytes.load_u32_le(src, off + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(src, off + 8)),
+        ],
+        max: [
+            std.f32.from_bits(std.bytes.load_u32_le(src, off + 12)),
+            std.f32.from_bits(std.bytes.load_u32_le(src, off + 16)),
+            std.f32.from_bits(std.bytes.load_u32_le(src, off + 20)),
+        ],
+    }
+}
+
+/// Serialize a `MapControlPvs` to the versioned `BLPV\x01` binary format.
+pub fn MapControlPvs.encode_cache(pvs: MapControlPvs) -> Vec<u8> {
+    let n = pvs.area_count
+    let word_count = n * pvs.row_words
+    let box_bytes = n * BLPV_BOX_BYTES
+    let bits_bytes = word_count * 8
+    let total = BLPV_HEADER_BYTES + box_bytes * 2 + bits_bytes * 2
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.resize(total, 0)
+    let out = b.slice_mut(0, total)
+    for i in 0..4 { out[i] = MAGIC_BLPV[i] }
+    out[4] = BLPV_VERSION
+    let (flags, md_bits): (u8, u32) = match pvs.max_distance {
+        .Some(d) => (BLPV_FLAG_MAX_DIST, std.f32.to_bits(d))
+        .None => (0, 0)
+    }
+    out[5] = flags
+    std.bytes.store_u64_le_slice(mut out, 8, n)
+    std.bytes.store_u64_le_slice(mut out, 16, pvs.row_words)
+    std.bytes.store_u32_le_slice(mut out, 24, std.f32.to_bits(pvs.target_height))
+    std.bytes.store_u32_le_slice(mut out, 28, md_bits)
+    std.bytes.store_u64_le_slice(mut out, 32, pvs.nav_sig)
+    std.bytes.store_u64_le_slice(mut out, 40, pvs.mesh_sig)
+    std.bytes.store_u64_le_slice(mut out, 48, pvs.culled_stand_pairs)
+    std.bytes.store_u64_le_slice(mut out, 56, pvs.culled_crouch_pairs)
+    std.bytes.store_u64_le_slice(mut out, 64, pvs.total_pairs)
+
+    let sb_off = BLPV_HEADER_BYTES
+    let cb_off = sb_off + box_bytes
+    let sbits_off = cb_off + box_bytes
+    let cbits_off = sbits_off + bits_bytes
+    for i in 0..n {
+        write_aabb(mut out, sb_off + i * BLPV_BOX_BYTES, pvs.stand_boxes[i])
+        write_aabb(mut out, cb_off + i * BLPV_BOX_BYTES, pvs.crouch_boxes[i])
+    }
+    for i in 0..word_count {
+        std.bytes.store_u64_le_slice(mut out, sbits_off + i * 8, pvs.stand_bits[i])
+        std.bytes.store_u64_le_slice(mut out, cbits_off + i * 8, pvs.crouch_bits[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserialize and validate a `BLPV\x01` binary buffer into a `MapControlPvs`.
+pub fn MapControlPvs.from_cache_bytes(data: [u8]) -> MapControlPvs fails { bloodhound.error.Error } {
+    if data.len() < BLPV_HEADER_BYTES {
+        fail bloodhound.error.parse_err("blpvs: truncated header")
+    }
+    for i in 0..4 {
+        if data[i] != MAGIC_BLPV[i] {
+            fail bloodhound.error.Error.InvalidMagic { detail: "blpvs: bad magic" }
+        }
+    }
+    let ver = data[4]
+    if ver != BLPV_VERSION {
+        fail bloodhound.error.parse_err("blpvs: unsupported version ${ver}")
+    }
+    let flags = data[5]
+    if (flags & 0xFE) != 0 || data[6] != 0 || data[7] != 0 {
+        fail bloodhound.error.parse_err("blpvs: invalid header flags")
+    }
+    let n = std.bytes.load_u64_le(data, 8)
+    let row_words = std.bytes.load_u64_le(data, 16)
+    if n > BLPV_MAX_AREAS {
+        fail bloodhound.error.parse_err("blpvs: area count out of range")
+    }
+    let expected_rw = (n + 63) >> 6
+    if row_words != expected_rw {
+        fail bloodhound.error.parse_err("blpvs: row_words mismatch")
+    }
+    let word_count = n * row_words
+    let box_bytes = n * BLPV_BOX_BYTES
+    let bits_bytes = word_count * 8
+    let total = BLPV_HEADER_BYTES + box_bytes * 2 + bits_bytes * 2
+    if data.len() != total {
+        fail bloodhound.error.parse_err("blpvs: invalid byte length")
+    }
+    let target_height = std.f32.from_bits(std.bytes.load_u32_le(data, 24))
+    let max_distance: Option<f32> = if (flags & BLPV_FLAG_MAX_DIST) != 0 {
+        .Some(std.f32.from_bits(std.bytes.load_u32_le(data, 28)))
+    } else {
+        .None
+    }
+    let nav_sig = std.bytes.load_u64_le(data, 32)
+    let mesh_sig = std.bytes.load_u64_le(data, 40)
+    let culled_stand_pairs = std.bytes.load_u64_le(data, 48)
+    let culled_crouch_pairs = std.bytes.load_u64_le(data, 56)
+    let total_pairs = std.bytes.load_u64_le(data, 64)
+    if total_pairs != n * n || culled_stand_pairs > total_pairs || culled_crouch_pairs > total_pairs {
+        fail bloodhound.error.parse_err("blpvs: invalid pair counters")
+    }
+
+    let sb_off = BLPV_HEADER_BYTES
+    let cb_off = sb_off + box_bytes
+    let sbits_off = cb_off + box_bytes
+    let cbits_off = sbits_off + bits_bytes
+    let stand_boxes: Vec<bloodhound.geometry.Aabb> = Vec.with_capacity(n)
+    let crouch_boxes: Vec<bloodhound.geometry.Aabb> = Vec.with_capacity(n)
+    for i in 0..n {
+        stand_boxes.push(read_aabb(data, sb_off + i * BLPV_BOX_BYTES))
+        crouch_boxes.push(read_aabb(data, cb_off + i * BLPV_BOX_BYTES))
+    }
+    let stand_bits: Vec<u64> = Vec.with_capacity(word_count)
+    let crouch_bits: Vec<u64> = Vec.with_capacity(word_count)
+    for i in 0..word_count {
+        stand_bits.push(std.bytes.load_u64_le(data, sbits_off + i * 8))
+        crouch_bits.push(std.bytes.load_u64_le(data, cbits_off + i * 8))
+    }
+    let rem = n & 63
+    if rem != 0 && row_words > 0 {
+        let pad_mask = 0xFFFF_FFFF_FFFF_FFFFu64 ^ ((1u64 << rem) - 1)
+        for r in 0..n {
+            let last = r * row_words + (row_words - 1)
+            if (stand_bits[last] & pad_mask) != 0 || (crouch_bits[last] & pad_mask) != 0 {
+                fail bloodhound.error.parse_err("blpvs: non-zero padding bits")
+            }
+        }
+    }
+    MapControlPvs {
+        area_count: n,
+        row_words,
+        target_height,
+        max_distance,
+        nav_sig,
+        mesh_sig,
+        stand_boxes: move stand_boxes,
+        crouch_boxes: move crouch_boxes,
+        stand_bits: move stand_bits,
+        crouch_bits: move crouch_bits,
+        culled_stand_pairs,
+        culled_crouch_pairs,
+        total_pairs,
+    }
+}
+
+/// Write a precomputed `MapControlPvs` cache to `path` (`.blpvs`).
+pub fn MapControlPvs.save_cache(pvs: MapControlPvs, path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let encoded = pvs.encode_cache()
+    try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blpvs: write failed: ${path}" }
+    }
+}
+
+/// Load a precomputed `MapControlPvs` cache from `path` via read-only mmap.
+pub fn MapControlPvs.load_cache(path: str) -> MapControlPvs needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.parse_err("blpvs: open failed: ${path}")
+    }
+    let res = try MapControlPvs.from_cache_bytes(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+@inline(always)
+priv fn trace_targets_pvs(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    row: [u64],
+    mut flags: [u8],
+    mut cache: [bloodhound.geometry.ShadowCache],
+) {
+    let targets = lines.targets.view_of()
+    for wi in 0..row.len() {
+        let bits = row[wi]
+        while bits != 0 {
+            let ti = wi * 64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            if ti >= targets.len() { break }
+            let idx = targets[ti].area.to_u64()
+            if (flags[idx] & mask) != 0 { continue }
+            let target = targets[ti].pos
+            if half_cos is .Some(c) && !within_fov(eye, target, c) { continue }
+            let dx = target[0] - eye.pos[0]
+            let dy = target[1] - eye.pos[1]
+            if lines.max_dist2 is .Some(d2) {
+                let dz = target[2] - eye.pos[2]
+                if dx * dx + dy * dy + dz * dz > d2 { continue }
+            }
+            let bucket: u64 = if cache.len() == 1 {
+                0
+            } else {
+                bloodhound.geometry.ShadowCache.bucket(dx, dy) >> 2
+            }
+            if !mesh.is_occluded_cached(eye.pos, target, mut cache[bucket]) && !hits_smoke(eye.pos, target, smokes) {
+                flags[idx] |= mask
+            }
+        }
+    }
+}
+
+priv fn trace_eye_pvs(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    row: [u64],
+    mut flags: [u8],
+) {
+    if lines.targets.len() < 128 {
+        let cache: [bloodhound.geometry.ShadowCache; 1] = [bloodhound.geometry.ShadowCache.empty()]
+        trace_targets_pvs(lines, mesh, eye, half_cos, smokes, mask, row, mut flags, mut cache)
+    } else {
+        let cache: [bloodhound.geometry.ShadowCache; 16] = [bloodhound.geometry.ShadowCache.empty(); 16]
+        trace_targets_pvs(lines, mesh, eye, half_cos, smokes, mask, row, mut flags, mut cache)
+    }
+}
+
+priv fn los_control_pvs_impl(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    use_pvs: bool,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+    lines: SightLines,
+    group_ids: [u64],
+    groups: [EyeGroup],
+    visible: [Vec<u64>],
+) -> MapControl {
+    let n = nav.areas.len()
+    let flags: Vec<u8> = []
+    flags.resize_u8(n, 0)
+    if !group_ids.is_empty() {
+        for i in 0..observers.len() {
+            let o = observers[i]
+            if o.blind { continue }
+            let group = groups[group_ids[i]]
+            if group.row is .Some(row) {
+                let mask: u8 = if o.team == Team.Ct { 1 } else { 2 }
+                apply_visible(lines, visible[row].view_of(), prepare_eye(o, params), group.same_yaw,
+                              smokes, mask, mut flags.view_of_mut())
+            }
+        }
+    }
+    for i in 0..observers.len() {
+        let o = observers[i]
+        if o.blind || (!group_ids.is_empty() && groups[group_ids[i]].row.is_some()) { continue }
+        let mask: u8 = if o.team == Team.Ct { 1 } else { 2 }
+        let eye = prepare_eye(o, params)
+        if use_pvs && pvs_row_for(pvs, nav, o, eye.pos) is .Some(row) {
+            trace_eye_pvs(lines, mesh, eye, lines.half_cos, smokes, mask, row, mut flags.view_of_mut())
+        } else {
+            trace_eye(lines, mesh, eye, lines.half_cos, smokes, mask, mut flags.view_of_mut())
+        }
+    }
+    let areas: Vec<AreaControl> = Vec.with_capacity(n)
+    let tally = ControlTally.new()
+    for i in 0..n {
+        areas.push(tally.add(nav.areas[i], (flags[i] & 1) != 0, (flags[i] & 2) != 0))
+    }
+    tally.finish(move areas)
+}
+
+/// Exact raycast map control accelerated by a conservative volumetric PVS.
+pub fn raycast_control_pvs(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> MapControl {
+    let lines = prepare_sight_lines(nav, params, false)
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    los_control_pvs_impl(nav, mesh, pvs, use_pvs, observers, smokes, params, lines, [], [], [])
+}
+
+/// Exact vision map control accelerated by a conservative volumetric PVS.
+pub fn vision_control_pvs(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> MapControl {
+    let lines = prepare_sight_lines(nav, params, true)
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    los_control_pvs_impl(nav, mesh, pvs, use_pvs, observers, smokes, params, lines, [], [], [])
+}
+
+priv fn los_batch_pvs(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+    vision: bool,
+) -> Vec<MapControl> needs { std.tasks.Tasks } {
+    if ticks.is_empty() { return [] }
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    let lines = prepare_sight_lines(nav, params, vision)
+    let key_map: Map<(u32, u32, u32), u64> = Map.new()
+    let groups: Vec<EyeGroup> = Vec.with_capacity(ticks.len() * 10)
+    let ids: Vec<u64> = Vec.with_capacity(ticks.len() * 10)
+    let starts: Vec<(u64, u64)> = Vec.with_capacity(ticks.len())
+    for i in 0..ticks.len() {
+        let obs = ticks[i].observers.view_of()
+        starts.push((i, ids.len()))
+        for j in 0..obs.len() {
+            let o = obs[j]
+            if o.blind {
+                ids.push(0)
+                continue
+            }
+            let pos = eye_position(o, params)
+            let key = (std.f32.to_bits(pos[0]), std.f32.to_bits(pos[1]), std.f32.to_bits(pos[2]))
+            if key_map.lookup(key) is .Some(g) {
+                groups[g].count += 1
+                if o.yaw != groups[g].observer.yaw {
+                    groups[g].same_yaw = false
+                }
+                ids.push(g)
+            } else {
+                let g = groups.len()
+                key_map.insert(key, g)
+                groups.push(EyeGroup { observer: o, count: 1, same_yaw: true, row: .None })
+                ids.push(g)
+            }
+        }
+    }
+    let split_eyes = ticks.len() < std.tasks.Tasks.width() && lines.targets.len() >= 128
+    let sweeps: Vec<u64> = []
+    for i in 0..groups.len() {
+        if !split_eyes && groups[i].count < 2 { continue }
+        if lines.half_cos.is_some() && !groups[i].same_yaw && groups[i].count.to_f32() * params.fov <= 360.0 {
+            continue
+        }
+        groups[i].row = .Some(sweeps.len())
+        sweeps.push(i)
+    }
+    let group_list = groups.view_of()
+    let visible = std.tasks.par_map_dynamic(sweeps.view_of(), 1, { g =>
+        let group = group_list[g]
+        let half: Option<f32> = if group.same_yaw { lines.half_cos } else { .None }
+        let flags: Vec<u8> = []
+        flags.resize_u8(nav.areas.len(), 0)
+        let eye = prepare_eye(group.observer, params)
+        if use_pvs && pvs_row_for(pvs, nav, group.observer, eye.pos) is .Some(row) {
+            trace_eye_pvs(lines, mesh, eye, half, [], 1, row, mut flags.view_of_mut())
+        } else {
+            trace_eye(lines, mesh, eye, half, [], 1, mut flags.view_of_mut())
+        }
+        let targets = lines.targets.view_of()
+        let nwords = (targets.len() + 63) >> 6
+        let words: Vec<u64> = Vec.with_capacity(nwords)
+        for _ in 0..nwords { words.push(0) }
+        for i in 0..targets.len() {
+            if flags[targets[i].area.to_u64()] != 0 { words[i >> 6] |= 1u64 << (i & 63) }
+        }
+        move words
+    })
+    let table = visible.view_of()
+    let mapping = ids.view_of()
+    std.tasks.par_map_dynamic(starts.view_of(), 1, { pair =>
+        let t = ticks[pair.0]
+        let obs = t.observers.view_of()
+        let positions = mapping[pair.1..pair.1 + obs.len()]
+        los_control_pvs_impl(nav, mesh, pvs, use_pvs, obs, t.occluders.view_of(), params, lines, positions, group_list, table)
+    })
+}
+
+/// Parallel multi-core batch raycast map control accelerated by a conservative volumetric PVS.
+pub fn raycast_control_batch_pvs(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+) -> Vec<MapControl> needs { std.tasks.Tasks } {
+    los_batch_pvs(nav, mesh, pvs, ticks, params, false)
+}
+
+/// Parallel multi-core batch vision map control accelerated by a conservative volumetric PVS.
+pub fn vision_control_batch_pvs(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+) -> Vec<MapControl> needs { std.tasks.Tasks } {
+    los_batch_pvs(nav, mesh, pvs, ticks, params, true)
+}

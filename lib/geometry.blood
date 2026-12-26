@@ -931,6 +931,860 @@ pub fn VisibilityMesh.from_movement_file(path: str) -> VisibilityMesh needs { st
     VisibilityMesh.build(m)
 }
 
+// ── Binary .blmesh cache (BLMS\x01) ──
+
+pub const MAGIC_BLMS: [u8; 4] = b"BLMS"
+const BLMS_VERSION: u8 = 1
+const BLMS_HEADER_BYTES: u64 = 64
+const BLMS_NODE_BYTES: u64 = 116
+const BLMS_QUAD_BYTES: u64 = 144
+const BLMS_MAX_COUNT: u64 = 100_000_000
+
+@inline(always)
+priv fn blms_leaf_base(node_count: u64) -> u64 {
+    let raw = BLMS_HEADER_BYTES + node_count * BLMS_NODE_BYTES
+    ((raw + 15) >> 4) << 4
+}
+
+@inline(always)
+priv fn store_f32x4(mut dst: [u8], off: u64, v: [f32; 4]) {
+    std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(v[0]))
+    std.bytes.store_u32_le_slice(mut dst, off + 4, std.f32.to_bits(v[1]))
+    std.bytes.store_u32_le_slice(mut dst, off + 8, std.f32.to_bits(v[2]))
+    std.bytes.store_u32_le_slice(mut dst, off + 12, std.f32.to_bits(v[3]))
+}
+
+@inline(always)
+priv fn load_f32x4(src: [u8], off: u64) -> [f32; 4] {
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(src, off)),
+        std.f32.from_bits(std.bytes.load_u32_le(src, off + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(src, off + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(src, off + 12)),
+    ]
+}
+
+@inline(always)
+priv fn write_bvh4_node(mut dst: [u8], off: u64, n: Bvh4Node) {
+    store_f32x4(mut dst, off, n.min_x)
+    store_f32x4(mut dst, off + 16, n.max_x)
+    store_f32x4(mut dst, off + 32, n.min_y)
+    store_f32x4(mut dst, off + 48, n.max_y)
+    store_f32x4(mut dst, off + 64, n.min_z)
+    store_f32x4(mut dst, off + 80, n.max_z)
+    std.bytes.store_u32_le_slice(mut dst, off + 96, n.child[0])
+    std.bytes.store_u32_le_slice(mut dst, off + 100, n.child[1])
+    std.bytes.store_u32_le_slice(mut dst, off + 104, n.child[2])
+    std.bytes.store_u32_le_slice(mut dst, off + 108, n.child[3])
+    std.bytes.store_u32_le_slice(mut dst, off + 112, n.valid_mask)
+}
+
+@inline(always)
+priv fn read_bvh4_node(src: [u8], off: u64) -> Bvh4Node {
+    Bvh4Node {
+        min_x: load_f32x4(src, off),
+        max_x: load_f32x4(src, off + 16),
+        min_y: load_f32x4(src, off + 32),
+        max_y: load_f32x4(src, off + 48),
+        min_z: load_f32x4(src, off + 64),
+        max_z: load_f32x4(src, off + 80),
+        child: [
+            std.bytes.load_u32_le(src, off + 96),
+            std.bytes.load_u32_le(src, off + 100),
+            std.bytes.load_u32_le(src, off + 104),
+            std.bytes.load_u32_le(src, off + 108),
+        ],
+        valid_mask: std.bytes.load_u32_le(src, off + 112),
+    }
+}
+
+@inline(always)
+priv fn write_tri_quad4(mut dst: [u8], off: u64, q: TriQuad4) {
+    store_f32x4(mut dst, off, q.v0x)
+    store_f32x4(mut dst, off + 16, q.v0y)
+    store_f32x4(mut dst, off + 32, q.v0z)
+    store_f32x4(mut dst, off + 48, q.e1x)
+    store_f32x4(mut dst, off + 64, q.e1y)
+    store_f32x4(mut dst, off + 80, q.e1z)
+    store_f32x4(mut dst, off + 96, q.e2x)
+    store_f32x4(mut dst, off + 112, q.e2y)
+    store_f32x4(mut dst, off + 128, q.e2z)
+}
+
+@inline(always)
+priv fn read_tri_quad4(src: [u8], off: u64) -> TriQuad4 {
+    TriQuad4 {
+        v0x: load_f32x4(src, off),
+        v0y: load_f32x4(src, off + 16),
+        v0z: load_f32x4(src, off + 32),
+        e1x: load_f32x4(src, off + 48),
+        e1y: load_f32x4(src, off + 64),
+        e1z: load_f32x4(src, off + 80),
+        e2x: load_f32x4(src, off + 96),
+        e2y: load_f32x4(src, off + 112),
+        e2z: load_f32x4(src, off + 128),
+    }
+}
+
+@inline(always)
+priv fn valid_child_ref(cref: u32, node_count: u64, leaf_count: u64) -> bool {
+    if cref == EMPTY_CHILD { return true }
+    if (cref & LEAF_FLAG) != 0 {
+        let lid = (cref & 0x07FF_FFFF).to_u64()
+        let vmask = (cref >> 27) & 0xF
+        return lid < leaf_count && vmask != 0
+    }
+    cref.to_u64() < node_count
+}
+
+@inline(always)
+priv fn valid_node_slots(n: Bvh4Node, node_count: u64, leaf_count: u64) -> bool {
+    if n.valid_mask > 15 { return false }
+    for s in 0..4 {
+        let cref = n.child[s]
+        let active = (n.valid_mask & (1u32 << s.to_u32())) != 0
+        if active && cref == EMPTY_CHILD { return false }
+        if !active && cref != EMPTY_CHILD { return false }
+        if !valid_child_ref(cref, node_count, leaf_count) { return false }
+    }
+    true
+}
+
+// Verify that the deserialized BVH4 is a strict acyclic tree within the
+// traversal stack's depth budget (BUILD_DEPTH + TOP_DEPTH = 52 levels).
+priv fn validate_bvh4_tree(root_ref: u32, nodes: [Bvh4Node]) fails { bloodhound.error.Error } {
+    if root_ref == EMPTY_CHILD || (root_ref & LEAF_FLAG) != 0 { return }
+    let max_depth = BUILD_DEPTH + TOP_DEPTH
+    let visited: Vec<u8> = []
+    visited.resize_u8(nodes.len(), 0)
+    let stack_node: [u32; 160] = [0; 160]
+    let stack_depth: [u32; 160] = [0; 160]
+    let sp: u64 = 1
+    stack_node[0] = root_ref
+    stack_depth[0] = 0
+    visited[root_ref.to_u64()] = 1
+    while sp > 0 {
+        sp -= 1
+        let idx = stack_node[sp].to_u64()
+        let d = stack_depth[sp].to_u64()
+        let n = nodes[idx]
+        for s in 0..4 {
+            let cref = n.child[s]
+            if cref == EMPTY_CHILD || (cref & LEAF_FLAG) != 0 { continue }
+            let ci = cref.to_u64()
+            if visited[ci] != 0 {
+                fail bloodhound.error.parse_err("blmesh: cyclic or shared node reference")
+            }
+            if d + 1 >= max_depth {
+                fail bloodhound.error.parse_err("blmesh: tree depth exceeds traversal stack limit")
+            }
+            visited[ci] = 1
+            stack_node[sp] = cref
+            stack_depth[sp] = (d + 1).to_u32()
+            sp += 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BlmsHeader {
+    tri_count: u64
+    root_ref: u32
+    root_bounds: Aabb
+    node_count: u64
+    leaf_count: u64
+    leaf_base: u64
+}
+
+priv fn parse_blms_header(data: [u8]) -> BlmsHeader fails { bloodhound.error.Error } {
+    if data.len() < BLMS_HEADER_BYTES {
+        fail bloodhound.error.parse_err("blmesh: truncated header")
+    }
+    for i in 0..4 {
+        if data[i] != MAGIC_BLMS[i] {
+            fail bloodhound.error.Error.InvalidMagic { detail: "blmesh: bad magic" }
+        }
+    }
+    let ver = data[4]
+    if ver != BLMS_VERSION {
+        fail bloodhound.error.parse_err("blmesh: unsupported version ${ver}")
+    }
+    if data[5] != 0 || data[6] != 0 || data[7] != 0 {
+        fail bloodhound.error.parse_err("blmesh: non-zero header flags")
+    }
+    let tri_count = std.bytes.load_u64_le(data, 8)
+    let root_ref = std.bytes.load_u32_le(data, 16)
+    let reserved = std.bytes.load_u32_le(data, 20)
+    if reserved != 0 {
+        fail bloodhound.error.parse_err("blmesh: non-zero reserved field")
+    }
+    let root_bounds = Aabb {
+        min: [
+            std.f32.from_bits(std.bytes.load_u32_le(data, 24)),
+            std.f32.from_bits(std.bytes.load_u32_le(data, 28)),
+            std.f32.from_bits(std.bytes.load_u32_le(data, 32)),
+        ],
+        max: [
+            std.f32.from_bits(std.bytes.load_u32_le(data, 36)),
+            std.f32.from_bits(std.bytes.load_u32_le(data, 40)),
+            std.f32.from_bits(std.bytes.load_u32_le(data, 44)),
+        ],
+    }
+    let node_count = std.bytes.load_u64_le(data, 48)
+    let leaf_count = std.bytes.load_u64_le(data, 56)
+    if tri_count > BLMS_MAX_COUNT || node_count > BLMS_MAX_COUNT || leaf_count > BLMS_MAX_COUNT {
+        fail bloodhound.error.parse_err("blmesh: counts out of range")
+    }
+    let leaf_base = blms_leaf_base(node_count)
+    let total = leaf_base + leaf_count * BLMS_QUAD_BYTES
+    if data.len() != total {
+        fail bloodhound.error.parse_err("blmesh: invalid byte length")
+    }
+    if root_ref == EMPTY_CHILD {
+        if tri_count != 0 || node_count != 0 || leaf_count != 0 {
+            fail bloodhound.error.parse_err("blmesh: inconsistent empty root")
+        }
+    } else if !valid_child_ref(root_ref, node_count, leaf_count) {
+        fail bloodhound.error.parse_err("blmesh: root_ref out of range")
+    }
+    BlmsHeader { tri_count, root_ref, root_bounds, node_count, leaf_count, leaf_base }
+}
+
+/// Serialize a prebuilt BVH4 `VisibilityMesh` to the versioned `BLMS\x01` binary format.
+pub fn VisibilityMesh.encode_cache(mesh: VisibilityMesh) -> Vec<u8> {
+    let n_nodes = mesh.nodes4.len()
+    let n_leaves = mesh.leaf_quads.len()
+    let leaf_base = blms_leaf_base(n_nodes)
+    let total = leaf_base + n_leaves * BLMS_QUAD_BYTES
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.resize(total, 0)
+    let out = b.slice_mut(0, total)
+    for i in 0..4 { out[i] = MAGIC_BLMS[i] }
+    out[4] = BLMS_VERSION
+    std.bytes.store_u64_le_slice(mut out, 8, mesh.tri_count)
+    std.bytes.store_u32_le_slice(mut out, 16, mesh.root_ref)
+    std.bytes.store_u32_le_slice(mut out, 24, std.f32.to_bits(mesh.root_bounds.min[0]))
+    std.bytes.store_u32_le_slice(mut out, 28, std.f32.to_bits(mesh.root_bounds.min[1]))
+    std.bytes.store_u32_le_slice(mut out, 32, std.f32.to_bits(mesh.root_bounds.min[2]))
+    std.bytes.store_u32_le_slice(mut out, 36, std.f32.to_bits(mesh.root_bounds.max[0]))
+    std.bytes.store_u32_le_slice(mut out, 40, std.f32.to_bits(mesh.root_bounds.max[1]))
+    std.bytes.store_u32_le_slice(mut out, 44, std.f32.to_bits(mesh.root_bounds.max[2]))
+    std.bytes.store_u64_le_slice(mut out, 48, n_nodes)
+    std.bytes.store_u64_le_slice(mut out, 56, n_leaves)
+    let nodes = mesh.nodes4.view_of()
+    for i in 0..n_nodes {
+        write_bvh4_node(mut out, BLMS_HEADER_BYTES + i * BLMS_NODE_BYTES, nodes[i])
+    }
+    let leaves = mesh.leaf_quads.view_of()
+    for i in 0..n_leaves {
+        write_tri_quad4(mut out, leaf_base + i * BLMS_QUAD_BYTES, leaves[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserialize and validate a `BLMS\x01` binary buffer into a `VisibilityMesh`.
+pub fn VisibilityMesh.from_cache_bytes(data: [u8]) -> VisibilityMesh fails { bloodhound.error.Error } {
+    let hdr = parse_blms_header(data)?
+    let nodes4: Vec<Bvh4Node> = Vec.with_capacity(hdr.node_count)
+    for i in 0..hdr.node_count {
+        let n = read_bvh4_node(data, BLMS_HEADER_BYTES + i * BLMS_NODE_BYTES)
+        if !valid_node_slots(n, hdr.node_count, hdr.leaf_count) {
+            fail bloodhound.error.parse_err("blmesh: invalid node descriptor")
+        }
+        nodes4.push(n)
+    }
+    validate_bvh4_tree(hdr.root_ref, nodes4.view_of())?
+    let leaf_quads: Vec<TriQuad4> = Vec.with_capacity(hdr.leaf_count)
+    for i in 0..hdr.leaf_count {
+        leaf_quads.push(read_tri_quad4(data, hdr.leaf_base + i * BLMS_QUAD_BYTES))
+    }
+    VisibilityMesh {
+        tri_count: hdr.tri_count,
+        root_bounds: hdr.root_bounds,
+        root_ref: hdr.root_ref,
+        nodes4: move nodes4,
+        leaf_quads: move leaf_quads,
+    }
+}
+
+/// Parallel decode and validation of a `BLMS\x01` binary buffer using the task pool.
+pub fn VisibilityMesh.from_cache_bytes_par(data: [u8]) -> VisibilityMesh needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let hdr = parse_blms_header(data)?
+    if hdr.node_count + hdr.leaf_count < 1024 || std.tasks.Tasks.width() <= 1 {
+        return VisibilityMesh.from_cache_bytes(data)?
+    }
+    let empty_node = Bvh4Node {
+        min_x: [0.0; 4], max_x: [0.0; 4],
+        min_y: [0.0; 4], max_y: [0.0; 4],
+        min_z: [0.0; 4], max_z: [0.0; 4],
+        child: [EMPTY_CHILD; 4],
+        valid_mask: 0,
+    }
+    let nodes4: Vec<Bvh4Node> = Vec.filled(hdr.node_count, empty_node)
+    let leaf_quads: Vec<TriQuad4> = Vec.filled(hdr.leaf_count, TriQuad4.empty())
+    let workers = std.num.max(1u64, std.tasks.Tasks.width())
+    let n_chunk = std.num.max(256u64, (hdr.node_count + workers - 1) / workers)
+    let l_chunk = std.num.max(256u64, (hdr.leaf_count + workers - 1) / workers)
+    if hdr.node_count > 0 {
+        std.tasks.par_for_chunks_mut(mut nodes4.view_of_mut(), n_chunk, { ci, mut slice =>
+            let base = ci * n_chunk
+            let ok = true
+            for k in 0..slice.len() {
+                let n = read_bvh4_node(data, BLMS_HEADER_BYTES + (base + k) * BLMS_NODE_BYTES)
+                if !valid_node_slots(n, hdr.node_count, hdr.leaf_count) {
+                    ok = false
+                }
+                slice[k] = n
+            }
+            if !ok { slice[0].valid_mask = 16 }
+        })
+        let ci: u64 = 0
+        while ci < hdr.node_count {
+            if nodes4[ci].valid_mask > 15 {
+                fail bloodhound.error.parse_err("blmesh: invalid node descriptor")
+            }
+            ci += n_chunk
+        }
+        validate_bvh4_tree(hdr.root_ref, nodes4.view_of())?
+    }
+    if hdr.leaf_count > 0 {
+        std.tasks.par_for_chunks_mut(mut leaf_quads.view_of_mut(), l_chunk, { ci, mut slice =>
+            let base = ci * l_chunk
+            for k in 0..slice.len() {
+                slice[k] = read_tri_quad4(data, hdr.leaf_base + (base + k) * BLMS_QUAD_BYTES)
+            }
+        })
+    }
+    VisibilityMesh {
+        tri_count: hdr.tri_count,
+        root_bounds: hdr.root_bounds,
+        root_ref: hdr.root_ref,
+        nodes4: move nodes4,
+        leaf_quads: move leaf_quads,
+    }
+}
+
+/// Write a prebuilt `VisibilityMesh` cache to `path` (`.blmesh`).
+pub fn VisibilityMesh.save_cache(mesh: VisibilityMesh, path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let encoded = mesh.encode_cache()
+    try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blmesh: write failed: ${path}" }
+    }
+}
+
+/// Load a prebuilt `VisibilityMesh` cache from `path` via read-only mmap.
+pub fn VisibilityMesh.load_cache(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.parse_err("blmesh: open failed: ${path}")
+    }
+    let res = try VisibilityMesh.from_cache_bytes(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+/// Load a prebuilt `VisibilityMesh` cache from `path` via read-only mmap and parallel decode.
+pub fn VisibilityMesh.load_cache_par(path: str) -> VisibilityMesh needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.parse_err("blmesh: open failed: ${path}")
+    }
+    let res = try VisibilityMesh.from_cache_bytes_par(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+// ── Exact conservative volumetric shaft occlusion (zero false negatives) ──
+
+const SHAFT_PLANE_MARGIN: f64 = 0.05
+const SHAFT_EDGE_MARGIN: f64 = 0.05
+const SHAFT_T_EPS: f64 = 1e-3
+const SHAFT_BARY_EPS: f64 = 1e-5
+const SHAFT_DET_EPS: f64 = 1e-4
+
+// Build an orthonormal camera basis looking from `target` toward `center`.
+priv struct Frustum2D {
+    tgt: [f64; 3]
+    right: [f64; 3]
+    up: [f64; 3]
+    fwd: [f64; 3]
+    u0: f64
+    v0: f64
+    du: f64
+    dv: f64
+    min_d: f64
+    max_d: f64
+    t_lo: f64
+    t_hi: f64
+    valid: bool
+}
+
+priv fn Frustum2D.from_box(lo: [f32; 3], hi: [f32; 3], target: [f32; 3]) -> Frustum2D {
+    let tgt: [f64; 3] = [target[0].to_f64(), target[1].to_f64(), target[2].to_f64()]
+    let ctr: [f64; 3] = [
+        0.5 * (lo[0].to_f64() + hi[0].to_f64()),
+        0.5 * (lo[1].to_f64() + hi[1].to_f64()),
+        0.5 * (lo[2].to_f64() + hi[2].to_f64()),
+    ]
+    let fv = vec3_sub_f64(ctr, tgt)
+    let flen = vec3_len_f64(fv)
+    let invalid = Frustum2D {
+        tgt, right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fwd: [0.0, 0.0, 1.0],
+        u0: 0.0, v0: 0.0, du: 0.0, dv: 0.0, min_d: 0.0, max_d: 0.0, t_lo: 0.0, t_hi: 0.0, valid: false,
+    }
+    if flen < 1.0 { return invalid }
+    let inv_f = 1.0 / flen
+    let fwd: [f64; 3] = [fv[0] * inv_f, fv[1] * inv_f, fv[2] * inv_f]
+    let ref_up: [f64; 3] = if std.f64.abs(fwd[2]) < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    let rv = vec3_cross_f64(fwd, ref_up)
+    let rlen = vec3_len_f64(rv)
+    if rlen < 1e-6 { return invalid }
+    let inv_r = 1.0 / rlen
+    let right: [f64; 3] = [rv[0] * inv_r, rv[1] * inv_r, rv[2] * inv_r]
+    let up = vec3_cross_f64(right, fwd)
+
+    let umin = std.f64.INFINITY
+    let umax = std.f64.NEG_INFINITY
+    let vmin = std.f64.INFINITY
+    let vmax = std.f64.NEG_INFINITY
+    let min_d = std.f64.INFINITY
+    let max_d = std.f64.NEG_INFINITY
+    for k in 0..8 {
+        let cf = box_corner(lo, hi, k)
+        let rel = vec3_sub_f64([cf[0].to_f64(), cf[1].to_f64(), cf[2].to_f64()], tgt)
+        let d = vec3_dot_f64(rel, fwd)
+        if d <= 1.0 { return invalid }
+        if d < min_d { min_d = d }
+        if d > max_d { max_d = d }
+        let u = vec3_dot_f64(rel, right) / d
+        let v = vec3_dot_f64(rel, up) / d
+        if u < umin { umin = u }
+        if u > umax { umax = u }
+        if v < vmin { vmin = v }
+        if v > vmax { vmax = v }
+    }
+    let t_lo = SHAFT_T_EPS * max_d
+    let t_hi = (1.0 - SHAFT_T_EPS) * min_d
+    if t_lo >= t_hi { return invalid }
+    // Slightly widen bounds to absorb any f64 projection rounding across all interior points.
+    let pad_u = 1e-6 * std.num.max(1.0, umax - umin)
+    let pad_v = 1e-6 * std.num.max(1.0, vmax - vmin)
+    let u0 = umin - pad_u
+    let v0 = vmin - pad_v
+    let u1 = umax + pad_u
+    let v1 = vmax + pad_v
+    Frustum2D {
+        tgt, right, up, fwd,
+        u0, v0, du: (u1 - u0) * 0.25, dv: (v1 - v0) * 0.25,
+        min_d, max_d, t_lo, t_hi, valid: true,
+    }
+}
+
+// Conservative 4x4 (16-bit) coverage of a triangle on `fr` using affine edge tests.
+// A tile bit is set ONLY when ALL 4 corners of that tile hit the triangle strictly
+// inside all 3 edges (margin SHAFT_EDGE_MARGIN), strictly off the plane (SHAFT_PLANE_MARGIN),
+// and strictly between `target` and the nearest point of the observer box (`t_lo < t < t_hi`).
+priv fn tri_tile_mask16(fr: Frustum2D, t: TriEdge, needed: u32) -> u32 {
+    if needed == 0 { return 0 }
+    let v0: [f64; 3] = [t.v0x.to_f64(), t.v0y.to_f64(), t.v0z.to_f64()]
+    let e1: [f64; 3] = [t.e1x.to_f64(), t.e1y.to_f64(), t.e1z.to_f64()]
+    let e2: [f64; 3] = [t.e2x.to_f64(), t.e2y.to_f64(), t.e2z.to_f64()]
+    let e3: [f64; 3] = vec3_sub_f64(e2, e1)
+    let n = vec3_cross_f64(e1, e2)
+    let n_len = vec3_len_f64(n)
+    if n_len < 1e-6 { return 0 }
+
+    let s_vec = vec3_sub_f64(fr.tgt, v0)
+    let s_t = vec3_dot_f64(s_vec, n)
+    let min_plane_s = SHAFT_PLANE_MARGIN * n_len
+    if std.f64.abs(s_t) <= min_plane_s { return 0 }
+    // Ensure triangle can intersect strictly between target and box
+    let inv_n = SHAFT_EDGE_MARGIN / n_len
+    let m_u = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e2) * inv_n)
+    let m_v = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e1) * inv_n)
+    let m_w = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e3) * inv_n)
+    if m_u + m_v + m_w >= 1.0 { return 0 }
+
+    // Evaluate all 25 grid vertices (5x5) once, then mark tiles whose 4 corners all pass.
+    let ok: [bool; 25] = [false; 25]
+    let any_ok = false
+    let t_pos = s_t > 0.0
+    for gy in 0..5 {
+        let vp = fr.v0 + gy.to_f64() * fr.dv
+        for gx in 0..5 {
+            let up_val = fr.u0 + gx.to_f64() * fr.du
+            let dir: [f64; 3] = [
+                fr.fwd[0] + up_val * fr.right[0] + vp * fr.up[0],
+                fr.fwd[1] + up_val * fr.right[1] + vp * fr.up[1],
+                fr.fwd[2] + up_val * fr.right[2] + vp * fr.up[2],
+            ]
+            // Ray from target: Q = tgt + dist * dir. Must cross plane strictly in (t_lo, t_hi).
+            let denom = vec3_dot_f64(dir, n)
+            if t_pos {
+                if denom >= -1e-12 { continue }
+            } else {
+                if denom <= 1e-12 { continue }
+            }
+            let dist = -s_t / denom
+            if dist <= fr.t_lo || dist >= fr.t_hi { continue }
+            // Verify plane separation on the box side at nearest box distance >= min_d.
+            let rem = fr.min_d - dist
+            if std.f64.abs(rem * denom) <= min_plane_s { continue }
+            // Also verify Möller–Trumbore det magnitude for the ray from P = tgt + min_d * dir to tgt.
+            let dir_len_check = std.f64.abs(denom) * fr.min_d
+            if dir_len_check < SHAFT_DET_EPS { continue }
+
+            let p = vec3_cross_f64(dir, e2)
+            let det = vec3_dot_f64(e1, p)
+            if std.f64.abs(det) < 1e-12 { continue }
+            let inv_det = 1.0 / det
+            let u = vec3_dot_f64(s_vec, p) * inv_det
+            if u < m_u || u > 1.0 - m_v - m_w { continue }
+            let q = vec3_cross_f64(s_vec, e1)
+            let v = vec3_dot_f64(dir, q) * inv_det
+            if v < m_v || (1.0 - u - v) < m_w { continue }
+            ok[gy * 5 + gx] = true
+            any_ok = true
+        }
+    }
+    if !any_ok { return 0 }
+    let mask: u32 = 0
+    for gy in 0..4 {
+        let r0 = gy * 5
+        let r1 = r0 + 5
+        for gx in 0..4 {
+            let bit = 1u32 << (gy * 4 + gx).to_u32()
+            if (needed & bit) != 0 && ok[r0 + gx] && ok[r0 + gx + 1] && ok[r1 + gx] && ok[r1 + gx + 1] {
+                mask |= bit
+            }
+        }
+    }
+    mask
+}
+
+@inline(always)
+priv fn vec3_sub_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@inline(always)
+priv fn vec3_dot_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline(always)
+priv fn vec3_cross_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+@inline(always)
+priv fn vec3_len_f64(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+}
+
+@inline(always)
+priv fn box_corner(lo: [f32; 3], hi: [f32; 3], idx: u64) -> [f32; 3] {
+    [
+        if (idx & 1) != 0 { hi[0] } else { lo[0] },
+        if (idx & 2) != 0 { hi[1] } else { lo[1] },
+        if (idx & 4) != 0 { hi[2] } else { lo[2] },
+    ]
+}
+
+@inline(always)
+priv fn tri_from_id(mesh: VisibilityMesh, tri_id: u32) -> TriEdge {
+    let hu = tri_id.to_u64()
+    mesh.leaf_quads[hu >> 2].get(hu & 3)
+}
+
+@inline(always)
+priv fn shaft_tri_blocks_box(
+    t: TriEdge,
+    box_lo: [f32; 3],
+    box_hi: [f32; 3],
+    target: [f32; 3],
+) -> bool {
+    let v0: [f64; 3] = [t.v0x.to_f64(), t.v0y.to_f64(), t.v0z.to_f64()]
+    let e1: [f64; 3] = [t.e1x.to_f64(), t.e1y.to_f64(), t.e1z.to_f64()]
+    let e2: [f64; 3] = [t.e2x.to_f64(), t.e2y.to_f64(), t.e2z.to_f64()]
+    let e3: [f64; 3] = vec3_sub_f64(e2, e1)
+    let n = vec3_cross_f64(e1, e2)
+    let n_len = vec3_len_f64(n)
+    if n_len < 1e-6 { return false }
+
+    let tgt: [f64; 3] = [target[0].to_f64(), target[1].to_f64(), target[2].to_f64()]
+    let s_t = vec3_dot_f64(vec3_sub_f64(tgt, v0), n)
+    let min_plane_s = SHAFT_PLANE_MARGIN * n_len
+    if std.f64.abs(s_t) <= min_plane_s { return false }
+    let t_pos = s_t > 0.0
+
+    // Perpendicular distance to each edge converted to barycentric margins.
+    // All 3 constraints are affine in the projected plane point Q(P), so checking
+    // the 8 corners of the convex box proves containment for every interior point.
+    let inv_n = SHAFT_EDGE_MARGIN / n_len
+    let m_u = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e2) * inv_n)
+    let m_v = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e1) * inv_n)
+    let m_w = std.num.max(SHAFT_BARY_EPS, vec3_len_f64(e3) * inv_n)
+    if m_u + m_v + m_w >= 1.0 { return false }
+
+    for k in 0..8 {
+        let cf = box_corner(box_lo, box_hi, k)
+        let c: [f64; 3] = [cf[0].to_f64(), cf[1].to_f64(), cf[2].to_f64()]
+        let s = vec3_sub_f64(c, v0)
+        let s_c = vec3_dot_f64(s, n)
+        if t_pos {
+            if s_c >= -min_plane_s { return false }
+        } else {
+            if s_c <= min_plane_s { return false }
+        }
+        let d = vec3_sub_f64(tgt, c)
+        let p = vec3_cross_f64(d, e2)
+        let det = vec3_dot_f64(e1, p)
+        if std.f64.abs(det) < SHAFT_DET_EPS { return false }
+        let inv_det = 1.0 / det
+        let u = vec3_dot_f64(s, p) * inv_det
+        if u < m_u || u > 1.0 - m_v - m_w { return false }
+        let q = vec3_cross_f64(s, e1)
+        let v = vec3_dot_f64(d, q) * inv_det
+        if v < m_v || (1.0 - u - v) < m_w { return false }
+        let dist = vec3_dot_f64(e2, q) * inv_det
+        if dist <= SHAFT_T_EPS || dist >= 1.0 - SHAFT_T_EPS { return false }
+    }
+    true
+}
+
+/// Exact conservative test: returns `true` ONLY when triangle `tri_id` provably
+/// occludes every segment from any point inside `[box_lo, box_hi]` to `target`.
+pub fn VisibilityMesh.tri_occludes_box_to_point(
+    mesh: VisibilityMesh,
+    tri_id: u32,
+    box_lo: [f32; 3],
+    box_hi: [f32; 3],
+    target: [f32; 3],
+) -> bool {
+    let hu = tri_id.to_u64()
+    if (hu >> 2) >= mesh.leaf_quads.len() { return false }
+    shaft_tri_blocks_box(mesh.leaf_quads[hu >> 2].get(hu & 3), box_lo, box_hi, target)
+}
+
+@inline(always)
+priv fn cache_insert_blocker(
+    mut cache: [u32; 32],
+    mut cache_len: u64,
+    tri_id: u32,
+) {
+    // Move-to-front on hit so consecutive Morton targets behind the same wall hit slot 0.
+    for k in 0..cache_len {
+        if cache[k] == tri_id {
+            if k > 0 {
+                let i = k
+                while i > 0 {
+                    cache[i] = cache[i - 1]
+                    i -= 1
+                }
+                cache[0] = tri_id
+            }
+            return
+        }
+    }
+    let end = if cache_len < 32 { cache_len } else { 31 }
+    let i = end
+    while i > 0 {
+        cache[i] = cache[i - 1]
+        i -= 1
+    }
+    cache[0] = tri_id
+    if cache_len < 32 { cache_len += 1 }
+}
+
+@inline(always)
+priv fn ray_plane_t(t: TriEdge, a: [f32; 3], b: [f32; 3]) -> f32 {
+    let e1x = t.e1x; let e1y = t.e1y; let e1z = t.e1z
+    let e2x = t.e2x; let e2y = t.e2y; let e2z = t.e2z
+    let nx = e1y * e2z - e1z * e2y
+    let ny = e1z * e2x - e1x * e2z
+    let nz = e1x * e2y - e1y * e2x
+    let dx = b[0] - a[0]; let dy = b[1] - a[1]; let dz = b[2] - a[2]
+    let denom = dx * nx + dy * ny + dz * nz
+    if std.f32.abs(denom) < 1e-8 { return -1.0 }
+    ((t.v0x - a[0]) * nx + (t.v0y - a[1]) * ny + (t.v0z - a[2]) * nz) / denom
+}
+
+@inline(always)
+priv fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+priv fn box_occludes_rec(
+    mesh: VisibilityMesh,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    target: [f32; 3],
+    mut cache: [u32; 32],
+    mut cache_len: u64,
+    depth: u32,
+    max_depth: u32,
+) -> bool {
+    // 1. Try recently proven blockers in MTF order (slot 0 hits most consecutive targets).
+    for k in 0..cache_len {
+        let tid = cache[k]
+        if shaft_tri_blocks_box(tri_from_id(mesh, tid), lo, hi, target) {
+            if k > 0 { cache_insert_blocker(mut cache, mut cache_len, tid) }
+            return true
+        }
+    }
+
+    // 2. Raycast from box center. An unoccluded ray immediately proves visibility.
+    let center: [f32; 3] = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (lo[2] + hi[2]),
+    ]
+    let chit = mesh.find_occluder_tri(center, target)
+    if chit < 0 { return false }
+    let ctid = chit.to_u32()
+    if shaft_tri_blocks_box(tri_from_id(mesh, ctid), lo, hi, target) {
+        cache_insert_blocker(mut cache, mut cache_len, ctid)
+        return true
+    }
+
+    let tried: [u32; 24] = [EMPTY_CHILD; 24]
+    tried[0] = ctid
+    let ntried: u64 = 1
+    let degenerate = lo[0] == hi[0] && lo[1] == hi[1] && lo[2] == hi[2]
+    if degenerate { return false }
+
+    // 3. Test all 8 box corners: any clear corner exits immediately as visible;
+    //    any single triangle that blocks all 8 corners proves occlusion and enters MTF cache.
+    for k in 0..8 {
+        let corner = box_corner(lo, hi, k)
+        let hit = mesh.find_occluder_tri(corner, target)
+        if hit < 0 { return false }
+        let tid = hit.to_u32()
+        let seen = for j in 0..ntried {
+            if tried[j] == tid { break true }
+        } else { false }
+        if !seen {
+            if shaft_tri_blocks_box(tri_from_id(mesh, tid), lo, hi, target) {
+                cache_insert_blocker(mut cache, mut cache_len, tid)
+                return true
+            }
+            if ntried < 24 {
+                tried[ntried] = tid
+                ntried += 1
+            }
+        }
+    }
+
+    // 4. Interval-splitting multi-layer search along center->target to find large walls
+    //    hidden behind smaller foreground/midground triangles regardless of BVH traversal order.
+    let seg_len = vec3_len_f64(vec3_sub_f64(
+        [target[0].to_f64(), target[1].to_f64(), target[2].to_f64()],
+        [center[0].to_f64(), center[1].to_f64(), center[2].to_f64()],
+    ))
+    let t_gap: f32 = if seg_len > 1.0 { (1.0 / seg_len).to_f32() } else { 0.01 }
+    let t_min_gap = if t_gap > 0.002 { t_gap } else { 0.002 }
+    let stack_lo: [f32; 16] = [0.0; 16]
+    let stack_hi: [f32; 16] = [0.0; 16]
+    let sp: u64 = 0
+    let ct = ray_plane_t(tri_from_id(mesh, ctid), center, target)
+    if ct > 0.0 && ct < 1.0 {
+        if 1.0 - (ct + t_min_gap) > 0.02 {
+            stack_lo[sp] = ct + t_min_gap; stack_hi[sp] = 1.0; sp += 1
+        }
+        if (ct - t_min_gap) > 0.02 {
+            stack_lo[sp] = 0.0; stack_hi[sp] = ct - t_min_gap; sp += 1
+        }
+    }
+    let probes: u32 = 0
+    while sp > 0 && probes < 20 {
+        sp -= 1
+        let ta = stack_lo[sp]
+        let tb = stack_hi[sp]
+        let pa = lerp3(center, target, ta)
+        let pb = lerp3(center, target, tb)
+        let hk = mesh.find_occluder_tri(pa, pb)
+        probes += 1
+        if hk < 0 { continue }
+        let tid = hk.to_u32()
+        let seen = for j in 0..ntried {
+            if tried[j] == tid { break true }
+        } else { false }
+        if !seen {
+            if shaft_tri_blocks_box(tri_from_id(mesh, tid), lo, hi, target) {
+                cache_insert_blocker(mut cache, mut cache_len, tid)
+                return true
+            }
+            if ntried < 24 {
+                tried[ntried] = tid
+                ntried += 1
+            }
+        }
+        let ht = ray_plane_t(tri_from_id(mesh, tid), pa, pb)
+        if ht > 0.0 && ht < 1.0 {
+            let tg = ta + (tb - ta) * ht
+            if tb - (tg + t_min_gap) > 0.02 && sp < 16 {
+                stack_lo[sp] = tg + t_min_gap; stack_hi[sp] = tb; sp += 1
+            }
+            if (tg - t_min_gap) - ta > 0.02 && sp < 16 {
+                stack_lo[sp] = ta; stack_hi[sp] = tg - t_min_gap; sp += 1
+            }
+        }
+    }
+
+    // 5. Exact conservative 4x4 perspective tile cover across all discovered blockers
+    //    plus cached row blockers (handles multi-triangle/multi-wall occluders with 0 FN).
+    let fr = Frustum2D.from_box(lo, hi, target)
+    if fr.valid {
+        let needed: u32 = 0xFFFF
+        for j in 0..ntried {
+            let m = tri_tile_mask16(fr, tri_from_id(mesh, tried[j]), needed)
+            needed &= (0xFFFF ^ m)
+            if needed == 0 { return true }
+        }
+        for k in 0..cache_len {
+            let m = tri_tile_mask16(fr, tri_from_id(mesh, cache[k]), needed)
+            needed &= (0xFFFF ^ m)
+            if needed == 0 { return true }
+        }
+    }
+
+    // 6. Optional bounded subdivision along the longest box axis.
+    if depth >= max_depth { return false }
+    let dx = hi[0] - lo[0]
+    let dy = hi[1] - lo[1]
+    let dz = hi[2] - lo[2]
+    let max_ext = std.num.max(dx, std.num.max(dy, dz))
+    if max_ext < 0.5 { return false }
+    let axis: u64 = if dx >= dy && dx >= dz { 0 } else if dy >= dz { 1 } else { 2 }
+    let mid = 0.5 * (lo[axis] + hi[axis])
+    let lhi = hi
+    lhi[axis] = mid
+    let rlo = lo
+    rlo[axis] = mid
+    if !box_occludes_rec(mesh, lo, lhi, target, mut cache, mut cache_len, depth + 1, max_depth) {
+        return false
+    }
+    box_occludes_rec(mesh, rlo, hi, target, mut cache, mut cache_len, depth + 1, max_depth)
+}
+
+/// Exact conservative proof that EVERY segment from `[box_lo, box_hi]` to `target`
+/// is occluded by `mesh`. Returns `false` if any ray is visible or unprovable.
+pub fn VisibilityMesh.box_occludes_point_with(
+    mesh: VisibilityMesh,
+    box_lo: [f32; 3],
+    box_hi: [f32; 3],
+    target: [f32; 3],
+    mut cache: [u32; 32],
+    mut cache_len: u64,
+    max_depth: u32,
+) -> bool {
+    if mesh.root_ref == EMPTY_CHILD { return false }
+    box_occludes_rec(mesh, box_lo, box_hi, target, mut cache, mut cache_len, 0, max_depth)
+}
+
 /// Return any blocking triangle packed as `(leaf_id << 2) | lane`, or `-1`
 /// if unobstructed. The ID refers to this mesh's packed leaves.
 pub fn VisibilityMesh.find_occluder_tri(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> i32 {

@@ -284,3 +284,136 @@ test "skewed meshes preserve leaf membership across both builders" {
         assert vis.is_occluded(a, b)
     }
 }
+
+priv fn same_visibility_mesh(a: VisibilityMesh, b: VisibilityMesh) -> bool {
+    if a.tri_count != b.tri_count || a.root_ref != b.root_ref { return false }
+    if a.nodes4.len() != b.nodes4.len() || a.leaf_quads.len() != b.leaf_quads.len() { return false }
+    for i in 0..3 {
+        if std.f32.to_bits(a.root_bounds.min[i]) != std.f32.to_bits(b.root_bounds.min[i]) { return false }
+        if std.f32.to_bits(a.root_bounds.max[i]) != std.f32.to_bits(b.root_bounds.max[i]) { return false }
+    }
+    for i in 0..a.nodes4.len() {
+        let x = a.nodes4[i]
+        let y = b.nodes4[i]
+        if x.valid_mask != y.valid_mask { return false }
+        for k in 0..4 {
+            if x.child[k] != y.child[k] { return false }
+            if std.f32.to_bits(x.min_x[k]) != std.f32.to_bits(y.min_x[k]) { return false }
+            if std.f32.to_bits(x.max_x[k]) != std.f32.to_bits(y.max_x[k]) { return false }
+            if std.f32.to_bits(x.min_y[k]) != std.f32.to_bits(y.min_y[k]) { return false }
+            if std.f32.to_bits(x.max_y[k]) != std.f32.to_bits(y.max_y[k]) { return false }
+            if std.f32.to_bits(x.min_z[k]) != std.f32.to_bits(y.min_z[k]) { return false }
+            if std.f32.to_bits(x.max_z[k]) != std.f32.to_bits(y.max_z[k]) { return false }
+        }
+    }
+    for i in 0..a.leaf_quads.len() {
+        let x = a.leaf_quads[i]
+        let y = b.leaf_quads[i]
+        for k in 0..4 {
+            if std.f32.to_bits(x.v0x[k]) != std.f32.to_bits(y.v0x[k]) { return false }
+            if std.f32.to_bits(x.v0y[k]) != std.f32.to_bits(y.v0y[k]) { return false }
+            if std.f32.to_bits(x.v0z[k]) != std.f32.to_bits(y.v0z[k]) { return false }
+            if std.f32.to_bits(x.e1x[k]) != std.f32.to_bits(y.e1x[k]) { return false }
+            if std.f32.to_bits(x.e1y[k]) != std.f32.to_bits(y.e1y[k]) { return false }
+            if std.f32.to_bits(x.e1z[k]) != std.f32.to_bits(y.e1z[k]) { return false }
+            if std.f32.to_bits(x.e2x[k]) != std.f32.to_bits(y.e2x[k]) { return false }
+            if std.f32.to_bits(x.e2y[k]) != std.f32.to_bits(y.e2y[k]) { return false }
+            if std.f32.to_bits(x.e2z[k]) != std.f32.to_bits(y.e2z[k]) { return false }
+        }
+    }
+    true
+}
+
+test "blmesh cache round-trips bit-exactly and rejects corrupt inputs" {
+    let empty = VisibilityMesh.build(Mesh.empty())
+    let empty_bytes = empty.encode_cache()
+    let empty_back = VisibilityMesh.from_cache_bytes(empty_bytes.view_of())?
+    assert same_visibility_mesh(empty, empty_back)
+
+    let mesh = wall_strip(2304)
+    let id = mesh.vertices.len().to_u32()
+    mesh.vertices.push([0.0, 0.0, 64.0])
+    mesh.vertices.push([256.0, 0.0, 64.0])
+    mesh.vertices.push([0.0, 256.0, 64.0])
+    mesh.triangles.push([id, id + 1, id + 2])
+    let vis = VisibilityMesh.build(mesh)
+    let encoded = vis.encode_cache()
+    let decoded = VisibilityMesh.from_cache_bytes(encoded.view_of())?
+    assert same_visibility_mesh(vis, decoded)
+    provide { std.tasks.PoolTasks } {
+        let decoded_par = VisibilityMesh.from_cache_bytes_par(encoded.view_of())?
+        assert same_visibility_mesh(vis, decoded_par)
+    }
+
+    // Check query parity across rays, occluder IDs, floor, and intersects_box
+    for i in 0..64 {
+        let y = (i % 17).to_f32() * 10.0 + 1.0
+        let a: [f32; 3] = [-1.0, y, 1.0]
+        let b: [f32; 3] = [1.0, y, 1.0]
+        assert decoded.is_occluded(a, b) == vis.is_occluded(a, b)
+        assert decoded.find_occluder_tri(a, b) == vis.find_occluder_tri(a, b)
+        assert decoded.floor(1.0, y, 0.0, 72.0) == vis.floor(1.0, y, 0.0, 72.0)
+        assert decoded.intersects_box([0.0, y, 0.0], [1.0, y + 1.0, 2.0]) == vis.intersects_box([0.0, y, 0.0], [1.0, y + 1.0, 2.0])
+    }
+
+    // Reject bad magic, bad version, truncation, trailing bytes, bad root, bad child, bad mask
+    let bad_magic = encoded.clone()
+    bad_magic[0] = 88
+    assert (try VisibilityMesh.from_cache_bytes(bad_magic.view_of())) is .Err(_)
+
+    let bad_ver = encoded.clone()
+    bad_ver[4] = 99
+    assert (try VisibilityMesh.from_cache_bytes(bad_ver.view_of())) is .Err(_)
+
+    assert (try VisibilityMesh.from_cache_bytes(encoded.view_of()[0..10])) is .Err(_)
+    assert (try VisibilityMesh.from_cache_bytes(encoded.view_of()[0..encoded.len() - 1])) is .Err(_)
+
+    let trailing = encoded.clone()
+    trailing.push(0)
+    assert (try VisibilityMesh.from_cache_bytes(trailing.view_of())) is .Err(_)
+
+    let bad_root = encoded.clone()
+    bad_root[16] = 0xFF
+    bad_root[17] = 0xFF
+    bad_root[18] = 0xFF
+    bad_root[19] = 0x7F
+    assert (try VisibilityMesh.from_cache_bytes(bad_root.view_of())) is .Err(_)
+
+    let bad_mask = encoded.clone()
+    bad_mask[BLMS_HEADER_BYTES + 112] = 16
+    assert (try VisibilityMesh.from_cache_bytes(bad_mask.view_of())) is .Err(_)
+
+    let bad_child = encoded.clone()
+    bad_child[BLMS_HEADER_BYTES + 96] = 0xFF
+    bad_child[BLMS_HEADER_BYTES + 97] = 0xFF
+    bad_child[BLMS_HEADER_BYTES + 98] = 0xFF
+    bad_child[BLMS_HEADER_BYTES + 99] = 0x7F
+    assert (try VisibilityMesh.from_cache_bytes(bad_child.view_of())) is .Err(_)
+    provide { std.tasks.PoolTasks } {
+        assert (try VisibilityMesh.from_cache_bytes_par(bad_mask.view_of())) is .Err(_)
+        assert (try VisibilityMesh.from_cache_bytes_par(bad_child.view_of())) is .Err(_)
+    }
+
+    // Reject active valid_mask slot pointing to EMPTY_CHILD (0xFFFF_FFFF)
+    let bad_empty_slot = encoded.clone()
+    bad_empty_slot[BLMS_HEADER_BYTES + 112] = 0x0F
+    bad_empty_slot[BLMS_HEADER_BYTES + 96] = 0xFF
+    bad_empty_slot[BLMS_HEADER_BYTES + 97] = 0xFF
+    bad_empty_slot[BLMS_HEADER_BYTES + 98] = 0xFF
+    bad_empty_slot[BLMS_HEADER_BYTES + 99] = 0xFF
+    assert (try VisibilityMesh.from_cache_bytes(bad_empty_slot.view_of())) is .Err(_)
+    provide { std.tasks.PoolTasks } {
+        assert (try VisibilityMesh.from_cache_bytes_par(bad_empty_slot.view_of())) is .Err(_)
+    }
+
+    // Reject cyclic BVH4 node (root node[0].child[0] = 0)
+    let cyclic = encoded.clone()
+    cyclic[BLMS_HEADER_BYTES + 96] = 0
+    cyclic[BLMS_HEADER_BYTES + 97] = 0
+    cyclic[BLMS_HEADER_BYTES + 98] = 0
+    cyclic[BLMS_HEADER_BYTES + 99] = 0
+    assert (try VisibilityMesh.from_cache_bytes(cyclic.view_of())) is .Err(_)
+    provide { std.tasks.PoolTasks } {
+        assert (try VisibilityMesh.from_cache_bytes_par(cyclic.view_of())) is .Err(_)
+    }
+}

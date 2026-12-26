@@ -199,3 +199,125 @@ test "directional shadow caches allocate nothing inside the ray loop" {
     trace_without_allocations(lines, mesh, eye, mut flags.view_of_mut())
     assert flags[0] == 1
 }
+
+@budget(max_heap_allocs: 0)
+priv fn trace_pvs_without_allocations(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    row: [u64],
+    mut flags: [u8],
+) {
+    trace_eye_pvs(lines, mesh, eye, lines.half_cos, [], 1, row, mut flags)
+}
+
+test "volumetric PVS matches brute-force control, handles fallbacks, and caches cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let nav = control_nav()
+        let mesh = control_wall()
+        let params = Params.default()
+        let pvs = MapControlPvs.build(nav, mesh, params)
+        assert pvs.area_count == nav.areas.len()
+        assert pvs.total_pairs == nav.areas.len() * nav.areas.len()
+        assert pvs.culled_stand_pairs > 0
+        assert pvs.culled_crouch_pairs > 0
+
+        // Round-trip .blpvs cache and verify bit-exact equality
+        let encoded = pvs.encode_cache()
+        let decoded = MapControlPvs.from_cache_bytes(encoded.view_of())?
+        assert decoded.area_count == pvs.area_count
+        assert decoded.row_words == pvs.row_words
+        assert decoded.nav_sig == pvs.nav_sig
+        assert decoded.mesh_sig == pvs.mesh_sig
+        assert decoded.culled_stand_pairs == pvs.culled_stand_pairs
+        assert decoded.culled_crouch_pairs == pvs.culled_crouch_pairs
+        assert decoded.stand_bits == pvs.stand_bits
+        assert decoded.crouch_bits == pvs.crouch_bits
+
+        // Reject corrupt .blpvs buffers
+        let bad_magic = encoded.clone()
+        bad_magic[0] = 88
+        assert (try MapControlPvs.from_cache_bytes(bad_magic.view_of())) is .Err(_)
+        let bad_ver = encoded.clone()
+        bad_ver[4] = 99
+        assert (try MapControlPvs.from_cache_bytes(bad_ver.view_of())) is .Err(_)
+        assert (try MapControlPvs.from_cache_bytes(encoded.view_of()[0..12])) is .Err(_)
+        assert (try MapControlPvs.from_cache_bytes(encoded.view_of()[0..encoded.len() - 1])) is .Err(_)
+        let trailing = encoded.clone()
+        trailing.push(0)
+        assert (try MapControlPvs.from_cache_bytes(trailing.view_of())) is .Err(_)
+
+        // Reject non-zero padding bits in last word of a row (133 % 64 = 5 -> bit 5 is padding)
+        let bad_pad = encoded.clone()
+        let last_word_off = BLPV_HEADER_BYTES + pvs.area_count * BLPV_BOX_BYTES * 2 + (pvs.row_words - 1) * 8
+        bad_pad[last_word_off] |= 0x20
+        assert (try MapControlPvs.from_cache_bytes(bad_pad.view_of())) is .Err(_)
+
+        // Standing, crouched, airborne (outside obs_box), and smoke observers
+        let a = control_observer(64.0, 0.0, Team.Ct, .Some(0.0))
+        let b = control_observer(192.0, 64.0, Team.T, .Some(180.0))
+        b.crouched = true
+        let air = Observer { pos: [64.0, 0.0, 120.0], team: Team.Ct, crouched: false, blind: false, yaw: .Some(0.0) }
+        let obs: [Observer; 3] = [a, b, air]
+        let smokes: [Occluder; 1] = [Occluder { center: [128.0, 0.0, 48.0], radius: 32.0 }]
+
+        assert same_control(
+            raycast_control_pvs(nav, mesh, decoded, obs, smokes, params),
+            raycast_control(nav, mesh, obs, smokes, params),
+        )
+        assert same_control(
+            vision_control_pvs(nav, mesh, decoded, obs, smokes, params),
+            vision_control(nav, mesh, obs, smokes, params),
+        )
+
+        // Zero-allocation inner loop
+        let lines = prepare_sight_lines(nav, params, false)
+        let eye = prepare_eye(a, params)
+        let flags: Vec<u8> = []
+        flags.resize_u8(nav.areas.len(), 0)
+        let row = pvs_row_for(decoded, nav, a, eye.pos)
+        assert row is .Some(_)
+        if row is .Some(bits) {
+            trace_pvs_without_allocations(lines, mesh, eye, bits, mut flags.view_of_mut())
+        }
+        assert flags[1] == 1
+
+        // Mismatched target_height must fall back soundly
+        let diff_p = Params.default()
+        diff_p.target_height = 60.0
+        assert same_control(
+            raycast_control_pvs(nav, mesh, decoded, obs, smokes, diff_p),
+            raycast_control(nav, mesh, obs, smokes, diff_p),
+        )
+
+        // Batch PVS parity
+        let ticks: Vec<TickControlInput> = [
+            TickControlInput { observers: [a, b], occluders: [smokes[0]] },
+            TickControlInput { observers: [a, air], occluders: [] },
+            TickControlInput { observers: [b], occluders: [] },
+        ]
+        let rc_ref = raycast_control_batch(nav, mesh, ticks.view_of(), params)
+        let rc_pvs = raycast_control_batch_pvs(nav, mesh, decoded, ticks.view_of(), params)
+        let vc_ref = vision_control_batch(nav, mesh, ticks.view_of(), params)
+        let vc_pvs = vision_control_batch_pvs(nav, mesh, decoded, ticks.view_of(), params)
+        for i in 0..ticks.len() {
+            assert same_control(rc_pvs[i], rc_ref[i])
+            assert same_control(vc_pvs[i], vc_ref[i])
+        }
+
+        // max_distance PVS + shorter query max_distance
+        let dist_p = Params.default()
+        dist_p.max_distance = .Some(180.0)
+        let pvs_d = MapControlPvs.build(nav, mesh, dist_p)
+        assert same_control(
+            raycast_control_pvs(nav, mesh, pvs_d, obs, [], dist_p),
+            raycast_control(nav, mesh, obs, [], dist_p),
+        )
+        let shorter = dist_p
+        shorter.max_distance = .Some(100.0)
+        assert same_control(
+            raycast_control_pvs(nav, mesh, pvs_d, obs, [], shorter),
+            raycast_control(nav, mesh, obs, [], shorter),
+        )
+    }
+}
