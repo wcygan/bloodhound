@@ -102,7 +102,18 @@ With **cross-demo PGO** (trained strictly on Nuke, benchmarked on Mirage), cold 
 
 ---
 
-## Quickstart
+## Use Bloodhound as a library
+
+From a standalone Blood package, add the library at a tested GitHub commit. Blood 0.0.19 resolves `snappy` automatically.
+
+```sh
+blood pkg add github:wcygan/bloodhound@decbcf718b75e3dfe0e8890469e4c755e40cb3fa \
+  --path=lib --name=bloodhound --caps=Fs --caps=Scheduler
+```
+
+Keep `package.blood` and `package.lock` together. The [example application](examples/github/main.blood) supplies the task pool, maps a demo and reads match data through `bloodhound.demo.parse_match`. Run the [GitHub integration test](examples/README.md) to verify the pin independently of the local workspace.
+
+## Use the CLI
 
 ```bash
 # Build & verify

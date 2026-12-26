@@ -1,8 +1,16 @@
 # Bloodhound (`bloodhound`)
 
-Bloodhound for CS2 is a Counter-Strike 2 demo parser and spatial analytics engine written from scratch in pure [Blood](https://github.com/anomalyco/blood) (`package.blood`, single dependency: `snappy`). It targets ~100× faster cold full-match parsing and 50–127× faster spatial queries than Rust `awpy 3.7.0`, with zero `unsafe` and 0-diff column-level output parity across all 15 datasets.
+Bloodhound for CS2 is a Counter-Strike 2 demo parser and spatial analytics engine written from scratch in pure [Blood](https://github.com/anomalyco/blood) (`lib/package.blood`, single external dependency: `snappy`). It targets ~100× faster cold full-match parsing and 50–127× faster spatial queries than Rust `awpy 3.7.0`, with zero `unsafe` and 0-diff column-level output parity across all 15 datasets.
 
 ---
+
+## CLI and library
+
+For dependency setup, version pinning, or changes to the package boundary, use [$bloodhound-library](.agents/skills/bloodhound-library/SKILL.md).
+
+- Build `cli.main` from the workspace root for command-line use. The CLI owns host services and the task pool.
+- Import `bloodhound` from `lib/` for application use. Keep executable entry points and service providers out of the library. External apps install their own task pool.
+- Run `./examples/test-github.sh [match.dem]` for integration changes. It checks a pinned GitHub revision independently of the workspace. See [examples](examples/README.md) for updates.
 
 ## Non-Negotiable Invariants
 
@@ -49,13 +57,15 @@ Bloodhound for CS2 is a Counter-Strike 2 demo parser and spatial analytics engin
 
 ### Module Map
 
+Library filenames below are relative to `lib/`. The executable lives in `cli/`.
+
 | Layer | Files | Responsibility |
 | --- | --- | --- |
 | **Wire & Bitstream** | `bits.blood`, `wire.blood`, `quantized.blood`, `field_path.blood` | Source 2 bit reader, protobuf wire decoding, quantized float decoding, fused Huffman `FieldPath` op table. |
 | **Schema & Entity State** | `serializer.blood`, `string_table.blood`, `tables.blood`, `entity.blood` | SendTable/serializer schema compilation, `instancebaseline` & string table tracking, 8-byte `FastField` descriptors, entity delta decode & O(1) bit-skips. |
 | **Demo & Datasets** | `demo.blood`, `datasets.blood`, `stats.blood`, `cache.blood`, `error.blood` | Parallel keyframe discovery, LPT worker scheduling, deterministic cross-segment merge, `DatasetMask`, 15 dataset schemas + SoA `Snapshots`, `player_stats`/`round_economy`, `BHND` v2 binary cache & `CacheView`. |
 | **Spatial Engine** | `nav.blood`, `geometry.blood`, `map_control.blood` | `.nav` parser + 32×32 spatial grid `find_area` + Morton ordering + CSR A* `find_path` + `AllPairsDist`; `.mesh` parser + parallel SAH BVH4 + 4-wide `f32x4` `TriQuad4` leaves + exact 8-slot `ShadowCache`; exact `raycast_control`, `vision_control`, and `reachability_control`. |
-| **CLI & Tests** | `main.blood`, `bits_tests.blood`, `spatial_tests.blood` | CLI entrypoints (`bench`, `bench-single`, `dump`, `bench-spatial`, `bench-cache`) and unit/budget tests. |
+| **CLI & Tests** | `cli/main.blood`, `bits_tests.blood`, `spatial_tests.blood` | CLI entrypoints (`bench`, `bench-single`, `dump`, `bench-spatial`, `bench-cache`) and unit/budget tests. |
 | **Benchmark Harness** | `bench/run.sh`, `bench/verify_parity.py`, `bench/awpy-oracle/` | End-to-end parity gate + multi-trial interleaved benchmark runner against pinned `awpy = "=3.7.0"`. |
 | **Brand Assets** | `BRANDING.md`, `assets/brand/` | Pixel-grid logo generator (`src/grid.py`, `src/build.py`), brand rules, and README intro media. |
 
@@ -63,7 +73,7 @@ Bloodhound for CS2 is a Counter-Strike 2 demo parser and spatial analytics engin
 
 ## Blood Toolchain & Dev Loop
 
-This is a store-backed Blood package (`.blood/` auto-syncs disk edits). Use `blood guide` for language laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for topic guides.
+This is a store-backed Blood workspace (`.blood/` auto-syncs disk edits). Use `blood guide` for language laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for topic guides.
 
 - **Inner loop:** edit `.blood` files, then run `blood test` (fast; checks touched tests and reachable code).
 - **Finish gate (required before claiming done):**

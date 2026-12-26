@@ -1,0 +1,23 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bloodhound"
+      url: "https://github.com/wcygan/bloodhound.git"
+      version: "0.1.0"
+      commit: "decbcf718b75e3dfe0e8890469e4c755e40cb3fa"
+      hash: "blake3:d612609cc7168be9a4a1d0b10391cf1b21bef82021aa070fd77033e635beb604"
+      path: "lib"
+      deps: ["snappy"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "snappy"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:726ef39ca49826c5cf5141a1085680fe9bc2918663dd71badff34fa722d85f98"
+      path: "pkg/snappy"
+    }
+  ]
+}

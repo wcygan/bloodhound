@@ -1,0 +1,6 @@
+Package {
+    name: "consumer"
+    version: "0.1.0"
+    entry: "consumer.main"
+    deps: [Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "decbcf718b75e3dfe0e8890469e4c755e40cb3fa", path: "lib" }, caps: [.Fs, .Scheduler] }]
+}
