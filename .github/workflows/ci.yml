@@ -1,0 +1,283 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_SHA256_LINUX_X86_64: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+  BLOOD_SHA256_MACOS_ARM64: "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.host }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            host: linux-x86_64
+            shlib_ext: so
+          - os: macos-15
+            host: macos-arm64
+            shlib_ext: dylib
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Detect optional workspace components
+        id: components
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_cabi=false
+          has_python=false
+          has_export=false
+          [[ -f cabi/package.blood ]] && has_cabi=true
+          [[ -f python/pyproject.toml ]] && has_python=true
+          [[ -f export/package.blood ]] && has_export=true
+          echo "has_cabi=$has_cabi" >> "$GITHUB_OUTPUT"
+          echo "has_python=$has_python" >> "$GITHUB_OUTPUT"
+          echo "has_export=$has_export" >> "$GITHUB_OUTPUT"
+          echo "Components: cabi=$has_cabi python=$has_python export=$has_export"
+
+      - name: Verify host platform and Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            echo "CPU cores: $(nproc)"
+            if [[ -r /proc/cpuinfo ]]; then
+              flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+              for feat in avx2 bmi2; do
+                if ! grep -qw "$feat" <<< "$flags"; then
+                  echo "::error::Linux x86-64-v3 CPU feature '$feat' not found (required by Blood 0.0.19 linux-x86_64)"
+                  exit 1
+                fi
+              done
+              echo "Verified x86-64-v3 features: avx2, bmi2"
+            fi
+            clang_bin=""
+            for cand in clang clang-20 clang-19 clang-18 clang-17 clang-16; do
+              if command -v "$cand" >/dev/null 2>&1; then
+                ver="$("$cand" --version | awk 'NR==1{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){split($i,a,"."); print a[1]; exit}}')"
+                if [[ -n "$ver" && "$ver" -ge 16 ]]; then
+                  clang_bin="$cand"
+                  break
+                fi
+              fi
+            done
+            if [[ -z "$clang_bin" ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang
+              clang_bin="clang"
+            fi
+            "$clang_bin" --version | head -n 1
+            echo "BLOOD_CC=$clang_bin" >> "$GITHUB_ENV"
+          else
+            echo "CPU cores: $(sysctl -n hw.ncpu)"
+            clang --version | head -n 1
+          fi
+
+      - name: Resolve pinned Blood checksum
+        id: blood_meta
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          case "$HOST" in
+            linux-x86_64) sha="$BLOOD_SHA256_LINUX_X86_64" ;;
+            macos-arm64)  sha="$BLOOD_SHA256_MACOS_ARM64" ;;
+            *) echo "::error::Unsupported host: $HOST"; exit 1 ;;
+          esac
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        id: blood_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.host }}-${{ steps.blood_meta.outputs.sha256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+          EXPECTED_SHA: ${{ steps.blood_meta.outputs.sha256 }}
+          CACHE_HIT: ${{ steps.blood_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          target_dir="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$target_dir/blood" || ! -s "$target_dir/std-store/sysroot.k2" ]]; then
+            tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/blood-install.XXXXXX")"
+            trap 'rm -rf "$tmp"' EXIT
+            archive="blood-${BLOOD_VERSION}-${HOST}.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            curl -fsSL "$base/$archive" -o "$tmp/$archive"
+            curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual_sha="$(sha256sum "$tmp/$archive" | awk '{print tolower($1)}')"
+            else
+              actual_sha="$(shasum -a 256 "$tmp/$archive" | awk '{print tolower($1)}')"
+            fi
+            if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+              echo "::error::SHA-256 mismatch for $archive (expected $EXPECTED_SHA, got $actual_sha)"
+              exit 1
+            fi
+            sums_sha="$(awk -v f="$archive" '$2 == f {print tolower($1)}' "$tmp/SHA256SUMS.txt")"
+            if [[ "$sums_sha" != "$EXPECTED_SHA" ]]; then
+              echo "::error::SHA256SUMS.txt mismatch for $archive (expected $EXPECTED_SHA, got $sums_sha)"
+              exit 1
+            fi
+
+            # Reject absolute paths and parent traversal entries before extraction.
+            if tar -tzf "$tmp/$archive" | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+              echo "::error::Unsafe path found inside $archive"
+              exit 1
+            fi
+
+            mkdir -p "$tmp/install" "$HOME/.blood/toolchains"
+            tar -xzf "$tmp/$archive" -C "$tmp/install"
+            if [[ ! -x "$tmp/install/blood" || ! -s "$tmp/install/std-store/sysroot.k2" ]]; then
+              echo "::error::Archive missing blood binary or std-store/sysroot.k2 at root"
+              exit 1
+            fi
+            rm -rf "$target_dir"
+            mv "$tmp/install" "$target_dir"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v$BLOOD_VERSION" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: |
+          blood --version
+          blood --version | grep -Fq "blood ${BLOOD_VERSION} "
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Check, test, and lint workspace
+        run: blood check && blood test && blood lint
+
+      - name: Build release CLI binary
+        run: |
+          blood build cli.main --opt 3 --lto thin -o ./bloodhound
+          ls -lh ./bloodhound
+          set +e
+          usage="$(./bloodhound 2>&1)"
+          rc=$?
+          set -e
+          echo "CLI no-args exit=$rc output=$usage"
+          if [[ "$rc" -ne 2 ]]; then
+            echo "::error::Expected exit code 2 with no arguments, got $rc"
+            exit 1
+          fi
+
+      - name: Build C ABI cdylib and header
+        if: steps.components.outputs.has_cabi == 'true'
+        shell: bash
+        env:
+          SHLIB_EXT: ${{ matrix.shlib_ext }}
+        run: |
+          set -euo pipefail
+          out="cabi/libbloodhound.${SHLIB_EXT}"
+          blood build cabi --opt 3 --lto thin --emit cdylib --emit-header cabi/bloodhound.h -o "$out"
+          test -s "$out"
+          test -s cabi/bloodhound.h
+          ls -lh "$out" cabi/bloodhound.h
+          echo "BLOODHOUND_LIB=$GITHUB_WORKSPACE/$out" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        if: steps.components.outputs.has_python == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test Python bindings
+        if: steps.components.outputs.has_python == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet -e ./python pyarrow polars
+          python3 -B -m unittest discover -s python/tests -v
+
+      - name: Verify external GitHub consumer example
+        run: ./examples/test-github.sh
+
+      - name: Upload built artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodhound-${{ matrix.host }}
+          retention-days: 7
+          path: |
+            bloodhound
+            cabi/libbloodhound.*
+            cabi/bloodhound.h
+
+  bench-harness-and-oracle:
+    name: Bench Harness & Rust Oracle (${{ matrix.host }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            host: linux-x86_64
+          - os: macos-15
+            host: macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check shell script syntax
+        run: |
+          bash -n bench/run.sh
+          sh -n examples/test-github.sh
+
+      - name: Run bench Python unit tests
+        run: python3 -B -m unittest discover -s bench -v
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench/awpy-oracle
+
+      - name: Check Rust awpy-oracle formatting and release build
+        run: (cd bench/awpy-oracle && cargo fmt --check && cargo check --release --locked)

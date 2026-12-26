@@ -1,4 +1,7 @@
 .blood/
+*.so
+*.dylib
+*.a
 *.exe
 *.dll
 *.pdb
@@ -15,5 +18,11 @@
 /bloodhound-*
 /blawpy
 /blawpy-*
+python/.pytest_cache/
+python/build/
+python/dist/
+python/src/*.egg-info/
+__pycache__/
+*.pyc
 bench/awpy-oracle/target/
 bench/awpy-oracle/target-native/

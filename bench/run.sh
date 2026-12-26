@@ -71,29 +71,64 @@ CORES="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
 # A serial oracle setting inherited from the shell would bias every timing.
 unset AWPY_TICK_SEGMENTS RAYON_NUM_THREADS RAYON_RS_NUM_CPUS LLVM_PROFILE_FILE RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 export BLOOD_THREADS="$CORES"
-CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}' || uname -m)"
+CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+if [[ -z "$CPU_MODEL" ]] && command -v lscpu >/dev/null 2>&1; then
+  CPU_MODEL="$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1 || true)"
+fi
+if [[ -z "$CPU_MODEL" ]] && [[ -r /proc/cpuinfo ]]; then
+  CPU_MODEL="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1 || true)"
+fi
+if [[ -z "$CPU_MODEL" ]]; then
+  CPU_MODEL="$(uname -m)"
+fi
 OS_INFO="$(uname -srm)"
 BLOOD_VER="$(blood --version 2>&1 | head -n 1)"
 RUST_VER="$(rustc --version)"
-SHA_CMD="shasum -a 256"
-command -v shasum >/dev/null 2>&1 || SHA_CMD="sha256sum"
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA_CMD=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA_CMD=(shasum -a 256)
+else
+  echo "Error: neither sha256sum nor shasum found on PATH" >&2
+  exit 1
+fi
 
-DEM_SHA="$($SHA_CMD "$DEM" | awk '{print $1}')"
-NAV_SHA="$($SHA_CMD "$NAV" | awk '{print $1}')"
-MESH_SHA="$($SHA_CMD "$MESH" | awk '{print $1}')"
+DEM_SHA="$("${SHA_CMD[@]}" "$DEM" | awk '{print $1}')"
+NAV_SHA="$("${SHA_CMD[@]}" "$NAV" | awk '{print $1}')"
+MESH_SHA="$("${SHA_CMD[@]}" "$MESH" | awk '{print $1}')"
 
 PGO_MODE="off (symmetrical non-PGO)"
+LLVM_PROFDATA=""
 if [[ -n "$PGO_DEM" ]]; then
-  PGO_SHA="$($SHA_CMD "$PGO_DEM" | awk '{print $1}')"
+  PGO_SHA="$("${SHA_CMD[@]}" "$PGO_DEM" | awk '{print $1}')"
   if [[ "$PGO_SHA" == "$DEM_SHA" ]]; then
     echo "Error: --pgo-train demo must differ from benchmarked demo (no same-demo PGO)." >&2
     exit 2
   fi
-  PGO_NAV_SHA="$($SHA_CMD "$PGO_NAV" | awk '{print $1}')"
-  PGO_MESH_SHA="$($SHA_CMD "$PGO_MESH" | awk '{print $1}')"
+  PGO_NAV_SHA="$("${SHA_CMD[@]}" "$PGO_NAV" | awk '{print $1}')"
+  PGO_MESH_SHA="$("${SHA_CMD[@]}" "$PGO_MESH" | awk '{print $1}')"
   if [[ "$PGO_NAV_SHA" == "$NAV_SHA" || "$PGO_MESH_SHA" == "$MESH_SHA" ]]; then
     echo "Error: --pgo-train requires distinct map assets to avoid training on the measured spatial queries." >&2
     exit 2
+  fi
+  if command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-profdata >/dev/null 2>&1; then
+    LLVM_PROFDATA="$(xcrun --find llvm-profdata)"
+  elif command -v llvm-profdata >/dev/null 2>&1; then
+    LLVM_PROFDATA="$(command -v llvm-profdata)"
+  else
+    for ver in 21 20 19 18 17 16; do
+      if command -v "llvm-profdata-$ver" >/dev/null 2>&1; then
+        LLVM_PROFDATA="$(command -v "llvm-profdata-$ver")"
+        break
+      elif [[ -x "/usr/lib/llvm-$ver/bin/llvm-profdata" ]]; then
+        LLVM_PROFDATA="/usr/lib/llvm-$ver/bin/llvm-profdata"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$LLVM_PROFDATA" ]]; then
+    echo "Error: llvm-profdata not found (install LLVM tools for --pgo-train)" >&2
+    exit 1
   fi
   PGO_MODE="cross-demo (demo=$PGO_SHA nav=$PGO_NAV_SHA mesh=$PGO_MESH_SHA)"
 fi
@@ -127,11 +162,7 @@ if [[ -n "$PGO_DEM" ]]; then
   (cd "$ROOT" && blood build cli.main --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/bloodhound-gen")
   "$WORK/pgo/bloodhound-gen" bench-cold "$PGO_DEM" "$CORES" >/dev/null
   "$WORK/pgo/bloodhound-gen" bench-spatial "$PGO_DEM" "$PGO_NAV" "$PGO_MESH" >/dev/null
-  if command -v xcrun >/dev/null 2>&1; then
-    xcrun llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
-  else
-    llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
-  fi
+  "$LLVM_PROFDATA" merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
   (cd "$ROOT" && blood build cli.main --opt 3 --lto thin --pgo "use=$WORK/pgo/bloodhound.profdata" -o "$BLOODHOUND_BIN")
 else
   (cd "$ROOT" && blood build cli.main --opt 3 --lto thin -o "$BLOODHOUND_BIN")
@@ -144,7 +175,7 @@ mkdir -p "$WORK/oracle" "$WORK/b1w" "$WORK/bpar"
 AWPY_TICK_SEGMENTS=1 "$AWPY_BIN" dump "$DEM" "$NAV" "$MESH" "$WORK/oracle" >/dev/null
 BLOOD_THREADS=1 "$BLOODHOUND_BIN" dump "$DEM" "$WORK/b1w" 1 >/dev/null
 "$BLOODHOUND_BIN" dump "$DEM" "$WORK/bpar" "$CORES" >/dev/null
-python3 "$ROOT/bench/verify_parity.py" "$WORK/oracle" "$WORK/b1w" "$WORK/bpar" --exact-floats
+python3 -B "$ROOT/bench/verify_parity.py" "$WORK/oracle" "$WORK/b1w" "$WORK/bpar" --exact-floats
 echo
 
 echo "=== 3. Interleaved benchmarks on a warm page cache ($TRIALS trials) ==="

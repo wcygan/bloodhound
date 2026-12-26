@@ -101,7 +101,7 @@ PY
 
 ## Check memory and instruction counts
 
-On macOS, `/usr/bin/time -l` reports peak memory footprint, maximum resident set size and instructions retired for a process. Run each command once to warm the file cache, then collect five alternating pairs in fresh processes. The footprint and resident set size are in bytes. For instruction counts, use the last pair of commands. Each process reads metadata and parses the demo three times.
+On macOS, `/usr/bin/time -l` reports peak memory footprint, maximum resident set size and instructions retired for a process. On Linux, use `/usr/bin/time -v` for maximum resident set size (reported in KiB) and `perf stat` for instruction counts. Run each command once to warm the file cache, then collect five alternating pairs in fresh processes. The footprint and resident set size are in bytes on macOS. For instruction counts, use the last pair of commands. Each process reads metadata and parses the demo three times.
 
 ```sh
 for exe in "$before/cold" ./bloodhound; do

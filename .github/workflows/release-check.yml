@@ -1,0 +1,316 @@
+name: Release Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      demo_url:
+        description: "HTTPS URL to a CS2 .dem file (never committed to git)"
+        required: true
+        type: string
+      nav_url:
+        description: "Optional HTTPS URL to the matching .nav file (enables full spatial & awpy parity run)"
+        required: false
+        type: string
+        default: ""
+      mesh_url:
+        description: "Optional HTTPS URL to the matching .mesh file (required if nav_url is set)"
+        required: false
+        type: string
+        default: ""
+      demo_sha256:
+        description: "Optional expected lowercase SHA-256 hex digest for the demo file"
+        required: false
+        type: string
+        default: ""
+      trials:
+        description: "Interleaved benchmark trial count (used when nav_url and mesh_url are set)"
+        required: false
+        type: string
+        default: "3"
+      rust_native:
+        description: "Enable -C target-cpu=native for awpy-oracle (matches bench/run.sh --native)"
+        required: false
+        type: boolean
+        default: true
+      platforms:
+        description: "Target runner platforms"
+        required: false
+        type: choice
+        options:
+          - both
+          - linux-x86_64
+          - macos-arm64
+        default: both
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_SHA256_LINUX_X86_64: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+  BLOOD_SHA256_MACOS_ARM64: "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  plan:
+    name: Select target platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORMS" in
+            both)
+              echo 'matrix={"include":[{"os":"ubuntu-latest","host":"linux-x86_64"},{"os":"macos-15","host":"macos-arm64"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            linux-x86_64)
+              echo 'matrix={"include":[{"os":"ubuntu-latest","host":"linux-x86_64"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            macos-arm64)
+              echo 'matrix={"include":[{"os":"macos-15","host":"macos-arm64"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unsupported platforms choice: $PLATFORMS"
+              exit 2
+              ;;
+          esac
+
+  smoke-and-bench:
+    name: Release Check (${{ matrix.host }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs
+        shell: bash
+        env:
+          DEMO_URL: ${{ inputs.demo_url }}
+          NAV_URL: ${{ inputs.nav_url }}
+          MESH_URL: ${{ inputs.mesh_url }}
+          DEMO_SHA256: ${{ inputs.demo_sha256 }}
+          TRIALS: ${{ inputs.trials }}
+        run: |
+          set -euo pipefail
+          if [[ "$DEMO_URL" != https://* ]]; then
+            echo "::error::demo_url must use https://"
+            exit 2
+          fi
+          if [[ -n "$NAV_URL" || -n "$MESH_URL" ]]; then
+            if [[ -z "$NAV_URL" || -z "$MESH_URL" ]]; then
+              echo "::error::nav_url and mesh_url must both be set (or both left empty)"
+              exit 2
+            fi
+            if [[ "$NAV_URL" != https://* || "$MESH_URL" != https://* ]]; then
+              echo "::error::nav_url and mesh_url must use https://"
+              exit 2
+            fi
+          fi
+          if [[ -n "$DEMO_SHA256" && ! "$DEMO_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::demo_sha256 must be a 64-character lowercase hex digest"
+            exit 2
+          fi
+          if [[ ! "$TRIALS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::trials must be a positive integer"
+            exit 2
+          fi
+
+      - name: Verify host platform and Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            if [[ -r /proc/cpuinfo ]]; then
+              flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+              for feat in avx2 bmi2; do
+                if ! grep -qw "$feat" <<< "$flags"; then
+                  echo "::error::Linux x86-64-v3 CPU feature '$feat' not found (required by Blood 0.0.19 linux-x86_64)"
+                  exit 1
+                fi
+              done
+              echo "Verified x86-64-v3 features: avx2, bmi2"
+            fi
+            clang_bin=""
+            for cand in clang clang-20 clang-19 clang-18 clang-17 clang-16; do
+              if command -v "$cand" >/dev/null 2>&1; then
+                ver="$("$cand" --version | awk 'NR==1{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){split($i,a,"."); print a[1]; exit}}')"
+                if [[ -n "$ver" && "$ver" -ge 16 ]]; then
+                  clang_bin="$cand"
+                  break
+                fi
+              fi
+            done
+            if [[ -z "$clang_bin" ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang
+              clang_bin="clang"
+            fi
+            echo "BLOOD_CC=$clang_bin" >> "$GITHUB_ENV"
+          fi
+
+      - name: Resolve pinned Blood checksum
+        id: blood_meta
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          case "$HOST" in
+            linux-x86_64) sha="$BLOOD_SHA256_LINUX_X86_64" ;;
+            macos-arm64)  sha="$BLOOD_SHA256_MACOS_ARM64" ;;
+            *) echo "::error::Unsupported host: $HOST"; exit 1 ;;
+          esac
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        id: blood_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.host }}-${{ steps.blood_meta.outputs.sha256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+          EXPECTED_SHA: ${{ steps.blood_meta.outputs.sha256 }}
+          CACHE_HIT: ${{ steps.blood_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          target_dir="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$target_dir/blood" || ! -s "$target_dir/std-store/sysroot.k2" ]]; then
+            tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/blood-install.XXXXXX")"
+            trap 'rm -rf "$tmp"' EXIT
+            archive="blood-${BLOOD_VERSION}-${HOST}.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$base/$archive" -o "$tmp/$archive"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual_sha="$(sha256sum "$tmp/$archive" | awk '{print tolower($1)}')"
+            else
+              actual_sha="$(shasum -a 256 "$tmp/$archive" | awk '{print tolower($1)}')"
+            fi
+            if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+              echo "::error::SHA-256 mismatch for $archive (expected $EXPECTED_SHA, got $actual_sha)"
+              exit 1
+            fi
+            if tar -tzf "$tmp/$archive" | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+              echo "::error::Unsafe path found inside $archive"
+              exit 1
+            fi
+            mkdir -p "$tmp/install" "$HOME/.blood/toolchains"
+            tar -xzf "$tmp/$archive" -C "$tmp/install"
+            test -x "$tmp/install/blood"
+            test -s "$tmp/install/std-store/sysroot.k2"
+            rm -rf "$target_dir"
+            mv "$tmp/install" "$target_dir"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v$BLOOD_VERSION" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version and fetch locked dependencies
+        run: |
+          blood --version
+          blood --version | grep -Fq "blood ${BLOOD_VERSION} "
+          blood pkg fetch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench/awpy-oracle
+
+      - name: Download fixtures outside checkout
+        shell: bash
+        env:
+          DEMO_URL: ${{ inputs.demo_url }}
+          NAV_URL: ${{ inputs.nav_url }}
+          MESH_URL: ${{ inputs.mesh_url }}
+          DEMO_SHA256: ${{ inputs.demo_sha256 }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/release-check"
+          rm -rf "$work"
+          mkdir -p "$work"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$DEMO_URL" -o "$work/match.dem" || { echo "::error::Failed to download demo"; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then
+            dem_sha="$(sha256sum "$work/match.dem" | awk '{print tolower($1)}')"
+          else
+            dem_sha="$(shasum -a 256 "$work/match.dem" | awk '{print tolower($1)}')"
+          fi
+          echo "Demo size: $(wc -c < "$work/match.dem" | tr -d ' ') bytes, sha256=$dem_sha"
+          if [[ -n "$DEMO_SHA256" && "$dem_sha" != "$DEMO_SHA256" ]]; then
+            echo "::error::Demo SHA-256 mismatch (expected $DEMO_SHA256, got $dem_sha)"
+            exit 1
+          fi
+          if [[ -n "$NAV_URL" && -n "$MESH_URL" ]]; then
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$NAV_URL" -o "$work/map.nav" || { echo "::error::Failed to download nav asset"; exit 1; }
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$MESH_URL" -o "$work/map.mesh" || { echo "::error::Failed to download mesh asset"; exit 1; }
+          fi
+
+      - name: Run parity & benchmark suite
+        shell: bash
+        env:
+          HAS_MAP: ${{ inputs.nav_url != '' && inputs.mesh_url != '' }}
+          TRIALS: ${{ inputs.trials }}
+          RUST_NATIVE: ${{ inputs.rust_native }}
+          HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/release-check"
+          out="$work/summary.txt"
+          if [[ "$HAS_MAP" == "true" ]]; then
+            args=("$work/match.dem" "$work/map.nav" "$work/map.mesh" "$TRIALS")
+            if [[ "$RUST_NATIVE" == "true" ]]; then
+              args+=(--native)
+            fi
+            ./bench/run.sh "${args[@]}" | tee "$out"
+          else
+            cores="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
+            blood check && blood test && blood lint
+            blood build cli.main --opt 3 --lto thin -o "$work/bloodhound"
+            mkdir -p "$work/b1w" "$work/bpar"
+            BLOOD_THREADS=1 "$work/bloodhound" dump "$work/match.dem" "$work/b1w" 1
+            BLOOD_THREADS="$cores" "$work/bloodhound" dump "$work/match.dem" "$work/bpar" "$cores"
+            diff -rq "$work/b1w" "$work/bpar"
+            echo "Verified 1w vs ${cores}w byte-identical TSV determinism." | tee "$out"
+            {
+              echo "=== bench-cold ==="
+              BLOOD_THREADS="$cores" "$work/bloodhound" bench-cold "$work/match.dem" "$cores"
+              echo "=== bench-cache ==="
+              BLOOD_THREADS="$cores" "$work/bloodhound" bench-cache "$work/match.dem" "$work/match.bhc"
+            } | tee -a "$out"
+          fi
+          {
+            echo "### Release Check (${HOST})"
+            echo '```text'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up downloaded fixtures
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/release-check"
