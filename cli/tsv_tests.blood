@@ -1,0 +1,48 @@
+namespace cli
+
+@budget(max_heap_allocs: 0)
+priv fn check_coord(mut b: std.bytes.Bytes, suffixes: [str], x: f32) -> bool {
+    b.clear()
+    grenade_coord(mut b, x, suffixes)
+    let expected = "${x}\t"
+    if b.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if b.view_of()[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+test "grenade formatting matches interpolation for every signed 1/32 unit and uncommon floats" {
+    let suffixes = grenade_fractions()
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..262144 {
+        let x = i.to_f32() * (1.0 / 32.0)
+        assert check_coord(mut b, suffixes.view_of(), x)
+        assert check_coord(mut b, suffixes.view_of(), -x)
+    }
+    let cases: [f32; 8] = [
+        8192.0, -8192.0, 0.01, -123.456,
+        std.f32.from_bits(1), std.f32.from_bits(0x7F800000),
+        std.f32.from_bits(0xFF800000), std.f32.from_bits(0x7FC01234),
+    ]
+    for x in cases { assert check_coord(mut b, suffixes.view_of(), x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_snapshot_fields(mut b: std.bytes.Bytes, x: i32, bits: u16) {
+    b.clear()
+    i32_field(mut b, x)
+    push_three_flags(mut b, bits)
+    float_field(mut b, x.to_f32())
+}
+
+test "snapshot fields retain tabs, signs and the original flag order" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let x = i.to_i32() - 8
+        append_snapshot_fields(mut b, x, i.to_u16())
+        let expected = "${x}\t${(i & 1) != 0}\t${(i & 2) != 0}\t${(i & 4) != 0}\t${x.to_f32()}\t"
+        let .Ok(text) = try b.to_str() else { assert false; return }
+        assert text == expected
+    }
+}

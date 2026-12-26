@@ -34,3 +34,93 @@ test "bit cursor hot loop has zero heap allocations" {
     let data: [u8; 16] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 1, 2, 3, 4, 5, 6, 7, 8]
     assert zero_alloc_bit_loop(data)? > 0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_bulk_copy(data: [u8], mut scratch: std.bytes.Bytes) -> bool fails { bloodhound.error.Error } {
+    let dst: [u8; 131] = [0xA5; 131]
+    for shift in 0u64..8 {
+        for len in 0u64..130 {
+            // Put the end of the read on the last available source byte.
+            let n = len + (if shift == 0 { 0 } else { 1 })
+            let direct = BitCursor.new(data[0..n])
+            direct.skip_bits(shift)?
+            let buffered = direct
+            dst[len + 1] = 0xA5
+            direct.read_bytes_into(mut dst[1..len + 1])?
+            buffered.read_bytes_into_buf(len, mut scratch)?
+            if dst[0] != 0xA5 || dst[len + 1] != 0xA5 { return false }
+            if direct.bit_pos() != shift + len * 8 || buffered.bit_pos() != direct.bit_pos() { return false }
+            for i in 0..len {
+                let expected = (std.bytes.load_u16_le(data, i) >> shift.to_u16()).to_u8()
+                if dst[i + 1] != expected || scratch.view_of()[i] != expected { return false }
+            }
+        }
+    }
+    true
+}
+
+test "bulk reads match scalar extraction at all alignments and vector tails without allocation" {
+    let data: [u8; 130] = [0; 130]
+    for i in 0..130 { data[i] = (i * 59 + 7).to_u8() }
+    let scratch = std.bytes.Bytes.with_capacity(130)
+    scratch.resize(130, 0)
+    assert check_bulk_copy(data, mut scratch)?
+
+    let cur = BitCursor.new(data)
+    cur.skip_bits(1)?
+    let overflow = try cur.read_bytes_into_buf(131, mut scratch)
+    assert overflow is .Err(_)
+    assert scratch.len() == 130 && cur.bit_pos() == 1
+}
+
+test "long bit skips match explicit seeks through the tail and preserve state on overflow" {
+    let data: [u8; 41] = [0; 41]
+    for i in 0..41 { data[i] = (i * 31 + 3).to_u8() }
+    for start in 0u64..8 {
+        for end in 57u64..329 {
+            let fast = BitCursor.new(data)
+            fast.skip_bits(start)?
+            let slow = fast
+            fast.skip_bits(end - start)?
+            slow.skip_bits_slow(end - start)?
+            assert fast.bit_pos() == end && fast.bits_remaining() == 328 - end
+            assert fast.buf == slow.buf && fast.avail == slow.avail && fast.byte_pos == slow.byte_pos
+        }
+    }
+    let cur = BitCursor.new(data)
+    let overflow = try cur.skip_bits(0xFFFF_FFFF_FFFF_FFFF)
+    assert overflow is .Err(_)
+    assert cur.bit_pos() == 0
+}
+
+test "byte varints match scalar decoding including noncanonical encodings and short inputs" {
+    let data: [u8; 10] = [0xFF; 10]
+    for width in 0u64..11 {
+        for last in 0u64..256 {
+            if width > 0 { data[width - 1] = last.to_u8() }
+            let fast = ByteCursor.new(data[0..width])
+            let slow = ByteCursor.new(data[0..width])
+            let x = try fast.read_uvarint64()
+            let y = try slow.read_uvarint64_slow()
+            assert x == y && fast.pos == slow.pos
+        }
+    }
+}
+
+test "public byte cursors reject invalid positions and huge spans without advancing" {
+    let c = ByteCursor { data: b"x", pos: 2 }
+    assert (try c.read_span(1)).is_err()
+    assert (try c.skip(1)).is_err()
+    assert (try c.read_bytes(1)).is_err()
+    assert c.pos == 2
+    c.pos = 1
+    assert (try c.read_span(std.u64.MAX)).is_err()
+    assert (try c.skip(std.u64.MAX)).is_err()
+    assert (try c.read_bytes(std.u64.MAX)).is_err()
+    assert c.pos == 1
+
+    let bits = BitCursor.new(b"xy")
+    bits.skip_bits(8)?
+    assert (try bits.try_borrow_bytes(std.u64.MAX)).is_err()
+    assert bits.bit_pos() == 8
+}

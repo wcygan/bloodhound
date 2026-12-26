@@ -1,0 +1,319 @@
+namespace bloodhound.entity
+
+// Path [1,1] is followed by a dynamic array of byte fields. Its next
+// root sibling [2] is watched, so an incorrect skip changes the team.
+priv fn test_byte_plan(schema: bloodhound.serializer.Schema) -> CompiledPlan {
+    let compiled = CompiledPlan.build(schema, MASK_ALL)
+    compiled.plans[0].kind = CLS_PAWN
+    let byte = FastField { raw: (4 << 18) | 8 }
+    let team = FastField { raw: byte.raw | (1 << 8) }
+    compiled.plans[0].d0 = [byte, byte, team]
+    compiled.plans[0].d1_off = [FF_SENTINEL, 0]
+    compiled.plans[0].d1_len = [0, 2]
+    compiled.plans[0].d1 = [byte, byte]
+    compiled.plans[0].d2_off = [FF_SENTINEL, FF_DYN_FLAG]
+    compiled.plans[0].d2_len = [0, 0]
+    compiled.plans[0].d2 = [byte]
+    move compiled
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_pawn_bytes(
+    data: [u8], plan: ClassPlan, schema: bloodhound.serializer.Schema,
+    tables: bloodhound.field_path.FieldPathIndex, mut prefixes: [PawnPrefix],
+    mut out: Vec<FastField>, len: Option<u64>,
+) -> (i32, u64) fails { bloodhound.error.Error } {
+    let br = bloodhound.bits.BitCursor.new(data)
+    let pawn = PawnState.empty()
+    apply_pawn_fields(mut pawn, mut br, 0, plan, schema, tables, 0.015625,
+        mut out, mut prefixes, 0, len)?
+    (pawn.team, br.bit_pos())
+}
+
+test "unwatched byte runs preserve payload alignment with and without lengths" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let base = bloodhound.field_path.FieldPathTables.build()
+    let tables = bloodhound.field_path.FieldPathIndex.build(base)
+    let decoder = SegmentDecoder.new(compiled, schema, tables)
+    let out: Vec<FastField> = []
+    for _ in 0..64 { out.push(FastField { raw: 0 }) }
+    for n in 1..36 {
+        // PushPack6, PushLeftDeltaN(0), n-1 PlusOne bits, PopAllPlusOne, Finish.
+        let bytes = std.bytes.Bytes.new()
+        let paths: u64 = 0x0F | (0x13B << 10) | (0x73 << (20 + n))
+        bytes.push_u64_le(paths | (std.u64.MAX << (28 + n)))
+        bytes.resize(64, 255)
+        let bits = 28 + n + 8 * (n + 2)
+        let (team, end) = check_pawn_bytes(bytes.view_of(), compiled.plans[0], schema,
+            tables, mut decoder.prefixes.view_of_mut(), mut out, .None)?
+        assert team == 255 && end == bits
+        let (cached, padded) = check_pawn_bytes(bytes.view_of(), compiled.plans[0], schema,
+            tables, mut decoder.prefixes.view_of_mut(), mut out, .Some(bits + 3))?
+        assert cached == team && padded == bits + 3
+    }
+    assert out[1].raw > 8 && out[1].raw <= 248
+
+    // Four array elements, only two complete payload bytes available.
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_u64_le(0x0F | (0x13B << 10) | (0x73 << 24))
+    let .Err(err) = try check_pawn_bytes(truncated.view_of()[0..7], compiled.plans[0], schema,
+        tables, mut decoder.prefixes.view_of_mut(), mut out, .None) else { assert false; return }
+    assert err == bloodhound.error.Error.Overflow { needed: 8, available: 0 }
+}
+
+test "grouped byte paths match the bitwise tree across refills and short tails" {
+    let base = bloodhound.field_path.FieldPathTables.build()
+    let index = bloodhound.field_path.FieldPathIndex.build(base)
+    for word in 0u64..4096 {
+        // Repeat each 12-bit prefix to exercise runs longer than the
+        // reservoir. The seven-byte case starts in the tail reader.
+        let pair = word | (word << 12)
+        let data: [u8; 48] = [0; 48]
+        for i in 0..16 {
+            data[3 * i] = pair.to_u8()
+            data[3 * i + 1] = (pair >> 8).to_u8()
+            data[3 * i + 2] = (pair >> 16).to_u8()
+        }
+        for len in [7u64, 8, 15, 48] {
+            let fast = bloodhound.bits.BitCursor.new(data[0..len])
+            if len == 15 { fast.skip_bits(word & 7)? }
+            let slow = fast
+            let path = bloodhound.field_path.FieldPath.init()
+            path.last = 2
+            let expected = path
+            let ff = read_byte_run(mut fast, index, mut path)?
+            assert ff.raw >= 8 && ff.raw <= 248 && (ff.raw & 7) == 0
+            for _ in 1..(ff.raw >> 3) {
+                let op = bloodhound.field_path.read_op_tree(mut slow, base)?
+                assert op <= 4
+                expected.advance(op, mut slow)?
+            }
+            assert path == expected && fast.bit_pos() == slow.bit_pos()
+            if fast.bits_remaining() > 0 { assert fast.read_bool()? == slow.read_bool()? }
+        }
+    }
+}
+
+test "a full tail refill preserves the last prefix and checks the field index" {
+    let base = bloodhound.field_path.FieldPathTables.build()
+    let index = bloodhound.field_path.FieldPathIndex.build(base)
+    // Twelve PlusFour operations, a PlusTwo, then twelve PlusOnes.
+    // After 48 bits the tail refills the remaining eight to exactly 64.
+    let data: [u8; 14] = [0xFB; 14]
+    data[12] = 7
+    data[13] = 0
+    let br = bloodhound.bits.BitCursor.new(data)
+    let path = bloodhound.field_path.FieldPath.init()
+    path.last = 2
+    path.d2 = 1985
+    let ff = read_byte_run(mut br, index, mut path)?
+    assert ff.raw == 26 * 8
+    assert br.bit_pos() == 112
+    assert path.d2 == 2047
+    path.d2 = 1986
+    br = bloodhound.bits.BitCursor.new(data)
+    assert (try read_byte_run(mut br, index, mut path)).is_err()
+}
+
+test "watched arrays and different classes cannot reuse an unwatched run" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let base = bloodhound.field_path.FieldPathTables.build()
+    let tables = bloodhound.field_path.FieldPathIndex.build(base)
+    let decoder = SegmentDecoder.new(compiled, schema, tables)
+    let out: Vec<FastField> = []
+    for _ in 0..32 { out.push(FastField { raw: 0 }) }
+    let bytes = std.bytes.Bytes.new()
+    // Eleven array elements, Finish, followed by an ignored payload.
+    bytes.push_u64_le(0x0F | (0x13B << 10) | (1 << 31))
+    let br = bloodhound.bits.BitCursor.new(bytes.view_of())
+    let (n, limit) = read_and_resolve_fields(mut br, tables, compiled.plans[0], schema, 0,
+        mut out, mut decoder.prefixes.view_of_mut(), 0)?
+    assert n == 2 && limit == 0 && out[1].raw == 88
+    let watched = test_byte_plan(schema)
+    watched.plans[0].d2[0].raw |= 1 << 8
+    br = bloodhound.bits.BitCursor.new(bytes.view_of())
+    let (n2, limit2) = read_and_resolve_fields(mut br, tables, watched.plans[0], schema, 0,
+        mut out, mut decoder.prefixes.view_of_mut(), 1)?
+    assert n2 == 12 && limit2 == 12 && br.bit_pos() == 33
+    for i in 1..12 { assert ff_slot(out[i]) == 1 }
+}
+
+test "single-field controller updates still activate and respect watched slots" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    world.slot_kind[0] = CLS_CONTROLLER
+    world.slot_class[0] = 0
+    world.slot_pool[0] = alloc_ctrl_slot(mut world)
+    // Entity 0 update, PlusTwo, Finish, 0xAB.
+    let bytes: [u8; 3] = [0, 0xD7, 0x2A]
+    let lengths: [u8; 1] = [14]
+    let packet = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: bytes, serialized_entities: lengths, has_pvs_vis_bits: 0,
+    }
+    world.apply_packet_entities(packet, schema, compiled, strings, tables)?
+    assert world.controllers[0].active && world.updated_ctrls.len() == 1
+    assert !world.controllers[0].has_money
+    packet.entity_data = bytes[0..2]
+    let .Err(err) = try world.apply_packet_entities(packet, schema, compiled, strings, tables) else { assert false; return }
+    assert err == bloodhound.error.Error.Overflow { needed: 8, available: 2 }
+    packet.entity_data = bytes
+    compiled.plans[0].d0[1].raw |= 3 << 8
+    world.apply_packet_entities(packet, schema, compiled, strings, tables)?
+    assert world.controllers[0].money == 0xAB && world.ctrls_money_dirty
+}
+
+test "unwatched precise and quantized fields skip the same bits as generic decoders" {
+    let q = bloodhound.quantized.QuantizedFloat {
+        bit_count: 12, encode_flags: 4, low_value: -1.0, high_value: 1.0, high_low_mul: 1.0, decode_mul: 0.5,
+    }
+    let qfs: [bloodhound.quantized.QuantizedFloat; 1] = [q]
+    let bytes: [u8; 10] = [0; 10]
+    for idx in 0..2 {
+        let kind = if idx == 0 { bloodhound.serializer.DEC_QANGLE_PRECISE } else { bloodhound.serializer.DEC_F32_QUANTIZED }
+        let spec = bloodhound.serializer.DecoderSpec.scalar(kind)
+        let ff = make_fast_field(spec, 0, qfs)
+        for mask in 0u64..8 {
+            for start in 0u64..8 {
+                bytes[0] = (mask << start).to_u8()
+                bytes[1] = (mask << start >> 8).to_u8()
+                for len in 1u64..11 {
+                    let fast = bloodhound.bits.BitCursor.new(bytes[0..len])
+                    fast.skip_bits(start)?
+                    let slow = fast
+                    let actual = try { skip_fast_field(ff, qfs, mut fast)?; true }
+                    let expected = try { bloodhound.serializer.skip_field_value(spec, qfs, mut slow)?; true }
+                    assert actual == expected && fast.bit_pos() == slow.bit_pos()
+                }
+            }
+        }
+    }
+}
+
+test "an out of range entity delta is rejected before narrowing" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = CompiledPlan.build(schema, MASK_ALL)
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    let bytes: [u8; 5] = [255, 255, 255, 255, 1]
+    let packet = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: bytes, serialized_entities: b"", has_pvs_vis_bits: 0,
+    }
+    assert (try world.apply_packet_entities(packet, schema, compiled, strings, tables)) is .Err(_)
+}
+
+test "leading controller heartbeats preserve active slots, money flags and the next watched update" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    compiled.plans[0].kind = CLS_CONTROLLER
+    compiled.plans[0].d0[0].raw |= 3 << 8
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    let index = bloodhound.field_path.FieldPathIndex.basic(tables)
+    let decoder = SegmentDecoder.new(compiled, schema, index)
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    for u in [0u64, 2u64, 3u64] {
+        world.slot_kind[u] = CLS_CONTROLLER
+        world.slot_class[u] = 0
+        world.slot_pool[u] = alloc_ctrl_slot(mut world)
+        world.controllers[world.slot_pool[u].to_u64()].occupied = true
+    }
+    world.controllers[0].active = true
+    let leave = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: b"\x40", serialized_entities: b"", has_pvs_vis_bits: 0,
+    }
+    world.apply_segment_packet(leave, mut decoder, strings)?
+    world.clear_tick_changes()
+    world.controllers[1].money_dirty = true
+    // Two 22-bit heartbeats with a gap between entity indices, then a
+    // 19-bit PlusOne, Finish, 117. Padding permits a full-width lookahead.
+    let bytes: [u8; 16] = [0, 215, 106, 192, 53, 7, 160, 58, 0, 0, 0, 0, 0, 0, 0, 0]
+    let lengths: [u8; 3] = [14, 14, 11]
+    let packet = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 3, entity_data: bytes, serialized_entities: lengths, has_pvs_vis_bits: 0,
+    }
+    world.apply_segment_packet(packet, mut decoder, strings)?
+    assert world.slot_active[0] && !world.slot_active[1] && world.slot_active[2] && world.slot_active[3]
+    assert world.updated_ctrls.len() == 3 && world.ctrls_money_dirty
+    assert world.controllers[0].player_dirty && !world.controllers[1].player_dirty
+    for i in 0..3 { assert world.controllers[i].active && world.updated_ctrls[i] == i.to_i16() }
+    assert !world.controllers[0].has_money && !world.controllers[1].has_money
+    assert world.controllers[2].has_money && world.controllers[2].money == 117
+}
+
+test "controller heartbeat still rejects truncated prefix tables" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    tables.prefix.clear()
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    world.slot_kind[0] = CLS_CONTROLLER
+    world.slot_class[0] = 0
+    world.slot_pool[0] = alloc_ctrl_slot(mut world)
+    let bytes: [u8; 3] = [0, 0xD7, 0x2A]
+    let lengths: [u8; 1] = [14]
+    let packet = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: bytes, serialized_entities: lengths, has_pvs_vis_bits: 0,
+    }
+    let .Err(err) = try world.apply_packet_entities(packet, schema, compiled, strings, tables) else { assert false; return }
+    assert err == bloodhound.error.parse_err("field_path prefix table truncated")
+}
+
+test "item tracking refreshes the balance when a Steam ID or controller arrives late" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    world.slot_kind[0] = CLS_CONTROLLER
+    world.slot_class[0] = 0
+    world.slot_pool[0] = alloc_ctrl_slot(mut world)
+    world.controllers[0].active = true
+    world.controllers[0].money = 200
+    world.slot_kind[1] = CLS_PAWN
+    world.slot_class[1] = 0
+    world.slot_pool[1] = alloc_pawn_slot(mut world)
+    world.pawns[0].active = true
+
+    // PlusOne, Finish, 42 on controller zero.
+    let packet = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: b"\x00\x52\x01", serialized_entities: b"", has_pvs_vis_bits: 0,
+    }
+    compiled.plans[0].d0[0].raw |= CT_STEAMID.to_u64() << 8
+    world.apply_packet_entities(packet, schema, compiled, strings, tables)?
+    assert world.controllers[0].steamid == 42 && world.ctrls_money_dirty
+    world.clear_tick_changes()
+
+    // PlusOne, Finish, 0 on pawn one, linking that same controller.
+    compiled.plans[0].d0[0].raw = (4 << 18) | (PW_CTRL.to_u64() << 8) | 8
+    packet.entity_data = b"\x01\x02\x00"
+    world.apply_packet_entities(packet, schema, compiled, strings, tables)?
+    assert world.pawns[0].has_controller && world.pawns_item_dirty
+}
+
+test "filtered plans keep equipment inside the original snapshot group" {
+    let s = bloodhound.serializer.Schema.empty()
+    let spec = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_U64_FIXED8)
+    let name = "CCSPlayerPawn"
+    let fields: Vec<bloodhound.serializer.SerField> = [
+        bloodhound.serializer.SerField { var_name: "m_unCurrentEquipmentValue", send_node: "", spec, child_ser: -1 },
+    ]
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 0, network_name: name.clone(), table_name: name.clone() })
+    s.class_to_ser.push(0)
+    s.class_to_entry.push(0)
+    s.serializers.push(bloodhound.serializer.Serializer { name: name.clone(), fields: move fields })
+    s.ser_by_name.insert(name.clone(), 0)
+    s.max_class_id = 0
+    let filtered = CompiledPlan.build_filtered(s, MASK_PAWN, FG_ALL ^ FG_PAWN_SNAP_EXTRA)
+    let inverted = CompiledPlan.build_filtered(s, MASK_PAWN, std.u32.MAX ^ FG_PAWN_SNAP_EXTRA)
+    let full = CompiledPlan.build(s, MASK_PAWN)
+    let economy = CompiledPlan.build_projected(s, MASK_PAWN, FG_PAWN_EQUIPMENT)
+    assert ff_slot(filtered.plans[0].d0[0]) == 0 && ff_slot(inverted.plans[0].d0[0]) == 0
+    assert ff_slot(full.plans[0].d0[0]) == PW_EQUIP && ff_slot(economy.plans[0].d0[0]) == PW_EQUIP
+}

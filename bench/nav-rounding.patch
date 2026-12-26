@@ -1,0 +1,71 @@
+--- a/lib/nav.blood
++++ b/lib/nav.blood
+@@ -110,5 +110,7 @@
+     let max_z = std.f32.NEG_INFINITY
+     if n > 0 {
+-        let prev = cs[n - 1]
++        // Sum edges from corner zero in the same f32 order as NavArea::size.
++        // Starting with the closing edge changes the rounded area weights.
++        let prev = cs[0]
+         for i in 0..n {
+             let p = cs[i]
+@@ -121,10 +123,12 @@
+             if pz < min_z { min_z = pz }
+             if pz > max_z { max_z = pz }
+-            area_sum += prev[0] * py - px * prev[1]
++            if i > 0 { area_sum += prev[0] * py - px * prev[1] }
+             prev = p
+         }
+-    }
+-    let inv_n: f32 = if n > 0 { 1.0 / n.to_f32() } else { 0.0 }
+-    let c: [f32; 3] = [sx * inv_n, sy * inv_n, sz_c * inv_n]
++        area_sum += prev[0] * cs[0][1] - cs[0][0] * prev[1]
++    }
++    // Divide each component directly, matching the reference centroid.
++    let denom = if n > 0 { n.to_f32() } else { 1.0 }
++    let c: [f32; 3] = [sx / denom, sy / denom, sz_c / denom]
+     let sz: f32 = if n >= 3 { std.f32.abs(area_sum) * 0.5 } else { 0.0 }
+     NavArea {
+@@ -204,4 +208,14 @@
+     let dy = a[1].to_f64() - b[1].to_f64()
+     let dz = a[2].to_f64() - b[2].to_f64()
++    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
++}
++
++// Distance uses the reference's f32 coordinate differences. Movement
++// and ladder times use dist3_f64, which widens before subtraction.
++@inline(always)
++priv fn path_distance(a: [f32; 3], b: [f32; 3]) -> f64 {
++    let dx = (a[0] - b[0]).to_f64()
++    let dy = (a[1] - b[1]).to_f64()
++    let dz = (a[2] - b[2]).to_f64()
+     std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+ }
+@@ -392,5 +406,5 @@
+                     let d = dist3_f64(a.centroid, b.centroid)
+                     nav.adj_dst.push(didx)
+-                    nav.adj_dist.push(d)
++                    nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                     nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                     if !has_ladders && !has_jumps {
+@@ -417,5 +431,5 @@
+                             let b = nav.areas[didx.to_u64()]
+                             nav.adj_dst.push(didx)
+-                            nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
++                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                             nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
+@@ -439,5 +453,5 @@
+                             let b = nav.areas[didx.to_u64()]
+                             nav.adj_dst.push(didx)
+-                            nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
++                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                             nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
+@@ -460,5 +474,5 @@
+                         let b = nav.areas[didx.to_u64()]
+                         nav.adj_dst.push(didx)
+-                        nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
++                        nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                         nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                         nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))

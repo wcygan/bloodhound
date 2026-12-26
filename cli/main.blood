@@ -1,21 +1,21 @@
 namespace cli
 
 priv fn fmt_ms(ns: u64) -> str {
-    let us = ns / 1000
-    let ms_whole = us / 1000
-    let ms_frac = (us % 1000) / 10
-    if ms_frac < 10 {
-        "${ms_whole}.0${ms_frac}"
-    } else {
-        "${ms_whole}.${ms_frac}"
-    }
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 3)
 }
 
-priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bloodhound bench: ${path} (${data.len()} bytes, workers=${workers}, iters=${iters})\n")?
+priv fn close_demo(move map: std.ReadMap) -> bool needs { std.sys.Stdio } {
+    if (try std.ReadMap.close(move map)).is_err() {
+        std.sys.Stdio.eprintln("could not close demo")
+        return false
+    }
+    true
+}
 
+priv fn bench_metadata(data: [u8]) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let fh_res = try bloodhound.demo.read_file_header(data)
+    let t1 = std.perf.now_ns()
     let fh_ok = match fh_res {
         .Ok(fh) => {
             std.sys.Stdio.write_out("map=${fh.map_name} build=${fh.build_num}\n")?
@@ -23,10 +23,9 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { 
         }
         .Err(_) => false
     }
-    let t1 = std.perf.now_ns()
     if !fh_ok {
         std.sys.Stdio.eprintln("read_file_header failed")
-        return
+        return false
     }
     std.sys.Stdio.write_out("file_header: ${fmt_ms(t1 - t0)} ms\n")?
 
@@ -37,19 +36,28 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { 
         .Ok(fi) => {
             std.sys.Stdio.write_out("file_info:   ${fmt_ms(t3 - t2)} ms (ticks=${fi.playback_ticks})\n")?
         }
-        .Err(_) => { std.sys.Stdio.eprintln("file_info failed") }
+        .Err(_) => { std.sys.Stdio.eprintln("file_info failed"); return false }
     }
 
     let t4 = std.perf.now_ns()
-    let msgs_res = try bloodhound.demo.list_messages(data)
+    let msgs_res = try bloodhound.demo.list_messages_par(data)
     let t5 = std.perf.now_ns()
     match msgs_res {
         .Ok(ms) => {
             std.sys.Stdio.write_out("messages:    ${fmt_ms(t5 - t4)} ms (count=${ms.len()})\n")?
         }
-        .Err(_) => { std.sys.Stdio.eprintln("list_messages failed") }
+        .Err(_) => { std.sys.Stdio.eprintln("list_messages failed"); return false }
     }
+    true
+}
 
+priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64, cold: bool) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let label = if cold { "bench-cold" } else { "bench" }
+    std.sys.Stdio.write_out("bloodhound ${label}: ${path} (${data.len()} bytes, workers=${workers}, iters=${iters})\n")?
+
+    // Keep the cold trial independent of the header, file info and message
+    // benchmarks. Listing messages touches nearly every page of the mapping.
+    if !cold && !bench_metadata(data)? { return 1 }
     let all_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
     let best_prep: u64 = std.u64.MAX
     let best_full: u64 = std.u64.MAX
@@ -63,7 +71,7 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { 
             .Ok(p) => move p
             .Err(_) => {
                 std.sys.Stdio.eprintln("prepare_demo failed")
-                return
+                return 1
             }
         }
         let tp1 = std.perf.now_ns()
@@ -74,7 +82,7 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { 
             .Ok(md) => move md
             .Err(_) => {
                 std.sys.Stdio.eprintln("parse_match failed")
-                return
+                return 1
             }
         }
         let tp2 = std.perf.now_ns()
@@ -105,25 +113,98 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64) needs { 
         std.sys.Stdio.write_out("  iter ${it}: prep=${fmt_ms(d_prep)} ms  parse=${fmt_ms(d_parse)} ms  stats=${fmt_ms(d_stats)} ms  TOTAL=${fmt_ms(d_tot)} ms\n")?
     }
     std.sys.Stdio.write_out("BEST: prep=${fmt_ms(best_prep)} ms  parse=${fmt_ms(best_full)} ms  stats=${fmt_ms(best_stats)} ms  TOTAL=${fmt_ms(best_total)} ms\n")?
+    0
 }
 
-priv fn run_bench(path: str, workers: u64, iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench(path: str, workers: u64, iters: u64, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    let res = try run_bench_data(path, map.view_of(), workers, iters)
-    let _ = try std.ReadMap.close(move map)
-    match res { .Ok(_) => {}, .Err(e) => fail e }
+    let res = try run_bench_data(path, map.view_of(), workers, iters, cold)
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
+}
+
+// Keep each formatted float in a short string. Combining whole rows via
+// interpolation allocates and copies each row before appending it.
+@inline(always)
+priv fn push_float(mut b: std.bytes.Bytes, x: f32) {
+    if std.f32.to_bits(x) == 0 { b.push_str("0.0"); return }
+    let text: str = ""
+    std.Show.show(x, mut text)
+    b.push_str(text)
+}
+
+@inline(always)
+priv fn i32_field(mut b: std.bytes.Bytes, x: i32) {
+    if x >= 0 && x < 10 {
+        // A single ASCII digit and a tab.
+        b.push_u16_le(x.to_u16() + 0x0930)
+    } else {
+        b.push_i64(x.to_i64())
+        b.push_str("\t")
+    }
+}
+
+@inline(always)
+priv fn float_field(mut b: std.bytes.Bytes, x: f32) {
+    push_float(mut b, x)
+    b.push_str("\t")
+}
+
+@inline(always)
+priv fn push_three_flags(mut b: std.bytes.Bytes, bits: u16) {
+    b.push_str(match bits & 7 {
+        0 => "false\tfalse\tfalse\t"
+        1 => "true\tfalse\tfalse\t"
+        2 => "false\ttrue\tfalse\t"
+        3 => "true\ttrue\tfalse\t"
+        4 => "false\tfalse\ttrue\t"
+        5 => "true\tfalse\ttrue\t"
+        6 => "false\ttrue\ttrue\t"
+        _ => "true\ttrue\ttrue\t"
+    })
+}
+
+// For multiples of 1/32 below 8192 the shortest decimal fractional part
+// depends only on the low five bits and on which side of 1024 we are on.
+// Only the odd numerators need a fifth place. Dropping it changes the
+// value by 0.00005, which is below half an ulp from 1024 onward. A fourth
+// place remains necessary because dropping that changes it by >= 0.00025.
+priv fn grenade_fractions() -> Vec<str> {
+    let suffixes: Vec<str> = Vec.with_capacity(64)
+    for i in 0..64 {
+        let base: f32 = if i < 32 { 0.0 } else { 1024.0 }
+        let x = base + (i % 32).to_f32() * (1.0 / 32.0)
+        let text = "${x}\t"
+        let start = if i < 32 { 1u64 } else { 4u64 }
+        suffixes.push(text[start..text.len()].clone())
+    }
+    suffixes
+}
+
+@inline(always)
+priv fn grenade_coord(mut b: std.bytes.Bytes, x: f32, suffixes: [str]) {
+    let u = std.f32.abs(x) * 32.0
+    if u < 8192.0 * 32.0 && u == std.f32.floor(u) {
+        if std.f32.to_bits(x) >> 31 != 0 { b.push_str("-") }
+        let units = u.to_u64()
+        b.push_u64(units >> 5)
+        let index = (units & 31) + (if units < 1024 * 32 { 0u64 } else { 32u64 })
+        b.push_str(suffixes[index])
+    } else {
+        float_field(mut b, x)
+    }
 }
 
 priv fn push_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) {
-    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+    match v { .Some(x) => b.push_i64(x.to_i64()), .None => b.push_str("null") }
 }
 
 priv fn push_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
-    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+    match v { .Some(x) => b.push_u64(x.to_u64()), .None => b.push_str("null") }
 }
 
 priv fn push_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
-    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+    match v { .Some(x) => b.push_u64(x), .None => b.push_str("null") }
 }
 
 priv fn push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
@@ -135,32 +216,14 @@ priv fn push_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
 }
 
 priv fn push_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
-    match v { .Some(x) => b.push_str("${x}"), .None => b.push_str("null") }
+    match v { .Some(x) => b.push_str(if x { "true" } else { "false" }), .None => b.push_str("null") }
 }
 
 priv fn push_wpn_id(mut b: std.bytes.Bytes, id: u8) {
     if id == 0 { b.push_str("null") } else { b.push_str(bloodhound.tables.weapon_name_by_id(id)) }
 }
 
-priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let prep_res = try bloodhound.demo.prepare_demo_par(data)
-    let prep = match move prep_res {
-        .Ok(p) => move p
-        .Err(_) => { std.sys.Stdio.eprintln("prepare_demo failed"); return }
-    }
-    let m_res = try bloodhound.demo.parse_match_with_workers(
-        data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64), Set.new(), 0, 2_147_483_647, workers,
-    )
-    let m = match move m_res {
-        .Ok(md) => move md
-        .Err(_) => { std.sys.Stdio.eprintln("parse_match failed"); return }
-    }
-    let st = bloodhound.stats.player_stats(
-        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
-        m.shots.view_of(), m.rounds.view_of(),
-        bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
-    )
-
+priv fn dump_rounds(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.new()
     for i in 0..m.rounds.len() {
         let r = m.rounds[i]
@@ -170,7 +233,9 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         b.push_str("\t${r.winner}\t${r.winner_side}\t${r.reason}\t${r.reason_name}\t${r.is_knife_round}\n")
     }
     std.sys.Fs.write("${out_dir}/rounds.tsv", std.bytes.Bytes.into_vec(move b))?
+}
 
+priv fn dump_kills(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bk = std.bytes.Bytes.new()
     for i in 0..m.kills.len() {
         let k = m.kills[i]
@@ -180,7 +245,9 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         bk.push_str("\t${k.weapon}\t${k.headshot}\t${k.assist_flash}\t${k.hitgroup}\t${k.is_trade}\t${k.victim_traded}\n")
     }
     std.sys.Fs.write("${out_dir}/kills.tsv", std.bytes.Bytes.into_vec(move bk))?
+}
 
+priv fn dump_damages(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bd = std.bytes.Bytes.new()
     for i in 0..m.damages.len() {
         let d = m.damages[i]
@@ -189,7 +256,9 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         bd.push_str("\t${d.weapon}\t${d.dmg_health}\t${d.dmg_armor}\t${d.hitgroup}\t${d.health_pre}\t${d.health_post}\n")
     }
     std.sys.Fs.write("${out_dir}/damages.tsv", std.bytes.Bytes.into_vec(move bd))?
+}
 
+priv fn dump_bomb(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bb = std.bytes.Bytes.new()
     for i in 0..m.bomb.len() {
         let e = m.bomb[i]
@@ -197,7 +266,9 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         bb.push_str("\t"); push_opt_str(mut bb, e.bombsite); bb.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/bomb.tsv", std.bytes.Bytes.into_vec(move bb))?
+}
 
+priv fn dump_blinds(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bbl = std.bytes.Bytes.new()
     for i in 0..m.blinds.len() {
         let e = m.blinds[i]
@@ -206,21 +277,27 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         bbl.push_str("\t${e.duration}\n")
     }
     std.sys.Fs.write("${out_dir}/blinds.tsv", std.bytes.Bytes.into_vec(move bbl))?
+}
 
+priv fn dump_fires(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bf = std.bytes.Bytes.new()
     for i in 0..m.fires.len() {
         let f = m.fires[i]
         bf.push_str("${f.start_tick}\t${f.end_tick}\t${f.entity_id}\t${f.entity_serial}\t"); push_opt_u64(mut bf, f.thrower_steamid); bf.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/fires.tsv", std.bytes.Bytes.into_vec(move bf))?
+}
 
+priv fn dump_smokes(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bs = std.bytes.Bytes.new()
     for i in 0..m.smokes.len() {
         let s = m.smokes[i]
         bs.push_str("${s.start_tick}\t${s.end_tick}\t${s.entity_id}\t${s.entity_serial}\t"); push_opt_u64(mut bs, s.thrower_steamid); bs.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/smokes.tsv", std.bytes.Bytes.into_vec(move bs))?
+}
 
+priv fn dump_item_events(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bi = std.bytes.Bytes.new()
     for i in 0..m.item_events.len() {
         let e = m.item_events[i]
@@ -228,21 +305,27 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         bi.push_str("\t${e.item}\t"); push_opt_i32(mut bi, e.cost); bi.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/item_events.tsv", std.bytes.Bytes.into_vec(move bi))?
+}
 
+priv fn dump_round_economy(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let be = std.bytes.Bytes.new()
     for i in 0..m.round_economy.len() {
         let e = m.round_economy[i]
         be.push_str("${e.round_num}\t${e.side}\t${e.equipment_value}\t${e.buy_type}\t${e.n_players}\n")
     }
     std.sys.Fs.write("${out_dir}/round_economy.tsv", std.bytes.Bytes.into_vec(move be))?
+}
 
+priv fn dump_player_stats(out_dir: str, st: [bloodhound.stats.PlayerStats]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bp = std.bytes.Bytes.new()
     for i in 0..st.len() {
         let ps = st[i]
         bp.push_str("${ps.steamid}\t${ps.name}\t${ps.rounds_played}\t${ps.kills}\t${ps.deaths}\t${ps.assists}\t${ps.flash_assists}\t${ps.headshot_kills}\t${ps.opening_kills}\t${ps.opening_deaths}\t${ps.traded_deaths}\t${ps.multikill_2k}\t${ps.multikill_3k}\t${ps.multikill_4k}\t${ps.multikill_5k}\t${ps.kast}\t${ps.adr}\t${ps.clutches_played}\t${ps.clutches_won}\t${ps.clutch_1v1}\t${ps.clutch_1v2}\t${ps.clutch_1v3}\t${ps.clutch_1v4}\t${ps.clutch_1v5}\t${ps.utility_damage}\t${ps.flashes_thrown}\t${ps.enemies_flashed}\t${ps.flash_duration_dealt}\n")
     }
     std.sys.Fs.write("${out_dir}/player_stats.tsv", std.bytes.Bytes.into_vec(move bp))?
+}
 
+priv fn dump_players(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bpl = std.bytes.Bytes.new()
     for i in 0..m.players.len() {
         let p = m.players[i]
@@ -252,8 +335,10 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         push_opt_str(mut bpl, p.team_clan_name); bpl.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/players.tsv", std.bytes.Bytes.into_vec(move bpl))?
+}
 
-    let bsh = std.bytes.Bytes.with_capacity(m.shots.len() * 96)
+priv fn dump_shots(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bsh = std.bytes.Bytes.with_capacity(m.shots.len() * 160)
     for i in 0..m.shots.len() {
         let sh = m.shots[i]
         bsh.push_str("${sh.tick}\t"); push_opt_i32(mut bsh, sh.entity_id); bsh.push_str("\t")
@@ -271,17 +356,36 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         push_opt_i32(mut bsh, sh.num_bullets_remaining); bsh.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/shots.tsv", std.bytes.Bytes.into_vec(move bsh))?
+}
 
-    let bgr = std.bytes.Bytes.with_capacity(m.grenades.len() * 80)
+priv fn dump_grenades(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let suffixes = grenade_fractions()
+    let bgr = std.bytes.Bytes.with_capacity(m.grenades.len() * 112)
     for i in 0..m.grenades.len() {
         let g = m.grenades[i]
-        bgr.push_str("${g.tick}\t"); push_opt_str(mut bgr, g.thrower_name); bgr.push_str("\t")
-        push_opt_u64(mut bgr, g.thrower_steamid); bgr.push_str("\t")
-        push_opt_str(mut bgr, g.thrower_side); bgr.push_str("\t")
-        bgr.push_str("${g.grenade_type}\t${g.entity_id}\t${g.entity_serial}\t${g.x}\t${g.y}\t${g.z}\t${g.start_tick}\t${g.end_tick}\n")
+        i32_field(mut bgr, g.tick)
+        push_opt_str(mut bgr, g.thrower_name)
+        bgr.push_str("\t")
+        push_opt_u64(mut bgr, g.thrower_steamid)
+        bgr.push_str("\t")
+        push_opt_str(mut bgr, g.thrower_side)
+        bgr.push_str("\t")
+        bgr.push_str(g.grenade_type)
+        bgr.push_str("\t")
+        i32_field(mut bgr, g.entity_id)
+        bgr.push_u64(g.entity_serial.to_u64())
+        bgr.push_str("\t")
+        grenade_coord(mut bgr, g.x, suffixes.view_of())
+        grenade_coord(mut bgr, g.y, suffixes.view_of())
+        grenade_coord(mut bgr, g.z, suffixes.view_of())
+        i32_field(mut bgr, g.start_tick)
+        bgr.push_i64(g.end_tick.to_i64())
+        bgr.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/grenades.tsv", std.bytes.Bytes.into_vec(move bgr))?
+}
 
+priv fn dump_chat(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bch = std.bytes.Bytes.new()
     for i in 0..m.chat.len() {
         let c = m.chat[i]
@@ -290,13 +394,15 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         push_opt_str(mut bch, c.channel); bch.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/chat.tsv", std.bytes.Bytes.into_vec(move bch))?
+}
 
+priv fn dump_snapshots_64(out_dir: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {
     let sv = m.snapshots.view_of()
     let nsnap = m.snapshots.len()
-    let bsn = std.bytes.Bytes.with_capacity(nsnap * 160)
+    let bsn = std.bytes.Bytes.with_capacity(nsnap * 256)
     for i in 0..nsnap {
-        bsn.push_str("${sv.tick[i]}\t")
-        if sv.has_steamid[i] { bsn.push_str("${sv.steamid[i]}") } else { bsn.push_str("null") }
+        i32_field(mut bsn, sv.tick[i])
+        if sv.has_steamid[i] { bsn.push_u64(sv.steamid[i]) } else { bsn.push_str("null") }
         bsn.push_str("\t")
         let nidx = sv.name_idx[i]
         if nidx != 0xFFFF && nidx.to_u64() < m.player_names.len() { bsn.push_str(m.player_names[nidx.to_u64()]) }
@@ -306,45 +412,218 @@ priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) needs { std.sys.St
         else if sd == 2 { bsn.push_str("terrorist") }
         else if sd == 1 { bsn.push_str("spectator") }
         bsn.push_str("\t")
-        if sv.has_pos[i] { bsn.push_str("${sv.x[i]}\t${sv.y[i]}\t${sv.z[i]}") } else { bsn.push_str("null\tnull\tnull") }
-        bsn.push_str("\t")
-        if sv.has_vel[i] { bsn.push_str("${sv.vx[i]}\t${sv.vy[i]}\t${sv.vz[i]}\t${sv.velocity[i]}") } else { bsn.push_str("null\tnull\tnull\tnull") }
+        if sv.has_pos[i] {
+            float_field(mut bsn, sv.x[i])
+            float_field(mut bsn, sv.y[i])
+            float_field(mut bsn, sv.z[i])
+        } else { bsn.push_str("null\tnull\tnull\t") }
+        if sv.has_vel[i] {
+            float_field(mut bsn, sv.vx[i])
+            float_field(mut bsn, sv.vy[i])
+            float_field(mut bsn, sv.vz[i])
+            float_field(mut bsn, sv.velocity[i])
+        } else { bsn.push_str("null\tnull\tnull\tnull\t") }
+        float_field(mut bsn, sv.pitch[i])
+        float_field(mut bsn, sv.yaw[i])
+        i32_field(mut bsn, sv.health[i])
+        i32_field(mut bsn, sv.armor[i])
         let sb = sv.status_bits[i]
-        let has_helm = (sb & (1 << 0)) != 0
-        let has_def = (sb & (1 << 1)) != 0
-        let has_bomb = (sb & (1 << 2)) != 0
-        let crouched = (sb & (1 << 3)) != 0
-        let walking = (sb & (1 << 4)) != 0
-        let jumping = (sb & (1 << 5)) != 0
-        let in_bz = (sb & (1 << 6)) != 0
-        let scoped = (sb & (1 << 7)) != 0
-        let defusing = (sb & (1 << 8)) != 0
-        let blinded = (sb & (1 << 9)) != 0
-        bsn.push_str("\t${sv.pitch[i]}\t${sv.yaw[i]}\t${sv.health[i]}\t${sv.armor[i]}\t${has_helm}\t${has_def}\t${has_bomb}\t")
-        push_wpn_id(mut bsn, sv.active_weapon[i]); bsn.push_str("\t")
-        push_wpn_id(mut bsn, sv.primary_weapon[i]); bsn.push_str("\t")
+        push_three_flags(mut bsn, sb)
+        push_wpn_id(mut bsn, sv.active_weapon[i])
+        bsn.push_str("\t")
+        push_wpn_id(mut bsn, sv.primary_weapon[i])
+        bsn.push_str("\t")
         push_wpn_id(mut bsn, sv.secondary_weapon[i])
-        bsn.push_str("\t${sv.fire_grenades[i]}\t${sv.smoke_grenades[i]}\t${sv.he_grenades[i]}\t${sv.flashbangs[i]}\t${sv.decoy_grenades[i]}\t${sv.equipment_value[i]}\t${sv.equipment_value_round_start[i]}\t${sv.money[i]}\t${crouched}\t${walking}\t${jumping}\t${in_bz}\t${scoped}\t${defusing}\t${blinded}\t${sv.flash_duration[i]}\n")
+        bsn.push_str("\t")
+        i32_field(mut bsn, sv.fire_grenades[i])
+        i32_field(mut bsn, sv.smoke_grenades[i])
+        i32_field(mut bsn, sv.he_grenades[i])
+        i32_field(mut bsn, sv.flashbangs[i])
+        i32_field(mut bsn, sv.decoy_grenades[i])
+        i32_field(mut bsn, sv.equipment_value[i])
+        i32_field(mut bsn, sv.equipment_value_round_start[i])
+        i32_field(mut bsn, sv.money[i])
+        push_three_flags(mut bsn, sb >> 3)
+        push_three_flags(mut bsn, sb >> 6)
+        bsn.push_str(if (sb & (1 << 9)) != 0 { "true\t" } else { "false\t" })
+        push_float(mut bsn, sv.flash_duration[i])
+        bsn.push_str("\n")
     }
     std.sys.Fs.write("${out_dir}/snapshots_64.tsv", std.bytes.Bytes.into_vec(move bsn))?
-    std.sys.Stdio.write_out("dumped to ${out_dir}\n")?
 }
 
-priv fn run_dump(path: str, out_dir: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+@derive(Copy)
+priv enum DumpTable {
+    Snapshots, Grenades, Shots, Rounds, Kills, Damages, Bomb, Blinds,
+    Fires, Smokes, ItemEvents, RoundEconomy, PlayerStats, Players, Chat,
+}
+
+priv fn dump_tables(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    st: [bloodhound.stats.PlayerStats],
+    tables: [DumpTable],
+    start: u64,
+    stride: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = start
+    while i < tables.len() {
+        match tables[i] {
+            .Snapshots => dump_snapshots_64(out_dir, m)?,
+            .Grenades => dump_grenades(out_dir, m)?,
+            .Shots => dump_shots(out_dir, m)?,
+            .Rounds => dump_rounds(out_dir, m)?,
+            .Kills => dump_kills(out_dir, m)?,
+            .Damages => dump_damages(out_dir, m)?,
+            .Bomb => dump_bomb(out_dir, m)?,
+            .Blinds => dump_blinds(out_dir, m)?,
+            .Fires => dump_fires(out_dir, m)?,
+            .Smokes => dump_smokes(out_dir, m)?,
+            .ItemEvents => dump_item_events(out_dir, m)?,
+            .RoundEconomy => dump_round_economy(out_dir, m)?,
+            .PlayerStats => dump_player_stats(out_dir, st)?,
+            .Players => dump_players(out_dir, m)?,
+            .Chat => dump_chat(out_dir, m)?,
+        }
+        i += stride
+    }
+}
+
+priv fn run_dump_data(data: [u8], out_dir: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let prep_res = try bloodhound.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(_) => { std.sys.Stdio.eprintln("prepare_demo failed"); return 1 }
+    }
+    let m_res = try bloodhound.demo.parse_match_with_workers(
+        data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64), Set.new(), 0, 2_147_483_647, workers,
+    )
+    let m = match move m_res {
+        .Ok(md) => move md
+        .Err(_) => { std.sys.Stdio.eprintln("parse_match failed"); return 1 }
+    }
+    let st = bloodhound.stats.player_stats(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+        m.shots.view_of(), m.rounds.view_of(),
+        bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+    )
+
+    // Schedule the largest tables first. Each task owns its formatting
+    // buffers and keeps the same durable, atomic write for each destination.
+    let tables: [DumpTable; 15] = [
+        .Snapshots, .Grenades, .Shots, .Rounds, .Kills, .Damages, .Bomb, .Blinds,
+        .Fires, .Smokes, .ItemEvents, .RoundEconomy, .PlayerStats, .Players, .Chat,
+    ]
+    let width = std.num.clamp(workers, 1u64, tables.len())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<(), std.sys.IoError>, std.tasks.NoError>>()
+        for i in 0..width {
+            tasks.push_linear(fork { try dump_tables(out_dir, m, st.view_of(), tables, i, width) })
+        }
+        let err: Option<std.sys.IoError> = .None
+        for task in move tasks {
+            if std.tasks.Task.join_ok(move task) is .Err(e) { err = .Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+    std.sys.Stdio.write_out("dumped to ${out_dir}\n")?
+    0
+}
+
+priv fn run_dump(path: str, out_dir: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     let res = try run_dump_data(map.view_of(), out_dir, workers)
-    let _ = try std.ReadMap.close(move map)
-    match res { .Ok(_) => {}, .Err(e) => fail e }
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
 }
 
-priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+// The oracle uses the same xorshift32 stream. Two linear sequences
+// modulo the area count would repeat all pairs after a single cycle.
+@overflow(wrap)
+priv fn next_ray_index(mut state: u32, n: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    state.to_u64() % n
+}
+
+// Shared with the Rust oracle. Counts are little-endian u64, IDs and f32
+// bits are u32, and option tags, area flags and ray results are bytes.
+priv fn control_flags(a: bloodhound.map_control.AreaControl) -> u8 {
+    let label: u8 = match a.control {
+        .Ct => 0
+        .T => 1
+        .Contested => 2
+        .Neutral => 3
+    }
+    (label << 2) | (if a.ct { 1 } else { 0 }) | (if a.t { 2 } else { 0 })
+}
+
+priv fn control_bits(c: bloodhound.map_control.MapControl) -> [u32; 5] {
+    [
+        std.f32.to_bits(c.ct_fraction), std.f32.to_bits(c.t_fraction),
+        std.f32.to_bits(c.contested_fraction), std.f32.to_bits(c.neutral_fraction),
+        std.f32.to_bits(c.net_control),
+    ]
+}
+
+priv fn same_control(a: bloodhound.map_control.MapControl, b: bloodhound.map_control.MapControl) -> bool {
+    if a.areas.len() != b.areas.len() || control_bits(a) != control_bits(b) { return false }
+    for i in 0..a.areas.len() {
+        let left = a.areas[i]
+        let right = b.areas[i]
+        if left.area_id != right.area_id || control_flags(left) != control_flags(right) { return false }
+    }
+    true
+}
+
+priv fn push_controls(mut b: std.bytes.Bytes, controls: [bloodhound.map_control.MapControl]) {
+    for c in controls {
+        b.push_u64_le(c.areas.len())
+        for area in c.areas {
+            b.push_u32_le(area.area_id)
+            b.push_byte(control_flags(area))
+        }
+        for bits in control_bits(c) { b.push_u32_le(bits) }
+    }
+}
+
+priv fn write_spatial_check(
+    path: str,
+    areas: [Option<u32>], paths: [Vec<u32>], rays: [bool], ticks: [i32],
+    raycast: [bloodhound.map_control.MapControl],
+    vision: [bloodhound.map_control.MapControl],
+    reach: [bloodhound.map_control.MapControl],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(areas.len())
+    for id in areas {
+        b.push_byte(if id.is_some() { 1 } else { 0 })
+        b.push_u32_le(id ?? 0)
+    }
+    b.push_u64_le(paths.len())
+    for route in paths {
+        b.push_u64_le(route.len())
+        for id in route { b.push_u32_le(id) }
+    }
+    b.push_u64_le(rays.len())
+    for hit in rays { b.push_byte(if hit { 1 } else { 0 }) }
+    b.push_u64_le(ticks.len())
+    for tick in ticks { b.push_u32_le(tick.to_u32()) }
+    push_controls(mut b, raycast)
+    push_controls(mut b, vision)
+    push_controls(mut b, reach)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str, check: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     // 1. Load nav & mesh
     let t0 = std.perf.now_ns()
     let nav_res = try bloodhound.nav.Nav.from_file(nav_path)
     let nav = match move nav_res {
         .Ok(n) => move n
-        .Err(_) => { std.sys.Stdio.eprintln("nav load failed"); return }
+        .Err(_) => { std.sys.Stdio.eprintln("nav load failed"); return 1 }
     }
     let t1 = std.perf.now_ns()
 
@@ -352,7 +631,7 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
     let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mesh_path)
     let vis = match move vis_res {
         .Ok(v) => move v
-        .Err(_) => { std.sys.Stdio.eprintln("mesh load failed"); return }
+        .Err(_) => { std.sys.Stdio.eprintln("mesh load failed"); return 1 }
     }
     let t3 = std.perf.now_ns()
 
@@ -366,10 +645,10 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
         let prep = bloodhound.demo.prepare_demo_par(data)?
         bloodhound.demo.parse_match(data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS), .Some(64))?
     }
-    let _ = try std.ReadMap.close(move map)
+    if !close_demo(move map) { return 1 }
     let md = match move snap_res {
         .Ok(m) => move m
-        .Err(_) => { std.sys.Stdio.eprintln("demo snap parse failed"); return }
+        .Err(_) => { std.sys.Stdio.eprintln("demo snap parse failed"); return 1 }
     }
 
     let snaps = md.snapshots.view_of()
@@ -410,10 +689,12 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
     let smoke_occ: [bloodhound.map_control.Occluder; 1] = [
         bloodhound.map_control.Occluder { center: [-1000.0, -500.0, -100.0], radius: 144.0 },
     ]
+    let sample_ticks: Vec<i32> = []
     let sample_inputs_smoke: Vec<bloodhound.map_control.TickControlInput> = []
     let sample_inputs_empty: Vec<bloodhound.map_control.TickControlInput> = []
     for i in 0..by_tick_obs.len() {
         if by_tick_obs[i].len() >= 8 {
+            sample_ticks.push(by_tick_t[i])
             let obs_s: Vec<bloodhound.map_control.Observer> = []
             let obs_e: Vec<bloodhound.map_control.Observer> = []
             for k in 0..by_tick_obs[i].len() {
@@ -428,18 +709,28 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
         }
     }
 
+    std.sys.Stdio.write_out("control_ticks: ${sample_inputs_smoke.len()}\n")?
+
     // 2. find_area over all snapshot positions
-    let fa0 = std.perf.now_ns()
-    let found_cnt: u64 = 0
     let pview = pts.view_of()
-    for i in 0..pview.len() {
-        if nav.find_area(pview[i]).is_some() { found_cnt += 1 }
-    }
+    let fa0 = std.perf.now_ns()
+    let found: Vec<Option<u32>> = Vec.with_capacity(pview.len())
+    for point in pview { found.push(nav.find_area(point)) }
     let fa1 = std.perf.now_ns()
+    let found_par = nav.find_areas_par(pview)
+    let fa2 = std.perf.now_ns()
+    if found != found_par {
+        std.sys.Stdio.eprintln("parallel area lookups disagree with serial lookups")
+        return 1
+    }
+    let found_cnt: u64 = 0
+    for area in found { if area.is_some() { found_cnt += 1 } }
     std.sys.Stdio.write_out("nav_find_area_all_snaps: ${fmt_ms(fa1 - fa0)} ms (found=${found_cnt}/${pview.len()})\n")?
+    std.sys.Stdio.write_out("nav_find_area_all_snaps (par): ${fmt_ms(fa2 - fa1)} ms (found=${found_cnt}/${pview.len()})\n")?
 
     // 3. find_path 500 pairs (1-thread reusable scratch + parallel)
     let n_areas = nav.area_count()
+    if n_areas == 0 { std.sys.Stdio.eprintln("no areas for spatial benchmark"); return 1 }
     let path_pairs: Vec<(u32, u32)> = Vec.with_capacity(500)
     for i in 0..500 {
         let a = nav.areas[(i * 37) % n_areas].area_id
@@ -448,25 +739,30 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
     }
     let fp0 = std.perf.now_ns()
     let sc = bloodhound.nav.DijkstraScratch.new(n_areas)
-    let path_sum: u64 = 0
-    for i in 0..500 {
-        path_sum += nav.find_path_with(path_pairs[i].0, path_pairs[i].1, bloodhound.nav.PathWeight.Distance, mut sc).len()
+    let paths: Vec<Vec<u32>> = Vec.with_capacity(path_pairs.len())
+    for pair in path_pairs {
+        paths.push(nav.find_path_with(pair.0, pair.1, bloodhound.nav.PathWeight.Distance, mut sc))
     }
     let fp1 = std.perf.now_ns()
     let fpp0 = std.perf.now_ns()
     let paths_par = nav.find_paths_par(path_pairs.view_of(), bloodhound.nav.PathWeight.Distance)
     let fpp1 = std.perf.now_ns()
-    let path_sum_par: u64 = 0
-    for i in 0..paths_par.len() { path_sum_par += paths_par[i].len() }
+    if paths != paths_par {
+        std.sys.Stdio.eprintln("parallel routes disagree with serial routes")
+        return 1
+    }
+    let path_sum: u64 = 0
+    for route in paths { path_sum += route.len() }
     std.sys.Stdio.write_out("nav_find_path_500 (1t):  ${fmt_ms(fp1 - fp0)} ms (path_sum=${path_sum})\n")?
-    std.sys.Stdio.write_out("nav_find_path_500 (par): ${fmt_ms(fpp1 - fpp0)} ms (path_sum=${path_sum_par})\n")?
+    std.sys.Stdio.write_out("nav_find_path_500 (par): ${fmt_ms(fpp1 - fpp0)} ms (path_sum=${path_sum})\n")?
 
     // 4. Visibility 100k rays (1-thread AND parallel)
     let ra: Vec<[f32; 3]> = Vec.with_capacity(100_000)
     let rb: Vec<[f32; 3]> = Vec.with_capacity(100_000)
-    for i in 0..100_000 {
-        let a = nav.areas[(i * 13) % n_areas].centroid
-        let b = nav.areas[(i * 71 + 5) % n_areas].centroid
+    let seed = 0x5EED_1234u32
+    for _ in 0..100_000 {
+        let a = nav.areas[next_ray_index(mut seed, n_areas)].centroid
+        let b = nav.areas[next_ray_index(mut seed, n_areas)].centroid
         ra.push([a[0], a[1], a[2] + 64.0])
         rb.push([b[0], b[1], b[2] + 46.0])
     }
@@ -479,15 +775,20 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
     let occ_1t: u64 = 0
     for i in 0..100_000 { if occ[i] { occ_1t += 1 } }
 
+    // Invert the serial answers so a missed parallel write cannot pass.
+    let parallel: Vec<bool> = Vec.with_capacity(occ.len())
+    for hit in occ { parallel.push(!hit) }
     let vp0 = std.perf.now_ns()
-    vis.occluded_into_par(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+    vis.occluded_into_par(ra.view_of(), rb.view_of(), mut parallel.view_of_mut())
     let vp1 = std.perf.now_ns()
-    let occ_par: u64 = 0
-    for i in 0..100_000 { if occ[i] { occ_par += 1 } }
+    if parallel != occ {
+        std.sys.Stdio.eprintln("parallel rays disagree with serial rays")
+        return 1
+    }
     std.sys.Stdio.write_out("vis_occluded_100k (1t):  ${fmt_ms(v1 - v0)} ms (occ=${occ_1t}/100000)\n")?
-    std.sys.Stdio.write_out("vis_occluded_100k (par): ${fmt_ms(vp1 - vp0)} ms (occ=${occ_par}/100000)\n")?
+    std.sys.Stdio.write_out("vis_occluded_100k (par): ${fmt_ms(vp1 - vp0)} ms (occ=${occ_1t}/100000)\n")?
 
-    // 5. Map control 100 ticks (1t AND parallel, plus AllPairsDist)
+    // 5. Map control for up to 100 ticks, plus optional AllPairsDist
     let params = bloodhound.map_control.Params.default()
     let s_sm = sample_inputs_smoke.view_of()
     let s_em = sample_inputs_empty.view_of()
@@ -517,29 +818,36 @@ priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str) needs { 
     let rchf0 = std.perf.now_ns()
     let rchf_res = bloodhound.map_control.reachability_control_batch_fast(nav, apd, s_em, params)
     let rchf1 = std.perf.now_ns()
-    let rchf_sum: f64 = 0.0
-    for i in 0..rchf_res.len() { rchf_sum += rchf_res[i].net_control.to_f64() }
+    let nt = sample_ticks.len()
+    if rc_res.len() != nt || vc_res.len() != nt || rch_res.len() != nt || rchf_res.len() != nt {
+        std.sys.Stdio.eprintln("map control did not return every tick")
+        return 1
+    }
+    for i in 0..nt {
+        if !same_control(rch_res[i], rchf_res[i]) {
+            std.sys.Stdio.eprintln("precomputed reachability disagrees with direct reachability")
+            return 1
+        }
+    }
+    if check is .Some(path) {
+        write_spatial_check(
+            path, found.view_of(), paths.view_of(), occ.view_of(), sample_ticks.view_of(),
+            rc_res.view_of(), vc_res.view_of(), rch_res.view_of(),
+        )?
+    }
 
     std.sys.Stdio.write_out("map_control_raycast_100t (par):   ${fmt_ms(rc1 - rc0)} ms (rc=${rc_sum})\n")?
     std.sys.Stdio.write_out("map_control_vision_100t (par):    ${fmt_ms(vc1 - vc0)} ms (vc=${vc_sum})\n")?
     std.sys.Stdio.write_out("map_control_reach_100t (par):     ${fmt_ms(rch1 - rch0)} ms (rch=${rch_sum})\n")?
     std.sys.Stdio.write_out("all_pairs_dist_build (par):       ${fmt_ms(apd1 - apd0)} ms\n")?
-    std.sys.Stdio.write_out("map_control_reach_100t (allpair): ${fmt_ms(rchf1 - rchf0)} ms (rch=${rchf_sum})\n")?
+    std.sys.Stdio.write_out("map_control_reach_100t (allpair): ${fmt_ms(rchf1 - rchf0)} ms (rch=${rch_sum})\n")?
+    0
 }
 
-priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    // Each dataset benchmark includes full cold prepare_demo_par + single-dataset parse (same contract as awpy!)
-    let ev_mask = bloodhound.datasets.DatasetMask.of(
-        bloodhound.datasets.DS_ROUNDS
-            | bloodhound.datasets.DS_KILLS
-            | bloodhound.datasets.DS_DAMAGES
-            | bloodhound.datasets.DS_BOMB
-            | bloodhound.datasets.DS_BLINDS
-            | bloodhound.datasets.DS_SHOTS
-    )
-    let pr_mask = bloodhound.datasets.DatasetMask.of(
-        bloodhound.datasets.DS_GRENADES | bloodhound.datasets.DS_FIRES | bloodhound.datasets.DS_SMOKES
-    )
+priv fn run_bench_single_data(data: [u8], which: str, workers: u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Each timed projection includes fresh preparation.
+    let ev_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_EVENT_DATASETS)
+    let pr_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_PROJECTILES)
     let it_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ITEM_EVENTS)
     let sn_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
 
@@ -551,8 +859,8 @@ priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.
         }
         let t1 = std.perf.now_ns()
         match move r_ev {
-            .Ok(m) => std.sys.Stdio.write_out("single_event_datasets: ${fmt_ms(t1 - t0)} ms (kills=${m.kills.len()} damages=${m.damages.len()} shots=${m.shots.len()})\n")?
-            .Err(_) => { std.sys.Stdio.eprintln("single_event_datasets failed"); return }
+            .Ok(m) => std.sys.Stdio.write_out("single_event_datasets: ${fmt_ms(t1 - t0)} ms (kills=${m.kills.len()} damages=${m.damages.len()} bomb=${m.bomb.len()} blinds=${m.blinds.len()} shots=${m.shots.len()})\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("single_event_datasets failed"); return 1 }
         }
     }
 
@@ -565,7 +873,7 @@ priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.
         let t3 = std.perf.now_ns()
         match move r_pr {
             .Ok(m) => std.sys.Stdio.write_out("single_projectiles:    ${fmt_ms(t3 - t2)} ms (grenades=${m.grenades.len()} fires=${m.fires.len()} smokes=${m.smokes.len()})\n")?
-            .Err(_) => { std.sys.Stdio.eprintln("single_projectiles failed"); return }
+            .Err(_) => { std.sys.Stdio.eprintln("single_projectiles failed"); return 1 }
         }
     }
 
@@ -578,7 +886,7 @@ priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.
         let t5 = std.perf.now_ns()
         match move r_it {
             .Ok(m) => std.sys.Stdio.write_out("single_item_events:    ${fmt_ms(t5 - t4)} ms (items=${m.item_events.len()})\n")?
-            .Err(_) => { std.sys.Stdio.eprintln("single_item_events failed"); return }
+            .Err(_) => { std.sys.Stdio.eprintln("single_item_events failed"); return 1 }
         }
     }
 
@@ -591,32 +899,47 @@ priv fn run_bench_single_data(data: [u8], which: str, workers: u64) needs { std.
         let t7 = std.perf.now_ns()
         match move r_sn {
             .Ok(m) => std.sys.Stdio.write_out("single_snapshots_64:   ${fmt_ms(t7 - t6)} ms (snaps64=${m.snapshots.len()})\n")?
-            .Err(_) => { std.sys.Stdio.eprintln("single_snapshots_64 failed"); return }
+            .Err(_) => { std.sys.Stdio.eprintln("single_snapshots_64 failed"); return 1 }
         }
     }
+    0
 }
 
-priv fn run_bench_single(path: str, which: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench_single(path: str, which: str, workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     let res = try run_bench_single_data(map.view_of(), which, workers)
-    let _ = try std.ReadMap.close(move map)
-    match res { .Ok(_) => {}, .Err(e) => fail e }
+    if !close_demo(move map) { return 1 }
+    match res { .Ok(status) => status, .Err(e) => fail e }
 }
 
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+// Compare file identities so alternate spellings, symlinks and hard links
+// cannot turn a benchmark output into one of its inputs.
+priv fn separate_output(output: str, inputs: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(output)? { return true }
+    let dest = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output))?.file_id()
+    if dest.is_none() { return false }
+    for input in inputs {
+        let source = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input))?.file_id()
+        if source.is_none() || source == dest { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 2 {
-            std.sys.Stdio.write_out("usage: bloodhound <bench|bench-single|dump|bench-spatial|bench-cache> <demo.dem> [args...]\n")?
-            return
+            std.sys.Stdio.write_out("usage: bloodhound <bench|bench-cold|bench-single|bench-query|dump|bench-spatial|bench-cache> <demo.dem> [args...]\n")?
+            return 2
         }
         let cmd = args[0]
         let path = args[1]
         let def_w = std.tasks.Tasks.width()
-        if cmd == "bench" {
+        if cmd == "bench" || cmd == "bench-cold" {
             let w: u64 = if args.len() >= 3 { try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w } } else { def_w }
             let iters: u64 = if args.len() >= 4 { try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 } } else { 3 }
-            run_bench(path, w, iters)?
+            let cold = cmd == "bench-cold"
+            return run_bench(path, w, if cold { 1 } else { iters }, cold)?
         } else if cmd == "bench-single" {
             let which = "all"
             let w: u64 = def_w
@@ -631,32 +954,62 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
                     w = try { std.num.parse_u64(a2)? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w }
                 }
             }
-            run_bench_single(path, which, w)?
+            return run_bench_single(path, which, w)?
+        } else if cmd == "bench-query" {
+            if args.len() < 3 || args.len() > 4 {
+                std.sys.Stdio.eprintln("usage: bloodhound bench-query <demo.dem> <every1|every4|every64|midpoint|keyframes> [check.bhc]")
+                return 2
+            }
+            if args.len() == 4 && !separate_output(args[3], args[1..2])? {
+                std.sys.Stdio.eprintln("use a separate file for the query result")
+                return 2
+            }
+            let check: Option<str> = if args.len() == 4 { .Some(args[3].clone()) } else { .None }
+            return run_bench_query(path, args[2], check)?
         } else if cmd == "dump" {
             let out_dir = if args.len() >= 3 { args[2] } else { "/tmp/bloodhound-dump" }
             let w: u64 = if args.len() >= 4 { try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => def_w, std.Overflow { .. } => def_w } } else { def_w }
-            run_dump(path, out_dir, w)?
+            return run_dump(path, out_dir, w)?
         } else if cmd == "bench-spatial" {
-            if args.len() < 4 {
-                std.sys.Stdio.eprintln("usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh>")
-                return
+            if args.len() < 4 || args.len() > 5 {
+                std.sys.Stdio.eprintln("usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin]")
+                return 2
             }
-            run_bench_spatial(path, args[2], args[3])?
+            if args.len() == 5 && !separate_output(args[4], args[1..4])? {
+                std.sys.Stdio.eprintln("use a separate file for spatial checks")
+                return 2
+            }
+            let check: Option<str> = if args.len() == 5 { .Some(args[4].clone()) } else { .None }
+            return run_bench_spatial(path, args[2], args[3], check)?
         } else if cmd == "bench-cache" {
             let cache_path = if args.len() >= 3 { args[2] } else { "/tmp/bloodhound_match.bhc" }
+            if !separate_output(cache_path, args[1..2])? {
+                std.sys.Stdio.eprintln("use a separate file for the cache")
+                return 2
+            }
             let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
             let parsed_res = try {
                 let d = map.view_of()
                 let prep = bloodhound.demo.prepare_demo_par(d)?
                 bloodhound.demo.parse_match(d, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64))?
             }
-            let _ = try std.ReadMap.close(move map)
+            if !close_demo(move map) { return 1 }
             match move parsed_res {
-                .Err(_) => { std.sys.Stdio.eprintln("parse failed"); return }
+                .Err(_) => { std.sys.Stdio.eprintln("parse failed"); return 1 }
                 .Ok(m) => {
                     let ts0 = std.perf.now_ns()
                     bloodhound.cache.save_file(cache_path, m)?
                     let ts1 = std.perf.now_ns()
+                    // Check every scan against the original columns, outside the timers.
+                    let s = m.snapshots.view_of()
+                    let expected_alive: u64 = 0
+                    let expected_sum: f64 = 0.0
+                    for i in 0..m.snapshots.len() {
+                        if s.health[i] > 0 && s.has_pos[i] {
+                            expected_alive += 1
+                            expected_sum += s.x[i].to_f64() + s.y[i].to_f64() + s.z[i].to_f64()
+                        }
+                    }
                     let best_view: u64 = std.u64.MAX
                     let best_load: u64 = std.u64.MAX
                     let view_alive: u64 = 0
@@ -667,13 +1020,21 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
                         let vres = try bloodhound.cache.CacheView.open(cache_path)
                         match move vres {
                             .Ok(v) => {
-                                let (alive, _acc) = v.sum_alive_positions()
+                                let (alive, acc) = v.sum_alive_positions()
+                                let _ = acc.black_box()
                                 view_alive = alive
-                                let _ = try bloodhound.cache.CacheView.close(move v)
+                                if (try bloodhound.cache.CacheView.close(move v)).is_err() {
+                                    std.sys.Stdio.eprintln("could not close cache")
+                                    return 1
+                                }
                                 let tv1 = std.perf.now_ns()
+                                if alive != expected_alive || std.f64.to_bits(acc) != std.f64.to_bits(expected_sum) {
+                                    std.sys.Stdio.eprintln("cache scan disagrees with original snapshots")
+                                    return 1
+                                }
                                 if tv1 - tv0 < best_view { best_view = tv1 - tv0 }
                             }
-                            .Err(_) => { std.sys.Stdio.eprintln("cache view failed"); return }
+                            .Err(_) => { std.sys.Stdio.eprintln("cache view failed"); return 1 }
                         }
                     }
                     for _ in 0..5 {
@@ -684,9 +1045,13 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
                             .Ok(md) => {
                                 loaded_kills = md.kills.len()
                                 loaded_snaps = md.snapshots.len()
+                                if loaded_kills != m.kills.len() || loaded_snaps != m.snapshots.len() {
+                                    std.sys.Stdio.eprintln("cache reload disagrees with original counts")
+                                    return 1
+                                }
                                 if tl1 - tl0 < best_load { best_load = tl1 - tl0 }
                             }
-                            .Err(_) => { std.sys.Stdio.eprintln("cache load failed"); return }
+                            .Err(_) => { std.sys.Stdio.eprintln("cache load failed"); return 1 }
                         }
                     }
                     std.sys.Stdio.write_out("cache_save: ${fmt_ms(ts1 - ts0)} ms | cache_view_scan_best: ${fmt_ms(best_view)} ms (alive_snaps=${view_alive}) | cache_load_full_best: ${fmt_ms(best_load)} ms (kills=${loaded_kills}, snaps64=${loaded_snaps})\n")?
@@ -694,6 +1059,8 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
             }
         } else {
             std.sys.Stdio.eprintln("unknown command: ${cmd}")
+            return 2
         }
+        0
     }
 }

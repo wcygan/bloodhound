@@ -1,16 +1,16 @@
 namespace bloodhound.nav
 
-// Ultra-fast Source 2 CS2 navigation mesh (`.nav` v30-36):
-// - 2D Uniform Spatial Grid (128x128 CSR) for O(1) find_area (~500-1000x faster than awpy)
-// - Dense integer CSR adjacency graph with precomputed Distance / Size / TravelTime edge weights
-// - Zero-allocation reusable Dijkstra/A* scratch with 4-ary min-heap & generation stamps
-// - Parallel All-Pairs Shortest Distance Matrix (AllPairsDist) for O(1) reachability queries
-// - Full standing jump inference (`infer_jumps`) over AWMV movement mesh
+// Source 2 CS2 navigation mesh (.nav versions 30–36)
+// - Spatial grid up to 64×64 with SIMD polygon containment
+// - Dense CSR adjacency with distance, size and travel time weights
+// - Reusable shortest-path scratch and a binary heap for deterministic ties
+// - Parallel all-pairs distances for constant-time reachability lookups
+// - Standing jump inference over AWMV movement meshes
 
 const NAV_MAGIC: u32 = 0xFEED_FACE
 const MIN_VERSION: u32 = 30
 const MAX_VERSION: u32 = 36
-const GRID_DIM: u64 = 32
+const GRID_DIM: u64 = 64
 
 const RUN_SPEED: f64 = 250.0
 const GRAVITY: f32 = 800.0
@@ -109,7 +109,9 @@ pub fn NavArea.new(
     let min_z = std.f32.INFINITY
     let max_z = std.f32.NEG_INFINITY
     if n > 0 {
-        let prev = cs[n - 1]
+        // Sum edges from corner zero in the same f32 order as NavArea::size.
+        // Starting with the closing edge changes the rounded area weights.
+        let prev = cs[0]
         for i in 0..n {
             let p = cs[i]
             let px = p[0]; let py = p[1]; let pz = p[2]
@@ -120,12 +122,14 @@ pub fn NavArea.new(
             if py > max_y { max_y = py }
             if pz < min_z { min_z = pz }
             if pz > max_z { max_z = pz }
-            area_sum += prev[0] * py - px * prev[1]
+            if i > 0 { area_sum += prev[0] * py - px * prev[1] }
             prev = p
         }
+        area_sum += prev[0] * cs[0][1] - cs[0][0] * prev[1]
     }
-    let inv_n: f32 = if n > 0 { 1.0 / n.to_f32() } else { 0.0 }
-    let c: [f32; 3] = [sx * inv_n, sy * inv_n, sz_c * inv_n]
+    // Divide each component directly, matching the reference centroid.
+    let denom = if n > 0 { n.to_f32() } else { 1.0 }
+    let c: [f32; 3] = [sx / denom, sy / denom, sz_c / denom]
     let sz: f32 = if n >= 3 { std.f32.abs(area_sum) * 0.5 } else { 0.0 }
     NavArea {
         area_id, hull_index, dynamic_attribute_flags,
@@ -137,10 +141,31 @@ pub fn NavArea.new(
 
 @inline(always)
 pub fn NavArea.contains_xy(a: NavArea, x: f32, y: f32) -> bool {
-    if x < a.min_x || x > a.max_x || y < a.min_y || y > a.max_y { return false }
+    // Combine the four independent bounds checks into one branch.
+    let outside = (if x < a.min_x { 1u32 } else { 0 }) | (if x > a.max_x { 1u32 } else { 0 })
+        | (if y < a.min_y { 1u32 } else { 0 }) | (if y > a.max_y { 1u32 } else { 0 })
+    if outside != 0 { return false }
     let cs = a.corners.view_of()
     let n = cs.len()
     if n < 3 { return false }
+    if n <= 4 {
+        // One lane per edge, in the same arithmetic order as the scalar loop.
+        // Repeating the last vertex gives triangles an inert fourth edge.
+        let p0 = cs[0]
+        let p1 = cs[1]
+        let p2 = cs[2]
+        let p3 = cs[n - 1]
+        let xi = std.simd.f32x4.from_array([p0[0], p1[0], p2[0], p3[0]])
+        let yi = std.simd.f32x4.from_array([p0[1], p1[1], p2[1], p3[1]])
+        let xj = std.simd.f32x4.from_array([p3[0], p0[0], p1[0], p2[0]])
+        let yj = std.simd.f32x4.from_array([p3[1], p0[1], p1[1], p2[1]])
+        let vy = std.simd.f32x4.splat(y)
+        let crosses = (yi > vy) ^ (yj > vy)
+        let dy = std.simd.f32x4.select(crosses, yj - yi, std.simd.f32x4.splat(1.0))
+        let at = (xj - xi) * (vy - yi) / dy + xi
+        let hits = std.simd.boolx4.bitmask(crosses & (std.simd.f32x4.splat(x) < at))
+        return (std.u32.popcount(hits) & 1) != 0
+    }
     let inside = false
     let j = n - 1
     for i in 0..n {
@@ -206,6 +231,16 @@ priv fn dist3_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
     std.f64.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
+// Distance uses the reference's f32 coordinate differences. Movement
+// and ladder times use dist3_f64, which widens before subtraction.
+@inline(always)
+priv fn path_distance(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = (a[0] - b[0]).to_f64()
+    let dy = (a[1] - b[1]).to_f64()
+    let dz = (a[2] - b[2]).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
 @inline(always)
 priv fn ground_speed(version: u32, a: NavArea) -> f64 {
     let flags: i64 = if version >= 35 { a.dynamic_attribute_flags } else { 0 }
@@ -214,22 +249,33 @@ priv fn ground_speed(version: u32, a: NavArea) -> f64 {
     else { RUN_SPEED }
 }
 
+@inline(always)
+priv fn grid_coord(v: f32, dim: u64) -> u64 {
+    let i = std.f32.floor(v).to_i64()
+    if i < 0 { 0 } else if i >= dim.to_i64() { dim - 1 } else { i.to_u64() }
+}
+
 priv fn build_grid(areas: [NavArea]) -> NavGrid {
     let n = areas.len()
-    let dim = GRID_DIM
-    let ncells = dim * dim
+    // Small meshes need fewer cells. Keep offsets representable even if
+    // every polygon spans the whole grid.
+    let dim = if n <= 256 { 16u64 } else if n <= 1024 { 32u64 } else { GRID_DIM }
+    while dim > 1 && n > std.u32.MAX.to_u64() / (dim * dim) { dim /= 2 }
     if n == 0 {
-        let off: Vec<u32> = Vec.with_capacity(ncells + 1)
-        for _ in 0..ncells + 1 { off.push(0) }
+        let off: Vec<u32> = Vec.filled(dim * dim + 1, 0u32)
         return NavGrid { origin_x: 0.0, origin_y: 0.0, inv_cell_x: 0.0, inv_cell_y: 0.0, dim, cell_off: move off, cell_areas: [] }
     }
     let min_x = std.f32.INFINITY
     let max_x = std.f32.NEG_INFINITY
     let min_y = std.f32.INFINITY
     let max_y = std.f32.NEG_INFINITY
+    let widths: f32 = 0.0
+    let heights: f32 = 0.0
     for i in 0..n {
         let a = areas[i]
         if a.corners.len() < 3 { continue }
+        widths += a.max_x - a.min_x
+        heights += a.max_y - a.min_y
         if a.min_x < min_x { min_x = a.min_x }
         if a.max_x > max_x { max_x = a.max_x }
         if a.min_y < min_y { min_y = a.min_y }
@@ -238,63 +284,61 @@ priv fn build_grid(areas: [NavArea]) -> NavGrid {
     if min_x > max_x { min_x = 0.0; max_x = 1.0; min_y = 0.0; max_y = 1.0 }
     let span_x = max_x - min_x
     let span_y = max_y - min_y
+    // A finer grid duplicates wide polygons without much extra pruning.
+    // Keep 32 cells per side if the mean span would exceed eight fine cells.
+    let threshold = n.to_f32() * 0.125
+    if dim > 32 && (widths > span_x * threshold || heights > span_y * threshold) { dim = 32 }
+    let ncells = dim * dim
     let inv_x: f32 = if span_x > 1e-3 { dim.to_f32() / span_x } else { 0.0 }
     let inv_y: f32 = if span_y > 1e-3 { dim.to_f32() / span_y } else { 0.0 }
 
-    let counts: Vec<u32> = Vec.with_capacity(ncells)
-    for _ in 0..ncells { counts.push(0) }
-    let d_i64 = dim.to_i64()
-
+    let stride = dim + 1
+    let rows: Vec<i64> = Vec.filled(stride * stride, 0i64)
+    // A rectangle contributes four signed updates to the 2D difference
+    // array, independent of the number of cells it covers. The extra row
+    // and column accept updates at the exclusive grid bounds.
+    let spans: Vec<[u16; 4]> = Vec.with_capacity(n)
     for i in 0..n {
         let a = areas[i]
-        if a.corners.len() < 3 { continue }
-        let x0 = std.f32.floor((a.min_x - min_x) * inv_x).to_i64()
-        let x1 = std.f32.floor((a.max_x - min_x) * inv_x).to_i64()
-        let y0 = std.f32.floor((a.min_y - min_y) * inv_y).to_i64()
-        let y1 = std.f32.floor((a.max_y - min_y) * inv_y).to_i64()
-        let cx0: u64 = if x0 < 0 { 0 } else if x0 >= d_i64 { dim - 1 } else { x0.to_u64() }
-        let cx1: u64 = if x1 < 0 { 0 } else if x1 >= d_i64 { dim - 1 } else { x1.to_u64() }
-        let cy0: u64 = if y0 < 0 { 0 } else if y0 >= d_i64 { dim - 1 } else { y0.to_u64() }
-        let cy1: u64 = if y1 < 0 { 0 } else if y1 >= d_i64 { dim - 1 } else { y1.to_u64() }
-        for cy in cy0..=cy1 {
-            let row = cy * dim
-            for cx in cx0..=cx1 {
-                counts[row + cx] += 1
-            }
+        if a.corners.len() < 3 { spans.push([0; 4]); continue }
+        let x0 = grid_coord((a.min_x - min_x) * inv_x, dim)
+        let x1 = grid_coord((a.max_x - min_x) * inv_x, dim) + 1
+        let y0 = grid_coord((a.min_y - min_y) * inv_y, dim)
+        let y1 = grid_coord((a.max_y - min_y) * inv_y, dim) + 1
+        if x0 >= x1 || y0 >= y1 { spans.push([0; 4]); continue }
+        spans.push([x0.to_u16(), x1.to_u16(), y0.to_u16(), y1.to_u16()])
+        rows[y0 * stride + x0] += 1
+        rows[y0 * stride + x1] -= 1
+        rows[y1 * stride + x0] -= 1
+        rows[y1 * stride + x1] += 1
+    }
+    let cell_off: Vec<u32> = Vec.with_capacity(ncells + 1)
+    let total: u32 = 0
+    // Integrate down each column and across each row to get cell counts.
+    let vertical: [i64; 64] = [0; 64]
+    for y in 0..dim {
+        let count: i64 = 0
+        for x in 0..dim {
+            vertical[x] += rows[y * stride + x]
+            count += vertical[x]
+            total += count.to_u32()
+            cell_off.push(total)
         }
     }
-
-    let cell_off: Vec<u32> = Vec.with_capacity(ncells + 1)
-    let cursor: Vec<u32> = Vec.with_capacity(ncells)
-    let total: u32 = 0
-    for c in 0..ncells {
-        cell_off.push(total)
-        cursor.push(total)
-        total += counts[c]
-    }
     cell_off.push(total)
-
-    let cell_areas: Vec<u32> = Vec.with_capacity(total.to_u64())
-    for _ in 0..total.to_u64() { cell_areas.push(0) }
-
-    for i in 0..n {
-        let a = areas[i]
-        if a.corners.len() < 3 { continue }
-        let x0 = std.f32.floor((a.min_x - min_x) * inv_x).to_i64()
-        let x1 = std.f32.floor((a.max_x - min_x) * inv_x).to_i64()
-        let y0 = std.f32.floor((a.min_y - min_y) * inv_y).to_i64()
-        let y1 = std.f32.floor((a.max_y - min_y) * inv_y).to_i64()
-        let cx0: u64 = if x0 < 0 { 0 } else if x0 >= d_i64 { dim - 1 } else { x0.to_u64() }
-        let cx1: u64 = if x1 < 0 { 0 } else if x1 >= d_i64 { dim - 1 } else { x1.to_u64() }
-        let cy0: u64 = if y0 < 0 { 0 } else if y0 >= d_i64 { dim - 1 } else { y0.to_u64() }
-        let cy1: u64 = if y1 < 0 { 0 } else if y1 >= d_i64 { dim - 1 } else { y1.to_u64() }
-        let idx32 = i.to_u32()
-        for cy in cy0..=cy1 {
+    let cell_areas: Vec<u32> = Vec.filled(total.to_u64(), 0u32)
+    // Use the end offsets as reverse write cursors. Inserting from the
+    // last area to the first preserves file order for equal-height ties.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let span = spans[i]
+        for cy in span[2].to_u64()..span[3].to_u64() {
             let row = cy * dim
-            for cx in cx0..=cx1 {
-                let slot = cursor[row + cx]
-                cell_areas[slot.to_u64()] = idx32
-                cursor[row + cx] = slot + 1
+            for cx in span[0].to_u64()..span[1].to_u64() {
+                let slot = cell_off[row + cx] - 1
+                cell_areas[slot.to_u64()] = i.to_u32()
+                cell_off[row + cx] = slot
             }
         }
     }
@@ -366,57 +410,45 @@ priv fn rebuild_csr(mut nav: Nav) {
     nav.adj_size.reserve(est_edges)
     nav.adj_time.reserve(est_edges)
 
-    let dview = nav.dense_id_to_idx.view_of()
-    let use_dense = !dview.is_empty()
-
     let has_jumps = !nav.jumps.is_empty()
-    let seen: Vec<u32> = Vec.with_capacity(32)
+    // Mark each dense destination with the source index. This retains
+    // the first edge in file order without scanning earlier destinations.
+    let seen: Vec<u32> = Vec.filled(n, std.u32.MAX)
     for i in 0..n {
         nav.adj_off.push(nav.adj_dst.len().to_u32())
-        seen.clear()
+        let source = i.to_u32()
         let a = nav.areas[i]
         let has_ladders = !a.ladders_above.is_empty() || !a.ladders_below.is_empty()
         let sa = ground_speed(nav.version, a)
         for k in 0..a.connections.len() {
             let cid = a.connections[k]
-            if !seen.contains(cid) {
-                let didx_opt: Option<u32> = if use_dense {
-                    let ucid = cid.to_u64()
-                    if ucid < dview.len() && dview[ucid] != 0xFFFF_FFFF { .Some(dview[ucid]) } else { .None }
-                } else {
-                    nav.id_to_idx.lookup(cid)
-                }
-                if didx_opt is .Some(didx) {
-                    seen.push(cid)
-                    let b = nav.areas[didx.to_u64()]
+            if nav.area_idx(cid) is .Some(didx) && seen[didx.to_u64()] != source {
+                seen[didx.to_u64()] = source
+                let b = nav.areas[didx.to_u64()]
+                nav.adj_dst.push(didx)
+                nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                if !has_ladders && !has_jumps {
                     let d = dist3_f64(a.centroid, b.centroid)
-                    nav.adj_dst.push(didx)
-                    nav.adj_dist.push(d)
-                    nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
-                    if !has_ladders && !has_jumps {
-                        let sb = ground_speed(nav.version, b)
-                        nav.adj_time.push(d * 0.5 * (1.0 / sa + 1.0 / sb))
-                    } else {
-                        nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
-                    }
+                    let sb = ground_speed(nav.version, b)
+                    nav.adj_time.push(d * 0.5 * (1.0 / sa + 1.0 / sb))
+                } else {
+                    nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                 }
             }
         }
+        if !has_ladders && !has_jumps { continue }
         // Ladders above
         for k in 0..a.ladders_above.len() {
             if nav.ladders.get_view(a.ladders_above[k]) is .Some(l) {
                 for j in 0..l.top.len() {
                     let exit = l.top[j]
-                    if exit != 0 && exit != a.area_id && !seen.contains(exit) {
-                        let didx_opt: Option<u32> = if use_dense {
-                            let ue = exit.to_u64()
-                            if ue < dview.len() && dview[ue] != 0xFFFF_FFFF { .Some(dview[ue]) } else { .None }
-                        } else { nav.id_to_idx.lookup(exit) }
-                        if didx_opt is .Some(didx) {
-                            seen.push(exit)
+                    if exit != 0 && exit != a.area_id {
+                        if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
+                            seen[didx.to_u64()] = source
                             let b = nav.areas[didx.to_u64()]
                             nav.adj_dst.push(didx)
-                            nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
+                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
                             nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                         }
@@ -429,16 +461,12 @@ priv fn rebuild_csr(mut nav: Nav) {
             if nav.ladders.get_view(a.ladders_below[k]) is .Some(l) {
                 for j in 0..l.bottom.len() {
                     let exit = l.bottom[j]
-                    if exit != 0 && exit != a.area_id && !seen.contains(exit) {
-                        let didx_opt: Option<u32> = if use_dense {
-                            let ue = exit.to_u64()
-                            if ue < dview.len() && dview[ue] != 0xFFFF_FFFF { .Some(dview[ue]) } else { .None }
-                        } else { nav.id_to_idx.lookup(exit) }
-                        if didx_opt is .Some(didx) {
-                            seen.push(exit)
+                    if exit != 0 && exit != a.area_id {
+                        if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
+                            seen[didx.to_u64()] = source
                             let b = nav.areas[didx.to_u64()]
                             nav.adj_dst.push(didx)
-                            nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
+                            nav.adj_dist.push(path_distance(a.centroid, b.centroid))
                             nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
                             nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                         }
@@ -450,19 +478,13 @@ priv fn rebuild_csr(mut nav: Nav) {
         if nav.jumps.get_view(a.area_id) is .Some(js) {
             for j in 0..js.len() {
                 let exit = js[j].target
-                if !seen.contains(exit) {
-                    let didx_opt: Option<u32> = if use_dense {
-                        let ue = exit.to_u64()
-                        if ue < dview.len() && dview[ue] != 0xFFFF_FFFF { .Some(dview[ue]) } else { .None }
-                    } else { nav.id_to_idx.lookup(exit) }
-                    if didx_opt is .Some(didx) {
-                        seen.push(exit)
-                        let b = nav.areas[didx.to_u64()]
-                        nav.adj_dst.push(didx)
-                        nav.adj_dist.push(dist3_f64(a.centroid, b.centroid))
-                        nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
-                        nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
-                    }
+                if nav.area_idx(exit) is .Some(didx) && seen[didx.to_u64()] != source {
+                    seen[didx.to_u64()] = source
+                    let b = nav.areas[didx.to_u64()]
+                    nav.adj_dst.push(didx)
+                    nav.adj_dist.push(path_distance(a.centroid, b.centroid))
+                    nav.adj_size.push(a.area_size.to_f64() + b.area_size.to_f64())
+                    nav.adj_time.push(compute_edge_seconds(nav.version, a, b, nav.ladders, nav.jumps))
                 }
             }
         }
@@ -524,6 +546,7 @@ priv fn NavReader.f32(mut r: NavReader) -> f32 fails { bloodhound.error.Error } 
     std.f32.from_bits(r.u32()?)
 }
 
+@inline(always)
 priv fn NavReader.vec3(mut r: NavReader) -> [f32; 3] fails { bloodhound.error.Error } {
     let x = r.f32()?
     let y = r.f32()?
@@ -593,69 +616,96 @@ priv fn skip_kv3(mut r: NavReader) fails { bloodhound.error.Error } {
 }
 
 priv struct PolyPool {
-    off: Vec<u32>
-    verts: Vec<[f32; 3]>
+    off: Vec<u64>
+    corner_base: u64
 }
 
 priv fn read_polygons(mut r: NavReader, version: u32) -> PolyPool fails { bloodhound.error.Error } {
     let corner_count = r.u32()?.to_u64()
-    let corners: Vec<[f32; 3]> = Vec.with_capacity(corner_count)
-    for _ in 0..corner_count { corners.push(r.vec3()?) }
-
+    // Keep file offsets instead of copying the vertices into a temporary
+    // pool. Validate every corner, including polygons no area references.
+    let corner_base = r.pos
+    r.skip(corner_count * 12)?
     let poly_count = r.u32()?.to_u64()
-    let off: Vec<u32> = Vec.with_capacity(poly_count + 1)
-    let verts: Vec<[f32; 3]> = Vec.with_capacity(poly_count * 4)
-    let cview = corners.view_of()
+    r.ensure(poly_count)?
+    let off: Vec<u64> = Vec.with_capacity(poly_count)
     for _ in 0..poly_count {
-        off.push(verts.len().to_u32())
+        off.push(r.pos)
         let n = r.u8()?.to_u64()
         for _ in 0..n {
             let ci = r.u32()?.to_u64()
-            if ci >= cview.len() { fail bloodhound.error.parse_err("nav: corner index ${ci} out of range") }
-            verts.push(cview[ci])
+            if ci >= corner_count { fail bloodhound.error.parse_err("nav: corner index ${ci} out of range") }
         }
         if version >= 35 { r.skip(4)? }
     }
-    off.push(verts.len().to_u32())
-    PolyPool { off, verts }
+    PolyPool { off, corner_base }
 }
 
+@inline(always)
 priv fn read_ids(mut r: NavReader) -> Vec<u32> fails { bloodhound.error.Error } {
     let cnt = r.u32()?.to_u64()
     if cnt == 0 { return [] }
+    let start = r.pos
+    r.skip(cnt * 4)?
     let ids: Vec<u32> = Vec.with_capacity(cnt)
-    for _ in 0..cnt { ids.push(r.u32()?) }
+    for i in 0..cnt { ids.push(std.bytes.load_u32_le(r.data, start + 4 * i)) }
     ids
 }
 
-priv fn read_area(mut r: NavReader, version: u32, has_polys: bool, pool: PolyPool) -> NavArea fails { bloodhound.error.Error } {
+priv fn read_area(mut r: NavReader, has_polys: bool, pool: PolyPool) -> NavArea fails { bloodhound.error.Error } {
     let area_id = r.u32()?
     let dyn_flags = r.i64()?
     let hull_index = r.u8()?
-    let corners: Vec<[f32; 3]> = if has_polys && version >= 31 {
+    let corners: Vec<[f32; 3]> = if has_polys {
         let pi = r.u32()?.to_u64()
-        if pi + 1 >= pool.off.len() { fail bloodhound.error.parse_err("nav: polygon index ${pi} out of range") }
-        let lo = pool.off[pi].to_u64()
-        let hi = pool.off[pi + 1].to_u64()
-        let c: Vec<[f32; 3]> = Vec.with_capacity(hi - lo)
-        for k in lo..hi { c.push(pool.verts[k]) }
+        if pi >= pool.off.len() { fail bloodhound.error.parse_err("nav: polygon index ${pi} out of range") }
+        let start = pool.off[pi]
+        let n = r.data[start].to_u64()
+        let c: Vec<[f32; 3]> = Vec.with_capacity(n)
+        for k in 0..n {
+            let ci = std.bytes.load_u32_le(r.data, start + 1 + 4 * k).to_u64()
+            let pos = pool.corner_base + ci * 12
+            c.push([
+                std.f32.from_bits(std.bytes.load_u32_le(r.data, pos)),
+                std.f32.from_bits(std.bytes.load_u32_le(r.data, pos + 4)),
+                std.f32.from_bits(std.bytes.load_u32_le(r.data, pos + 8)),
+            ])
+        }
         move c
     } else {
         let cc = r.u32()?.to_u64()
+        r.ensure(cc * 12)?
         let c: Vec<[f32; 3]> = Vec.with_capacity(cc)
         for _ in 0..cc { c.push(r.vec3()?) }
         move c
     }
     r.skip(4)?
-    let conns: Vec<u32> = Vec.with_capacity(8)
+    let conns: Vec<u32> = []
+    // Stage small adjacency lists so each vector gets its exact size.
+    // A zero-count side may tentatively copy the next field. Since used
+    // stays unchanged, the unused slot never enters the connection list.
+    let staged: [u32; 8] = [0; 8]
+    let used = 0u64
     for _ in 0..corners.len() {
         let cnt = r.u32()?.to_u64()
-        for _ in 0..cnt {
-            let nb = r.u32()?
-            let _edge = r.u32()?
-            conns.push(nb)
+        let start = r.pos
+        r.skip(cnt * 8)?
+        if cnt <= 1 && used < 8 && start + 4 <= r.data.len() {
+            staged[used] = std.bytes.load_u32_le(r.data, start)
+            used += cnt
+        } else {
+            for k in 0..cnt {
+                if used < 8 {
+                    staged[used] = std.bytes.load_u32_le(r.data, start + k * 8)
+                    used += 1
+                } else {
+                    if conns.is_empty() { conns = staged[0..used].to_vec() }
+                    conns.push(std.bytes.load_u32_le(r.data, start + k * 8))
+                }
+            }
         }
     }
+    if conns.is_empty() { conns = staged[0..used].to_vec() }
     r.skip(5)?
     let ladders_above = read_ids(mut r)?
     let ladders_below = read_ids(mut r)?
@@ -696,13 +746,14 @@ priv fn part1by1(v: u32) -> u32 {
     x
 }
 
-/// O(N) 256-bucket 2D Morton order (no comparison sort; ~0.02 ms for 2,500 areas).
+/// Arrange areas in Morton order with 256 buckets.
 priv fn build_morton_order(areas: [NavArea], grid: NavGrid) -> Vec<u32> {
     let n = areas.len()
     let buckets: Vec<u8> = Vec.with_capacity(n)
     let cnt: [u32; 256] = [0; 256]
-    let sx = grid.inv_cell_x * 0.5
-    let sy = grid.inv_cell_y * 0.5
+    // Keep the original 16×16 Morton ordering independent of grid density.
+    let sx = grid.inv_cell_x * (16.0 / grid.dim.to_f32())
+    let sy = grid.inv_cell_y * (16.0 / grid.dim.to_f32())
     for i in 0..n {
         let c = areas[i].centroid
         let xi = ((c[0] - grid.origin_x) * sx).to_i64()
@@ -719,8 +770,7 @@ priv fn build_morton_order(areas: [NavArea], grid: NavGrid) -> Vec<u32> {
         off[b] = sum
         sum += cnt[b]
     }
-    let out: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0..n { out.push(0) }
+    let out: Vec<u32> = Vec.filled(n, 0u32)
     for i in 0..n {
         let b = buckets[i].to_u64()
         let pos = off[b]
@@ -745,8 +795,7 @@ pub fn Nav.build(
     let id_to_idx: Map<u32, u32> = Map.new()
     if max_id < 65536 {
         let cap = max_id.to_u64() + 1
-        dense_id_to_idx = Vec.with_capacity(cap)
-        for _ in 0..cap { dense_id_to_idx.push(0xFFFF_FFFF) }
+        dense_id_to_idx = Vec.filled(cap, std.u32.MAX)
         for i in 0..areas.len() {
             dense_id_to_idx[areas[i].area_id.to_u64()] = i.to_u32()
         }
@@ -821,7 +870,7 @@ pub fn Nav.from_bytes(data: [u8]) -> Nav fails { bloodhound.error.Error } {
     let is_analyzed = (unk1 & 1) != 0
 
     if version >= 36 { skip_kv3(mut r)? }
-    let polys: PolyPool = if version >= 31 { read_polygons(mut r, version)? } else { PolyPool { off: [], verts: [] } }
+    let polys: PolyPool = if version >= 31 { read_polygons(mut r, version)? } else { PolyPool { off: [], corner_base: 0 } }
     let has_polys = version >= 31
     if version >= 32 { r.skip(4)? }
     if version >= 35 {
@@ -834,9 +883,11 @@ pub fn Nav.from_bytes(data: [u8]) -> Nav fails { bloodhound.error.Error } {
     if version >= 36 { skip_kv3(mut r)? }
 
     let area_count = r.u32()?.to_u64()
+    // Every area has 34 fixed bytes even with zero corners and ladders.
+    r.ensure(area_count * 34)?
     let areas: Vec<NavArea> = Vec.with_capacity(area_count)
     for _ in 0..area_count {
-        areas.push(read_area(mut r, version, has_polys, polys)?)
+        areas.push(read_area(mut r, has_polys, polys)?)
     }
 
     let ladders_opt: Option<Map<u32, LadderEnds>> = if r.pos == data.len() {
@@ -871,41 +922,23 @@ pub fn Nav.area_idx(nav: Nav, area_id: u32) -> Option<u32> {
 
 /// O(1) uniform-grid `find_area` (returns area_id with closest centroid Z, bit-exact with awpy).
 pub fn Nav.find_area(nav: Nav, p: [f32; 3]) -> Option<u32> {
-    let g = nav.grid
-    let x = p[0]
-    let y = p[1]
-    let z = p[2]
-    let cx_i = std.f32.floor((x - g.origin_x) * g.inv_cell_x).to_i64()
-    let cy_i = std.f32.floor((y - g.origin_y) * g.inv_cell_y).to_i64()
-    let d_i = g.dim.to_i64()
-    if cx_i < 0 || cx_i >= d_i || cy_i < 0 || cy_i >= d_i { return .None }
+    let .Some(idx) = nav.find_area_idx(p) else { return .None }
+    .Some(nav.areas[idx.to_u64()].area_id)
+}
 
-    let cell_idx = cy_i.to_u64() * g.dim + cx_i.to_u64()
-    let lo = g.cell_off[cell_idx].to_u64()
-    let hi = g.cell_off[cell_idx + 1].to_u64()
-    if lo == hi { return .None }
-
-    let careas = g.cell_areas.view_of()
-    let areas = nav.areas.view_of()
-    let found = false
-    let best_id: u32 = 0
-    let best_dz: f32 = std.f32.INFINITY
-
-    for k in lo..hi {
-        let a = areas[careas[k].to_u64()]
-        if a.contains_xy(x, y) {
-            let dz = std.f32.abs(a.centroid[2] - z)
-            if !found || dz < best_dz {
-                best_dz = dz
-                best_id = a.area_id
-                found = true
-            }
-        }
+/// Locate points in input order with the same height and tie rules as find_area.
+pub fn Nav.find_areas_par(nav: Nav, points: [[f32; 3]]) -> Vec<Option<u32>> needs { std.tasks.Tasks } {
+    if points.len() < 2048 || std.tasks.Tasks.width() <= 1 {
+        let out: Vec<Option<u32>> = Vec.with_capacity(points.len())
+        for p in points { out.push(nav.find_area(p)) }
+        return out
     }
-    if found { .Some(best_id) } else { .None }
+    // Keep dispatch overhead low while balancing cells with many overlapping floors.
+    std.tasks.par_map_dynamic(points, 128, { p => nav.find_area(p) })
 }
 
 /// O(1) uniform-grid `find_area_idx` returning dense index `0..areas.len()`.
+@inline(always)
 pub fn Nav.find_area_idx(nav: Nav, p: [f32; 3]) -> Option<u32> {
     let g = nav.grid
     let x = p[0]
@@ -953,13 +986,19 @@ pub fn Nav.neighbors(nav: Nav, area_id: u32) -> Vec<u32> {
     out
 }
 
-// ── Zero-allocation 4-ary min-heap Dijkstra & A* ──
+// ── Shortest paths ──
 
 @derive(Copy)
 priv struct HeapNode {
-    key: f64   // f = g + h (or g for Dijkstra)
     g: f64
     node: u32
+}
+
+@derive(Copy)
+priv struct QueueNode {
+    vertex: u32
+    // Link in the bucket queue, or depth in the unit-cost path heap.
+    next: u32
 }
 
 pub struct DijkstraScratch {
@@ -970,27 +1009,23 @@ pub struct DijkstraScratch {
     pub blocked_gen: u32
     pub blocked: Vec<u32>
     heap: Vec<HeapNode>
+    // Full searches link pending vertices directly. A goal search records the
+    // latest queue entry per vertex so decreases can move to earlier buckets.
+    next: Vec<u32>
+    queue: Vec<QueueNode>
 }
 
 pub fn DijkstraScratch.new(n_areas: u64) -> DijkstraScratch {
-    let seen: Vec<u32> = Vec.with_capacity(n_areas)
-    let dist: Vec<f64> = Vec.with_capacity(n_areas)
-    let pred: Vec<u32> = Vec.with_capacity(n_areas)
-    let blocked: Vec<u32> = Vec.with_capacity(n_areas)
-    for _ in 0..n_areas {
-        seen.push(0)
-        dist.push(std.f64.INFINITY)
-        pred.push(0xFFFF_FFFF)
-        blocked.push(0)
-    }
     DijkstraScratch {
         gen: 0,
-        seen: move seen,
-        dist: move dist,
-        pred: move pred,
+        seen: Vec.filled(n_areas, 0u32),
+        dist: Vec.filled(n_areas, std.f64.INFINITY),
+        pred: Vec.filled(n_areas, std.u32.MAX),
         blocked_gen: 0,
-        blocked: move blocked,
+        blocked: Vec.filled(n_areas, 0u32),
         heap: Vec.with_capacity(256),
+        next: Vec.filled(n_areas, 0u32),
+        queue: Vec.with_capacity(n_areas * 2),
     }
 }
 
@@ -999,8 +1034,8 @@ priv fn heap_push(mut h: Vec<HeapNode>, item: HeapNode) {
     let i = h.len()
     h.push(item)
     while i > 0 {
-        let p = (i - 1) >> 2
-        if h[p].key <= item.key { break }
+        let p = (i - 1) >> 1
+        if h[p].g <= item.g { break }
         h[i] = h[p]
         i = p
     }
@@ -1013,22 +1048,20 @@ priv fn heap_pop(mut h: Vec<HeapNode>) -> HeapNode {
     let last = try { h.pop()? } catch { std.NotFound { .. } => top }
     let n = h.len()
     if n == 0 { return top }
+    // Match the reference binary heap. On a tie the right child wins,
+    // and the replacement sinks below all children of equal cost.
     let i: u64 = 0
-    while true {
-        let c0 = (i << 2) + 1
-        if c0 >= n { break }
-        let best = c0
-        let best_k = h[c0].key
-        let c_end = if c0 + 4 < n { c0 + 4 } else { n }
-        for c in c0 + 1..c_end {
-            if h[c].key < best_k {
-                best_k = h[c].key
-                best = c
-            }
-        }
-        if last.key <= best_k { break }
-        h[i] = h[best]
-        i = best
+    while i * 2 + 2 < n {
+        let c = i * 2 + 1
+        if h[c + 1].g <= h[c].g { c += 1 }
+        if last.g < h[c].g { h[i] = last; return top }
+        h[i] = h[c]
+        i = c
+    }
+    let single = i * 2 + 1
+    if single < n && h[single].g <= last.g {
+        h[i] = h[single]
+        i = single
     }
     h[i] = last
     top
@@ -1040,16 +1073,394 @@ priv fn ensure_scratch(mut sc: DijkstraScratch, n: u64) {
         sc.dist.push(std.f64.INFINITY)
         sc.pred.push(0xFFFF_FFFF)
         sc.blocked.push(0)
+        sc.next.push(0)
     }
-    sc.gen += 1
+    sc.gen = sc.gen.wrapping_add(1)
     if sc.gen == 0 {
-        for i in 0..sc.seen.len() { sc.seen[i] = 0 }
+        for stamp in mut sc.seen { stamp = 0 }
         sc.gen = 1
     }
+    sc.queue.clear()
+    sc.queue.reserve(2 * n)
     sc.heap.clear()
 }
 
-/// Shortest path using zero-alloc 4-ary heap (A* for Distance, Dijkstra for Hops/Size/TravelTime).
+const BUCKET_COUNT: u64 = 512
+const NO_NEXT: u32 = 0xFFFF_FFFF
+const POPPED: u32 = 0xFFFF_FFFE
+const TIED: u32 = 0x8000_0000 // high bit of the latest entry index
+
+@inline(always)
+priv fn edge_weights(nav: Nav, weight: PathWeight) -> [f64] {
+    match weight {
+        .Distance | .Hops => nav.adj_dist.view_of()
+        .Size => nav.adj_size.view_of()
+        .TravelTime => nav.adj_time.view_of()
+    }
+}
+
+@inline(always)
+priv fn bucket_index(cost: f64, scale: f64, cur: u64) -> u64 {
+    let raw = std.f64.min(cost * scale, (BUCKET_COUNT - 1).to_f64()).to_u64()
+    if raw < cur { cur } else { raw }
+}
+
+// One bit per group of eight buckets. Costs beyond the map scale can land
+// directly in the last bucket without a linear scan across the empty gap.
+@inline(always)
+priv fn next_bucket(cur: u64, mut blocks: u64) -> u64 {
+    if (cur & 7) != 7 { return cur + 1 }
+    blocks &= blocks - 1
+    if blocks == 0 { BUCKET_COUNT } else { std.u64.trailing_zeros(blocks) * 8 }
+}
+
+// Buckets schedule work only. Relaxations retain the exact f64 costs, and
+// every improvement after a pop requeues the vertex. Full searches exhaust
+// the queue. Goal searches finish the entire bucket containing the best goal.
+// A bounded worklist limits repeated visits on unusual graphs. On overflow,
+// non-finite costs or ambiguous paths, the caller runs the heap search.
+@inline(always)
+priv fn Nav.distance_labels(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    bg: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+) -> bool {
+    let n = nav.areas.len()
+    let g = sc.gen
+    let buckets: [u32; 512] = [NO_NEXT; 512]
+    if n >= TIED.to_u64() / 2 { return false }
+    let use_goal = e_idx != NO_NEXT
+    let astar = use_goal && weight == PathWeight.Distance
+    let goal: [f32; 3] = if astar { nav.areas[e_idx.to_u64()].centroid } else { [0.0; 3] }
+    for i in 0..sources.len() {
+        let u = sources[i].to_u64()
+        if u < n && (bg == 0 || sc.blocked[u] != bg) && sc.seen[u] != g {
+            sc.seen[u] = g
+            sc.dist[u] = 0.0
+            if use_goal {
+                sc.pred[u] = NO_NEXT
+                let at = sc.queue.len().to_u32()
+                sc.next[u] = at
+                sc.queue.push(QueueNode { vertex: sources[i], next: buckets[0] })
+                buckets[0] = at
+            } else {
+                sc.next[u] = buckets[0]
+                buckets[0] = sources[i]
+            }
+        }
+    }
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+    // A* ranks use the straight-line f64 distance. An actual route can
+    // round down by 2^-24 in its f32 deltas, then by up to 2^-53 per
+    // f64 addition. A simple path has fewer than 2^32 edges. Discounting
+    // the whole rank by 2^-20 covers both errors, even for a large prefix.
+    // Edge costs and the stopping limit keep their full precision.
+    let goal_scale: f64 = 1.0 / 24.0
+    let lower_scale = goal_scale * (1.0 - 1.0 / 1048576.0)
+    let scale: f64 = match weight {
+        .Distance => if use_goal { lower_scale } else { 1.0 / 32.0 }
+        .Hops => 1.0
+        .Size => 1.0 / 2048.0
+        .TravelTime => 8.0
+    }
+    let ties: u64 = 0
+    let scanned: u64 = 0
+    let blocks = 1u64
+    let cur: u64 = 0
+    let limit = BUCKET_COUNT - 1
+    while cur <= limit {
+        let head = buckets[cur]
+        if head == NO_NEXT {
+            cur = next_bucket(cur, mut blocks)
+            continue
+        }
+        let u = if use_goal {
+            let entry = sc.queue[head.to_u64()]
+            buckets[cur] = entry.next
+            if sc.next[entry.vertex.to_u64()] & (~TIED) != head || entry.vertex == e_idx { continue }
+            entry.vertex
+        } else {
+            buckets[cur] = sc.next[head.to_u64()]
+            sc.next[head.to_u64()] = POPPED
+            head
+        }
+        let ui = u.to_u64()
+        let d = sc.dist[ui]
+        let lo = adj_off[ui].to_u64()
+        let hi = adj_off[ui + 1].to_u64()
+        // A repeatedly improved hub can dominate work even with few pops.
+        scanned += hi - lo
+        if scanned > 2 * adj_dst.len() { return false }
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            if bg != 0 && sc.blocked[vi] == bg { continue }
+            let ng = if weight == PathWeight.Hops { d + 1.0 } else { d + weights[e] }
+            let fresh = sc.seen[vi] != g
+            if !fresh && ng >= sc.dist[vi] {
+                if use_goal && ng == sc.dist[vi] && sc.pred[vi] != u {
+                    // Dense ties are likely to force an ordered search anyway.
+                    sc.next[vi] |= TIED
+                    ties += 1
+                    if ties >= 8 { return false }
+                }
+                continue
+            }
+            let f = if astar { ng + dist3_f64(nav.areas[vi].centroid, goal) } else { ng }
+            if !std.f64.is_finite(f) || ng < d { return false }
+            // A full search always drains pending vertices, even if a
+            // shorter label arrives while one waits in a later bucket.
+            if !use_goal && !fresh && sc.next[vi] != POPPED {
+                sc.dist[vi] = ng
+                continue
+            }
+            let bin = bucket_index(f, scale, cur)
+            if use_goal && bin > limit { continue }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            blocks |= 1u64 << (bin >> 3)
+            if use_goal {
+                if v == e_idx {
+                    // The stopping limit uses the actual goal cost.
+                    limit = if astar { bucket_index(ng, goal_scale, cur) } else { bin }
+                }
+                sc.pred[vi] = u
+                let at = sc.queue.len()
+                if at >= n * 2 { return false }
+                sc.next[vi] = at.to_u32()
+                sc.queue.push(QueueNode { vertex: v, next: buckets[bin] })
+                buckets[bin] = at.to_u32()
+            } else {
+                sc.next[vi] = buckets[bin]
+                buckets[bin] = v
+            }
+        }
+    }
+    if !use_goal || sc.seen[e_idx.to_u64()] != g { return true }
+
+    // Dijkstra keeps the first equal-cost predecessor. Replay with the
+    // ordered heap if the route has a tie or a prefix the heap might
+    // reach only after popping the goal.
+    let goal_cost = sc.dist[e_idx.to_u64()]
+    let v = e_idx
+    while v != sources[0] {
+        if (sc.next[v.to_u64()] & TIED) != 0 { return false }
+        let u = sc.pred[v.to_u64()]
+        let d = sc.dist[u.to_u64()]
+        if d > goal_cost || (v != e_idx && d == goal_cost) { return false }
+        v = u
+    }
+    true
+}
+
+priv fn reconstruct(nav: Nav, e_idx: u32, sc: DijkstraScratch) -> Vec<u32> {
+    if sc.seen[e_idx.to_u64()] != sc.gen { return [] }
+    let path: Vec<u32> = Vec.with_capacity(32)
+    let curr = e_idx
+    while curr != NO_NEXT {
+        path.push(nav.areas[curr.to_u64()].area_id)
+        curr = sc.pred[curr.to_u64()]
+    }
+    path.reverse()
+    path
+}
+
+priv fn hop_search(nav: Nav, start: u32, target: u32, mut sc: DijkstraScratch) {
+    hop_targets(nav, start, target, 0, mut sc)
+}
+
+// Unit-cost searches never decrease a discovered distance. Appending
+// to this heap maintains order. Ties still need the reference sift-down.
+// A group marks each distinct target in sc.blocked. Inline the two call
+// sites so a single-goal search never needs to read those flags.
+@inline(always)
+priv fn hop_targets(nav: Nav, start: u32, target: u32, pending_count: u64, mut sc: DijkstraScratch) {
+    let pending = pending_count
+    let gen = sc.gen
+    let off = nav.adj_off.view_of()
+    let dst = nav.adj_dst.view_of()
+    sc.dist[start.to_u64()] = 0.0
+    sc.pred[start.to_u64()] = NO_NEXT
+    sc.seen[start.to_u64()] = gen
+    sc.queue.push(QueueNode { vertex: start, next: 0 })
+    while !sc.queue.is_empty() {
+        let item = sc.queue[0]
+        let last = try { sc.queue.pop()? } catch { std.NotFound { .. } => item }
+        let len = sc.queue.len()
+        if len != 0 {
+            let i = 0u64
+            while i * 2 + 1 < len {
+                let c = i * 2 + 1
+                if c + 1 < len && sc.queue[c + 1].next <= sc.queue[c].next { c += 1 }
+                if last.next < sc.queue[c].next { break }
+                sc.queue[i] = sc.queue[c]
+                i = c
+            }
+            sc.queue[i] = last
+        }
+        let next = item.next + 1
+        let u = item.vertex.to_u64()
+        for e in off[u].to_u64()..off[u + 1].to_u64() {
+            let v = dst[e].to_u64()
+            if sc.seen[v] == gen { continue }
+            sc.seen[v] = gen
+            sc.pred[v] = item.vertex
+            sc.dist[v] = next.to_f64()
+            // Each vertex is discovered once, even for repeated requests.
+            // No later relaxation can improve the first predecessor.
+            if pending_count == 0 {
+                if v == target.to_u64() { return }
+            } else if sc.blocked[v] == 1 {
+                pending -= 1
+                if pending == 0 { return }
+            }
+            sc.queue.push(QueueNode { vertex: v.to_u32(), next })
+        }
+    }
+}
+
+priv fn heap_search(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    bg: u32,
+    weight: PathWeight,
+    pending_count: u64,
+    mut sc: DijkstraScratch,
+) {
+    let g = sc.gen
+    let pending = pending_count
+    let record = e_idx != NO_NEXT || pending != 0
+    for i in 0..sources.len() {
+        let s = sources[i]
+        let su = s.to_u64()
+        if su < nav.areas.len() && (bg == 0 || sc.blocked[su] != bg) && sc.seen[su] != g {
+            sc.seen[su] = g
+            sc.dist[su] = 0.0
+            if record { sc.pred[su] = NO_NEXT }
+            heap_push(mut sc.heap, HeapNode { g: 0.0, node: s })
+        }
+    }
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+    while !sc.heap.is_empty() {
+        let cur = heap_pop(mut sc.heap)
+        let u = cur.node
+        if u == e_idx { break }
+        if cur.g > sc.dist[u.to_u64()] { continue }
+        // Each requested vertex settles once, even for duplicate queries.
+        if pending != 0 && sc.blocked[u.to_u64()] == 1 {
+            pending -= 1
+            if pending == 0 { break }
+        }
+        let lo = adj_off[u.to_u64()].to_u64()
+        let hi = adj_off[u.to_u64() + 1].to_u64()
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            if bg != 0 && sc.blocked[vi] == bg { continue }
+            let ng: f64 = if weight == PathWeight.Hops {
+                if sc.seen[vi] == g { continue }
+                cur.g + 1.0
+            } else {
+                let cost = cur.g + weights[e]
+                let prior = if sc.seen[vi] == g { sc.dist[vi] } else { std.f64.INFINITY }
+                if !(cost < prior) { continue }
+                cost
+            }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            if record { sc.pred[vi] = u }
+            // A hop search appends only the next level, already in heap order.
+            let item = HeapNode { g: ng, node: v }
+            if weight == PathWeight.Hops { sc.heap.push(item) } else { heap_push(mut sc.heap, item) }
+        }
+    }
+}
+
+// For a goal close to the source, the heap stops before a crowded bucket
+// can force a graph-wide sweep. Use the heap too if checking two hops
+// would scan more than 64 edges around a high-degree vertex.
+@inline(always)
+priv fn Nav.prefer_heap_for_goal(nav: Nav, source: u32, target: u32) -> bool {
+    let s = source.to_u64()
+    let left: u64 = 64
+    for i in nav.adj_off[s].to_u64()..nav.adj_off[s + 1].to_u64() {
+        let v = nav.adj_dst[i]
+        if v == target { return true }
+        let lo = nav.adj_off[v.to_u64()].to_u64()
+        let hi = nav.adj_off[v.to_u64() + 1].to_u64()
+        if hi - lo >= left { return true }
+        left -= hi - lo + 1
+        for j in lo..hi {
+            if nav.adj_dst[j] == target { return true }
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn Nav.search(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    blocked_idxs: [u32],
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+) {
+    ensure_scratch(mut sc, nav.areas.len())
+    let bg: u32 = 0
+    if !blocked_idxs.is_empty() {
+        sc.blocked_gen = sc.blocked_gen.wrapping_add(1)
+        if sc.blocked_gen == 0 {
+            for stamp in mut sc.blocked { stamp = 0 }
+            sc.blocked_gen = 1
+        }
+        bg = sc.blocked_gen
+        for i in 0..blocked_idxs.len() {
+            sc.blocked[blocked_idxs[i].to_u64()] = bg
+        }
+    }
+
+    // A small graph or a hop search with many ties favors the heap.
+    if nav.area_count() > 64 && (e_idx == NO_NEXT ||
+        (weight != PathWeight.Hops && !nav.prefer_heap_for_goal(sources[0], e_idx))) {
+        if nav.distance_labels(sources, e_idx, bg, weight, mut sc) { return }
+        for stamp in mut sc.seen { stamp = 0 }
+    }
+    heap_search(nav, sources, e_idx, bg, weight, 0, mut sc)
+}
+
+// Only a sole outgoing edge guarantees that the goal is the next heap pop.
+// With alternatives, even a direct edge can lose by a rounded ulp.
+@inline(always)
+priv fn Nav.sole_edge(nav: Nav, source: u32, target: u32, weight: PathWeight) -> Option<u64> {
+    let first = nav.adj_off[source.to_u64()].to_u64()
+    let end = nav.adj_off[source.to_u64() + 1].to_u64()
+    if first + 1 != end || nav.adj_dst[first] != target { return .None }
+    // Opposite finite coordinates can overflow when subtracted in f32.
+    if weight != PathWeight.Hops && !std.f64.is_finite(edge_weights(nav, weight)[first]) { return .None }
+    .Some(first)
+}
+
+priv fn Nav.path_between(nav: Nav, s: u32, t: u32, weight: PathWeight, mut sc: DijkstraScratch) -> Vec<u32> {
+    if weight == PathWeight.Hops {
+        ensure_scratch(mut sc, nav.area_count())
+        hop_search(nav, s, t, mut sc)
+    } else {
+        let sources: [u32; 1] = [s]
+        nav.search(sources, t, [], weight, mut sc)
+    }
+    reconstruct(nav, t, sc)
+}
+
+/// Return the shortest path, reusing scratch space for search state.
 pub fn Nav.find_path_with(
     nav: Nav,
     start_id: u32,
@@ -1059,76 +1470,165 @@ pub fn Nav.find_path_with(
 ) -> Vec<u32> {
     let .Some(s_idx) = nav.area_idx(start_id) else { return [] }
     let .Some(e_idx) = nav.area_idx(end_id) else { return [] }
-    if s_idx == e_idx {
-        let out: Vec<u32> = []
-        out.push(start_id)
-        return out
+    if s_idx == e_idx { return [start_id] }
+    if nav.sole_edge(s_idx, e_idx, weight) is .Some(edge) {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        let t = e_idx.to_u64()
+        sc.seen[s] = sc.gen
+        sc.seen[t] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.pred[t] = s_idx
+        sc.dist[s] = 0.0
+        sc.dist[t] = if weight == PathWeight.Hops { 1.0 } else { 0.0 + edge_weights(nav, weight)[edge] }
+        return [start_id, end_id]
     }
-    let n = nav.areas.len()
-    ensure_scratch(mut sc, n)
-    let g = sc.gen
-
-    let use_astar = weight == PathWeight.Distance
-    let goal_c = nav.areas[e_idx.to_u64()].centroid
-    let h0: f64 = if use_astar { dist3_f64(nav.areas[s_idx.to_u64()].centroid, goal_c) } else { 0.0 }
-
-    sc.seen[s_idx.to_u64()] = g
-    sc.dist[s_idx.to_u64()] = 0.0
-    sc.pred[s_idx.to_u64()] = 0xFFFF_FFFF
-    heap_push(mut sc.heap, HeapNode { key: h0, g: 0.0, node: s_idx })
-
-    let adj_off = nav.adj_off.view_of()
-    let adj_dst = nav.adj_dst.view_of()
-    let adj_dist = nav.adj_dist.view_of()
-    let adj_size = nav.adj_size.view_of()
-    let adj_time = nav.adj_time.view_of()
-    let areas = nav.areas.view_of()
-
-    while !sc.heap.is_empty() {
-        let cur = heap_pop(mut sc.heap)
-        let u = cur.node
-        if u == e_idx { break }
-        if cur.g > sc.dist[u.to_u64()] { continue }
-
-        let lo = adj_off[u.to_u64()].to_u64()
-        let hi = adj_off[u.to_u64() + 1].to_u64()
-        for e in lo..hi {
-            let v = adj_dst[e]
-            let w: f64 = match weight {
-                .Hops => 1.0
-                .Distance => adj_dist[e]
-                .Size => adj_size[e]
-                .TravelTime => adj_time[e]
-            }
-            let ng = cur.g + w
-            let vu = v.to_u64()
-            if sc.seen[vu] != g || ng < sc.dist[vu] {
-                sc.seen[vu] = g
-                sc.dist[vu] = ng
-                sc.pred[vu] = u
-                let f = if use_astar { ng + dist3_f64(areas[vu].centroid, goal_c) } else { ng }
-                heap_push(mut sc.heap, HeapNode { key: f, g: ng, node: v })
-            }
-        }
-    }
-
-    if sc.seen[e_idx.to_u64()] != g { return [] }
-    let path: Vec<u32> = []
-    let curr = e_idx
-    while curr != 0xFFFF_FFFF {
-        path.push(areas[curr.to_u64()].area_id)
-        curr = sc.pred[curr.to_u64()]
-    }
-    path.reverse()
-    path
+    nav.path_between(s_idx, e_idx, weight, mut sc)
 }
 
 pub fn Nav.find_path(nav: Nav, start_id: u32, end_id: u32, weight: PathWeight) -> Vec<u32> {
+    let .Some(s) = nav.area_idx(start_id) else { return [] }
+    let .Some(t) = nav.area_idx(end_id) else { return [] }
+    if s == t { return [start_id] }
+    if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
     let sc = DijkstraScratch.new(nav.areas.len())
-    nav.find_path_with(start_id, end_id, weight, mut sc)
+    nav.path_between(s, t, weight, mut sc)
 }
 
-/// Multi-core parallel batch pathfinding (each worker reuses one `DijkstraScratch`).
+priv fn Nav.fill_direct(
+    nav: Nav,
+    pairs: [(u32, u32)],
+    weight: PathWeight,
+    mut paths: [Vec<u32>],
+) -> u64 {
+    // Defer scratch allocation until the first nontrivial query.
+    let start: u64 = 0
+    while start < pairs.len() {
+        let p = pairs[start]
+        let .Some(s) = nav.area_idx(p.0) else { start += 1; continue }
+        let .Some(t) = nav.area_idx(p.1) else { start += 1; continue }
+        if s == t { paths[start] = [p.0] }
+        else if nav.sole_edge(s, t, weight).is_some() { paths[start] = [p.0, p.1] }
+        else { break }
+        start += 1
+    }
+    start
+}
+
+priv fn Nav.fill_paths(
+    nav: Nav,
+    pairs: [(u32, u32)],
+    weight: PathWeight,
+    mut paths: [Vec<u32>],
+) {
+    let start = nav.fill_direct(pairs, weight, mut paths)
+    if start == pairs.len() { return }
+    let sc = DijkstraScratch.new(nav.areas.len())
+    for k in start..pairs.len() {
+        paths[k] = nav.find_path_with(pairs[k].0, pairs[k].1, weight, mut sc)
+    }
+}
+
+priv struct PathQuery {
+    row: u64
+    source: u32
+    target: u32
+    path: Vec<u32>
+}
+
+priv struct PathGroup {
+    shared: bool
+    rows: Vec<PathQuery>
+}
+
+priv fn Nav.repeated_paths(
+    nav: Nav, pairs: [(u32, u32)], weight: PathWeight,
+    mut out: [Vec<u32>], workers: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let total = pairs.len()
+    let n = nav.area_count()
+    // Bound the count table relative to the request. On the reference
+    // maps fewer than four searches rarely repay a shared heap traversal.
+    if total < 16 || n > total * 64 { return false }
+    let threshold = 4u64
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    let peak = 0u64
+    for p in pairs {
+        if p.0 == p.1 { continue }
+        let .Some(s) = nav.area_idx(p.0) else { continue }
+        let .Some(t) = nav.area_idx(p.1) else { continue }
+        if nav.sole_edge(s, t, weight).is_some() { continue }
+        counts[s.to_u64()] += 1
+        peak = std.num.max(peak, counts[s.to_u64()])
+    }
+    if peak < threshold { return false }
+
+    // Reuse counts to map each eligible source to its group.
+    let groups: Vec<PathGroup> = []
+    for s in 0..n {
+        let count = counts[s]
+        if count >= threshold {
+            counts[s] = groups.len()
+            groups.push(PathGroup { shared: true, rows: Vec.with_capacity(count) })
+        } else {
+            counts[s] = total
+        }
+    }
+    // Keep independent searches in small groups so mixed batches can
+    // balance the work with shared origins, even on large inputs.
+    let other = total
+    for i in 0..total {
+        let .Some(s) = nav.area_idx(pairs[i].0) else { continue }
+        let .Some(t) = nav.area_idx(pairs[i].1) else { continue }
+        if s == t { out[i] = [pairs[i].0]; continue }
+        if nav.sole_edge(s, t, weight).is_some() { out[i] = [pairs[i].0, pairs[i].1]; continue }
+        let group = counts[s.to_u64()]
+        if group == total {
+            if other == total || groups[other].rows.len() == threshold {
+                other = groups.len()
+                groups.push(PathGroup { shared: false, rows: Vec.with_capacity(threshold) })
+            }
+            group = other
+        }
+        groups[group].rows.push(PathQuery { row: i, source: s, target: t, path: [] })
+    }
+    let batch = if workers <= 1 { groups.len() } else { (groups.len() - 1) / (workers * 8) + 1 }
+    std.tasks.par_for_chunks_mut(mut groups.view_of_mut(), batch, { _, mut part =>
+        let sc = DijkstraScratch.new(n)
+        for group in mut part {
+            if group.shared {
+                // With nonnegative costs, continuing past a settled goal
+                // cannot change its predecessor, including equal-cost ties.
+                // Path batches never block vertices, so these flags are free.
+                ensure_scratch(mut sc, n)
+                let src: [u32; 1] = [group.rows[0].source]
+                let pending = 0u64
+                for j in 0..group.rows.len() {
+                    let t = group.rows[j].target.to_u64()
+                    if sc.blocked[t] == 0 { sc.blocked[t] = 1; pending += 1 }
+                }
+                if weight == PathWeight.Hops {
+                    hop_targets(nav, src[0], NO_NEXT, pending, mut sc)
+                } else {
+                    heap_search(nav, src, NO_NEXT, 0, weight, pending, mut sc)
+                }
+                for q in mut group.rows {
+                    sc.blocked[q.target.to_u64()] = 0
+                    q.path = reconstruct(nav, q.target, sc)
+                }
+            } else {
+                for q in mut group.rows { q.path = nav.path_between(q.source, q.target, weight, mut sc) }
+            }
+        }
+    })
+    for group in move groups {
+        for q in move group.rows { out[q.row] = move q.path }
+    }
+    true
+}
+
+/// Compute paths in input order. Frequent origins share one ordered
+/// search within this call. Independent paths reuse scratch by chunk.
 pub fn Nav.find_paths_par(
     nav: Nav,
     pairs: [(u32, u32)],
@@ -1136,31 +1636,27 @@ pub fn Nav.find_paths_par(
 ) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
     let total = pairs.len()
     if total == 0 { return [] }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(total)
+    for _ in 0..total { out.push([]) }
     let w = std.tasks.Tasks.width()
-    if w <= 1 || total < 16 {
-        let sc = DijkstraScratch.new(nav.areas.len())
-        let out: Vec<Vec<u32>> = Vec.with_capacity(total)
-        for i in 0..total {
-            out.push(nav.find_path_with(pairs[i].0, pairs[i].1, weight, mut sc))
-        }
+    // Skip trivial batches before allocating the frequency table.
+    let first = if w <= 1 || total <= 2048 {
+        nav.fill_direct(pairs, weight, mut out.view_of_mut())
+    } else { 0 }
+    if first == total { return out }
+    let remaining = total - first
+    if nav.repeated_paths(pairs[first..total], weight, mut out.slice_mut(first, total), w) { return out }
+    if w <= 1 || remaining < 16 {
+        nav.fill_paths(pairs[first..total], weight, mut out.slice_mut(first, total))
         return out
     }
-    let chunk: u64 = (total + w - 1) / w
-    let nchunks = (total + chunk - 1) / chunk
-    let parts = std.tasks.run_workers(nchunks, { ci =>
-        let lo = ci * chunk
-        let hi = if lo + chunk < total { lo + chunk } else { total }
-        let sc = DijkstraScratch.new(nav.areas.len())
-        let res: Vec<Vec<u32>> = Vec.with_capacity(hi - lo)
-        for i in lo..hi {
-            res.push(nav.find_path_with(pairs[i].0, pairs[i].1, weight, mut sc))
-        }
-        res
+    // Bound scratch initialization to eight chunks per worker while
+    // keeping enough independent chunks to balance uneven path lengths.
+    let chunk = std.num.max(4u64, (remaining - 1) / (w * 8) + 1)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(first, total), chunk, { ci, mut paths =>
+        let lo = first + ci * chunk
+        nav.fill_paths(pairs[lo..lo + paths.len()], weight, mut paths)
     })
-    let out: Vec<Vec<u32>> = Vec.with_capacity(total)
-    for part in move parts {
-        out.append_move(move part)
-    }
     out
 }
 
@@ -1168,12 +1664,14 @@ pub fn Nav.travel_time(nav: Nav, start_id: u32, end_id: u32) -> Option<f64> {
     let .Some(s_idx) = nav.area_idx(start_id) else { return .None }
     let .Some(e_idx) = nav.area_idx(end_id) else { return .None }
     if s_idx == e_idx { return .Some(0.0) }
+    if nav.sole_edge(s_idx, e_idx, .TravelTime) is .Some(edge) { return .Some(0.0 + nav.adj_time[edge]) }
     let sc = DijkstraScratch.new(nav.areas.len())
-    let p = nav.find_path_with(start_id, end_id, PathWeight.TravelTime, mut sc)
-    if p.is_empty() { .None } else { .Some(sc.dist[e_idx.to_u64()]) }
+    let sources: [u32; 1] = [s_idx]
+    nav.search(sources, e_idx, [], PathWeight.TravelTime, mut sc)
+    if sc.seen[e_idx.to_u64()] == sc.gen { .Some(sc.dist[e_idx.to_u64()]) } else { .None }
 }
 
-/// Zero-alloc dense multi-source Dijkstra into `sc.dist[0..N]` (unreachable has `sc.seen[i] != sc.gen`).
+/// Dense multi-source shortest distances. Read `sc.dist[i]` when `sc.seen[i] == sc.gen`.
 pub fn Nav.multi_source_dense(
     nav: Nav,
     source_idxs: [u32],
@@ -1181,99 +1679,155 @@ pub fn Nav.multi_source_dense(
     blocked_idxs: [u32],
     mut sc: DijkstraScratch,
 ) {
-    let n = nav.areas.len()
-    ensure_scratch(mut sc, n)
-    let g = sc.gen
-
-    let has_blocked = !blocked_idxs.is_empty()
-    let bg: u32 = 0
-    if has_blocked {
-        sc.blocked_gen += 1
-        if sc.blocked_gen == 0 {
-            for i in 0..sc.blocked.len() { sc.blocked[i] = 0 }
-            sc.blocked_gen = 1
-        }
-        bg = sc.blocked_gen
-        for i in 0..blocked_idxs.len() {
-            sc.blocked[blocked_idxs[i].to_u64()] = bg
-        }
-    }
-
-    for i in 0..source_idxs.len() {
-        let s = source_idxs[i]
-        let su = s.to_u64()
-        if su < n && (!has_blocked || sc.blocked[su] != bg) && sc.seen[su] != g {
-            sc.seen[su] = g
-            sc.dist[su] = 0.0
-            heap_push(mut sc.heap, HeapNode { key: 0.0, g: 0.0, node: s })
-        }
-    }
-
-    let adj_off = nav.adj_off.view_of()
-    let adj_dst = nav.adj_dst.view_of()
-    let adj_dist = nav.adj_dist.view_of()
-    let adj_size = nav.adj_size.view_of()
-    let adj_time = nav.adj_time.view_of()
-
-    while !sc.heap.is_empty() {
-        let cur = heap_pop(mut sc.heap)
-        let u = cur.node
-        if cur.g > sc.dist[u.to_u64()] { continue }
-
-        let lo = adj_off[u.to_u64()].to_u64()
-        let hi = adj_off[u.to_u64() + 1].to_u64()
-        for e in lo..hi {
-            let v = adj_dst[e]
-            let vu = v.to_u64()
-            if has_blocked && sc.blocked[vu] == bg { continue }
-            let w: f64 = match weight {
-                .Hops => 1.0
-                .Distance => adj_dist[e]
-                .Size => adj_size[e]
-                .TravelTime => adj_time[e]
-            }
-            let ng = cur.g + w
-            if sc.seen[vu] != g || ng < sc.dist[vu] {
-                sc.seen[vu] = g
-                sc.dist[vu] = ng
-                heap_push(mut sc.heap, HeapNode { key: ng, g: ng, node: v })
-            }
-        }
-    }
+    nav.search(source_idxs, NO_NEXT, blocked_idxs, weight, mut sc)
 }
 
 /// Precomputed all-pairs shortest distance matrix (`N x N` f64, built in parallel across CPU cores).
-/// Turns fire-free `reachability_control` into an O(N * #players) table lookup!
+/// Enables O(N × players) table lookups for fire-free reachability control.
 pub struct AllPairsDist {
     pub n: u64
     pub dist: Vec<f64> // row-major: dist[src * n + dst]
 }
 
+// Eight nearby sources share a queue and adjacency reads. Each lane still
+// adds edges in path order, so even the low bits match scalar relaxation.
+priv fn Nav.eight_distances(
+    nav: Nav,
+    srcs: [u64; 8],
+    mut labels: Vec<[simd<f64, 4>; 2]>,
+    mut next: Vec<u32>,
+) -> bool {
+    let n = nav.areas.len()
+    let buckets: [u32; 512] = [NO_NEXT; 512]
+    let inf = std.simd.f64x4.splat(std.f64.INFINITY)
+    for i in 0..n { labels[i] = [inf; 2] }
+    for i in 0..n { next[i] = POPPED }
+    for i in 0..8 {
+        let init: [f64; 4] = [std.f64.INFINITY; 4]
+        init[i % 4] = 0.0
+        let u = srcs[i]
+        labels[u][i / 4] = std.simd.f64x4.from_array(init)
+        next[u] = buckets[0]
+        buckets[0] = u.to_u32()
+    }
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let adj_dist = nav.adj_dist.view_of()
+    let blocks = 1u64
+    let cur: u64 = 0
+    let scanned: u64 = 0
+    while cur < BUCKET_COUNT {
+        let head = buckets[cur]
+        if head == NO_NEXT {
+            cur = next_bucket(cur, mut blocks)
+            continue
+        }
+        let ui = head.to_u64()
+        buckets[cur] = next[ui]
+        next[ui] = POPPED
+        let d = labels[ui]
+        let lo = adj_off[ui].to_u64()
+        let hi = adj_off[ui + 1].to_u64()
+        scanned += hi - lo
+        if scanned > 12 * adj_dst.len() { return false }
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            let w = std.simd.f64x4.splat(adj_dist[e])
+            let a0 = d[0] + w
+            let a1 = d[1] + w
+            let old = labels[vi]
+            let m0 = a0 < old[0]
+            let m1 = a1 < old[1]
+            if !std.simd.boolx4.any(m0 | m1) { continue }
+            labels[vi] = [
+                std.simd.f64x4.select(m0, a0, old[0]),
+                std.simd.f64x4.select(m1, a1, old[1]),
+            ]
+            if next[vi] != POPPED { continue }
+            // Only updated lanes contribute to the priority. An old short
+            // distance in another lane would keep work in an earlier bucket.
+            let changed0 = std.simd.f64x4.select(m0, a0, inf)
+            let changed1 = std.simd.f64x4.select(m1, a1, inf)
+            let f = std.simd.f64x4.reduce_min(std.simd.f64x4.min(changed0, changed1))
+            let bin = bucket_index(f, 1.0 / 32.0, cur)
+            blocks |= 1u64 << (bin >> 3)
+            next[vi] = buckets[bin]
+            buckets[bin] = v
+        }
+    }
+    true
+}
+
+// Rearrange only this worker's remaining rows. Geometric proximity improves
+// overlap between traversals and has no effect on the output row indices.
+priv fn Nav.group_sources(nav: Nav, mut order: [u64], r: u64) -> [u64; 8] {
+    let src: [u64; 8] = [0; 8]
+    src[0] = order[r]
+    let center = nav.areas[src[0]].centroid
+    for i in 1..8 {
+        let best = r + i
+        let best_d = std.f64.INFINITY
+        for j in r + i..order.len() {
+            let d = dist3_f64(nav.areas[order[j]].centroid, center)
+            if d < best_d { best = j; best_d = d }
+        }
+        src[i] = order[best]
+        order[best] = order[r + i]
+        order[r + i] = src[i]
+    }
+    src
+}
+
+/// Build a row-major distance matrix taking eight bytes per ordered area pair.
+/// Rebuild it after changing area order or edges, including inferred jumps.
 pub fn AllPairsDist.build(nav: Nav) -> AllPairsDist needs { std.tasks.Tasks } {
     let n = nav.areas.len()
-    let total = n * n
-    let dist: Vec<f64> = Vec.with_capacity(total)
-    for _ in 0..total { dist.push(std.f64.INFINITY) }
-    if n == 0 { return AllPairsDist { n: 0, dist: move dist } }
-
-    let empty_blk: [u32; 0] = []
-    // Process rows in parallel chunks of 32 areas!
-    let chunk_elems = 32 * n
-    std.tasks.par_for_chunks_mut(mut dist.view_of_mut(), chunk_elems, { chunk_idx, mut slice =>
-        let sc = DijkstraScratch.new(n)
-        let start_row = chunk_idx * 32
+    // Let workers write the infinity values for unreachable vertices. A
+    // serial infinity fill would touch every page before any parallel work.
+    let dist: Vec<f64> = Vec.filled(n * n, 0.0)
+    if n <= 1 { return AllPairsDist { n, dist: move dist } }
+    let group_rows = n > 64 && n < POPPED.to_u64()
+    for i in 0..nav.adj_dist.len() {
+        let d = nav.adj_dist[i]
+        if d < 0.0 || !std.f64.is_finite(d) { group_rows = false; break }
+    }
+    let chunk_rows: u64 = if n <= 512 { 32 } else { 64 }
+    std.tasks.par_for_chunks_mut(mut dist.view_of_mut(), chunk_rows * n, { chunk_idx, mut slice =>
+        let start = chunk_idx * chunk_rows
         let rows = slice.len() / n
-        for r in 0..rows {
-            let s = (start_row + r).to_u32()
-            let srcs: [u32; 1] = [s]
-            nav.multi_source_dense(srcs, PathWeight.Distance, empty_blk, mut sc)
-            let g = sc.gen
-            let roff = r * n
-            for d in 0..n {
-                if sc.seen[d] == g {
-                    slice[roff + d] = sc.dist[d]
+        let order: [u64; 64] = [0; 64]
+        for i in 0..rows { order[i] = start + i }
+        let scratch_size = if group_rows { n } else { 0 }
+        let next: Vec<u32> = Vec.filled(scratch_size, POPPED)
+        let labels: Vec<[simd<f64, 4>; 2]> = Vec.filled(scratch_size, [std.simd.f64x4.splat(0.0); 2])
+        let sc = DijkstraScratch.new(if group_rows { 0 } else { n })
+        let r: u64 = 0
+        while r < rows {
+            let count = if group_rows && r + 8 <= rows { 8u64 } else { 1u64 }
+            if count == 8 {
+                let src = nav.group_sources(mut order[0..rows], r)
+                if nav.eight_distances(src, mut labels, mut next) {
+                    for d in 0..n {
+                        for k in 0..2 {
+                            let ld = std.simd.f64x4.to_array(labels[d][k])
+                            for i in 0..4 { slice[(src[4 * k + i] - start) * n + d] = ld[i] }
+                        }
+                    }
+                    r += count
+                    continue
                 }
             }
+            // Tail rows, non-finite geometry and heavy requeueing.
+            for i in r..r + count {
+                let source: [u32; 1] = [order[i].to_u32()]
+                nav.multi_source_dense(source, .Distance, [], mut sc)
+                let row = (order[i] - start) * n
+                for d in 0..n {
+                    slice[row + d] = if sc.seen[d] == sc.gen { sc.dist[d] } else { std.f64.INFINITY }
+                }
+            }
+            r += count
         }
     })
     AllPairsDist { n, dist: move dist }
@@ -1292,34 +1846,28 @@ priv fn jcell(p: [f32; 3]) -> (i32, i32) {
     (std.f32.floor(p[0] / JUMP_CELL).to_i32(), std.f32.floor(p[1] / JUMP_CELL).to_i32())
 }
 
-priv fn collect_anchors(a: NavArea, idx: u64, world: bloodhound.geometry.VisibilityMesh) -> Vec<JumpAnchor> {
+priv fn collect_anchors(a: NavArea, idx: u64, world: bloodhound.geometry.VisibilityMesh, mut out: Vec<JumpAnchor>) {
     let center = a.centroid
-    let out: Vec<JumpAnchor> = []
     let cs = a.corners.view_of()
     let n = cs.len()
-    let cands: Vec<[f32; 3]> = Vec.with_capacity(n + 1)
-    cands.push(center)
-    for i in 0..n {
-        let ca = cs[i]
-        let cb = cs[(i + 1) % n]
-        cands.push([
-            0.45 * (ca[0] + cb[0]) + 0.1 * center[0],
-            0.45 * (ca[1] + cb[1]) + 0.1 * center[1],
-            0.45 * (ca[2] + cb[2]) + 0.1 * center[2],
-        ])
-    }
     let offs: [(f32, f32); 4] = [(-8.0, -8.0), (-8.0, 8.0), (8.0, -8.0), (8.0, 8.0)]
-    for ci in 0..cands.len() {
-        let p = cands[ci]
+    for ci in 0..=n {
+        let p = if ci == 0 { center } else {
+            let ca = cs[ci - 1]
+            let cb = cs[if ci == n { 0 } else { ci }]
+            [
+                0.45 * (ca[0] + cb[0]) + 0.1 * center[0],
+                0.45 * (ca[1] + cb[1]) + 0.1 * center[1],
+                0.45 * (ca[2] + cb[2]) + 0.1 * center[2],
+            ]
+        }
         let .Some(z) = world.floor(p[0], p[1], p[2] - 12.0, p[2] + 12.0) else { continue }
         p[2] = z
-        let supported = true
-        for oi in 0..4 {
+        let supported = for oi in 0..4 {
             if world.floor(p[0] + offs[oi].0, p[1] + offs[oi].1, z - 2.0, z + 2.0).is_none() {
-                supported = false
-                break
+                break false
             }
-        }
+        } else { true }
         if supported && !world.intersects_box(
             [p[0] - PLAYER_RADIUS, p[1] - PLAYER_RADIUS, z + SKIN],
             [p[0] + PLAYER_RADIUS, p[1] + PLAYER_RADIUS, z + PLAYER_HEIGHT],
@@ -1327,7 +1875,6 @@ priv fn collect_anchors(a: NavArea, idx: u64, world: bloodhound.geometry.Visibil
             out.push(JumpAnchor { point: p, area: idx, approach: dist3_f64(center, p) })
         }
     }
-    out
 }
 
 priv fn flight_time(a: [f32; 3], b: [f32; 3], speed: f64) -> Option<f32> {
@@ -1390,27 +1937,31 @@ priv fn clear_arc(a: [f32; 3], b: [f32; 3], time: f32, world: bloodhound.geometr
     true
 }
 
-pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
-    let world = bloodhound.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
-    let all: Vec<JumpAnchor> = []
-    let grid: Map<(i32, i32), Vec<JumpAnchor>> = Map.new()
-    for i in 0..nav.areas.len() {
+priv fn anchor_range(nav: Nav, world: bloodhound.geometry.VisibilityMesh, lo: u64, hi: u64) -> Vec<JumpAnchor> {
+    let out: Vec<JumpAnchor> = []
+    for i in lo..hi {
         let a = nav.areas[i]
         if a.corners.len() < 3 || (nav.version >= 35 && (a.dynamic_attribute_flags & LOW_CLEARANCE) != 0) {
             continue
         }
-        let ancs = collect_anchors(a, i, world)
-        for k in 0..ancs.len() {
-            let anc = ancs[k]
-            grid.push_entry(jcell(anc.point), anc)
-            all.push(anc)
-        }
+        collect_anchors(a, i, world, mut out)
     }
-    nav.jumps.clear()
-    let authored: Vec<Vec<u32>> = Vec.with_capacity(nav.areas.len())
-    for i in 0..nav.areas.len() {
-        authored.push(nav.neighbors(nav.areas[i].area_id))
-    }
+    out
+}
+
+priv fn anchor_grid(all: [JumpAnchor]) -> Map<(i32, i32), Vec<JumpAnchor>> {
+    let grid: Map<(i32, i32), Vec<JumpAnchor>> = Map.new()
+    for i in 0..all.len() { grid.push_entry(jcell(all[i].point), all[i]) }
+    grid
+}
+
+priv fn scan_jumps(
+    nav: Nav,
+    world: bloodhound.geometry.VisibilityMesh,
+    authored: [Vec<u32>],
+    all: [JumpAnchor],
+    grid: Map<(i32, i32), Vec<JumpAnchor>>,
+) -> Map<(u32, u32), JumpConnection> {
     let found: Map<(u32, u32), JumpConnection> = Map.new()
     for ai in 0..all.len() {
         let a = all[ai]
@@ -1443,6 +1994,11 @@ pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs
             }
         }
     }
+    found
+}
+
+priv fn apply_jumps(mut nav: Nav, found: Map<(u32, u32), JumpConnection>) {
+    nav.jumps.clear()
     let fkeys = found.keys_view()
     for i in 0..fkeys.len() {
         let pair = fkeys[i]
@@ -1461,4 +2017,66 @@ pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs
         }
     }
     rebuild_csr(mut nav)
+}
+
+priv fn authored_edges(nav: Nav) -> Vec<Vec<u32>> {
+    let authored: Vec<Vec<u32>> = Vec.with_capacity(nav.area_count())
+    for i in 0..nav.area_count() { authored.push(nav.neighbors(nav.areas[i].area_id)) }
+    authored
+}
+
+priv fn infer_serial(mut nav: Nav, world: bloodhound.geometry.VisibilityMesh) {
+    let anchors = anchor_range(nav, world, 0, nav.area_count())
+    let grid = anchor_grid(anchors.view_of())
+    let authored = authored_edges(nav)
+    let found = scan_jumps(nav, world, authored.view_of(), anchors.view_of(), grid)
+    apply_jumps(mut nav, found)
+}
+
+priv fn infer_parallel(mut nav: Nav, world: bloodhound.geometry.VisibilityMesh) needs { std.tasks.Tasks } {
+    let n = nav.area_count()
+    if n < 64 || std.tasks.Tasks.width() <= 1 {
+        infer_serial(mut nav, world)
+        return
+    }
+    let starts: Vec<u64> = []
+    for i in 0..((n + 31) / 32) { starts.push(i * 32) }
+    let chunks = std.tasks.par_map_dynamic(starts.view_of(), 1, { lo =>
+        anchor_range(nav, world, lo, std.num.min(lo + 32, n))
+    })
+    let all: Vec<JumpAnchor> = []
+    for chunk in move chunks { all.append_move(move chunk) }
+    let grid = anchor_grid(all.view_of())
+    starts.clear()
+    for i in 0..((all.len() + 15) / 16) { starts.push(i * 16) }
+    let authored = authored_edges(nav)
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { lo =>
+        scan_jumps(nav, world, authored.view_of(), all.view_of()[lo..std.num.min(lo + 16, all.len())], grid)
+    })
+
+    // Parallel mapping preserves input order. Merge in that order, replacing
+    // only slower jumps, so a tie keeps the first serial takeoff and landing.
+    let found: Map<(u32, u32), JumpConnection> = Map.new()
+    for part in move parts {
+        let keys = part.keys_view()
+        for i in 0..keys.len() {
+            let pair = keys[i]
+            if part.lookup(pair) is .Some(jc) {
+                if found.lookup(pair) is .Some(old) && old.seconds <= jc.seconds { continue }
+                found.insert(pair, jc)
+            }
+        }
+    }
+    apply_jumps(mut nav, found)
+}
+
+pub fn Nav.infer_jumps(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let world = bloodhound.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
+    infer_serial(mut nav, world)
+}
+
+/// Infer the same standing jumps as `infer_jumps` with parallel floor and arc tests.
+pub fn Nav.infer_jumps_par(mut nav: Nav, movement_mesh_path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let world = bloodhound.geometry.VisibilityMesh.from_movement_file(movement_mesh_path)?
+    infer_parallel(mut nav, world)
 }

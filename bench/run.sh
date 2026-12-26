@@ -11,8 +11,8 @@ set -euo pipefail
 #       bloodhound:      blood build cli.main --opt 3 --lto thin
 #       awpy-oracle: cargo build --release
 #   - Pass --native to also enable RUSTFLAGS="-C target-cpu=native" for awpy-oracle.
-#   - Pass --pgo-train <other.dem> <other.nav> <other.mesh> to test cross-demo PGO
-#     (trained strictly on a DIFFERENT demo so there is zero benchmark overfitting).
+#   - Pass --pgo-train <other.dem> <other.nav> <other.mesh> for cross-demo PGO.
+#     Both the match and the map assets must be distinct from the measured inputs.
 
 if [[ $# -lt 3 ]]; then
   echo "Usage: $0 <demo.dem> <map.nav> <map.mesh> [trials=5] [--native] [--pgo-train <train.dem> <train.nav> <train.mesh>]" >&2
@@ -58,11 +58,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$TRIALS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Trial count must be positive." >&2
+  exit 2
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bloodhound-bench.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 CORES="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
+# A serial oracle setting inherited from the shell would bias every timing.
+unset AWPY_TICK_SEGMENTS RAYON_NUM_THREADS RAYON_RS_NUM_CPUS LLVM_PROFILE_FILE RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+export BLOOD_THREADS="$CORES"
 CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}' || uname -m)"
 OS_INFO="$(uname -srm)"
 BLOOD_VER="$(blood --version 2>&1 | head -n 1)"
@@ -81,7 +89,13 @@ if [[ -n "$PGO_DEM" ]]; then
     echo "Error: --pgo-train demo must differ from benchmarked demo (no same-demo PGO)." >&2
     exit 2
   fi
-  PGO_MODE="cross-demo ($(basename "$PGO_DEM"))"
+  PGO_NAV_SHA="$($SHA_CMD "$PGO_NAV" | awk '{print $1}')"
+  PGO_MESH_SHA="$($SHA_CMD "$PGO_MESH" | awk '{print $1}')"
+  if [[ "$PGO_NAV_SHA" == "$NAV_SHA" || "$PGO_MESH_SHA" == "$MESH_SHA" ]]; then
+    echo "Error: --pgo-train requires distinct map assets to avoid training on the measured spatial queries." >&2
+    exit 2
+  fi
+  PGO_MODE="cross-demo (demo=$PGO_SHA nav=$PGO_NAV_SHA mesh=$PGO_MESH_SHA)"
 fi
 
 echo "=== Environment ==="
@@ -100,10 +114,10 @@ echo
 echo "=== 1. Quality Gate & Release Builds ==="
 (cd "$ROOT" && blood check && blood test && blood lint)
 if [[ "$USE_NATIVE" == "true" ]]; then
-  (cd "$ROOT/bench/awpy-oracle" && RUSTFLAGS="-C target-cpu=native" CARGO_TARGET_DIR="$ROOT/bench/awpy-oracle/target-native" cargo build --release --quiet)
+  (cd "$ROOT/bench/awpy-oracle" && RUSTFLAGS="-C target-cpu=native" CARGO_TARGET_DIR="$ROOT/bench/awpy-oracle/target-native" cargo build --locked --release --quiet)
   AWPY_BIN="$ROOT/bench/awpy-oracle/target-native/release/awpy-oracle"
 else
-  (cd "$ROOT/bench/awpy-oracle" && cargo build --release --quiet)
+  (cd "$ROOT/bench/awpy-oracle" && CARGO_TARGET_DIR="$ROOT/bench/awpy-oracle/target" cargo build --locked --release --quiet)
   AWPY_BIN="$ROOT/bench/awpy-oracle/target/release/awpy-oracle"
 fi
 
@@ -111,7 +125,7 @@ BLOODHOUND_BIN="$WORK/bloodhound"
 if [[ -n "$PGO_DEM" ]]; then
   mkdir -p "$WORK/pgo"
   (cd "$ROOT" && blood build cli.main --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/bloodhound-gen")
-  "$WORK/pgo/bloodhound-gen" bench "$PGO_DEM" "$CORES" 1 >/dev/null
+  "$WORK/pgo/bloodhound-gen" bench-cold "$PGO_DEM" "$CORES" >/dev/null
   "$WORK/pgo/bloodhound-gen" bench-spatial "$PGO_DEM" "$PGO_NAV" "$PGO_MESH" >/dev/null
   if command -v xcrun >/dev/null 2>&1; then
     xcrun llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
@@ -125,25 +139,27 @@ fi
 echo "Built: bloodhound ($(ls -lh "$BLOODHOUND_BIN" | awk '{print $5}')) & awpy-oracle (native=$USE_NATIVE)"
 echo
 
-echo "=== 2. Full 15-Dataset Oracle Parity Gate (AWPY_TICK_SEGMENTS=1 ground truth) ==="
+echo "=== 2. Full 15-Dataset Oracle Parity Gate (AWPY_TICK_SEGMENTS=1, exact float comparison) ==="
 mkdir -p "$WORK/oracle" "$WORK/b1w" "$WORK/bpar"
 AWPY_TICK_SEGMENTS=1 "$AWPY_BIN" dump "$DEM" "$NAV" "$MESH" "$WORK/oracle" >/dev/null
-"$BLOODHOUND_BIN" dump "$DEM" "$WORK/b1w" 1 >/dev/null
+BLOOD_THREADS=1 "$BLOODHOUND_BIN" dump "$DEM" "$WORK/b1w" 1 >/dev/null
 "$BLOODHOUND_BIN" dump "$DEM" "$WORK/bpar" "$CORES" >/dev/null
-python3 "$ROOT/bench/verify_parity.py" "$WORK/oracle" "$WORK/b1w" "$WORK/bpar"
+python3 "$ROOT/bench/verify_parity.py" "$WORK/oracle" "$WORK/b1w" "$WORK/bpar" --exact-floats
 echo
 
-echo "=== 3. Interleaved Warm-Cache Benchmarks ($TRIALS trials) ==="
-# Warm page cache
-"$BLOODHOUND_BIN" bench "$DEM" "$CORES" 1 >/dev/null
-"$BLOODHOUND_BIN" bench-spatial "$DEM" "$NAV" "$MESH" >/dev/null
+echo "=== 3. Interleaved benchmarks on a warm page cache ($TRIALS trials) ==="
+# Warmups also compare each spatial answer outside all timed regions.
+"$AWPY_BIN" bench "$DEM" "$NAV" "$MESH" "$WORK/rust.bin" >/dev/null
+"$BLOODHOUND_BIN" bench-cold "$DEM" "$CORES" >/dev/null
+"$BLOODHOUND_BIN" bench-spatial "$DEM" "$NAV" "$MESH" "$WORK/blood.bin" >/dev/null
+test -s "$WORK/rust.bin"
+cmp "$WORK/rust.bin" "$WORK/blood.bin"
+echo "Spatial answers match for area lookups, routes, occlusion and map control."
 
-mkdir -p "$WORK/runs"
-for t in $(seq 1 "$TRIALS"); do
-  echo "  trial $t/$TRIALS..."
-  "$AWPY_BIN" bench "$DEM" "$NAV" "$MESH" > "$WORK/runs/awpy_$t.txt"
-  "$BLOODHOUND_BIN" bench "$DEM" 1 1 > "$WORK/runs/b1w_$t.txt"
-  "$BLOODHOUND_BIN" bench "$DEM" "$CORES" 1 > "$WORK/runs/bpar_$t.txt"
+run_bloodhound_trial() {
+  local t="$1"
+  BLOOD_THREADS=1 "$BLOODHOUND_BIN" bench-cold "$DEM" 1 > "$WORK/runs/b1w_$t.txt"
+  "$BLOODHOUND_BIN" bench-cold "$DEM" "$CORES" > "$WORK/runs/bpar_$t.txt"
   {
     "$BLOODHOUND_BIN" bench-single "$DEM" events "$CORES"
     "$BLOODHOUND_BIN" bench-single "$DEM" projectiles "$CORES"
@@ -152,90 +168,14 @@ for t in $(seq 1 "$TRIALS"); do
   } > "$WORK/runs/bsingle_$t.txt"
   "$BLOODHOUND_BIN" bench-spatial "$DEM" "$NAV" "$MESH" > "$WORK/runs/bsp_$t.txt"
   "$BLOODHOUND_BIN" bench-cache "$DEM" "$WORK/match.bhc" > "$WORK/runs/bcache_$t.txt"
+}
+
+mkdir -p "$WORK/runs"
+for t in $(seq 1 "$TRIALS"); do
+  echo "  trial $t/$TRIALS..."
+  if (( t % 2 == 0 )); then run_bloodhound_trial "$t"; fi
+  "$AWPY_BIN" bench "$DEM" "$NAV" "$MESH" > "$WORK/runs/awpy_$t.txt"
+  if (( t % 2 == 1 )); then run_bloodhound_trial "$t"; fi
 done
 
-python3 - "$WORK/runs" "$TRIALS" "$CORES" <<'PY'
-import os, re, statistics, sys
-
-runs_dir, trials, cores = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-
-def extract(prefix, pattern):
-    vals = []
-    for t in range(1, trials + 1):
-        txt = open(os.path.join(runs_dir, f"{prefix}_{t}.txt")).read()
-        m = re.search(pattern, txt)
-        if m:
-            vals.append(float(m.group(1)))
-    return statistics.median(vals) if vals else None
-
-aw_full = extract("awpy", r"FULL_MATCH_ALL\s+([0-9.]+)\s+ms")
-aw_items = extract("awpy", r"item_events\s+([0-9.]+)\s+ms")
-aw_proj = extract("awpy", r"projectiles\(ALL\)\s+([0-9.]+)\s+ms")
-aw_evds = extract("awpy", r"event_datasets\(ALL\)\s+([0-9.]+)\s+ms")
-aw_snaps = extract("awpy", r"snapshots_every_64\s+([0-9.]+)\s+ms")
-aw_nav = extract("awpy", r"nav_from_file\s+([0-9.]+)\s+ms")
-aw_vis = extract("awpy", r"vis_from_file\s+([0-9.]+)\s+ms")
-aw_fa = extract("awpy", r"nav_find_area_all_snaps\s+([0-9.]+)\s+ms")
-aw_fp = extract("awpy", r"nav_find_path_500\s+([0-9.]+)\s+ms")
-aw_occ = extract("awpy", r"vis_occluded_100k\s+([0-9.]+)\s+ms")
-aw_rc = extract("awpy", r"map_control_raycast_100t\s+([0-9.]+)\s+ms")
-aw_vc = extract("awpy", r"map_control_vision_100t\s+([0-9.]+)\s+ms")
-aw_rch = extract("awpy", r"map_control_reach_100t\s+([0-9.]+)\s+ms")
-
-b1_tot = extract("b1w", r"TOTAL=([0-9.]+)\s+ms")
-bp_prep = extract("bpar", r"iter 0: prep=([0-9.]+)\s+ms")
-bp_parse = extract("bpar", r"iter 0: .*parse=([0-9.]+)\s+ms")
-bp_tot = extract("bpar", r"TOTAL=([0-9.]+)\s+ms")
-
-bsg_ev = extract("bsingle", r"single_event_datasets:\s+([0-9.]+)\s+ms")
-bsg_pr = extract("bsingle", r"single_projectiles:\s+([0-9.]+)\s+ms")
-bsg_it = extract("bsingle", r"single_item_events:\s+([0-9.]+)\s+ms")
-bsg_sn = extract("bsingle", r"single_snapshots_64:\s+([0-9.]+)\s+ms")
-
-bc_save = extract("bcache", r"cache_save:\s+([0-9.]+)\s+ms")
-bc_view = extract("bcache", r"cache_view_scan_best:\s+([0-9.]+)\s+ms")
-bc_full = extract("bcache", r"cache_load_full_best:\s+([0-9.]+)\s+ms")
-
-bs_nav = extract("bsp", r"nav_from_file:\s+([0-9.]+)\s+ms")
-bs_vis = extract("bsp", r"vis_from_file_par:\s+([0-9.]+)\s+ms")
-bs_fa = extract("bsp", r"nav_find_area_all_snaps:\s+([0-9.]+)\s+ms")
-bs_fp1 = extract("bsp", r"nav_find_path_500 \(1t\):\s+([0-9.]+)\s+ms")
-bs_fpp = extract("bsp", r"nav_find_path_500 \(par\):\s+([0-9.]+)\s+ms")
-bs_occ1 = extract("bsp", r"vis_occluded_100k \(1t\):\s+([0-9.]+)\s+ms")
-bs_occp = extract("bsp", r"vis_occluded_100k \(par\):\s+([0-9.]+)\s+ms")
-bs_rc = extract("bsp", r"map_control_raycast_100t \(par\):\s+([0-9.]+)\s+ms")
-bs_vc = extract("bsp", r"map_control_vision_100t \(par\):\s+([0-9.]+)\s+ms")
-bs_rch = extract("bsp", r"map_control_reach_100t \(par\):\s+([0-9.]+)\s+ms")
-bs_apd = extract("bsp", r"all_pairs_dist_build \(par\):\s+([0-9.]+)\s+ms")
-bs_rcha = extract("bsp", r"map_control_reach_100t \(allpair\):\s+([0-9.]+)\s+ms")
-
-def row(name, a, b):
-    sp = f"{a / b:.1f}x" if (a and b and b > 0) else "-"
-    astr = f"{a:.2f} ms" if a is not None else "-"
-    bstr = f"{b:.2f} ms" if b is not None else "-"
-    print(f"| {name:<40s} | {astr:>11s} | {bstr:>11s} | {sp:>8s} |")
-
-print(f"\n### Interleaved Median Results ({trials} trials, {cores} cores)\n")
-print("| Benchmark | awpy 3.7.0 | bloodhound | Speedup |")
-print("| --- | ---: | ---: | ---: |")
-row("FULL_MATCH_ALL (1 worker, cold)", aw_full, b1_tot)
-row(f"FULL_MATCH_ALL ({cores}w, cold: prep+parse)", aw_full, bp_tot)
-row(f"single: event_datasets ({cores}w, cold)", aw_evds, bsg_ev)
-row(f"single: projectiles ({cores}w, cold)", aw_proj, bsg_pr)
-row(f"single: item_events ({cores}w, cold)", aw_items, bsg_it)
-row(f"single: snapshots_64 ({cores}w, cold)", aw_snaps, bsg_sn)
-row("CacheView mmap snapshot scan (cached)", aw_full, bc_view)
-row("Cache full MatchData reload (cached)", aw_full, bc_full)
-row("nav_from_file", aw_nav, bs_nav)
-row("vis_from_file (par SAH BVH4)", aw_vis, bs_vis)
-row("nav_find_area_all_snaps (1t)", aw_fa, bs_fa)
-row("nav_find_path_500 (1t)", aw_fp, bs_fp1)
-row(f"nav_find_path_500 ({cores}w par)", aw_fp, bs_fpp)
-row("vis_occluded_100k (1t)", aw_occ, bs_occ1)
-row(f"vis_occluded_100k ({cores}w par)", aw_occ, bs_occp)
-row(f"map_control_raycast_100t ({cores}w par)", aw_rc, bs_rc)
-row(f"map_control_vision_100t ({cores}w par)", aw_vc, bs_vc)
-row(f"map_control_reach_100t ({cores}w par)", aw_rch, bs_rch)
-row(f"map_control_reach_100t (AllPairs)", aw_rch, bs_rcha)
-print(f"\nNotes: bloodhound cold breakdown = prep {bp_prep:.2f} ms + parse {bp_parse:.2f} ms; cache_save = {bc_save:.2f} ms; AllPairsDist build = {bs_apd:.2f} ms (one-time per map).")
-PY
+python3 -B "$ROOT/bench/report.py" "$WORK/runs" "$TRIALS" "$CORES"

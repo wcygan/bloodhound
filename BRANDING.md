@@ -6,7 +6,7 @@
 
 **Tagline:** Every match leaves a trail.
 
-**Description:** A Counter-Strike 2 demo parser and spatial engine, about 100× faster than awpy. Written in Blood.
+**Description:** A Counter-Strike 2 demo parser and spatial engine, 135–138× faster than awpy. Written in Blood.
 
 ## The idea
 
@@ -62,7 +62,7 @@ Plain, exact and confident. Give the measurement and how it was taken.
 
 | Write | Not |
 | --- | --- |
-| Parses a 248 MB demo in 30.4 ms on an M5 Max. | Rips demos to shreds. |
+| Parses a 248 MB demo in 21.1 ms on an M5 Max. | Rips demos to shreds. |
 | Could not read `match.dem`: file is truncated. | The hound lost the scent. |
 
 Keep commands, dataset names, APIs and errors literal: `dump`, `kills`, `snapshots`. The theme belongs in artwork, the tagline and release posts.

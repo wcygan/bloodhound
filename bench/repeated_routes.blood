@@ -1,0 +1,81 @@
+namespace cli
+
+// Build this file as cli/main.blood in a private workspace with lib/.
+// Supply a .nav path. BLOOD_THREADS controls the worker count.
+priv fn independent(
+    nav: bloodhound.nav.Nav, pairs: [(u32, u32)], weight: bloodhound.nav.PathWeight,
+) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(pairs.len())
+    for _ in 0..pairs.len() { out.push([]) }
+    let width = std.tasks.Tasks.width()
+    let chunk = if width <= 1 { pairs.len() } else { std.num.max(4u64, (pairs.len() - 1) / (width * 8) + 1) }
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), chunk, { ci, mut paths =>
+        let scratch = bloodhound.nav.DijkstraScratch.new(nav.area_count())
+        for j in 0..paths.len() {
+            let p = pairs[ci * chunk + j]
+            paths[j] = nav.find_path_with(p.0, p.1, weight, mut scratch)
+        }
+    })
+    out
+}
+
+priv fn check_routes(file: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodhound.error.Error } {
+    let nav = bloodhound.nav.Nav.from_file(file)?
+    let n = nav.area_count()
+    if n == 0 { fail bloodhound.error.parse_err("empty navigation mesh") }
+    let scratch = bloodhound.nav.DijkstraScratch.new(n)
+    let weights: [bloodhound.nav.PathWeight; 4] = [.Distance, .Hops, .Size, .TravelTime]
+    let names: [str; 4] = ["Distance", "Hops", "Size", "TravelTime"]
+    let modes: [str; 7] = ["unique", "one", "five", "twenty", "hundred", "mixed", "duplicates"]
+    let origins: [u64; 7] = [500, 1, 5, 20, 100, 500, 20]
+    for m in 0..origins.len() {
+        let pairs: Vec<(u32, u32)> = []
+        for i in 0..500 {
+            let src = if m == 5 && i % 2 == 0 { i % 10 } else { i % origins[m] }
+            let dst = if m == 6 { src } else { i }
+            pairs.push((nav.areas[(37 * src) % n].area_id, nav.areas[(113 * dst + 17) % n].area_id))
+        }
+        for w in 0..weights.len() {
+            let expected: Vec<Vec<u32>> = []
+            for p in pairs { expected.push(nav.find_path_with(p.0, p.1, weights[w], mut scratch)) }
+            let separate: Vec<u64> = []
+            let batch: Vec<u64> = []
+            // Discard a warmup pair, then alternate which side goes first.
+            for round in 0..14 {
+                for side in 0..2 {
+                    let grouped = (round + side) % 2 == 0
+                    let start = std.perf.now_ns()
+                    let paths = if grouped {
+                        nav.find_paths_par(pairs.view_of(), weights[w])
+                    } else {
+                        independent(nav, pairs.view_of(), weights[w])
+                    }
+                    let ns = std.perf.now_ns() - start
+                    if round > 0 {
+                        if grouped { batch.push(ns) } else { separate.push(ns) }
+                    }
+                    if paths.len() != expected.len() { fail bloodhound.error.parse_err("route count differs") }
+                    for i in 0..paths.len() {
+                        if paths[i].view_of() != expected[i].view_of() {
+                            std.sys.Stdio.eprintln("${names[w]} ${modes[m]} route ${i} differs")
+                            fail bloodhound.error.parse_err("route mismatch")
+                        }
+                    }
+                }
+            }
+            separate.sort_by { a, b => a.cmp(b) }
+            batch.sort_by { a, b => a.cmp(b) }
+            std.sys.Stdio.write_out("${names[w]} ${modes[m]} independent_ns=${separate[6]} batch_ns=${batch[6]}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: routes <map.nav>"); return 2 }
+        let result: Option<()> = try check_routes(args[0])
+        if result.is_none() { std.sys.Stdio.eprintln("route checks failed"); return 1 }
+        0
+    }
+}

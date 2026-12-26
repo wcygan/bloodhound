@@ -32,16 +32,23 @@ pub const MASK_ALL: u8 = 127
 
 // Fine-grained per-dataset field-group flags so single-dataset parses watch ONLY
 // the entity fields they actually consume and skip all other fields in O(1) bits.
-pub const FG_PAWN_ANGLES_SCOPED: u32 = 1 << 0   // DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_PAWN_FLASH: u32 = 1 << 1           // DS_BLINDS | DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_PAWN_ACTIVE_WPN: u32 = 1 << 2      // DS_DAMAGES | DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_PAWN_MY_WEAPONS: u32 = 1 << 3      // DS_ITEM_EVENTS | DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_PAWN_SNAP_EXTRA: u32 = 1 << 4      // DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_WPN_SHOT: u32 = 1 << 5             // DS_SHOTS | DS_SNAPSHOTS | DS_ECONOMY
-pub const FG_WPN_SNAP: u32 = 1 << 6             // DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_PAWN_ANGLES_SCOPED: u32 = 1 << 0   // DS_SHOTS | DS_SNAPSHOTS
+pub const FG_PAWN_FLASH: u32 = 1 << 1           // DS_BLINDS | DS_SNAPSHOTS
+pub const FG_PAWN_ACTIVE_WPN: u32 = 1 << 2      // DS_DAMAGES | DS_SHOTS | DS_SNAPSHOTS
+pub const FG_PAWN_MY_WEAPONS: u32 = 1 << 3      // DS_ITEM_EVENTS | DS_SNAPSHOTS
+pub const FG_PAWN_SNAP_EXTRA: u32 = 1 << 4      // DS_SNAPSHOTS
+pub const FG_WPN_SHOT: u32 = 1 << 5             // DS_SHOTS
+pub const FG_WPN_SNAP: u32 = 1 << 6             // DS_SNAPSHOTS
 pub const FG_WPN_ITEM: u32 = 1 << 7             // DS_ITEM_EVENTS
-pub const FG_CTRL_MONEY: u32 = 1 << 8           // DS_ITEM_EVENTS | DS_SNAPSHOTS | DS_ECONOMY
+pub const FG_CTRL_MONEY: u32 = 1 << 8           // DS_ITEM_EVENTS | DS_SNAPSHOTS
+/// Original field groups accepted by build_filtered.
 pub const FG_ALL: u32 = 0x1FF
+
+// Projectiles only need the thrower's identity. Economy additionally needs
+// the current equipment value, without the other live snapshot properties.
+pub const FG_PAWN_POSITION: u32 = 1 << 9
+pub const FG_PAWN_EQUIPMENT: u32 = 1 << 10
+pub const FG_ALL_PROJECTED: u32 = FG_ALL | FG_PAWN_POSITION | FG_PAWN_EQUIPMENT
 
 // Watched field slot IDs (unique per class category, 0 = unwatched)
 // GameRules:
@@ -204,7 +211,7 @@ pub fn WatchTable.get(t: WatchTable, key: u64) -> u16 {
     }
 }
 
-/// Compact 8-byte packed field descriptor + watched slot + constant skip width!
+/// Eight bytes encode the decoder, watched slot and fixed skip width.
 /// Layout: [0..8] fixed_skip_bits | [8..18] slot | [18..23] kind | [23..28] inner_kind
 ///       | [28..34] bit_count | [34..40] vec_count | [40..52] qf_idx | [52..64] fixed_len
 @derive(Copy)
@@ -254,6 +261,10 @@ priv fn ff_to_spec(ff: FastField) -> bloodhound.serializer.DecoderSpec {
 const FF_SENTINEL: u32 = 0xFFFF_FFFF
 const FF_DYN_FLAG: u32 = 0x8000_0000
 const FF_DYN_MASK: u32 = 0x7FFF_FFFF
+
+// Reserved decoder kind 31, only for an unwatched fixed-byte array element.
+// Adjacent increments stay in this array and can share one skip descriptor.
+const FF_BYTE_RUN: u64 = (31 << 18) | 8
 
 priv fn compute_fixed_skip_bits(
     spec: bloodhound.serializer.DecoderSpec,
@@ -344,7 +355,14 @@ pub fn CompiledPlan.build(s: bloodhound.serializer.Schema, mask: u8) -> Compiled
     CompiledPlan.build_filtered(s, mask, FG_ALL)
 }
 
+/// The original groups always include pawn positions. Ignore newer bits
+/// so clearing FG_PAWN_SNAP_EXTRA also disables equipment as before.
 pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
+    CompiledPlan.build_projected(s, mask, (field_groups & FG_ALL) | FG_PAWN_POSITION)
+}
+
+/// Select pawn positions independently for identity-only projections.
+pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
     let cap = (s.max_class_id + 1).to_u64()
     let plans: Vec<ClassPlan> = Vec.with_capacity(cap)
     for _ in 0..cap {
@@ -414,12 +432,14 @@ pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, fi
             let _ = add_watch(s, name, "m_iTeamNum", PW_TEAM, mut pairs)
             let _ = add_watch(s, name, "m_hController", PW_CTRL, mut pairs)
             let _ = add_watch(s, name, "m_hOriginalController", PW_ORIG_CTRL, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellX", PW_CELL_X, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellY", PW_CELL_Y, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellZ", PW_CELL_Z, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecX", PW_OFF_X, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecY", PW_OFF_Y, mut pairs)
-            let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", PW_OFF_Z, mut pairs)
+            if (field_groups & FG_PAWN_POSITION) != 0 {
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellX", PW_CELL_X, mut pairs)
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellY", PW_CELL_Y, mut pairs)
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_cellZ", PW_CELL_Z, mut pairs)
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecX", PW_OFF_X, mut pairs)
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecY", PW_OFF_Y, mut pairs)
+                let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", PW_OFF_Z, mut pairs)
+            }
             if (field_groups & FG_PAWN_ANGLES_SCOPED) != 0 {
                 let _ = add_watch(s, name, "m_angEyeAngles", PW_ANGLES, mut pairs)
                 let _ = add_watch(s, name, "m_bIsScoped", PW_SCOPED, mut pairs)
@@ -431,13 +451,15 @@ pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, fi
             if (field_groups & FG_PAWN_ACTIVE_WPN) != 0 {
                 let _ = add_watch(s, name, "m_pWeaponServices.m_hActiveWeapon", PW_ACTIVE_WPN, mut pairs)
             }
+            if (field_groups & (FG_PAWN_SNAP_EXTRA | FG_PAWN_EQUIPMENT)) != 0 {
+                let _ = add_watch(s, name, "m_unCurrentEquipmentValue", PW_EQUIP, mut pairs)
+            }
             if (field_groups & FG_PAWN_SNAP_EXTRA) != 0 {
                 let _ = add_watch(s, name, "m_vecVelocity.m_vecX", PW_VX, mut pairs)
                 let _ = add_watch(s, name, "m_vecVelocity.m_vecY", PW_VY, mut pairs)
                 let _ = add_watch(s, name, "m_vecVelocity.m_vecZ", PW_VZ, mut pairs)
                 let _ = add_watch(s, name, "m_iHealth", PW_HEALTH, mut pairs)
                 let _ = add_watch(s, name, "m_ArmorValue", PW_ARMOR, mut pairs)
-                let _ = add_watch(s, name, "m_unCurrentEquipmentValue", PW_EQUIP, mut pairs)
                 let _ = add_watch(s, name, "m_unRoundStartEquipmentValue", PW_EQUIP_RS, mut pairs)
                 let _ = add_watch(s, name, "m_fFlags", PW_FLAGS, mut pairs)
                 let _ = add_watch(s, name, "m_pMovementServices.m_bDucked", PW_CROUCHED, mut pairs)
@@ -556,7 +578,7 @@ pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, fi
                                         d2.push(make_fast_field(gfields[gi].spec, plans[ucid].watch.get(fp.pack()), qfs))
                                     }
                                 } else if !gfields.is_empty() && gfields[0].child_ser < 0 {
-                                    // Dynamic array of scalars/handles (e.g. m_hMyWeapons[0..63], m_iAmmo[0..31])!
+                                    // Dynamic array of scalars/handles (e.g. m_hMyWeapons[0..63], m_iAmmo[0..31]).
                                     let any_watched = false
                                     fp.last = 2
                                     for gi in 0..64 {
@@ -586,7 +608,7 @@ pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, fi
                             }
                         }
                     } else if !cfields.is_empty() && cfields[0].child_ser < 0 {
-                        // Top-level dynamic array of scalars/handles!
+                        // Top-level dynamic array of scalars or handles.
                         let any_watched = false
                         fp.last = 1
                         for ci in 0..64 {
@@ -676,7 +698,9 @@ priv fn fast_resolve_ff(
                     let b2 = plan.d2_off[d1_idx]
                     if b2 != FF_SENTINEL {
                         if (b2 & FF_DYN_FLAG) != 0 {
-                            return plan.d2[(b2 & FF_DYN_MASK).to_u64()]
+                            let ff = plan.d2[(b2 & FF_DYN_MASK).to_u64()]
+                            if (ff.raw & 0x3FFFF) == 8 { return FastField { raw: FF_BYTE_RUN } }
+                            return ff
                         }
                         let idx2 = fp.d2.to_u64()
                         if idx2 < plan.d2_len[d1_idx].to_u64() {
@@ -690,107 +714,163 @@ priv fn fast_resolve_ff(
     slow_resolve_ff(plan, schema, ser_id, fp)?
 }
 
-/// Fused Huffman field-path decode + O(1) d0/d1/d2 8-byte FastField resolution + inline `limit` tracking!
-/// Writes directly into pre-sized `out` without per-field `Vec.push` capacity checks; returns `(count, limit)`.
+// Each entry ends at the first untracked byte array. Compare every prefix
+// bit and the class before reusing its descriptors and current field path.
+// The index only selects a candidate. Collisions cause an ordinary decode.
+priv struct PawnPrefix {
+    key: u64
+    mask: u64
+    path: bloodhound.field_path.FieldPath
+    bits: u32
+    count: u8
+    limit: u8
+    class_id: u32
+    fields: [FastField; 6]
+}
+
+/// Segment-local scratch tied to one immutable plan and schema. Even a
+/// baseline update cannot change which fields are watched in this segment.
+pub struct SegmentDecoder {
+    compiled: view CompiledPlan
+    schema: view bloodhound.serializer.Schema
+    fpt: view bloodhound.field_path.FieldPathIndex
+    prefixes: Vec<PawnPrefix>
+    heartbeat_class: i32
+}
+
+pub fn SegmentDecoder.new(
+    compiled: CompiledPlan,
+    schema: bloodhound.serializer.Schema,
+    fpt: bloodhound.field_path.FieldPathIndex,
+) -> SegmentDecoder {
+    // Valve encodes the controller heartbeat as PlusTwo, Finish.
+    // Only an unwatched field at root index one is eligible.
+    let heartbeat_class = -1i32
+    for cid in 0..compiled.plans.len() {
+        let p = compiled.plans[cid]
+        if p.kind == CLS_CONTROLLER && p.d0.len() > 1 && ff_slot(p.d0[1]) == 0
+            && fpt.prefix.len() >= bloodhound.field_path.PREFIX_SIZE {
+            heartbeat_class = cid.to_i32()
+            break
+        }
+    }
+    if fpt.increment_runs().is_empty() { return SegmentDecoder { compiled, schema, fpt, prefixes: [], heartbeat_class } }
+    let prefixes: Vec<PawnPrefix> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        prefixes.push(PawnPrefix {
+            key: 0, mask: 0, bits: 0, count: 0, limit: 0, class_id: 0,
+            path: bloodhound.field_path.FieldPath.init(),
+            fields: [FastField { raw: 0 }; 6],
+        })
+    }
+    SegmentDecoder { compiled, schema, fpt, prefixes, heartbeat_class }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_byte_run(
+    mut br: bloodhound.bits.BitCursor,
+    fpt: bloodhound.field_path.FieldPathIndex,
+    mut fp: bloodhound.field_path.FieldPath,
+) -> FastField fails { bloodhound.error.Error } {
+    // Add counts and index deltas together, starting with the byte
+    // already resolved. The count in bits 8..15 cannot carry into the
+    // delta because a skip width can represent at most 31 bytes.
+    let totals = 1u32 << 8
+    loop {
+        // Decode several prefixes from one register before updating
+        // the cursor. Avoid a shift by 64 on the last refill.
+        if br.avail < 48 { br.refill_wide() }
+        let end = std.num.min(br.avail, 63u32)
+        let bits = 0u32
+        let done = false
+        while bits + bloodhound.field_path.PREFIX_BITS <= end {
+            let run = fpt.increment_runs()[(br.buf >> bits) & (bloodhound.field_path.PREFIX_SIZE - 1)]
+            let next = totals + (run & 0xFFFF_FF00)
+            if (next & (32u32 << 8)) != 0 { done = true; break }
+            totals = next
+            bits += run & 255
+            if (run >> 31) != 0 { done = true; break }
+        }
+        if bits == 0 { break }
+        br.consume_unchecked(bits)
+        if done { break }
+    }
+    let bytes = (totals >> 8) & 31
+    let delta = (totals >> 16) & 0x7FFF
+    if delta > 0 { fp.inc_at(2, delta.to_i32())? }
+    FastField { raw: bytes.to_u64() << 3 }
+}
+
+/// Decode paths directly to descriptors. The limit is one past the last
+/// watched field, or zero when the entire payload can be skipped.
 @overflow(wrap)
 priv fn read_and_resolve_fields(
     mut br: bloodhound.bits.BitCursor,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
     ser_id: i32,
     mut out: Vec<FastField>,
+    mut prefixes: [PawnPrefix],
+    class_id: u32,
 ) -> (u64, u64) fails { bloodhound.error.Error } {
     let fp = bloodhound.field_path.FieldPath.init()
-    let prefix = fpt.prefix.view_of()
-    if prefix.len() < 4096 {
+    if fpt.prefix.len() < bloodhound.field_path.PREFIX_SIZE {
         fail bloodhound.error.parse_err("field_path prefix table truncated")
     }
-    let p4096 = prefix[0..4096]
-    let d0 = plan.d0.view_of()
-    let d1o = plan.d1_off.view_of()
-    let d1l = plan.d1_len.view_of()
-    let d1 = plan.d1.view_of()
     let count: u64 = 0
     let limit: u64 = 0
+    let start = br.bit_pos()
+    let key: u64 = 0
+    let idx: u64 = 64
+    if !prefixes.is_empty() && out.len() > 6 {
+        if br.avail < 56 { br.refill_wide() }
+        if br.avail >= 56 {
+            key = br.buf
+            idx = ((key & 0xFFFF_FFFF) * 0x9E3779B97F4A7C15) >> 58
+            let cached = prefixes[idx]
+            if cached.bits != 0 && cached.class_id == class_id && (key & cached.mask) == cached.key {
+                br.consume_unchecked(cached.bits)
+                count = cached.count.to_u64()
+                limit = cached.limit.to_u64()
+                // A fixed-width copy avoids a data-dependent inner loop. The
+                // next descriptor immediately overwrites any unused entries.
+                for ci in 0..6 { out[ci] = cached.fields[ci] }
+                fp = cached.path
+                out[count] = read_byte_run(mut br, fpt, mut fp)?
+                count += 1
+                idx = 64
+            }
+        }
+    }
 
     loop {
-        if br.avail < 12 {
-            br.refill()
-        }
-        let op: u32 = if br.avail >= 12 {
-            let entry = p4096[br.buf & 4095]
-            if entry.bits != 0 {
-                br.consume_unchecked(entry.bits.to_u32())
-                entry.op.to_u32()
-            } else {
-                bloodhound.field_path.read_op_tree(mut br, fpt)?
-            }
-        } else {
-            bloodhound.field_path.read_op_tree(mut br, fpt)?
-        }
-
+        let op = bloodhound.field_path.read_op(mut br, fpt)?
         if op == 39 {
             return (count, limit)
         }
 
-        let ff = FastField { raw: 0 }
-        if op == 0 {
-            if fp.last == 0 {
-                fp.d0 += 1
-                let idx0 = fp.d0.to_u64()
-                ff = if idx0 < d0.len() { d0[idx0] } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
-            } else if fp.last == 1 {
-                fp.d1 += 1
-                let idx0 = fp.d0.to_u64()
-                ff = if idx0 < d1o.len() && d1o[idx0] != FF_SENTINEL {
-                    let b1 = d1o[idx0]
-                    if (b1 & FF_DYN_FLAG) != 0 {
-                        d1[(b1 & FF_DYN_MASK).to_u64()]
-                    } else if fp.d1.to_u64() < d1l[idx0].to_u64() {
-                        d1[b1.to_u64() + fp.d1.to_u64()]
-                    } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
-                } else { slow_resolve_ff(plan, schema, ser_id, fp)? }
-            } else {
-                fp.inc_last(1)?
-                ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+        fp.advance(op, mut br)?
+        let ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+        if ff.raw == FF_BYTE_RUN && !fpt.increment_runs().is_empty() {
+            if idx < 64 && count <= 6 {
+                let len = br.bit_pos() - start
+                if len <= 56 {
+                    let mask: u64 = (1 << len) - 1
+                    prefixes[idx].key = key & mask
+                    prefixes[idx].mask = mask
+                    prefixes[idx].bits = len.to_u32()
+                    prefixes[idx].class_id = class_id
+                    prefixes[idx].count = count.to_u8()
+                    prefixes[idx].limit = limit.to_u8()
+                    prefixes[idx].path = fp
+                    for ci in 0..count { prefixes[idx].fields[ci] = out[ci] }
+                }
+                idx = 64
             }
-        } else {
-            if op <= 3 {
-                if fp.last == 0 {
-                    fp.d0 += (op + 1).to_i16()
-                } else if fp.last == 1 {
-                    fp.d1 += (op + 1).to_i16()
-                } else {
-                    fp.inc_last((op + 1).to_i32())?
-                }
-            } else if op == 4 {
-                let delta = br.read_ubitvarfp()?.to_i32() + 5
-                if fp.last == 0 {
-                    fp.d0 += delta.to_i16()
-                } else if fp.last == 1 {
-                    fp.d1 += delta.to_i16()
-                } else {
-                    fp.inc_last(delta)?
-                }
-            } else if op == 11 && fp.last == 0 {
-                if br.avail < 6 { br.refill() }
-                if br.avail >= 6 {
-                    let raw = br.buf & 63
-                    br.consume_unchecked(6)
-                    fp.d0 += (raw & 7).to_i16() + 2
-                    fp.d1 = ((raw >> 3) & 7).to_i16() + 1
-                    fp.last = 1
-                } else {
-                    fp.inc_last(br.read_bits(3)?.to_i32() + 2)?
-                    fp.push(br.read_bits(3)?.to_i32() + 1)?
-                }
-            } else {
-                bloodhound.field_path.apply_rare_op(op, mut fp, mut br)?
-            }
-            ff = fast_resolve_ff(plan, schema, ser_id, fp)?
+            ff = read_byte_run(mut br, fpt, mut fp)?
         }
-
         if count < out.len() {
             out[count] = ff
         } else {
@@ -861,11 +941,24 @@ priv fn skip_fast_field(
 ) fails { bloodhound.error.Error } {
     let fb = ff_fixed_skip(ff)
     if fb != 0 {
-        br.skip_bits(fb.to_u64())?
+        if (try br.skip_bits(fb.to_u64())) is .Err(err) {
+            // A grouped run contains only the skip width. Replay on a
+            // truncated payload to report the first missing byte exactly.
+            if ff.raw == fb.to_u64() && fb > 8 {
+                for _ in 0..(fb.to_u64() >> 3) { br.skip_bits(8)? }
+            }
+            fail err
+        }
     } else {
         let k = ff_kind(ff)
         if k == bloodhound.serializer.DEC_I64 || k == bloodhound.serializer.DEC_U64 {
             br.skip_varint()?
+        } else if k == bloodhound.serializer.DEC_QANGLE_PRECISE && br.avail >= 3 && (br.buf & 7) == 2 {
+            // Only yaw is present. Consume the presence bits first to preserve short-input errors.
+            br.consume_unchecked(3)
+            br.skip_bits(20)?
+        } else if k == bloodhound.serializer.DEC_F32_QUANTIZED {
+            qfs[ff_qf_idx(ff).to_u64()].skip(mut br)?
         } else {
             bloodhound.serializer.skip_field_value(ff_to_spec(ff), qfs, mut br)?
         }
@@ -1303,12 +1396,12 @@ priv fn apply_gr_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt.tables, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1345,13 +1438,13 @@ priv fn apply_team_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     mut str_scratch: std.bytes.Bytes,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt.tables, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1385,12 +1478,12 @@ priv fn apply_c4_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt.tables, mut fp_buf)?
     let n = fp_buf.len()
     let qfs = schema.qfloats.view_of()
     let limit = if bit_len.is_some() {
@@ -1424,13 +1517,14 @@ priv fn apply_ctrl_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     mut ff_buf: Vec<FastField>,
     mut str_scratch: std.bytes.Bytes,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let empty: [PawnPrefix; 0] = []
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut empty, 0)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
     if limit == 0 {
         if bit_len is .Some(blen) {
@@ -1450,7 +1544,14 @@ priv fn apply_ctrl_fields(
         }
         let spec = ff_to_spec(ff)
         match slot {
-            1 => { ct.steamid = bloodhound.serializer.decode_u64_field(spec, qfs, mut br)?; ct.has_steamid = true; ct.player_dirty = true }
+            1 => {
+                // Item costs use the previous balance keyed by Steam ID.
+                let sid = bloodhound.serializer.decode_u64_field(spec, qfs, mut br)?
+                if !ct.has_steamid || ct.steamid != sid { ct.money_dirty = true }
+                ct.steamid = sid
+                ct.has_steamid = true
+                ct.player_dirty = true
+            }
             2 => { ct.name = bloodhound.serializer.decode_string_field(spec, qfs, mut br, mut str_scratch)?; ct.has_name = true; ct.player_dirty = true }
             3 => { ct.money = bloodhound.serializer.decode_i64_field(spec, qfs, mut br)?.to_i32(); ct.has_money = true; ct.money_dirty = true }
             4 => { ct.player_pawn = bloodhound.serializer.decode_u64_field(spec, qfs, mut br)?.to_u32(); ct.has_player_pawn = true }
@@ -1470,13 +1571,15 @@ priv fn apply_pawn_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
+    mut prefixes: [PawnPrefix],
+    class_id: u32,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut prefixes, class_id)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
     if limit == 0 {
         if bit_len is .Some(blen) {
@@ -1508,7 +1611,13 @@ priv fn apply_pawn_fields(
         }
         match slot {
             1 => { pw.team = fast_i32(ff, qfs, mut br)? }
-            2 => { pw.controller = fast_u64(ff, qfs, mut br)?.to_u32(); pw.has_controller = true }
+            2 => {
+                // A new controller can supply a balance before any weapon changes.
+                let handle = fast_u64(ff, qfs, mut br)?.to_u32()
+                if !pw.has_controller || pw.controller != handle { pw.weapons_dirty = true }
+                pw.controller = handle
+                pw.has_controller = true
+            }
             3 => { pw.orig_controller = fast_u64(ff, qfs, mut br)?.to_u32(); pw.has_orig_controller = true }
             4 => { pw.cell_x = fast_i32(ff, qfs, mut br)? }
             5 => { pw.cell_y = fast_i32(ff, qfs, mut br)? }
@@ -1566,13 +1675,14 @@ priv fn apply_weapon_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let empty: [PawnPrefix; 0] = []
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut empty, 0)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
     if limit == 0 {
         if bit_len is .Some(blen) {
@@ -1617,13 +1727,14 @@ priv fn apply_proj_fields(
     ser_id: i32,
     plan: ClassPlan,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf)?
+    let empty: [PawnPrefix; 0] = []
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut empty, 0)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
     if limit == 0 {
         if bit_len is .Some(blen) {
@@ -1663,10 +1774,10 @@ priv fn skip_all_fields(
     mut br: bloodhound.bits.BitCursor,
     ser_id: i32,
     schema: bloodhound.serializer.Schema,
-    fpt: bloodhound.field_path.FieldPathTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
     mut fp_buf: Vec<bloodhound.field_path.FieldPath>,
 ) fails { bloodhound.error.Error } {
-    bloodhound.field_path.read_field_paths(mut br, fpt, mut fp_buf)?
+    bloodhound.field_path.read_field_paths(mut br, fpt.tables, mut fp_buf)?
     let qfs = schema.qfloats.view_of()
     for i in 0..fp_buf.len() {
         let spec = schema.resolve_spec(ser_id, fp_buf[i])?
@@ -1764,6 +1875,9 @@ priv fn EntityWorld.leave_slot(mut w: EntityWorld, idx: u64) {
     if k == CLS_PAWN && pi >= 0 {
         w.pawns[pi.to_u64()].active = false
     } else if k == CLS_CONTROLLER && pi >= 0 {
+        // A clan can change while this controller is absent. The next
+        // update must refresh the roster, even on a heartbeat.
+        w.controllers[pi.to_u64()].player_dirty = true
         w.controllers[pi.to_u64()].active = false
     } else if k == CLS_TEAM && pi >= 0 {
         w.teams[pi.to_u64()].active = false
@@ -1788,6 +1902,30 @@ pub fn EntityWorld.apply_packet_entities(
     tables: bloodhound.string_table.StringTables,
     fpt: bloodhound.field_path.FieldPathTables,
 ) fails { bloodhound.error.Error } {
+    let empty: Vec<PawnPrefix> = []
+    let index = bloodhound.field_path.FieldPathIndex.basic(fpt)
+    apply_packet_impl(mut w, pkt, schema, compiled, tables, index, mut empty, -1)?
+}
+
+pub fn EntityWorld.apply_segment_packet(
+    mut w: EntityWorld,
+    pkt: bloodhound.wire.PacketEntitiesSlice,
+    mut decoder: SegmentDecoder,
+    tables: bloodhound.string_table.StringTables,
+) fails { bloodhound.error.Error } {
+    apply_packet_impl(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.prefixes, decoder.heartbeat_class)?
+}
+
+priv fn apply_packet_impl(
+    mut w: EntityWorld,
+    pkt: bloodhound.wire.PacketEntitiesSlice,
+    schema: bloodhound.serializer.Schema,
+    compiled: CompiledPlan,
+    tables: bloodhound.string_table.StringTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
+    mut prefixes: Vec<PawnPrefix>,
+    heartbeat_class: i32,
+) fails { bloodhound.error.Error } {
     if pkt.updated_entries <= 0 { return }
     w.invalidate_baselines_if_needed(tables.baseline_rev)
 
@@ -1796,22 +1934,59 @@ pub fn EntityWorld.apply_packet_entities(
     let len_cur = bloodhound.bits.ByteCursor.new(pkt.serialized_entities)
     let plans = compiled.plans.view_of()
     let class_bits = schema.class_id_bits
-    let entity_index: i32 = -1
+    let next_index: u64 = 0
 
-    for _ in 0..pkt.updated_entries.to_u64() {
-        let delta = br.read_ubitvar()?.to_i32()
-        entity_index += delta + 1
-        if entity_index < 0 || entity_index.to_u64() >= MAX_ENTITIES {
-            fail bloodhound.error.parse_err("entity index ${entity_index} out of range")
+    let remaining = pkt.updated_entries.to_u64()
+    // Controllers commonly occupy the first slots in a delta. Consume
+    // this leading run at direct bit offsets, then initialize the general
+    // cursor once at the first other entry. Keep the public update list.
+    if heartbeat_class >= 0 && has_lengths && pkt.has_pvs_vis_bits <= 0 {
+        let data = br.data
+        let end = data.len() << 3
+        let pos: u64 = 0
+        while remaining > 0 && pos + 64 <= end && len_cur.pos < len_cur.data.len() {
+            let h = std.bytes.load_u64_le(data, pos >> 3) >> (pos & 7)
+            // Four-bit index delta, tag 00, update 00, then 01_0111.
+            if (h & 0x3FF0) != 0x1700 { break }
+            let u = next_index + (h & 15)
+            let n = len_cur.data[len_cur.pos]
+            let next = pos + n.to_u64() + 8
+            if n < 6 || n >= 128 || next > end || u >= w.slot_kind.len()
+                || w.slot_kind[u] != CLS_CONTROLLER || w.slot_class[u] != heartbeat_class { break }
+            let pi = w.slot_pool[u]
+            let up = pi.to_u64()
+            pos = next
+            remaining -= 1
+            next_index = u + 1
+            len_cur.pos += 1
+            w.slot_active[u] = true
+            w.controllers[up].active = true
+            if w.controllers[up].money_dirty { w.ctrls_money_dirty = true }
+            w.updated_ctrls.push(pi)
         }
-        let uidx = entity_index.to_u64()
+        if pos > 0 { br.skip_bits(pos)? }
+    }
+    for _ in 0..remaining {
+        // A six-bit UBitVar and a two-bit command fit in one byte.
+        let short = br.avail >= 8 && (br.buf & 48) == 0
+        let delta = if short { br.buf & 15 } else { br.read_ubitvar()?.to_u64() }
+        let uidx = next_index + delta
+        if uidx >= MAX_ENTITIES {
+            fail bloodhound.error.parse_err("entity index ${uidx} out of range")
+        }
+        let entity_index = uidx.to_i32()
+        next_index = uidx + 1
         if uidx >= w.slot_kind.len() {
             w.grow_slots(uidx)
         }
-        let cmd = br.read_bits(2)?.to_u8()
+        let cmd = if short {
+            let v = ((br.buf >> 6) & 3).to_u8()
+            br.consume_unchecked(8)
+            v
+        } else { br.read_bits(2)?.to_u8() }
 
         if cmd == 0 {
-            // Update (0b00) — ~98% of all entries!
+            // An update (0b00) keeps the current class.
             if pkt.has_pvs_vis_bits > 0 && (br.read_bits(2)? & 1) != 0 {
                 continue
             }
@@ -1840,7 +2015,7 @@ pub fn EntityWorld.apply_packet_entities(
                     let upi = pi.to_u64()
                     let was_active = w.pawns[upi].active
                     w.pawns[upi].active = true
-                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), blen)?
                     if !was_active {
                         w.pawns[upi].flash_dirty = true
                         w.pawns_item_dirty = true
@@ -1852,7 +2027,15 @@ pub fn EntityWorld.apply_packet_entities(
                 2 => {
                     let upi = pi.to_u64()
                     w.controllers[upi].active = true
-                    apply_ctrl_fields(mut w.controllers[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                    // A controller heartbeat often contains just PlusTwo, Finish.
+                    // Check the compiled watch list before skipping that single field.
+                    if cid == heartbeat_class && blen is .Some(n) && n >= 6
+                        && br.avail >= 6 && (br.buf & 63) == 0b01_0111 {
+                        br.consume_unchecked(6)
+                        br.skip_bits(n - 6)?
+                    } else {
+                        apply_ctrl_fields(mut w.controllers[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                    }
                     if w.controllers[upi].money_dirty { w.ctrls_money_dirty = true }
                     w.updated_ctrls.push(pi)
                 }
@@ -1939,7 +2122,7 @@ pub fn EntityWorld.apply_packet_entities(
                         let bp = PawnState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
                             let bbr = bloodhound.bits.BitCursor.new(bbytes)
-                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), .None)?
                         }
                         w.base_pawn = bp
                         w.base_pawn_valid = true
@@ -1953,7 +2136,7 @@ pub fn EntityWorld.apply_packet_entities(
                     p.serial = serial
                     p.weapons_dirty = true
                     p.flash_dirty = true
-                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), blen)?
                     w.pawns[pi.to_u64()] = p
                     w.updated_pawns.push(pi)
                     w.pawns_flash_dirty = true

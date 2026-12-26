@@ -1,0 +1,66 @@
+--- a/lib/demo.blood
++++ b/lib/demo.blood
+@@ -3179,3 +3179,3 @@
+     max_workers: u64,
+-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
++) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks, std.sys.Stdio } fails { bloodhound.error.Error } {
+     parse_datasets(data, prep, mask, snap_every, snap_ticks, snap_start, snap_end, max_workers, false)?
+@@ -3196,3 +3196,3 @@
+     max_workers: u64,
+-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
++) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks, std.sys.Stdio } fails { bloodhound.error.Error } {
+     parse_datasets(data, prep, mask, snap_every, snap_ticks, snap_start, snap_end, max_workers, true)?
+@@ -3210,3 +3210,4 @@
+     selective: bool,
+-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
++) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks, std.sys.Stdio } fails { bloodhound.error.Error } {
++    let t_setup = std.perf.now_ns()
+     let cls_mask: u8 = 0
+@@ -3372,2 +3373,3 @@
+     let n_plan = plan.len()
++    let t_compile = std.perf.now_ns()
+     let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, cls_mask, fg)
+@@ -3378,2 +3380,3 @@
+     }
++    let t_plan = std.perf.now_ns()
+     // Reserve all 32 snapshot columns once per worker segment. An estimate
+@@ -3397,2 +3400,4 @@
+
++    let t_work = std.perf.now_ns()
++    let times: Vec<(u64, u64)> = Vec.with_capacity(n_plan)
+     if n_plan == 1 || max_workers <= 1 {
+@@ -3412,3 +3417,5 @@
+             let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
+-            try decode_segment_worker(data, seg, prep, compiled, index, mask, sbits_view, snap_all, snap_start, snap_end, snap_reserve, stop)
++            let t0s = std.perf.now_ns()
++            let o = try decode_segment_worker(data, seg, prep, compiled, index, mask, sbits_view, snap_all, snap_start, snap_end, snap_reserve, stop)
++            (move o, t0s, std.perf.now_ns())
+         })
+@@ -3418,6 +3425,10 @@
+             let .Ok(res_item) = try raw_res.pop() else { break }
+-            ordered[scheduled[ki].seg_idx] = .Some(move res_item)
+-        }
+-    }
+-
++            let (r, t0s, t1s) = move res_item
++            let job = scheduled[ki]
++            times.push((job.seg_idx, t1s - t0s))
++            ordered[scheduled[ki].seg_idx] = .Some(move r)
++        }
++    }
++
++    let t_merge = std.perf.now_ns()
+     // Reserve the final columns before merging segments in file order.
+@@ -3822,2 +3833,7 @@
+
++    let t_output = std.perf.now_ns()
++    for entry in times {
++        std.sys.Stdio.eprintln("S ${entry.0} ${entry.1}")
++    }
++    std.sys.Stdio.eprintln("T ${t_compile-t_setup} ${t_plan-t_compile} ${t_work-t_plan} ${t_merge-t_work} ${t_output-t_merge}")
+     out
+@@ -3831,3 +3847,3 @@
+     snap_every: Option<i32>,
+-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
++) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks, std.sys.Stdio } fails { bloodhound.error.Error } {
+     let w = std.tasks.Tasks.width()

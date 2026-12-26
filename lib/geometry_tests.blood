@@ -1,0 +1,286 @@
+namespace bloodhound.geometry
+
+// A strip of disjoint, axis-aligned triangles. More than four triangles force
+// both the slab test and packed leaf masks to participate in the query.
+priv fn wall_strip(n: u64) -> Mesh {
+    let mesh = Mesh.empty()
+    for i in 0..n {
+        let x = (i % 19).to_f32() * 12.0
+        let y = ((i / 19) % 17).to_f32() * 10.0
+        let z = (i / (19 * 17)).to_f32() * 8.0
+        let id = mesh.vertices.len().to_u32()
+        mesh.vertices.push([x, y, z])
+        mesh.vertices.push([x, y + 8.0, z])
+        mesh.vertices.push([x, y, z + 6.0])
+        mesh.triangles.push([id, id + 1, id + 2])
+    }
+    mesh
+}
+
+// Independent of the BVH, lane masks, and cache. Keep the scalar operation
+// order and endpoint tolerances of awpy 3.7.0's moller_trumbore.
+priv fn hits_triangle(a: [f32; 3], b: [f32; 3], v0: [f32; 3], e1: [f32; 3], e2: [f32; 3]) -> bool {
+    let d = vec3_sub(b, a)
+    let p = vec3_cross(d, e2)
+    let det = vec3_dot(e1, p)
+    if std.f32.abs(det) < 1e-8 { return false }
+    let inv = 1.0 / det
+    let s = vec3_sub(a, v0)
+    let u = vec3_dot(s, p) * inv
+    if u < 0.0 || u > 1.0 { return false }
+    let q = vec3_cross(s, e1)
+    let v = vec3_dot(d, q) * inv
+    if v < 0.0 || u + v > 1.0 { return false }
+    let t = vec3_dot(e2, q) * inv
+    t > 1e-4 && t < 1.0 - 1e-4
+}
+
+priv fn brute_hit(mesh: Mesh, a: [f32; 3], b: [f32; 3]) -> bool {
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let v0 = mesh.vertices[t[0].to_u64()]
+        let e1 = vec3_sub(mesh.vertices[t[1].to_u64()], v0)
+        let e2 = vec3_sub(mesh.vertices[t[2].to_u64()], v0)
+        if hits_triangle(a, b, v0, e1, e2) { return true }
+    }
+    false
+}
+
+test "parallel ray on a slab boundary retains its interval" {
+    let mesh = wall_strip(5)
+    let vis = VisibilityMesh.build(mesh)
+    let a: [f32; 3] = [-1.0, 0.0, 2.0]
+    let b: [f32; 3] = [1.0, 0.0, 2.0]
+    // The triangle at x=0 has its left edge on y=0. u=0, v=1/3, t=1/2.
+    // A parallel y slab contributes 0 * infinity. As in awpy, that bound
+    // leaves the previous interval intact instead of rejecting the ray.
+    assert brute_hit(mesh, a, b)
+    assert vis.is_occluded(a, b)
+    let cache = ShadowCache.empty()
+    assert vis.is_occluded_cached(a, b, mut cache)
+    assert vis.is_occluded_cached(a, b, mut cache)
+    assert !vis.is_occluded_cached(a, [0.0, 0.0, 2.0], mut cache)
+    assert vis.is_occluded(b, a)
+    assert vis.is_occluded(a, [1.0, -0.0, 2.0])
+    assert !vis.is_occluded([-1.0, -0.001, 2.0], [1.0, -0.001, 2.0])
+    assert !vis.is_occluded(a, [0.0, 0.0, 2.0])
+    assert !vis.is_occluded(a, a)
+}
+
+test "a cached triangle must pass the same slab tests as a fresh query" {
+    let mesh = wall_strip(5)
+    let vis = VisibilityMesh.build(mesh)
+    let cache = ShadowCache.empty()
+    let a: [f32; 3] = [-1.0, -1.0, 5.0]
+    let above = std.f32.from_bits(std.f32.to_bits(7.0) + 1)
+    let b: [f32; 3] = [1.0, 1.0, above]
+    // At x=0 the segment crosses y=0, z=6 + 2^-22. Moller-Trumbore
+    // rounds to a hit on the vertex. The leaf slab and awpy reject it.
+    assert brute_hit(mesh, a, b)
+    assert !vis.is_occluded(a, b)
+    assert vis.is_occluded_cached(a, [1.0, 5.0, -1.0], mut cache)
+    assert !vis.is_occluded_cached(a, b, mut cache)
+    // An inconclusive cache check must still test the actual boundary.
+    assert vis.is_occluded_cached(a, [1.0, 1.0, 7.0], mut cache)
+
+    // Rounding an edge can lose the endpoint. Subtracting -10 from
+    // the f32 just below 6 rounds to 16. Adding -10 back gives 6.
+    let below = std.f32.from_bits(std.f32.to_bits(6.0) - 1)
+    for i in 0..5 {
+        mesh.vertices[3 * i][2] = -10.0
+        mesh.vertices[3 * i + 1][2] = -10.0
+        mesh.vertices[3 * i + 2][2] = below
+    }
+    let wall = VisibilityMesh.build(mesh)
+    let other = ShadowCache.empty()
+    let eye: [f32; 3] = [-1.0, 0.0, 6.0]
+    let target: [f32; 3] = [1.0, 0.0, 6.0]
+    assert brute_hit(mesh, eye, target)
+    assert !wall.is_occluded(eye, target)
+    assert wall.is_occluded_cached(eye, [1.0, 0.0, -2.0], mut other)
+    assert !wall.is_occluded_cached(eye, target, mut other)
+}
+
+priv fn mesh_bytes(mesh: Mesh) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(MAGIC_VIS)
+    raw.push_u32_le(1)
+    raw.push_u32_le(mesh.vertices.len().to_u32())
+    raw.push_u32_le(mesh.triangles.len().to_u32())
+    for i in 0..mesh.vertices.len() {
+        for j in 0..3 { raw.push_u32_le(std.f32.to_bits(mesh.vertices[i][j])) }
+    }
+    for i in 0..mesh.triangles.len() {
+        for j in 0..3 { raw.push_u32_le(mesh.triangles[i][j]) }
+    }
+    raw
+}
+
+// A successful find must identify a triangle intersected by this ray, even
+// when multiple answers are possible and the builders pack leaves differently.
+priv fn check_packed_hit(vis: VisibilityMesh, a: [f32; 3], b: [f32; 3], blocked: bool) {
+    let hit = vis.find_occluder_tri(a, b)
+    assert (hit >= 0) == blocked
+    if hit < 0 { return }
+    let q = vis.leaf_quads[hit.to_u64() >> 2]
+    let k = hit.to_u64() & 3
+    assert hits_triangle(a, b,
+        [q.v0x[k], q.v0y[k], q.v0z[k]],
+        [q.e1x[k], q.e1y[k], q.e1z[k]],
+        [q.e2x[k], q.e2y[k], q.e2z[k]])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_queries(vis: VisibilityMesh) {
+    let cache = ShadowCache.empty()
+    let a: [f32; 3] = [-1.0, 1.0, 1.0]
+    for i in 0..64 {
+        let y = (i % 17).to_f32() * 10.0 + 1.0
+        let b: [f32; 3] = [1.0, y, 1.0]
+        assert vis.is_occluded_cached(a, b, mut cache) == vis.is_occluded(a, b)
+        assert vis.intersects_box([0.0, y, 0.0], [1.0, y + 1.0, 2.0])
+        assert !vis.intersects_box([1.0, y, 0.0], [2.0, y + 1.0, 2.0])
+        assert vis.floor(1.0, y, 0.0, 72.0) == .Some(64.0)
+        assert vis.floor(1.0, y, 0.0, 63.0).is_none()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn serial_batch(vis: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut flags: [bool]) {
+    vis.occluded_into(a, b, mut flags)
+}
+
+test "interleaved segment batches preserve order and exact tails" {
+    let mesh = wall_strip(73)
+    let vis = VisibilityMesh.build(mesh)
+    let a: [[f32; 3]; 1031] = [[0.0; 3]; 1031]
+    let b: [[f32; 3]; 1031] = [[0.0; 3]; 1031]
+    for i in 0..a.len() {
+        let x = (i % 19).to_f32() * 12.0
+        let y = (i % 4).to_f32() * 10.0 + 1.0
+        a[i] = [x - 1.0, y, 1.0]
+        b[i] = if i % 7 == 0 { a[i] }
+            else if i % 3 == 0 { [x - 1.0, y + 1.0, 1.0] }
+            else if i % 2 == 0 { [x + 1.0, y, 1.0] }
+            else { [0.0, 0.0, 20.0] }
+    }
+    let lengths: [u64; 13] = [0, 1, 7, 15, 16, 17, 39, 127, 128, 511, 512, 513, 1031]
+    provide { std.tasks.PoolTasks } {
+        for n in lengths {
+            let counts: [u64; 2] = [1, n]
+            for origins in counts {
+                let single: [bool; 1032] = [false; 1032]
+                let parallel: [bool; 1032] = [true; 1032]
+                serial_batch(vis, a[0..origins], b[0..n], mut single)
+                vis.occluded_into_par(a[0..origins], b[0..n], mut parallel)
+                for i in 0..n {
+                    let expected = vis.is_occluded(a[if origins == 1 { 0 } else { i }], b[i])
+                    assert single[i] == expected
+                    assert parallel[i] == expected
+                }
+                assert !single[n] && parallel[n]
+            }
+        }
+    }
+}
+
+test "parallel mesh builders, batched rays and shadow hits agree with scalar triangles" {
+    // The last triangle spans multiple partitions. Queries near its edges
+    // must reach it even when its centroid lies in a distant subtree.
+    let mesh = wall_strip(2304)
+    let id = mesh.vertices.len().to_u32()
+    mesh.vertices.push([0.0, 0.0, 64.0])
+    mesh.vertices.push([256.0, 0.0, 64.0])
+    mesh.vertices.push([0.0, 256.0, 64.0])
+    mesh.triangles.push([id, id + 1, id + 2])
+    let bytes = mesh_bytes(mesh)
+    let serial = VisibilityMesh.build(mesh)
+    provide { std.tasks.PoolTasks } {
+        let parallel = VisibilityMesh.build_par(mesh)
+        let direct = VisibilityMesh.from_bytes_par(bytes.view_of(), MAGIC_VIS)?
+        assert direct.tri_count == mesh.triangles.len()
+        assert parallel.tri_count == direct.tri_count
+        exercise_queries(parallel)
+        exercise_queries(direct)
+        let a: [[f32; 3]; 1] = [[-1.0, 1.0, 1.0]]
+        let b: [[f32; 3]; 513] = [[0.0; 3]; 513]
+        for i in 0..b.len() {
+            b[i] = [
+                (i % 17).to_f32() * 13.0 - 3.5,
+                (i % 181).to_f32() + 0.25,
+                (i % 77).to_f32() - 3.25,
+            ]
+        }
+        let hits: [bool; 513] = [false; 513]
+        direct.occluded_into_par(a, b, mut hits)
+        let cache = ShadowCache.empty()
+        for i in 0..b.len() {
+            let blocked = brute_hit(mesh, a[0], b[i])
+            assert hits[i] == blocked
+            assert direct.is_occluded_cached(a[0], b[i], mut cache) == blocked
+            check_packed_hit(serial, a[0], b[i], blocked)
+            check_packed_hit(parallel, a[0], b[i], blocked)
+            check_packed_hit(direct, a[0], b[i], blocked)
+        }
+    }
+}
+
+test "parallel mesh builder handles coincident centroids and rejects invalid late indices" {
+    let mesh = wall_strip(1)
+    for _ in 1..2049 { mesh.triangles.push([0, 1, 2]) }
+    let valid = mesh_bytes(mesh)
+    mesh.triangles[2048][2] = 3
+    let invalid = mesh_bytes(mesh)
+    provide { std.tasks.PoolTasks } {
+        let vis = VisibilityMesh.from_bytes_par(valid.view_of(), MAGIC_VIS)?
+        assert vis.is_occluded([-1.0, 1.0, 1.0], [1.0, 1.0, 1.0])
+        assert vis.is_visible([-1.0, 7.0, 5.0], [1.0, 7.0, 5.0])
+        let result = try VisibilityMesh.from_bytes_par(invalid.view_of(), MAGIC_VIS)
+        assert result is .Err(_)
+    }
+}
+
+test "floor respects slope, height and valid lanes in a partial quad" {
+    let vertices: Vec<[f32; 3]> = [
+        [0.0, 0.0, -2.0], [8.0, 0.0, -2.0], [0.0, 8.0, -2.0],
+        [0.0, 0.0, 2.0], [8.0, 0.0, 6.0], [0.0, 8.0, 2.0],
+        [0.0, 0.0, 4.0], [8.0, 0.0, 20.0], [0.0, 8.0, 4.0],
+    ]
+    let triangles: Vec<[u32; 3]> = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+    let vis = VisibilityMesh.build(Mesh { vertices, triangles })
+    // The top triangle is too steep. The middle triangle rises 1 in 2.
+    assert vis.floor(2.0, 1.0, -3.0, 10.0) == .Some(3.0)
+    assert vis.floor(2.0, 1.0, 3.0, 3.0) == .Some(3.0)
+    assert vis.floor(2.0, 1.0, -2.0, 2.9) == .Some(-2.0)
+    assert vis.floor(2.0, 1.0, 3.1, 10.0).is_none()
+    assert vis.floor(7.0, 7.0, -3.0, 10.0).is_none()
+}
+
+test "skewed meshes preserve leaf membership across both builders" {
+    let mesh = Mesh.empty()
+    let step: f32 = 1.0 / 68719476736.0 // 2^-36
+    let far: f32 = 1.0 / 131072.0
+    // The last 30 triangles peel off one at a time. A different limit on
+    // the remaining splits changes which triangles share a leaf bound.
+    for i in 0..2049 {
+        let y = if i < 2019 { i.to_f32() * step } else { far }
+        let hi = if i < 2019 { y + 0.75 * step } else { y * 1.001 }
+        if i >= 2019 { far *= 2.05 }
+        let id = mesh.vertices.len().to_u32()
+        mesh.vertices.push([0.0, y, 0.0])
+        mesh.vertices.push([0.0, hi, 0.0])
+        mesh.vertices.push([0.0, y, 128.0])
+        mesh.triangles.push([id, id + 1, id + 2])
+    }
+    // This segment crosses the top vertex of triangle 481 at its midpoint.
+    let a: [f32; 3] = [-41.0, 480.875 * step, 124.0]
+    let b: [f32; 3] = [41.0, 481.125 * step, 132.0]
+    assert brute_hit(mesh, a, b)
+    assert VisibilityMesh.build(mesh).is_occluded(a, b)
+    provide { std.tasks.PoolTasks } {
+        assert VisibilityMesh.build_par(mesh).is_occluded(a, b)
+        let bytes = mesh_bytes(mesh)
+        let vis = VisibilityMesh.from_bytes_par(bytes.view_of(), MAGIC_VIS)?
+        assert vis.is_occluded(a, b)
+    }
+}

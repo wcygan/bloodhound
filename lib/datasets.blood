@@ -329,7 +329,7 @@ pub struct MessageInfo {
     pub offset: u64
 }
 
-/// Compact Copy PlayerState stored in SoA columns (zero heap allocation per snapshot row!).
+/// Numeric snapshot row with an index into the shared player names.
 @derive(Copy)
 pub struct PlayerTick {
     pub tick: i32
@@ -370,7 +370,7 @@ pub struct PlayerTick {
     pub inventory_mask: u64     // bitmask of weapon IDs (1..=64)
 }
 
-/// Columnar SoA storage for `PlayerTick` with bulk column-wise `append_move_remapped` (32 memcpy calls!).
+/// Columnar storage for player snapshots.
 pub struct PlayerTickSoA {
     pub tick: Vec<i32>
     pub steamid: Vec<u64>
@@ -529,58 +529,62 @@ pub fn PlayerTickSoA.view_of(s: PlayerTickSoA) -> PlayerTickSoAView {
     }
 }
 
-/// Bulk column-wise append via 31 raw `append_move` memcpys + 1 tight `name_idx` remap!
+priv fn identity_name_remap(remap: [u16]) -> bool {
+    for i in 0..remap.len() {
+        if remap[i] != i.to_u16() { return false }
+    }
+    true
+}
+
+/// Remap names once, then append whole columns to the reserved destination.
 pub fn PlayerTickSoA.append_move_remapped(mut dst: PlayerTickSoA, move src: PlayerTickSoA, name_remap: [u16]) {
     if src.tick.is_empty() { return }
-    let is_ident = true
-    for i in 0..name_remap.len() {
-        if name_remap[i] != i.to_u16() { is_ident = false; break }
-    }
-    dst.tick.append_move(move src.tick)
-    dst.steamid.append_move(move src.steamid)
-    dst.has_steamid.append_move(move src.has_steamid)
-    dst.side.append_move(move src.side)
-    dst.has_pos.append_move(move src.has_pos)
-    dst.x.append_move(move src.x)
-    dst.y.append_move(move src.y)
-    dst.z.append_move(move src.z)
-    dst.has_vel.append_move(move src.has_vel)
-    dst.vx.append_move(move src.vx)
-    dst.vy.append_move(move src.vy)
-    dst.vz.append_move(move src.vz)
-    dst.velocity.append_move(move src.velocity)
-    dst.pitch.append_move(move src.pitch)
-    dst.yaw.append_move(move src.yaw)
-    dst.health.append_move(move src.health)
-    dst.armor.append_move(move src.armor)
-    dst.equipment_value.append_move(move src.equipment_value)
-    dst.equipment_value_round_start.append_move(move src.equipment_value_round_start)
-    dst.money.append_move(move src.money)
-    dst.active_weapon.append_move(move src.active_weapon)
-    dst.primary_weapon.append_move(move src.primary_weapon)
-    dst.secondary_weapon.append_move(move src.secondary_weapon)
-    dst.he_grenades.append_move(move src.he_grenades)
-    dst.flashbangs.append_move(move src.flashbangs)
-    dst.smoke_grenades.append_move(move src.smoke_grenades)
-    dst.fire_grenades.append_move(move src.fire_grenades)
-    dst.decoy_grenades.append_move(move src.decoy_grenades)
-    dst.status_bits.append_move(move src.status_bits)
-    dst.flash_duration.append_move(move src.flash_duration)
-    dst.inventory_mask.append_move(move src.inventory_mask)
-    if is_ident {
-        dst.name_idx.append_move(move src.name_idx)
-    } else {
-        let rlen = name_remap.len()
-        for i in 0..src.name_idx.len() {
-            let ni = src.name_idx[i]
-            if ni != 0xFFFF && ni.to_u64() < rlen {
-                src.name_idx[i] = name_remap[ni.to_u64()]
-            } else {
-                src.name_idx[i] = 0xFFFF
-            }
+    if !identity_name_remap(name_remap) {
+        for index in mut src.name_idx {
+            let ni = index
+            index = if ni != 0xFFFF && ni.to_u64() < name_remap.len() {
+                name_remap[ni.to_u64()]
+            } else { 0xFFFF }
         }
-        dst.name_idx.append_move(move src.name_idx)
     }
+    // Keep the reservation for the full match when one is available.
+    // Otherwise take ownership of all columns in a single move.
+    if dst.tick.is_empty() && dst.tick.cap() <= src.tick.len() {
+        dst = move src
+        return
+    }
+    dst.tick.append_copy(src.tick)
+    dst.steamid.append_copy(src.steamid)
+    dst.has_steamid.append_copy(src.has_steamid)
+    dst.side.append_copy(src.side)
+    dst.has_pos.append_copy(src.has_pos)
+    dst.x.append_copy(src.x)
+    dst.y.append_copy(src.y)
+    dst.z.append_copy(src.z)
+    dst.has_vel.append_copy(src.has_vel)
+    dst.vx.append_copy(src.vx)
+    dst.vy.append_copy(src.vy)
+    dst.vz.append_copy(src.vz)
+    dst.velocity.append_copy(src.velocity)
+    dst.pitch.append_copy(src.pitch)
+    dst.yaw.append_copy(src.yaw)
+    dst.health.append_copy(src.health)
+    dst.armor.append_copy(src.armor)
+    dst.equipment_value.append_copy(src.equipment_value)
+    dst.equipment_value_round_start.append_copy(src.equipment_value_round_start)
+    dst.money.append_copy(src.money)
+    dst.active_weapon.append_copy(src.active_weapon)
+    dst.primary_weapon.append_copy(src.primary_weapon)
+    dst.secondary_weapon.append_copy(src.secondary_weapon)
+    dst.he_grenades.append_copy(src.he_grenades)
+    dst.flashbangs.append_copy(src.flashbangs)
+    dst.smoke_grenades.append_copy(src.smoke_grenades)
+    dst.fire_grenades.append_copy(src.fire_grenades)
+    dst.decoy_grenades.append_copy(src.decoy_grenades)
+    dst.status_bits.append_copy(src.status_bits)
+    dst.flash_duration.append_copy(src.flash_duration)
+    dst.inventory_mask.append_copy(src.inventory_mask)
+    dst.name_idx.append_copy(src.name_idx)
 }
 
 /// Full awpy-compatible owned PlayerState view (materialized on demand).
@@ -715,29 +719,44 @@ pub fn mark_knife_rounds(mut rounds: [Round], kills: [Kill]) {
 
 /// Match traded deaths and revenge kills within `window_ticks` (exact awpy 3.7.0 algorithm).
 pub fn trade_pairs(kills: [Kill], window_ticks: i32) -> Vec<(u64, u64)> {
+    if kills.len() < 2 { return [] }
+    let (_, pairs) = ordered_trades(kills, window_ticks)
+    move pairs
+}
+
+/// Return kill indices sorted by (tick, original index) and trades in
+/// original indices. Player statistics need the same order for opening
+/// kills and clutches. Demo rows generally arrive in tick order already.
+pub fn ordered_trades(kills: [Kill], window_ticks: i32) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let order: Vec<u64> = Vec.with_capacity(kills.len())
+    let sorted = true
+    for i in 0..kills.len() {
+        order.push(i)
+        if i != 0 && kills[i].tick < kills[i - 1].tick { sorted = false }
+    }
+    if !sorted {
+        order.sort_by { a, b =>
+            let ta = kills[a].tick
+            let tb = kills[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+
     let n = kills.len()
     let pairs: Vec<(u64, u64)> = []
-    if n < 2 { return pairs }
+    if n < 2 { return (move order, move pairs) }
     let used: Vec<bool> = Vec.with_capacity(n)
-    let order: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        used.push(false)
-        order.push(i)
-    }
-    order.sort_by { a, b =>
-        let ta = kills[a].tick
-        let tb = kills[b].tick
-        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
-    }
+    for _ in 0..n { used.push(false) }
     for pos in 0..n {
         let i = order[pos]
         let .Some(killer) = kills[i].attacker_steamid else { continue }
         let .Some(vside) = kills[i].victim_side else { continue }
         let dtick = kills[i].tick
+        let deadline = dtick.to_i64() + window_ticks.to_i64()
         for pos2 in (pos + 1)..n {
             let j = order[pos2]
             let rtick = kills[j].tick
-            if rtick - dtick > window_ticks { break }
+            if rtick.to_i64() > deadline { break }
             if !used[j] && rtick > dtick {
                 if kills[j].victim_steamid is .Some(rv) && rv == killer {
                     if kills[j].attacker_side is .Some(ras) && ras == vside {
@@ -749,7 +768,7 @@ pub fn trade_pairs(kills: [Kill], window_ticks: i32) -> Vec<(u64, u64)> {
             }
         }
     }
-    pairs
+    (move order, move pairs)
 }
 
 pub fn apply_trade_flags(mut kills: [Kill], window_ticks: i32) {
@@ -777,8 +796,35 @@ pub fn sides_flipped(prev: Map<u64, u8>, cur: Map<u64, u8>) -> bool {
     flipped > same
 }
 
+/// Minimal player state for team investments and halftime detection.
+@derive(Copy)
+pub struct EconomySample {
+    pub tick: i32
+    pub side: u8
+    pub equipment_value: i32
+    pub steamid: Option<u64>
+}
+
 /// Summarize per-round team economy from freeze-end snapshots (exact awpy 3.7.0 logic).
 pub fn summarize_round_economy(rounds: [Round], snaps: PlayerTickSoA) -> Vec<RoundEconomy> {
+    let v = snaps.view_of()
+    summarize_economy(rounds, snaps.len(), { i => v.tick[i] }, { i =>
+        EconomySample {
+            tick: v.tick[i], side: v.side[i], equipment_value: v.equipment_value[i],
+            steamid: if v.has_steamid[i] { .Some(v.steamid[i]) } else { .None },
+        }
+    })
+}
+
+/// Summarize economy without projecting full player snapshots.
+pub fn summarize_economy_samples(rounds: [Round], samples: [EconomySample]) -> Vec<RoundEconomy> {
+    summarize_economy(rounds, samples.len(), { i => samples[i].tick }, { i => samples[i] })
+}
+
+// Look up the tick first so sparse queries can skip unrelated snapshot columns.
+priv fn summarize_economy(
+    rounds: [Round], n: u64, tick_at: |u64| -> i32, sample_at: |u64| -> EconomySample,
+) -> Vec<RoundEconomy> {
     let tick_to_round: Map<i32, u64> = Map.new()
     for i in 0..rounds.len() {
         if rounds[i].is_knife_round { continue }
@@ -807,23 +853,19 @@ pub fn summarize_round_economy(rounds: [Round], snaps: PlayerTickSoA) -> Vec<Rou
         round_sides.push(Map.new())
     }
 
-    let n = snaps.len()
-    let v = snaps.view_of()
     for i in 0..n {
-        let tick = v.tick[i]
-        let .Some(r) = tick_to_round.lookup(tick) else { continue }
-        let side = v.side[i]
+        let .Some(r) = tick_to_round.lookup(tick_at(i)) else { continue }
+        let sample = sample_at(i)
+        let side = sample.side
         if side != 2 && side != 3 { continue }
         if side == 2 {
-            t_eq[r] += v.equipment_value[i]
+            t_eq[r] += sample.equipment_value
             t_n[r] += 1
         } else {
-            ct_eq[r] += v.equipment_value[i]
+            ct_eq[r] += sample.equipment_value
             ct_n[r] += 1
         }
-        if v.has_steamid[i] {
-            round_sides[r].insert(v.steamid[i], side)
-        }
+        if sample.steamid is .Some(id) { round_sides[r].insert(id, side) }
     }
 
     // Detect pistol rounds: first round + first halftime side flip

@@ -2,10 +2,10 @@ namespace bloodhound.geometry
 
 // High-speed CS2 map collision geometry & SIMD Wide BVH4 line-of-sight engine.
 // - Parses awpy `.mesh` (AWMH) and movement mesh (AWMV) binary formats
-// - Builds a Binned-SAH (12-bin) Wide BVH4 storing 4 child AABBs in SoA f32x4 layout
+// - Builds a binned-SAH (8-bin) wide BVH4 storing 4 child AABBs in SoA f32x4 layout
 // - Pre-packs leaf triangles as contiguous (v0, e1, e2) edge triples (zero indirection)
-// - Zero-heap-allocation iterative traversal with fixed [u32; 64] stack
-// - Exact bit-for-bit parity with awpy 3.7.0 is_occluded / is_visible / floor / intersects_box
+// - Iterative traversal with a bounded stack and no heap allocations
+// - Uses the segment and walkable-floor tolerances of awpy 3.7.0
 
 pub const MAGIC_VIS: [u8; 4] = b"AWMH"
 pub const MAGIC_MOV: [u8; 4] = b"AWMV"
@@ -13,6 +13,15 @@ const FORMAT_VERSION: u32 = 1
 
 const LEAF_SIZE: u64 = 4
 const SAH_BINS: u64 = 8
+
+// Spend the same depth budget on triangle partitions in both builders.
+// Even a single range of all 100M triangles fits into 25 balanced levels.
+// Grouping up to 512 complete subtrees takes at most another 12 levels.
+// BVH4 cannot add levels, and DFS defers at most three siblings per level.
+// The fixed traversal stacks hold 3 * (40 + 12) = 156 entries.
+const BUILD_DEPTH: u64 = 40
+const TOP_DEPTH: u64 = 12
+
 const SEG_EPS: f32 = 1e-4
 const PARALLEL_EPS: f32 = 1e-8
 const LEAF_FLAG: u32 = 0x8000_0000
@@ -105,7 +114,7 @@ pub fn Mesh.empty() -> Mesh {
     Mesh { vertices: [], triangles: [] }
 }
 
-pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { bloodhound.error.Error } {
+priv fn mesh_counts(data: [u8], magic: [u8; 4]) -> (u64, u64) fails { bloodhound.error.Error } {
     if data.len() < 16 {
         fail bloodhound.error.parse_err("mesh: truncated header")
     }
@@ -120,9 +129,6 @@ pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { bloodhound.er
     }
     let n_verts = std.bytes.load_u32_le(data, 8).to_u64()
     let n_tris = std.bytes.load_u32_le(data, 12).to_u64()
-    if n_verts == 0 && n_tris == 0 {
-        return Mesh.empty()
-    }
     if n_verts > 100_000_000 || n_tris > 100_000_000 {
         fail bloodhound.error.parse_err("mesh: counts out of range")
     }
@@ -132,7 +138,11 @@ pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { bloodhound.er
     if data.len() < total {
         fail bloodhound.error.parse_err("mesh: truncated body")
     }
+    (n_verts, n_tris)
+}
 
+pub fn Mesh.parse_mesh(data: [u8], magic: [u8; 4]) -> Mesh fails { bloodhound.error.Error } {
+    let (n_verts, n_tris) = mesh_counts(data, magic)?
     let vertices: Vec<[f32; 3]> = Vec.with_capacity(n_verts)
     let off: u64 = 16
     for _ in 0..n_verts {
@@ -182,7 +192,7 @@ pub struct TriEdge {
     pub e2z: f32
 }
 
-/// Wide BVH4 internal node: 4 child AABBs in SoA f32x4 layout (128 bytes = 2 cache lines).
+/// Wide BVH4 internal node with four child AABBs in SoA f32x4 layout.
 /// `child[k]`:
 ///   - `EMPTY_CHILD` (0xFFFF_FFFF): unused slot
 ///   - bit 31 clear: index into `nodes4`
@@ -262,6 +272,101 @@ pub struct VisibilityMesh {
     pub leaf_quads: Vec<TriQuad4>  // leaf_id -> 4-wide SoA triangle block (1..=4 valid lanes)
 }
 
+// SAH repeatedly expands three bins per triangle. Keep xyz in three
+// SIMD lanes while merging bounds, then evaluate the original scalar cost.
+@derive(Copy)
+priv struct Bounds4 {
+    lo: simd<f32, 4>
+    hi: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Bounds4.empty() -> Bounds4 {
+    Bounds4 { lo: std.simd.f32x4.splat(std.f32.INFINITY), hi: std.simd.f32x4.splat(std.f32.NEG_INFINITY) }
+}
+
+@inline(always)
+priv fn Bounds4.of_box(bb: Aabb) -> Bounds4 {
+    Bounds4 {
+        lo: std.simd.f32x4.from_array([bb.min[0], bb.min[1], bb.min[2], 0.0]),
+        hi: std.simd.f32x4.from_array([bb.max[0], bb.max[1], bb.max[2], 0.0]),
+    }
+}
+
+@inline(always)
+priv fn Bounds4.expand_box(mut b: Bounds4, other: Bounds4) {
+    b.lo = std.simd.f32x4.min(other.lo, b.lo)
+    b.hi = std.simd.f32x4.max(other.hi, b.hi)
+}
+
+@inline(always)
+priv fn Bounds4.expand_point(mut b: Bounds4, c: [f32; 3]) {
+    let p = std.simd.f32x4.from_array([c[0], c[1], c[2], 0.0])
+    b.expand_box(Bounds4 { lo: p, hi: p })
+}
+
+@inline(always)
+priv fn Bounds4.to_box(b: Bounds4) -> Aabb {
+    let lo = std.simd.f32x4.to_array(b.lo)
+    let hi = std.simd.f32x4.to_array(b.hi)
+    Aabb { min: [lo[0], lo[1], lo[2]], max: [hi[0], hi[1], hi[2]] }
+}
+
+@inline(always)
+priv fn Bounds4.half_area(b: Bounds4) -> f32 {
+    let d = b.hi - b.lo
+    let dx = std.simd.f32x4.lane(d, 0)
+    let dy = std.simd.f32x4.lane(d, 1)
+    let dz = std.simd.f32x4.lane(d, 2)
+    dx * dy + dy * dz + dz * dx
+}
+
+@derive(Copy)
+priv struct SahBin {
+    bounds: Bounds4
+    count: u32
+}
+
+@derive(Copy)
+priv struct Cut {
+    axis: u64
+    pos: f32
+    cost: f32
+}
+
+@inline(always)
+priv fn add_bin(mut bins: [SahBin; 8], t: f32, bb: Bounds4) {
+    let b = std.num.min(t.to_u64(), SAH_BINS - 1)
+    bins[b].bounds.expand_box(bb)
+    bins[b].count += 1
+}
+
+priv fn choose_cut(mut best: Cut, bins: [SahBin; 8], axis: u64, cmin: f32, ext: f32) {
+    let left_cost: [f32; 7] = [0.0; 7]
+    let left = Bounds4.empty()
+    let nl: u32 = 0
+    for b in 0..7 {
+        nl += bins[b].count
+        left.expand_box(bins[b].bounds)
+        left_cost[b] = if nl > 0 { nl.to_f32() * left.half_area() } else { std.f32.INFINITY }
+    }
+    let right = Bounds4.empty()
+    let nr: u32 = 0
+    let k: u64 = 7
+    while k > 0 {
+        nr += bins[k].count
+        right.expand_box(bins[k].bounds)
+        k -= 1
+        if nr == 0 { continue }
+        let cost = left_cost[k] + nr.to_f32() * right.half_area()
+        if cost < best.cost {
+            best.cost = cost
+            best.axis = axis
+            best.pos = cmin + ((k + 1).to_f32() * ext) / SAH_BINS.to_f32()
+        }
+    }
+}
+
 priv fn sah_partition_step(
     mut order: [u32],
     start: u64,
@@ -271,10 +376,7 @@ priv fn sah_partition_step(
     tri_aabbs: [Aabb],
 ) -> u64 {
     let count = end - start
-    let best_axis: u64 = 0
-    let best_split_pos: f32 = 0.0
-    let best_cost: f32 = std.f32.INFINITY
-
+    let best = Cut { axis: 0, pos: 0.0, cost: std.f32.INFINITY }
     let ex0 = cbounds.max[0] - cbounds.min[0]
     let ex1 = cbounds.max[1] - cbounds.min[1]
     let ex2 = cbounds.max[2] - cbounds.min[2]
@@ -282,74 +384,27 @@ priv fn sah_partition_step(
     let sc1: f32 = if ex1 > 1e-6 { SAH_BINS.to_f32() / ex1 } else { 0.0 }
     let sc2: f32 = if ex2 > 1e-6 { SAH_BINS.to_f32() / ex2 } else { 0.0 }
 
-    let bx0: [Aabb; 8] = [Aabb.empty(); 8]; let bc0: [u32; 8] = [0; 8]
-    let bx1: [Aabb; 8] = [Aabb.empty(); 8]; let bc1: [u32; 8] = [0; 8]
-    let bx2: [Aabb; 8] = [Aabb.empty(); 8]; let bc2: [u32; 8] = [0; 8]
-    let cm0 = cbounds.min[0]; let cm1 = cbounds.min[1]; let cm2 = cbounds.min[2]
-
+    let empty = SahBin { bounds: Bounds4.empty(), count: 0 }
+    let bx: [SahBin; 8] = [empty; 8]
+    let by: [SahBin; 8] = [empty; 8]
+    let bz: [SahBin; 8] = [empty; 8]
     for i in start..end {
         let ti = order[i].to_u64()
         let c = centroids[ti]
-        let tb = tri_aabbs[ti]
-        if sc0 > 0.0 {
-            let br = ((c[0] - cm0) * sc0).to_i64()
-            let b: u64 = if br < 0 { 0 } else if br >= 8 { 7 } else { br.to_u64() }
-            bc0[b] += 1; let bb = bx0[b]; bb.expand_box(tb); bx0[b] = bb
-        }
-        if sc1 > 0.0 {
-            let br = ((c[1] - cm1) * sc1).to_i64()
-            let b: u64 = if br < 0 { 0 } else if br >= 8 { 7 } else { br.to_u64() }
-            bc1[b] += 1; let bb = bx1[b]; bb.expand_box(tb); bx1[b] = bb
-        }
-        if sc2 > 0.0 {
-            let br = ((c[2] - cm2) * sc2).to_i64()
-            let b: u64 = if br < 0 { 0 } else if br >= 8 { 7 } else { br.to_u64() }
-            bc2[b] += 1; let bb = bx2[b]; bb.expand_box(tb); bx2[b] = bb
-        }
+        let bb = Bounds4.of_box(tri_aabbs[ti])
+        if sc0 > 0.0 { add_bin(mut bx, (c[0] - cbounds.min[0]) * sc0, bb) }
+        if sc1 > 0.0 { add_bin(mut by, (c[1] - cbounds.min[1]) * sc1, bb) }
+        if sc2 > 0.0 { add_bin(mut bz, (c[2] - cbounds.min[2]) * sc2, bb) }
     }
-
-    for axis in 0..3 {
-        let ext = if axis == 0 { ex0 } else if axis == 1 { ex1 } else { ex2 }
-        if ext <= 1e-6 { continue }
-        let cmin = if axis == 0 { cm0 } else if axis == 1 { cm1 } else { cm2 }
-        let bboxes = if axis == 0 { bx0 } else if axis == 1 { bx1 } else { bx2 }
-        let bcnts = if axis == 0 { bc0 } else if axis == 1 { bc1 } else { bc2 }
-
-        let left_area: [f32; 7] = [0.0; 7]
-        let left_cnt: [u32; 7] = [0; 7]
-        let lbox = Aabb.empty()
-        let lsum: u32 = 0
-        for b in 0..7 {
-            lsum += bcnts[b]
-            lbox.expand_box(bboxes[b])
-            left_cnt[b] = lsum
-            left_area[b] = lbox.half_area()
-        }
-
-        let rbox = Aabb.empty()
-        let rsum: u32 = 0
-        let k: u64 = 7
-        while k > 0 {
-            k -= 1
-            rsum += bcnts[k + 1]
-            rbox.expand_box(bboxes[k + 1])
-            let lc = left_cnt[k]
-            if lc > 0 && rsum > 0 {
-                let cost = lc.to_f32() * left_area[k] + rsum.to_f32() * rbox.half_area()
-                if cost < best_cost {
-                    best_cost = cost
-                    best_axis = axis
-                    best_split_pos = cmin + ((k + 1).to_f32() * ext) / SAH_BINS.to_f32()
-                }
-            }
-        }
-    }
+    if sc0 > 0.0 { choose_cut(mut best, bx, 0, cbounds.min[0], ex0) }
+    if sc1 > 0.0 { choose_cut(mut best, by, 1, cbounds.min[1], ex1) }
+    if sc2 > 0.0 { choose_cut(mut best, bz, 2, cbounds.min[2], ex2) }
 
     let mid = start
-    if best_cost < std.f32.INFINITY {
+    if best.cost < std.f32.INFINITY {
         let i = start
         for j in start..end {
-            if centroids[order[j].to_u64()][best_axis] < best_split_pos {
+            if centroids[order[j].to_u64()][best.axis] < best.pos {
                 let tmp = order[i]
                 order[i] = order[j]
                 order[j] = tmp
@@ -364,6 +419,15 @@ priv fn sah_partition_step(
     mid
 }
 
+@inline(always)
+priv fn midpoint(cb: Aabb) -> (u64, f32) {
+    let ex = cb.max[0] - cb.min[0]
+    let ey = cb.max[1] - cb.min[1]
+    let ez = cb.max[2] - cb.min[2]
+    let axis: u64 = if ex >= ey && ex >= ez { 0 } else if ey >= ez { 1 } else { 2 }
+    (axis, 0.5 * (cb.min[axis] + cb.max[axis]))
+}
+
 priv fn build_bvh2(
     mut nodes: Vec<Bvh2Node>,
     mut order: [u32],
@@ -371,35 +435,25 @@ priv fn build_bvh2(
     end: u64,
     centroids: [[f32; 3]],
     tri_aabbs: [Aabb],
+    leaf_size: u64,
+    levels: u64,
 ) -> u32 {
-    let bounds = Aabb.empty()
-    let cbounds = Aabb.empty()
-    for i in start..end {
-        let ti = order[i].to_u64()
-        bounds.expand_box(tri_aabbs[ti])
-        cbounds.expand_point(centroids[ti])
-    }
-
     let node_idx = nodes.len().to_u32()
     let count = end - start
-    nodes.push(Bvh2Node {
-        aabb: bounds,
-        start: start.to_u32(),
-        count: count.to_u32(),
-        left: 0,
-        right: 0,
-    })
-
-    if count <= LEAF_SIZE {
+    let bounds = Aabb.empty()
+    if count <= leaf_size {
+        for i in start..end { bounds.expand_box(tri_aabbs[order[i].to_u64()]) }
+        nodes.push(Bvh2Node {
+            aabb: bounds, start: start.to_u32(), count: count.to_u32(), left: 0, right: 0,
+        })
         return node_idx
     }
+    nodes.push(Bvh2Node { aabb: bounds, start: 0, count: 0, left: 0, right: 0 })
+    let cbounds = Aabb.empty()
+    for i in start..end { cbounds.expand_point(centroids[order[i].to_u64()]) }
 
     let mid = if count > 512 {
-        let ex0 = cbounds.max[0] - cbounds.min[0]
-        let ex1 = cbounds.max[1] - cbounds.min[1]
-        let ex2 = cbounds.max[2] - cbounds.min[2]
-        let axis: u64 = if ex0 >= ex1 && ex0 >= ex2 { 0 } else if ex1 >= ex2 { 1 } else { 2 }
-        let split = 0.5 * (cbounds.min[axis] + cbounds.max[axis])
+        let (axis, split) = midpoint(cbounds)
         let i = start
         for j in start..end {
             if centroids[order[j].to_u64()][axis] < split {
@@ -413,105 +467,135 @@ priv fn build_bvh2(
     } else {
         sah_partition_step(mut order, start, end, cbounds, centroids, tri_aabbs)
     }
-    let left = build_bvh2(mut nodes, mut order, start, mid, centroids, tri_aabbs)
-    let right = build_bvh2(mut nodes, mut order, mid, end, centroids, tri_aabbs)
+    // Keep both children within the remaining depth even for skewed input.
+    let capacity = leaf_size << (levels - 1).to_u32()
+    if mid - start > capacity || end - mid > capacity { mid = start + (count >> 1) }
+    let left = build_bvh2(mut nodes, mut order, start, mid, centroids, tri_aabbs, leaf_size, levels - 1)
+    let right = build_bvh2(mut nodes, mut order, mid, end, centroids, tri_aabbs, leaf_size, levels - 1)
     nodes[node_idx.to_u64()].left = left
     nodes[node_idx.to_u64()].right = right
-    nodes[node_idx.to_u64()].count = 0
+    // Each primitive contributes its bounds at the leaf. Internal nodes
+    // reuse the two child bounds instead of scanning the triangles again.
+    let merged = nodes[left.to_u64()].aabb
+    merged.expand_box(nodes[right.to_u64()].aabb)
+    nodes[node_idx.to_u64()].aabb = merged
     node_idx
+}
+
+// Borrow either an indexed mesh or the original little-endian file. Both forms
+// share the partitioner and the leaf packer, without materializing a second mesh.
+@derive(Copy)
+priv struct TriangleSource {
+    vertices: [[f32; 3]]
+    triangles: [[u32; 3]]
+    data: [u8]
+    tri_base: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn TriangleSource.indices(src: TriangleSource, i: u64) -> [u32; 3] {
+    if src.data.is_empty() { return src.triangles[i] }
+    let at = src.tri_base + i * 12
+    [
+        std.bytes.load_u32_le(src.data, at),
+        std.bytes.load_u32_le(src.data, at + 4),
+        std.bytes.load_u32_le(src.data, at + 8),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn TriangleSource.vertex(src: TriangleSource, i: u32) -> [f32; 3] {
+    if src.data.is_empty() { return src.vertices[i.to_u64()] }
+    let at = 16 + i.to_u64() * 12
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(src.data, at)),
+        std.f32.from_bits(std.bytes.load_u32_le(src.data, at + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(src.data, at + 8)),
+    ]
+}
+
+priv struct BuildPart {
+    centers: Vec<[f32; 3]>
+    order: Vec<u32>
+    center_bounds: Aabb
+    boxes: Vec<Aabb>
+    valid: bool
 }
 
 priv struct SubBvhTask {
-    top_node: u32
-    base_start: u32
-    sub_order: Vec<u32>
+    depth: u64
+    bounds: Aabb
+    order: Vec<u32>
 }
 
-priv fn build_top_bvh2(
-    mut nodes: Vec<Bvh2Node>,
-    mut order: [u32],
-    start: u64,
-    end: u64,
-    depth: u32,
-    max_sub: u64,
-    cbounds: Aabb,
-    centroids: [[f32; 3]],
-    mut tasks: Vec<SubBvhTask>,
-) -> u32 {
-    let node_idx = nodes.len().to_u32()
-    let count = end - start
-    nodes.push(Bvh2Node {
-        aabb: Aabb.empty(),
-        start: start.to_u32(),
-        count: count.to_u32(),
-        left: 0,
-        right: 0,
-    })
+priv struct Split {
+    left: SubBvhTask
+    right: SubBvhTask
+}
 
-    if count <= max_sub || depth >= 9 {
-        let sub: Vec<u32> = Vec.with_capacity(count)
-        for i in start..end { sub.push(order[i]) }
-        tasks.push(SubBvhTask { top_node: node_idx, base_start: start.to_u32(), sub_order: move sub })
-        return node_idx
-    }
+priv fn Split.new(move task: SubBvhTask) -> Split {
+    Split { left: move task, right: SubBvhTask { depth: 0, bounds: Aabb.empty(), order: [] } }
+}
 
-    // Fast 1-pass longest-axis midpoint split computing child cbounds inline (zero AABB merges!).
-    let ex0 = cbounds.max[0] - cbounds.min[0]
-    let ex1 = cbounds.max[1] - cbounds.min[1]
-    let ex2 = cbounds.max[2] - cbounds.min[2]
-    let axis: u64 = if ex0 >= ex1 && ex0 >= ex2 { 0 } else if ex1 >= ex2 { 1 } else { 2 }
-    let split = 0.5 * (cbounds.min[axis] + cbounds.max[axis])
-    let lcb = Aabb.empty()
-    let rcb = Aabb.empty()
-    let i = start
-    for j in start..end {
-        let c = centroids[order[j].to_u64()]
+priv fn split_task(mut part: Split, centers: [[f32; 3]]) {
+    let (axis, split) = midpoint(part.left.bounds)
+    let n = part.left.order.len()
+    let order = part.left.order.view_of_mut()
+    let i: u64 = 0
+    let left = Bounds4.empty()
+    let right = Bounds4.empty()
+    for j in 0..n {
+        let t = order[j]
+        let c = centers[t.to_u64()]
         if c[axis] < split {
-            lcb.expand_point(c)
-            let tmp = order[i]
-            order[i] = order[j]
-            order[j] = tmp
+            left.expand_point(c)
+            order[j] = order[i]
+            order[i] = t
             i += 1
         } else {
-            rcb.expand_point(c)
+            right.expand_point(c)
         }
     }
-    let mid = i
-    if mid == start || mid == end {
-        mid = start + (count >> 1)
-        lcb = Aabb.empty()
-        rcb = Aabb.empty()
-        for j in start..mid { lcb.expand_point(centroids[order[j].to_u64()]) }
-        for j in mid..end { rcb.expand_point(centroids[order[j].to_u64()]) }
+    if i == 0 || i == n {
+        i = n / 2
+        left = Bounds4.empty()
+        right = Bounds4.empty()
+        for j in 0..i { left.expand_point(centers[order[j].to_u64()]) }
+        for j in i..n { right.expand_point(centers[order[j].to_u64()]) }
     }
-    let left = build_top_bvh2(mut nodes, mut order, start, mid, depth + 1, max_sub, lcb, centroids, mut tasks)
-    let right = build_top_bvh2(mut nodes, mut order, mid, end, depth + 1, max_sub, rcb, centroids, mut tasks)
-    nodes[node_idx.to_u64()].left = left
-    nodes[node_idx.to_u64()].right = right
-    nodes[node_idx.to_u64()].count = 0
-    node_idx
+    // Reuse the original buffer on the left and bulk-copy only the right.
+    part.right.order.items.reserve(n - i)
+    part.right.order.items.copy_from_slice(0, order, i, n - i)
+    part.left.order.truncate(i)
+    part.left.depth += 1
+    part.right.depth = part.left.depth
+    part.left.bounds = left.to_box()
+    part.right.bounds = right.to_box()
 }
 
 /// Collapse binary BVH2 into Wide BVH4 packing leaves directly into 4-wide `TriQuad4` blocks.
-priv fn collapse_to_bvh4_mesh(
+priv fn collapse_to_bvh4(
     bvh2: [Bvh2Node],
     idx2: u32,
     order: [u32],
-    verts: [[f32; 3]],
-    raw_tris: [[u32; 3]],
+    source: Option<TriangleSource>,
     mut nodes4: Vec<Bvh4Node>,
     mut leaf_quads: Vec<TriQuad4>,
 ) -> u32 {
     let n2 = bvh2[idx2.to_u64()]
     if n2.count > 0 {
-        let q = TriQuad4.empty()
         let st = n2.start.to_u64()
+        // The upper tree has one prebuilt subtree reference per leaf.
+        let .Some(src) = source else { return order[st] }
+        let q = TriQuad4.empty()
         let cnt = n2.count.to_u64()
         for k in 0..cnt {
-            let t = raw_tris[order[st + k].to_u64()]
-            let v0 = verts[t[0].to_u64()]
-            let v1 = verts[t[1].to_u64()]
-            let v2 = verts[t[2].to_u64()]
+            let t = src.indices(order[st + k].to_u64())
+            let v0 = src.vertex(t[0])
+            let v1 = src.vertex(t[1])
+            let v2 = src.vertex(t[2])
             q.v0x[k] = v0[0]; q.v0y[k] = v0[1]; q.v0z[k] = v0[2]
             q.e1x[k] = v1[0] - v0[0]; q.e1y[k] = v1[1] - v0[1]; q.e1z[k] = v1[2] - v0[2]
             q.e2x[k] = v2[0] - v0[0]; q.e2y[k] = v2[1] - v0[1]; q.e2z[k] = v2[2] - v0[2]
@@ -544,140 +628,25 @@ priv fn collapse_to_bvh4_mesh(
     }
 
     let my_idx = nodes4.len().to_u32()
-    nodes4.push(Bvh4Node {
+    let node = Bvh4Node {
         min_x: [std.f32.INFINITY; 4], max_x: [std.f32.NEG_INFINITY; 4],
         min_y: [std.f32.INFINITY; 4], max_y: [std.f32.NEG_INFINITY; 4],
         min_z: [std.f32.INFINITY; 4], max_z: [std.f32.NEG_INFINITY; 4],
         child: [EMPTY_CHILD; 4],
-        valid_mask: 0,
-    })
-
-    let min_x: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_x: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_y: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_y: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_z: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_z: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let ch: [u32; 4] = [EMPTY_CHILD; 4]
-    let vmask: u32 = 0
-
+        valid_mask: (1u32 << nkids.to_u32()) - 1,
+    }
+    nodes4.push(node)
     for s in 0..nkids {
         let kn = bvh2[kids[s].to_u64()]
-        min_x[s] = kn.aabb.min[0]
-        max_x[s] = kn.aabb.max[0]
-        min_y[s] = kn.aabb.min[1]
-        max_y[s] = kn.aabb.max[1]
-        min_z[s] = kn.aabb.min[2]
-        max_z[s] = kn.aabb.max[2]
-        ch[s] = collapse_to_bvh4_mesh(bvh2, kids[s], order, verts, raw_tris, mut nodes4, mut leaf_quads)
-        vmask |= 1u32 << s.to_u32()
+        node.min_x[s] = kn.aabb.min[0]
+        node.max_x[s] = kn.aabb.max[0]
+        node.min_y[s] = kn.aabb.min[1]
+        node.max_y[s] = kn.aabb.max[1]
+        node.min_z[s] = kn.aabb.min[2]
+        node.max_z[s] = kn.aabb.max[2]
+        node.child[s] = collapse_to_bvh4(bvh2, kids[s], order, source, mut nodes4, mut leaf_quads)
     }
-
-    nodes4[my_idx.to_u64()] = Bvh4Node {
-        min_x, max_x, min_y, max_y, min_z, max_z,
-        child: ch,
-        valid_mask: vmask,
-    }
-    my_idx
-}
-
-/// Collapse binary BVH2 into Wide BVH4 packing leaves directly from raw `.mesh` bytes into `TriQuad4` blocks.
-@overflow(wrap)
-priv fn collapse_to_bvh4_bytes(
-    bvh2: [Bvh2Node],
-    idx2: u32,
-    order: [u32],
-    data: [u8],
-    v_base: u64,
-    t_base: u64,
-    mut nodes4: Vec<Bvh4Node>,
-    mut leaf_quads: Vec<TriQuad4>,
-) -> u32 {
-    let n2 = bvh2[idx2.to_u64()]
-    if n2.count > 0 {
-        let q = TriQuad4.empty()
-        let st = n2.start.to_u64()
-        let cnt = n2.count.to_u64()
-        for k in 0..cnt {
-            let toff = t_base + order[st + k].to_u64() * 12
-            let o0 = v_base + std.bytes.load_u32_le(data, toff).to_u64() * 12
-            let o1 = v_base + std.bytes.load_u32_le(data, toff + 4).to_u64() * 12
-            let o2 = v_base + std.bytes.load_u32_le(data, toff + 8).to_u64() * 12
-            let x0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0))
-            let y0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0 + 4))
-            let z0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0 + 8))
-            let x1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1))
-            let y1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1 + 4))
-            let z1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1 + 8))
-            let x2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2))
-            let y2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2 + 4))
-            let z2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2 + 8))
-            q.v0x[k] = x0; q.v0y[k] = y0; q.v0z[k] = z0
-            q.e1x[k] = x1 - x0; q.e1y[k] = y1 - y0; q.e1z[k] = z1 - z0
-            q.e2x[k] = x2 - x0; q.e2y[k] = y2 - y0; q.e2z[k] = z2 - z0
-        }
-        let leaf_id = leaf_quads.len().to_u32()
-        leaf_quads.push(q)
-        return encode_leaf_quad(leaf_id, n2.count)
-    }
-    let kids: [u32; 4] = [n2.left, n2.right, EMPTY_CHILD, EMPTY_CHILD]
-    let nkids: u64 = 2
-    while nkids < 4 {
-        let best_slot: i64 = -1
-        let best_area: f32 = -1.0
-        for s in 0..nkids {
-            let k = bvh2[kids[s].to_u64()]
-            if k.count == 0 {
-                let a = k.aabb.half_area()
-                if a > best_area {
-                    best_area = a
-                    best_slot = s.to_i64()
-                }
-            }
-        }
-        if best_slot < 0 { break }
-        let bs = best_slot.to_u64()
-        let exp = bvh2[kids[bs].to_u64()]
-        kids[bs] = exp.left
-        kids[nkids] = exp.right
-        nkids += 1
-    }
-
-    let my_idx = nodes4.len().to_u32()
-    nodes4.push(Bvh4Node {
-        min_x: [std.f32.INFINITY; 4], max_x: [std.f32.NEG_INFINITY; 4],
-        min_y: [std.f32.INFINITY; 4], max_y: [std.f32.NEG_INFINITY; 4],
-        min_z: [std.f32.INFINITY; 4], max_z: [std.f32.NEG_INFINITY; 4],
-        child: [EMPTY_CHILD; 4],
-        valid_mask: 0,
-    })
-
-    let min_x: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_x: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_y: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_y: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_z: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_z: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let ch: [u32; 4] = [EMPTY_CHILD; 4]
-    let vmask: u32 = 0
-
-    for s in 0..nkids {
-        let kn = bvh2[kids[s].to_u64()]
-        min_x[s] = kn.aabb.min[0]
-        max_x[s] = kn.aabb.max[0]
-        min_y[s] = kn.aabb.min[1]
-        max_y[s] = kn.aabb.max[1]
-        min_z[s] = kn.aabb.min[2]
-        max_z[s] = kn.aabb.max[2]
-        ch[s] = collapse_to_bvh4_bytes(bvh2, kids[s], order, data, v_base, t_base, mut nodes4, mut leaf_quads)
-        vmask |= 1u32 << s.to_u32()
-    }
-
-    nodes4[my_idx.to_u64()] = Bvh4Node {
-        min_x, max_x, min_y, max_y, min_z, max_z,
-        child: ch,
-        valid_mask: vmask,
-    }
+    nodes4[my_idx.to_u64()] = node
     my_idx
 }
 
@@ -713,12 +682,15 @@ pub fn VisibilityMesh.build(mesh: Mesh) -> VisibilityMesh {
     }
 
     let bvh2: Vec<Bvh2Node> = Vec.with_capacity(n)
-    let _ = build_bvh2(mut bvh2, mut order.view_of_mut(), 0, n, centroids.view_of(), tri_aabbs.view_of())
+    let _ = build_bvh2(mut bvh2, mut order.view_of_mut(), 0, n,
+        centroids.view_of(), tri_aabbs.view_of(), LEAF_SIZE, BUILD_DEPTH)
     let root_bounds = bvh2[0].aabb
 
     let nodes4: Vec<Bvh4Node> = Vec.with_capacity(bvh2.len() / 2 + 1)
     let leaf_quads: Vec<TriQuad4> = Vec.with_capacity(bvh2.len() / 2 + 1)
-    let root_ref = collapse_to_bvh4_mesh(bvh2.view_of(), 0, order.view_of(), verts, raw_tris, mut nodes4, mut leaf_quads)
+    let empty: [u8; 0] = []
+    let src = TriangleSource { vertices: verts, triangles: raw_tris, data: empty, tri_base: 0 }
+    let root_ref = collapse_to_bvh4(bvh2.view_of(), 0, order.view_of(), .Some(src), mut nodes4, mut leaf_quads)
 
     VisibilityMesh {
         tri_count: n,
@@ -732,228 +704,188 @@ pub fn VisibilityMesh.build(mesh: Mesh) -> VisibilityMesh {
 /// Multi-core parallel SAH BVH4 construction from an in-memory `Mesh`.
 pub fn VisibilityMesh.build_par(mesh: Mesh) -> VisibilityMesh needs { std.tasks.Tasks } {
     let n = mesh.triangles.len()
-    if n < 2048 {
+    if n < 2048 { return VisibilityMesh.build(mesh) }
+    let empty: [u8; 0] = []
+    let src = TriangleSource {
+        vertices: mesh.vertices.view_of(),
+        triangles: mesh.triangles.view_of(),
+        data: empty,
+        tri_base: 0,
+    }
+    let .Some(vis) = build_parallel(src, n, mesh.vertices.len()) else {
+        // An invalid, manually constructed mesh has the same bounds checks as build().
         return VisibilityMesh.build(mesh)
     }
-    let verts = mesh.vertices.view_of()
-    let raw_tris = mesh.triangles.view_of()
-
-    let tri_aabbs: Vec<Aabb> = Vec.with_capacity(n)
-    let centroids: Vec<[f32; 3]> = Vec.with_capacity(n)
-    let order: Vec<u32> = Vec.with_capacity(n)
-    let root_bounds = Aabb.empty()
-    let root_cb = Aabb.empty()
-    for i in 0..n {
-        let t = raw_tris[i]
-        let v0 = verts[t[0].to_u64()]
-        let v1 = verts[t[1].to_u64()]
-        let v2 = verts[t[2].to_u64()]
-        let bb = Aabb.empty()
-        bb.expand_point(v0)
-        bb.expand_point(v1)
-        bb.expand_point(v2)
-        let tc = bb.centroid()
-        root_bounds.expand_box(bb)
-        root_cb.expand_point(tc)
-        centroids.push(tc)
-        tri_aabbs.push(bb)
-        order.push(i.to_u32())
-    }
-
-    let bvh2: Vec<Bvh2Node> = Vec.with_capacity(256)
-    let tasks: Vec<SubBvhTask> = Vec.with_capacity(96)
-    let cview = centroids.view_of()
-    let aview = tri_aabbs.view_of()
-    let max_sub: u64 = if n / 64 > 512 { n / 64 } else { 512 }
-    let _ = build_top_bvh2(mut bvh2, mut order.view_of_mut(), 0, n, 0, max_sub, root_cb, cview, mut tasks)
-
-    tasks.sort_by { a, b => b.sub_order.len().cmp(a.sub_order.len()) }
-    let sub_results = std.tasks.par_map_dynamic(tasks.view_of(), 1, { task =>
-        let olen = task.sub_order.len()
-        let ord: Vec<u32> = Vec.with_capacity(olen)
-        for i in 0..olen { ord.push(task.sub_order[i]) }
-        let local_bvh2: Vec<Bvh2Node> = Vec.with_capacity(olen * 2)
-        let _ = build_bvh2(mut local_bvh2, mut ord.view_of_mut(), 0, olen, cview, aview)
-        let local_nodes4: Vec<Bvh4Node> = Vec.with_capacity(local_bvh2.len() / 2 + 1)
-        let local_quads: Vec<TriQuad4> = Vec.with_capacity(local_bvh2.len() / 2 + 1)
-        let local_root = collapse_to_bvh4_mesh(local_bvh2.view_of(), 0, ord.view_of(), verts, raw_tris, mut local_nodes4, mut local_quads)
-        ParSubBvh4 {
-            top_node: task.top_node,
-            base_start: task.base_start,
-            root_aabb: local_bvh2[0].aabb,
-            root_ref: local_root,
-            nodes4: move local_nodes4,
-            leaf_quads: move local_quads,
-        }
-    })
-
-    stitch_par_bvh4(n, root_bounds, mut bvh2, move sub_results)
+    move vis
 }
 
 priv struct ParSubBvh4 {
-    top_node: u32
-    base_start: u32
+    node_base: u32
+    leaf_base: u32
     root_aabb: Aabb
     root_ref: u32
     nodes4: Vec<Bvh4Node>
     leaf_quads: Vec<TriQuad4>
 }
 
-priv fn collapse_top_to_bvh4(
-    bvh2: [Bvh2Node],
-    sub_refs: [u32],
-    idx2: u32,
-    mut nodes4: Vec<Bvh4Node>,
-) -> u32 {
-    let sr = sub_refs[idx2.to_u64()]
-    if sr != EMPTY_CHILD {
-        return sr
-    }
-    let n2 = bvh2[idx2.to_u64()]
-    let kids: [u32; 4] = [n2.left, n2.right, EMPTY_CHILD, EMPTY_CHILD]
-    let nkids: u64 = 2
-    while nkids < 4 {
-        let best_slot: i64 = -1
-        let best_area: f32 = -1.0
-        for s in 0..nkids {
-            let kidx = kids[s].to_u64()
-            if sub_refs[kidx] == EMPTY_CHILD && bvh2[kidx].count == 0 {
-                let a = bvh2[kidx].aabb.half_area()
-                if a > best_area {
-                    best_area = a
-                    best_slot = s.to_i64()
-                }
+priv fn build_parallel(src: TriangleSource, n: u64, vertex_count: u64)
+    -> Option<VisibilityMesh> needs { std.tasks.Tasks } {
+    let workers = std.num.max(1u64, std.num.min(std.tasks.Tasks.width(), (n + 2047) / 2048))
+    let part_size = (n + workers - 1) / workers
+    let parts = std.tasks.run_workers(workers, { wi =>
+        let lo = std.num.min(n, part_size * wi)
+        let hi = std.num.min(n, lo + part_size)
+        let boxes: Vec<Aabb> = Vec.with_capacity(hi - lo)
+        let centers: Vec<[f32; 3]> = Vec.with_capacity(hi - lo)
+        let order: Vec<u32> = Vec.with_capacity(hi - lo)
+        let center_bounds = Aabb.empty()
+        let valid = for i in lo..hi {
+            let t = src.indices(i)
+            if t[0].to_u64() >= vertex_count || t[1].to_u64() >= vertex_count || t[2].to_u64() >= vertex_count {
+                break false
             }
-        }
-        if best_slot < 0 { break }
-        let bs = best_slot.to_u64()
-        let exp = bvh2[kids[bs].to_u64()]
-        kids[bs] = exp.left
-        kids[nkids] = exp.right
-        nkids += 1
-    }
-
-    let my_idx = nodes4.len().to_u32()
-    nodes4.push(Bvh4Node {
-        min_x: [std.f32.INFINITY; 4], max_x: [std.f32.NEG_INFINITY; 4],
-        min_y: [std.f32.INFINITY; 4], max_y: [std.f32.NEG_INFINITY; 4],
-        min_z: [std.f32.INFINITY; 4], max_z: [std.f32.NEG_INFINITY; 4],
-        child: [EMPTY_CHILD; 4],
-        valid_mask: 0,
+            let bb = Aabb.empty()
+            bb.expand_point(src.vertex(t[0]))
+            bb.expand_point(src.vertex(t[1]))
+            bb.expand_point(src.vertex(t[2]))
+            center_bounds.expand_point(bb.centroid())
+            boxes.push(bb)
+            centers.push(bb.centroid())
+            order.push(i.to_u32())
+        } else { true }
+        BuildPart { centers, order, center_bounds, boxes, valid }
     })
 
-    let min_x: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_x: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_y: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_y: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let min_z: [f32; 4] = [std.f32.INFINITY; 4]
-    let max_z: [f32; 4] = [std.f32.NEG_INFINITY; 4]
-    let ch: [u32; 4] = [EMPTY_CHILD; 4]
-    let vmask: u32 = 0
-
-    for s in 0..nkids {
-        let kn = bvh2[kids[s].to_u64()]
-        min_x[s] = kn.aabb.min[0]
-        max_x[s] = kn.aabb.max[0]
-        min_y[s] = kn.aabb.min[1]
-        max_y[s] = kn.aabb.max[1]
-        min_z[s] = kn.aabb.min[2]
-        max_z[s] = kn.aabb.max[2]
-        ch[s] = collapse_top_to_bvh4(bvh2, sub_refs, kids[s], mut nodes4)
-        vmask |= 1u32 << s.to_u32()
+    let cb = Aabb.empty()
+    let source_centers: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..parts.len() {
+        if !parts[i].valid { return .None }
+        cb.expand_box(parts[i].center_bounds)
+        source_centers.append_copy(parts[i].centers)
+        order.append_copy(parts[i].order)
     }
-
-    nodes4[my_idx.to_u64()] = Bvh4Node {
-        min_x, max_x, min_y, max_y, min_z, max_z,
-        child: ch,
-        valid_mask: vmask,
+    let cview = source_centers.view_of()
+    // Split independent ranges in parallel. Keep the serial builder's
+    // midpoint split and swap order down to its 512-triangle SAH threshold.
+    // Changing leaf membership can affect queries at a rounded slab edge.
+    let tasks: Vec<SubBvhTask> = Vec.with_capacity(512)
+    let active: Vec<Split> = [Split.new(SubBvhTask { depth: 0, bounds: cb, order })]
+    let target = std.num.max(512u64, n / 128)
+    for depth in 0..9 {
+        if active.is_empty() { break }
+        std.tasks.par_for_chunks_mut(mut active.view_of_mut(), 1, { _, mut pair =>
+            split_task(mut pair[0], cview)
+        })
+        let next: Vec<Split> = Vec.with_capacity(active.len() * 2)
+        for pair in move active {
+            if depth < 8 && pair.left.order.len() > target {
+                next.push(Split.new(move pair.left))
+            } else { tasks.push(move pair.left) }
+            if depth < 8 && pair.right.order.len() > target {
+                next.push(Split.new(move pair.right))
+            } else { tasks.push(move pair.right) }
+        }
+        active = move next
     }
-    my_idx
+    // Start large tasks first. Keep the recursive builder's hot inputs
+    // contiguous and restore original triangle IDs only when packing leaves.
+    tasks.sort_by { a, b => b.order.len().cmp(a.order.len()) }
+    let sub_results = std.tasks.par_map_dynamic(tasks.view_of(), 1, { task =>
+        let olen = task.order.len()
+        let ord: Vec<u32> = Vec.with_capacity(olen)
+        let ids = task.order.view_of()
+        let boxes: Vec<Aabb> = Vec.with_capacity(olen)
+        let centers: Vec<[f32; 3]> = Vec.with_capacity(olen)
+        for i in 0..olen {
+            let ti = ids[i].to_u64()
+            ord.push(i.to_u32())
+            let wi = ti / part_size
+            boxes.push(parts[wi].boxes[ti - wi * part_size])
+            centers.push(cview[ti])
+        }
+        let binary: Vec<Bvh2Node> = Vec.with_capacity(olen)
+        let _ = build_bvh2(mut binary, mut ord.view_of_mut(), 0, olen,
+            centers.view_of(), boxes.view_of(), LEAF_SIZE, BUILD_DEPTH - task.depth)
+        for i in 0..olen { ord[i] = ids[ord[i].to_u64()] }
+        let nodes4: Vec<Bvh4Node> = Vec.with_capacity(binary.len() / 4 + 1)
+        let leaf_quads: Vec<TriQuad4> = Vec.with_capacity(binary.len() / 2 + 1)
+        let root_ref = collapse_to_bvh4(binary.view_of(), 0, ord.view_of(), .Some(src), mut nodes4, mut leaf_quads)
+        ParSubBvh4 {
+            node_base: 0, leaf_base: 0,
+            root_aabb: binary[0].aabb, root_ref,
+            nodes4, leaf_quads,
+        }
+    })
+
+    .Some(stitch_par_bvh4(n, move sub_results))
+}
+
+@inline(always)
+priv fn rebase_child(child: u32, node_base: u32, leaf_base: u32) -> u32 {
+    if child == EMPTY_CHILD { return child }
+    // A leaf ID fits in the low 27 bits under the mesh count limit.
+    child + if (child & LEAF_FLAG) != 0 { leaf_base } else { node_base }
 }
 
 priv fn stitch_par_bvh4(
     n: u64,
-    root_bounds: Aabb,
-    mut bvh2: Vec<Bvh2Node>,
     move sub_results: Vec<ParSubBvh4>,
-) -> VisibilityMesh {
-    sub_results.sort_by { a, b => a.base_start.cmp(b.base_start) }
-
-    let tot_n4: u64 = 128
+) -> VisibilityMesh needs { std.tasks.Tasks } {
+    let groups = sub_results.len()
+    let group_order: Vec<u32> = Vec.with_capacity(groups)
+    let group_bounds: Vec<Aabb> = Vec.with_capacity(groups)
+    let group_centers: Vec<[f32; 3]> = Vec.with_capacity(groups)
+    let group_refs: Vec<u32> = Vec.with_capacity(groups)
+    let tot_n4: u64 = 0
     let tot_q: u64 = 0
-    for i in 0..sub_results.len() {
-        tot_n4 += sub_results[i].nodes4.len()
-        tot_q += sub_results[i].leaf_quads.len()
+    for sr in mut sub_results {
+        sr.node_base = tot_n4.to_u32()
+        sr.leaf_base = tot_q.to_u32()
+        tot_n4 += sr.nodes4.len()
+        tot_q += sr.leaf_quads.len()
     }
-    let nodes4: Vec<Bvh4Node> = Vec.with_capacity(tot_n4)
+    std.tasks.par_for_chunks_mut(mut sub_results.view_of_mut(), 1, { _, mut part =>
+        let n_base = part[0].node_base
+        let l_base = part[0].leaf_base
+        let nodes = part[0].nodes4.view_of_mut()
+        for node in mut nodes {
+            for slot in 0..4 {
+                node.child[slot] = rebase_child(node.child[slot], n_base, l_base)
+            }
+        }
+    })
+    let nodes4: Vec<Bvh4Node> = Vec.with_capacity(tot_n4 + groups)
     let leaf_quads: Vec<TriQuad4> = Vec.with_capacity(tot_q)
-    let sub_refs: Vec<u32> = Vec.with_capacity(bvh2.len())
-    for _ in 0..bvh2.len() { sub_refs.push(EMPTY_CHILD) }
 
     for sr in move sub_results {
-        let n_base = nodes4.len().to_u32()
-        let l_base = leaf_quads.len().to_u32()
-        bvh2[sr.top_node.to_u64()].aabb = sr.root_aabb
-        let g_root: u32 = if (sr.root_ref & LEAF_FLAG) != 0 {
-            (sr.root_ref & 0xF800_0000) | (((sr.root_ref & 0x07FF_FFFF) + l_base) & 0x07FF_FFFF)
-        } else {
-            sr.root_ref + n_base
-        }
-        sub_refs[sr.top_node.to_u64()] = g_root
+        let g_root = rebase_child(sr.root_ref, sr.node_base, sr.leaf_base)
+        group_order.push(group_refs.len().to_u32())
+        group_refs.push(g_root)
+        group_bounds.push(sr.root_aabb)
+        group_centers.push(sr.root_aabb.centroid())
 
-        for ni in 0..sr.nodes4.len() {
-            let nd = sr.nodes4[ni]
-            let ch = nd.child
-            for s in 0..4 {
-                let c = ch[s]
-                if c != EMPTY_CHILD {
-                    if (c & LEAF_FLAG) != 0 {
-                        ch[s] = (c & 0xF800_0000) | (((c & 0x07FF_FFFF) + l_base) & 0x07FF_FFFF)
-                    } else {
-                        ch[s] = c + n_base
-                    }
-                }
-            }
-            nd.child = ch
-            nodes4.push(nd)
-        }
-        leaf_quads.append_move(move sr.leaf_quads)
+        nodes4.append_copy(sr.nodes4)
+        leaf_quads.append_copy(sr.leaf_quads)
     }
 
-    // Propagate exact AABBs bottom-up on the tiny top bvh2 tree!
-    let bi = bvh2.len()
-    while bi > 0 {
-        bi -= 1
-        if sub_refs[bi] == EMPTY_CHILD && bvh2[bi].count == 0 {
-            let lb = bvh2[bvh2[bi].left.to_u64()].aabb
-            let rb = bvh2[bvh2[bi].right.to_u64()].aabb
-            lb.expand_box(rb)
-            bvh2[bi].aabb = lb
-        }
-    }
-    let root_ref = collapse_top_to_bvh4(bvh2.view_of(), sub_refs.view_of(), 0, mut nodes4)
+    // Use each complete subtree as one primitive in the upper SAH tree.
+    let binary: Vec<Bvh2Node> = Vec.with_capacity(2 * groups)
+    let _ = build_bvh2(mut binary, mut group_order.view_of_mut(), 0, groups,
+        group_centers.view_of(), group_bounds.view_of(), 1, TOP_DEPTH)
+    for i in 0..groups { group_order[i] = group_refs[group_order[i].to_u64()] }
+    let root_ref = collapse_to_bvh4(binary.view_of(), 0, group_order.view_of(), .None, mut nodes4, mut leaf_quads)
 
     VisibilityMesh {
-        tri_count: n, root_bounds, root_ref,
+        tri_count: n, root_bounds: binary[0].aabb, root_ref,
         nodes4: move nodes4, leaf_quads: move leaf_quads,
     }
 }
 
-/// Direct mmap + fully-parallel SAH BVH4 construction & SIMD TriQuad4 leaf packing from raw `.mesh` bytes!
+/// Build the parallel BVH directly from validated AWMH or AWMV bytes.
 @overflow(wrap)
 pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMesh needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
-    if data.len() < 16 { fail bloodhound.error.parse_err("mesh: truncated header") }
-    for i in 0..4 {
-        if data[i] != magic[i] { fail bloodhound.error.parse_err("mesh: bad magic") }
-    }
-    let version = std.bytes.load_u32_le(data, 4)
-    if version != FORMAT_VERSION { fail bloodhound.error.parse_err("mesh: unsupported version ${version}") }
-    let n_verts = std.bytes.load_u32_le(data, 8).to_u64()
-    let n = std.bytes.load_u32_le(data, 12).to_u64()
-    if n_verts > 100_000_000 || n > 100_000_000 { fail bloodhound.error.parse_err("mesh: counts out of range") }
-    let verts_bytes = n_verts * 12
-    let tris_bytes = n * 12
-    if data.len() < 16 + verts_bytes + tris_bytes { fail bloodhound.error.parse_err("mesh: truncated body") }
+    let (n_verts, n) = mesh_counts(data, magic)?
     if n == 0 {
         return VisibilityMesh {
             tri_count: 0, root_bounds: Aabb.empty(), root_ref: EMPTY_CHILD,
@@ -965,105 +897,18 @@ pub fn VisibilityMesh.from_bytes_par(data: [u8], magic: [u8; 4]) -> VisibilityMe
         return VisibilityMesh.build(m)
     }
 
-    let v_base: u64 = 16
-    let t_base: u64 = 16 + verts_bytes
-    let vcnt32 = n_verts.to_u32()
-
-    // Fused 1-pass parallel validation + AABB + centroid extraction (zero serial n-push init!)
-    let nw = std.tasks.Tasks.width()
-    let workers = if nw > 18 { 18 } else { nw }
-    let init_parts = std.tasks.run_workers(workers, { wi =>
-        let lo = (n * wi) / workers
-        let hi = (n * (wi + 1)) / workers
-        let cnt = hi - lo
-        let aabbs: Vec<Aabb> = Vec.with_capacity(cnt)
-        let cents: Vec<[f32; 3]> = Vec.with_capacity(cnt)
-        let local_cb = Aabb.empty()
-        let local_bb = Aabb.empty()
-        let ok = true
-        for i in lo..hi {
-            let toff = t_base + i * 12
-            let i0 = std.bytes.load_u32_le(data, toff)
-            let i1 = std.bytes.load_u32_le(data, toff + 4)
-            let i2 = std.bytes.load_u32_le(data, toff + 8)
-            if i0 >= vcnt32 || i1 >= vcnt32 || i2 >= vcnt32 { ok = false; break }
-            let o0 = v_base + i0.to_u64() * 12
-            let o1 = v_base + i1.to_u64() * 12
-            let o2 = v_base + i2.to_u64() * 12
-            let x0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0))
-            let y0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0 + 4))
-            let z0 = std.f32.from_bits(std.bytes.load_u32_le(data, o0 + 8))
-            let x1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1))
-            let y1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1 + 4))
-            let z1 = std.f32.from_bits(std.bytes.load_u32_le(data, o1 + 8))
-            let x2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2))
-            let y2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2 + 4))
-            let z2 = std.f32.from_bits(std.bytes.load_u32_le(data, o2 + 8))
-            let mnx = if x0 < x1 { if x0 < x2 { x0 } else { x2 } } else { if x1 < x2 { x1 } else { x2 } }
-            let mny = if y0 < y1 { if y0 < y2 { y0 } else { y2 } } else { if y1 < y2 { y1 } else { y2 } }
-            let mnz = if z0 < z1 { if z0 < z2 { z0 } else { z2 } } else { if z1 < z2 { z1 } else { z2 } }
-            let mxx = if x0 > x1 { if x0 > x2 { x0 } else { x2 } } else { if x1 > x2 { x1 } else { x2 } }
-            let mxy = if y0 > y1 { if y0 > y2 { y0 } else { y2 } } else { if y1 > y2 { y1 } else { y2 } }
-            let mxz = if z0 > z1 { if z0 > z2 { z0 } else { z2 } } else { if z1 > z2 { z1 } else { z2 } }
-            let tb = Aabb { min: [mnx, mny, mnz], max: [mxx, mxy, mxz] }
-            let tc: [f32; 3] = [0.5 * (mnx + mxx), 0.5 * (mny + mxy), 0.5 * (mnz + mxz)]
-            local_bb.expand_box(tb)
-            local_cb.expand_point(tc)
-            aabbs.push(tb)
-            cents.push(tc)
-        }
-        (ok, local_bb, local_cb, move aabbs, move cents)
-    })
-
-    let tri_aabbs: Vec<Aabb> = Vec.with_capacity(n)
-    let centroids: Vec<[f32; 3]> = Vec.with_capacity(n)
-    let root_bounds = Aabb.empty()
-    let root_cb = Aabb.empty()
-    for part in move init_parts {
-        let (ok, lbb, lcb, aa, cc) = move part
-        if !ok { fail bloodhound.error.parse_err("mesh: triangle index out of range") }
-        root_bounds.expand_box(lbb)
-        root_cb.expand_box(lcb)
-        tri_aabbs.append_move(move aa)
-        centroids.append_move(move cc)
+    let empty_verts: [[f32; 3]; 0] = []
+    let empty_tris: [[u32; 3]; 0] = []
+    let src = TriangleSource {
+        vertices: empty_verts,
+        triangles: empty_tris,
+        data,
+        tri_base: 16 + n_verts * 12,
     }
-
-    let order: Vec<u32> = Vec.with_capacity(n)
-    for i in 0..n { order.push(i.to_u32()) }
-
-    let bvh2: Vec<Bvh2Node> = Vec.with_capacity(256)
-    let tasks: Vec<SubBvhTask> = Vec.with_capacity(96)
-    let cview = centroids.view_of()
-    let aview = tri_aabbs.view_of()
-    let max_sub: u64 = if n / 64 > 512 { n / 64 } else { 512 }
-    let _ = build_top_bvh2(mut bvh2, mut order.view_of_mut(), 0, n, 0, max_sub, root_cb, cview, mut tasks)
-
-    // Schedule largest subtrees first (LPT) so uneven maps like Nuke finish with minimal tail latency!
-    tasks.sort_by { a, b => b.sub_order.len().cmp(a.sub_order.len()) }
-    // Build SAH BVH2 + collapse to BVH4 + pack 4-wide TriQuad4 leaves ALL IN PARALLEL!
-    let sub_results = std.tasks.par_map_dynamic(tasks.view_of(), 1, { task =>
-        let olen = task.sub_order.len()
-        let ord: Vec<u32> = Vec.with_capacity(olen)
-        for i in 0..olen { ord.push(task.sub_order[i]) }
-        let local_bvh2: Vec<Bvh2Node> = Vec.with_capacity(olen * 2)
-        let _ = build_bvh2(mut local_bvh2, mut ord.view_of_mut(), 0, olen, cview, aview)
-        let local_nodes4: Vec<Bvh4Node> = Vec.with_capacity(local_bvh2.len() / 2 + 1)
-        let local_quads: Vec<TriQuad4> = Vec.with_capacity(local_bvh2.len() / 2 + 1)
-        let local_root = collapse_to_bvh4_bytes(
-            local_bvh2.view_of(), 0, ord.view_of(), data, v_base, t_base,
-            mut local_nodes4, mut local_quads,
-        )
-        ParSubBvh4 {
-            top_node: task.top_node,
-            base_start: task.base_start,
-            root_aabb: local_bvh2[0].aabb,
-            root_ref: local_root,
-            nodes4: move local_nodes4,
-            leaf_quads: move local_quads,
-        }
-    })
-
-    stitch_par_bvh4(n, root_bounds, mut bvh2, move sub_results)
+    let .Some(vis) = build_parallel(src, n, n_verts) else {
+        fail bloodhound.error.parse_err("mesh: triangle index out of range")
+    }
+    move vis
 }
 
 pub fn VisibilityMesh.from_file(path: str) -> VisibilityMesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
@@ -1086,122 +931,181 @@ pub fn VisibilityMesh.from_movement_file(path: str) -> VisibilityMesh needs { st
     VisibilityMesh.build(m)
 }
 
-@inline(always)
-priv fn mt_ray_t(
-    ox: f32, oy: f32, oz: f32,
-    dx: f32, dy: f32, dz: f32,
-    t: TriEdge,
-) -> Option<f32> {
-    let px = dy * t.e2z - dz * t.e2y
-    let py = dz * t.e2x - dx * t.e2z
-    let pz = dx * t.e2y - dy * t.e2x
-    let det = t.e1x * px + t.e1y * py + t.e1z * pz
-    if std.f32.abs(det) < PARALLEL_EPS { return .None }
-    let inv_det = 1.0 / det
-    let sx = ox - t.v0x
-    let sy = oy - t.v0y
-    let sz = oz - t.v0z
-    let u = (sx * px + sy * py + sz * pz) * inv_det
-    if u < 0.0 || u > 1.0 { return .None }
-    let qx = sy * t.e1z - sz * t.e1y
-    let qy = sz * t.e1x - sx * t.e1z
-    let qz = sx * t.e1y - sy * t.e1x
-    let v = (dx * qx + dy * qy + dz * qz) * inv_det
-    if v < 0.0 || u + v > 1.0 { return .None }
-    .Some((t.e2x * qx + t.e2y * qy + t.e2z * qz) * inv_det)
+/// Return any blocking triangle packed as `(leaf_id << 2) | lane`, or `-1`
+/// if unobstructed. The ID refers to this mesh's packed leaves.
+pub fn VisibilityMesh.find_occluder_tri(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> i32 {
+    traverse(mesh, a, b, false)
 }
 
-/// Zero-allocation SIMD BVH4 + 4-wide SIMD TriQuad4 segment occlusion query returning
-/// packed `(leaf_id << 2) | lane` (or `-1` if unobstructed). Bit-exact with awpy 3.7.0.
-@overflow(wrap)
-pub fn VisibilityMesh.find_occluder_tri(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> i32 {
-    if mesh.root_ref == EMPTY_CHILD { return -1 }
+@inline(never)
+priv fn shadow_occluder(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> i32 {
+    traverse(mesh, a, b, true)
+}
+
+@derive(Copy)
+priv struct Ray {
+    ox: f32
+    oy: f32
+    oz: f32
+    dx: f32
+    dy: f32
+    dz: f32
+    ix: f32
+    iy: f32
+    iz: f32
+    active: u32
+    node: u32
+    sp: u32
+}
+
+@inline(always)
+priv fn Ray.new(root: u32, a: [f32; 3], b: [f32; 3]) -> Ray {
     let dx = b[0] - a[0]
     let dy = b[1] - a[1]
     let dz = b[2] - a[2]
-    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return -1 }
-
-    let ox = a[0]
-    let oy = a[1]
-    let oz = a[2]
-    let lquads = mesh.leaf_quads.view_of()
-
-    if (mesh.root_ref & LEAF_FLAG) != 0 {
-        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
-        let vmask = (mesh.root_ref >> 27) & 0xF
-        let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, lquads[lid], vmask)
-        if hm != 0 {
-            let lane = std.u32.trailing_zeros(hm).to_u64()
-            return ((lid << 2) | lane).to_i32()
-        }
-        return -1
+    // A point query retires immediately, even on overlapping degenerate leaves.
+    let active: u32 = if dx == 0.0 && dy == 0.0 && dz == 0.0 { 0 } else { 15 }
+    Ray {
+        ox: a[0], oy: a[1], oz: a[2],
+        dx, dy, dz, ix: 1.0 / dx, iy: 1.0 / dy, iz: 1.0 / dz,
+        active, node: root, sp: 0,
     }
-
-    let v_ox = std.simd.f32x4.splat(ox)
-    let v_oy = std.simd.f32x4.splat(oy)
-    let v_oz = std.simd.f32x4.splat(oz)
-    let v_ix = std.simd.f32x4.splat(1.0 / dx)
-    let v_iy = std.simd.f32x4.splat(1.0 / dy)
-    let v_iz = std.simd.f32x4.splat(1.0 / dz)
-    let v_zero = std.simd.f32x4.splat(0.0)
-    let v_one = std.simd.f32x4.splat(1.0)
-
-    let nodes = mesh.nodes4.view_of()
-    let stack: [u32; 96] = [0; 96]
-    let sp: u64 = 1
-    stack[0] = mesh.root_ref
-
-    while sp > 0 {
-        sp -= 1
-        let node = nodes[stack[sp].to_u64()]
-
-        let x0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_x), v_ox), v_ix)
-        let x1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_x), v_ox), v_ix)
-        let tmin_x = std.simd.f32x4.min(x0, x1)
-        let tmax_x = std.simd.f32x4.max(x0, x1)
-
-        let y0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_y), v_oy), v_iy)
-        let y1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_y), v_oy), v_iy)
-        let tmin_y = std.simd.f32x4.min(y0, y1)
-        let tmax_y = std.simd.f32x4.max(y0, y1)
-
-        let z0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_z), v_oz), v_iz)
-        let z1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_z), v_oz), v_iz)
-        let tmin_z = std.simd.f32x4.min(z0, z1)
-        let tmax_z = std.simd.f32x4.max(z0, z1)
-
-        let tmin = std.simd.f32x4.max(std.simd.f32x4.max(v_zero, tmin_x), std.simd.f32x4.max(tmin_y, tmin_z))
-        let tmax = std.simd.f32x4.min(std.simd.f32x4.min(v_one, tmax_x), std.simd.f32x4.min(tmax_y, tmax_z))
-
-        let m = std.simd.boolx4.bitmask(tmin <= tmax) & node.valid_mask
-        while m != 0 {
-            let slot = std.u32.trailing_zeros(m).to_u64()
-            m &= m - 1
-            let cref = node.child[slot]
-            if (cref & LEAF_FLAG) != 0 {
-                let lid = (cref & 0x07FF_FFFF).to_u64()
-                let vmask = (cref >> 27) & 0xF
-                let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, lquads[lid], vmask)
-                if hm != 0 {
-                    let lane = std.u32.trailing_zeros(hm).to_u64()
-                    return ((lid << 2) | lane).to_i32()
-                }
-            } else {
-                stack[sp] = cref
-                sp += 1
-            }
-        }
-    }
-    -1
 }
 
 @inline(always)
-priv fn mt_hit_quad4_mask(
+priv fn Ray.slabs(ray: Ray, node: Bvh4Node) -> (u32, simd<f32, 4>) {
+    let v_ox = std.simd.f32x4.splat(ray.ox)
+    let v_oy = std.simd.f32x4.splat(ray.oy)
+    let v_oz = std.simd.f32x4.splat(ray.oz)
+    let v_ix = std.simd.f32x4.splat(ray.ix)
+    let v_iy = std.simd.f32x4.splat(ray.iy)
+    let v_iz = std.simd.f32x4.splat(ray.iz)
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let neg_x = v_ix < v_zero
+    let neg_y = v_iy < v_zero
+    let neg_z = v_iz < v_zero
+    let v_one = std.simd.f32x4.splat(1.0)
+
+    let x0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_x), v_ox), v_ix)
+    let x1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_x), v_ox), v_ix)
+    let tmin_x = std.simd.f32x4.select(neg_x, x1, x0)
+    let tmax_x = std.simd.f32x4.select(neg_x, x0, x1)
+
+    let y0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_y), v_oy), v_iy)
+    let y1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_y), v_oy), v_iy)
+    let tmin_y = std.simd.f32x4.select(neg_y, y1, y0)
+    let tmax_y = std.simd.f32x4.select(neg_y, y0, y1)
+
+    let z0 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.min_z), v_oz), v_iz)
+    let z1 = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.from_array(node.max_z), v_oz), v_iz)
+    let tmin_z = std.simd.f32x4.select(neg_z, z1, z0)
+    let tmax_z = std.simd.f32x4.select(neg_z, z0, z1)
+
+    // Parallel rays on a slab face produce 0 * infinity. Blood's SIMD
+    // min/max selects the second operand on NaN, so keep the accumulated
+    // interval there, as in the scalar slab test.
+    let tmin = std.simd.f32x4.max(tmin_z, std.simd.f32x4.max(tmin_y, std.simd.f32x4.max(tmin_x, v_zero)))
+    let tmax = std.simd.f32x4.min(tmax_z, std.simd.f32x4.min(tmax_y, std.simd.f32x4.min(tmax_x, v_one)))
+
+    (std.simd.boolx4.bitmask(tmin <= tmax) & node.valid_mask & ray.active, tmin)
+}
+
+@inline(always)
+priv fn Ray.test_leaf(ray: Ray, leaves: [TriQuad4], child: u32) -> i32 {
+    let lid = (child & 0x07FF_FFFF).to_u64()
+    let valid = (child >> 27) & 0xF
+    let hits = mt_hit_quad4_mask(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, leaves[lid], valid)
+    if hits == 0 { return -1 }
+    ((lid << 2) | std.u32.trailing_zeros(hits).to_u64()).to_i32()
+}
+
+const DESCEND: i32 = -2
+
+// Process the candidates of one internal node. A completed ray returns its
+// packed hit or -1. Otherwise resume at ray.node with its deferred children.
+@inline(always)
+@overflow(wrap)
+priv fn Ray.advance(
+    mut ray: Ray, mut stack: [u32; 156],
+    node: Bvh4Node, lquads: [TriQuad4],
+    mask: u32, tmin: simd<f32, 4>, near_first: bool,
+) -> i32 {
+    let m = mask
+    let sp = ray.sp.to_u64()
+    let next = EMPTY_CHILD
+    let near = std.f32.INFINITY
+    while m != 0 {
+        let slot = std.u32.trailing_zeros(m).to_u64()
+        m &= m - 1
+        let cref = node.child[slot]
+        if (cref & LEAF_FLAG) != 0 {
+            let hit = ray.test_leaf(lquads, cref)
+            if hit >= 0 { return hit }
+        } else {
+            if !near_first {
+                if next != EMPTY_CHILD {
+                    stack[sp] = next
+                    sp += 1
+                }
+                next = cref
+            } else {
+                let t = std.simd.f32x4.lane(tmin, slot)
+                if next != EMPTY_CHILD {
+                    stack[sp] = if t <= near { next } else { cref }
+                    sp += 1
+                }
+                if t <= near {
+                    next = cref
+                    near = t
+                }
+            }
+        }
+    }
+    if next != EMPTY_CHILD {
+        ray.node = next
+    } else {
+        if sp == 0 { return -1 }
+        sp -= 1
+        ray.node = stack[sp]
+    }
+    ray.sp = sp.to_u32()
+    DESCEND
+}
+
+@inline(always)
+priv fn Ray.finish(
+    mut ray: Ray, mut stack: [u32; 156],
+    nodes: [Bvh4Node], lquads: [TriQuad4], near_first: bool,
+) -> i32 {
+    loop {
+        let idx = ray.node.to_u64()
+        let (mask, tmin) = ray.slabs(nodes[idx])
+        let result = ray.advance(mut stack, nodes[idx], lquads, mask, tmin, near_first)
+        if result != DESCEND { return result }
+    }
+}
+
+// The caller chooses a traversal order once. For independent rays, pursue
+// any intersecting child directly. Coherent rays benefit from finding a
+// nearby blocker that can cover a larger angle in the observer's cache.
+@inline(always)
+@overflow(wrap)
+priv fn traverse(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3], near_first: bool) -> i32 {
+    if mesh.root_ref == EMPTY_CHILD { return -1 }
+    let ray = Ray.new(mesh.root_ref, a, b)
+    if ray.active == 0 { return -1 }
+    let lquads = mesh.leaf_quads.view_of()
+    if (mesh.root_ref & LEAF_FLAG) != 0 { return ray.test_leaf(lquads, mesh.root_ref) }
+    let stack: [u32; 156] = [0; 156]
+    ray.finish(mut stack, mesh.nodes4.view_of(), lquads, near_first)
+}
+
+@inline(always)
+priv fn mt_quad4(
     ox: f32, oy: f32, oz: f32,
     dx: f32, dy: f32, dz: f32,
     q: TriQuad4,
-    valid_mask: u32,
-) -> u32 {
+) -> (simd<bool, 4>, simd<f32, 4>) {
     let vox = std.simd.f32x4.splat(ox)
     let voy = std.simd.f32x4.splat(oy)
     let voz = std.simd.f32x4.splat(oz)
@@ -1222,8 +1126,7 @@ priv fn mt_hit_quad4_mask(
 
     let eps = std.simd.f32x4.splat(PARALLEL_EPS)
     let neg_eps = std.simd.f32x4.splat(-PARALLEL_EPS)
-    let det_ok = std.simd.boolx4.bitmask((det >= eps) | (det <= neg_eps)) & valid_mask
-    if det_ok == 0 { return 0 }
+    let det_ok = (det >= eps) | (det <= neg_eps)
 
     let inv_det = std.simd.f32x4.splat(1.0) / det
     let sx = vox - std.simd.f32x4.from_array(q.v0x)
@@ -1233,20 +1136,29 @@ priv fn mt_hit_quad4_mask(
     let zero = std.simd.f32x4.splat(0.0)
     let one = std.simd.f32x4.splat(1.0)
     let u = (sx * px + sy * py + sz * pz) * inv_det
-    let u_ok = std.simd.boolx4.bitmask((u >= zero) & (u <= one)) & det_ok
-    if u_ok == 0 { return 0 }
+    let u_ok = (u >= zero) & (u <= one)
 
     let qx = sy * e1z - sz * e1y
     let qy = sz * e1x - sx * e1z
     let qz = sx * e1y - sy * e1x
     let v = (vdx * qx + vdy * qy + vdz * qz) * inv_det
-    let uv_ok = std.simd.boolx4.bitmask((v >= zero) & ((u + v) <= one)) & u_ok
-    if uv_ok == 0 { return 0 }
+    let uv_ok = (v >= zero) & ((u + v) <= one)
 
     let dist = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+    (det_ok & u_ok & uv_ok, dist)
+}
+
+@inline(always)
+priv fn mt_hit_quad4_mask(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    q: TriQuad4,
+    valid_mask: u32,
+) -> u32 {
+    let (hit, dist) = mt_quad4(ox, oy, oz, dx, dy, dz, q)
     let seps = std.simd.f32x4.splat(SEG_EPS)
     let oeps = std.simd.f32x4.splat(1.0 - SEG_EPS)
-    std.simd.boolx4.bitmask((dist > seps) & (dist < oeps)) & uv_ok
+    std.simd.boolx4.bitmask(hit & (dist > seps) & (dist < oeps)) & valid_mask
 }
 
 /// Inline 8-slot SIMD shadow-ray occluder cache (two 4-wide `TriQuad4` blocks).
@@ -1266,7 +1178,39 @@ pub fn ShadowCache.empty() -> ShadowCache {
     }
 }
 
-/// Exact zero-false-negative cached occlusion query for coherent rays from a single origin.
+// A rounded triangle hit at a slab boundary may be culled by the BVH.
+// Certify a cached hit against a box contained in the true triangle AABB.
+// Contract the rounded edges by one f32 epsilon so adding v0 cannot round
+// past the original vertices. Passing this smaller box implies every parent
+// slab test passes. On an uncertain hit the regular traversal decides.
+@inline(always)
+priv fn within_slabs(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    q: TriQuad4, hit: u32,
+) -> bool {
+    let t = q.get(std.u32.trailing_zeros(hit).to_u64())
+    // The unused fourth axis contains the full segment interval [0, 1].
+    let a = std.simd.f32x4.from_array([t.v0x, t.v0y, t.v0z, -1.0])
+    let e1 = std.simd.f32x4.from_array([t.e1x, t.e1y, t.e1z, 3.0])
+    let e2 = std.simd.f32x4.from_array([t.e2x, t.e2y, t.e2z, 3.0])
+    let origin = std.simd.f32x4.from_array([ox, oy, oz, 0.0])
+    let dir = std.simd.f32x4.from_array([dx, dy, dz, 1.0])
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let inv = one / dir
+    let scale = std.simd.f32x4.splat(1.0 - std.f32.EPSILON)
+    let lo = a + std.simd.f32x4.min(zero, std.simd.f32x4.min(e1, e2)) * scale
+    let hi = a + std.simd.f32x4.max(zero, std.simd.f32x4.max(e1, e2)) * scale
+    let x = (lo - origin) * inv
+    let y = (hi - origin) * inv
+    let neg = inv < zero
+    let near = std.simd.f32x4.max(std.simd.f32x4.select(neg, y, x), zero)
+    let far = std.simd.f32x4.min(std.simd.f32x4.select(neg, x, y), one)
+    std.simd.f32x4.reduce_max(near) <= std.simd.f32x4.reduce_min(far)
+}
+
+/// Recheck recent occluders against each complete segment. Reuse a cache only within one mesh.
 @inline(always)
 @overflow(wrap)
 pub fn VisibilityMesh.is_occluded_cached(
@@ -1280,17 +1224,19 @@ pub fn VisibilityMesh.is_occluded_cached(
     if dx == 0.0 && dy == 0.0 && dz == 0.0 { return false }
 
     if sc.mask0 != 0 {
-        if mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q0, sc.mask0) != 0 {
+        let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q0, sc.mask0)
+        if hm != 0 && within_slabs(ox, oy, oz, dx, dy, dz, sc.q0, hm) {
             return true
         }
     }
     if sc.mask1 != 0 {
-        if mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q1, sc.mask1) != 0 {
+        let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q1, sc.mask1)
+        if hm != 0 && within_slabs(ox, oy, oz, dx, dy, dz, sc.q1, hm) {
             return true
         }
     }
 
-    let hit = mesh.find_occluder_tri(a, b)
+    let hit = shadow_occluder(mesh, a, b)
     if hit >= 0 {
         let hu = hit.to_u64()
         let t = mesh.leaf_quads[hu >> 2].get(hu & 3)
@@ -1309,7 +1255,7 @@ pub fn VisibilityMesh.is_occluded_cached(
     false
 }
 
-/// Zero-allocation SIMD BVH4 + scalar pre-packed TriEdge segment occlusion query (bit-exact with awpy 3.7.0).
+/// Zero-allocation segment occlusion query.
 @inline(always)
 pub fn VisibilityMesh.is_occluded(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> bool {
     mesh.find_occluder_tri(a, b) >= 0
@@ -1320,19 +1266,90 @@ pub fn VisibilityMesh.is_visible(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3])
     !mesh.is_occluded(a, b)
 }
 
+/// Choose one of 64 caches for rays with the same origin and nearby bearings.
+/// The ratio only selects which eight triangles to try first. Each hit still
+/// requires a segment intersection, and misses fall through to the whole BVH.
+@inline(always)
+pub fn ShadowCache.bucket(dx: f32, dy: f32) -> u64 {
+    let quadrant = (std.f32.to_bits(dx) >> 31) | ((std.f32.to_bits(dy) >> 30) & 2)
+    let fraction = std.f32.abs(dx) / (std.f32.abs(dx) + std.f32.abs(dy) + 1.0)
+    // Four high mantissa bits of 1 + fraction give 16 sectors per quadrant.
+    let sector = (std.f32.to_bits(1.0 + fraction) >> 19) & 15
+    (quadrant * 16 + sector).to_u64()
+}
+
+// One origin gives coherent rays even when targets arrive out of order.
+// Try recent blockers from the same bearing first, with a full BVH fallback.
+@inline(never)
+priv fn from_eye(mesh: VisibilityMesh, eye: [f32; 3], b: [[f32; 3]], mut out: [bool]) {
+    if b.len() < 128 {
+        let cache = ShadowCache.empty()
+        for i in 0..b.len() { out[i] = mesh.is_occluded_cached(eye, b[i], mut cache) }
+    } else {
+        let cache: [ShadowCache; 64] = [ShadowCache.empty(); 64]
+        for i in 0..b.len() {
+            let k = ShadowCache.bucket(b[i][0] - eye[0], b[i][1] - eye[1])
+            out[i] = mesh.is_occluded_cached(eye, b[i], mut cache[k])
+        }
+    }
+}
+
+// Interleave independent traversals so the processor can load and test
+// several unrelated nodes while waiting for an earlier ray's child index.
+@inline(never)
+priv fn trace_batch(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut out: [bool]) {
+    let n = b.len()
+    let root = mesh.root_ref
+    if n < 16 || (root & LEAF_FLAG) != 0 {
+        for i in 0..n { out[i] = mesh.is_occluded(a[i], b[i]) }
+        return
+    }
+    let nodes = mesh.nodes4.view_of()
+    let leaves = mesh.leaf_quads.view_of()
+    let rays: [Ray; 8] = [Ray.new(root, a[0], b[0]); 8]
+    let stacks: [[u32; 156]; 8] = [[0; 156]; 8]
+    let slots: [u64; 8] = [0; 8]
+    for k in 1..8 {
+        slots[k] = k
+        rays[k] = Ray.new(root, a[k], b[k])
+    }
+    // Each round can retire at most eight rays. Refill only finished
+    // slots and retain the original output index for every live ray.
+    let i: u64 = 8
+    while i <= n - 8 {
+        // Keep slab loads independent of each other and of child selection.
+        let masks: [u32; 8] = [0; 8]
+        for k in 0..8 {
+            let (mask, _) = rays[k].slabs(nodes[rays[k].node.to_u64()])
+            masks[k] = mask
+        }
+        for k in 0..8 {
+            let idx = rays[k].node.to_u64()
+            let result = rays[k].advance(mut stacks[k], nodes[idx], leaves,
+                masks[k], std.simd.f32x4.splat(0.0), false)
+            if result != DESCEND {
+                out[slots[k]] = result >= 0
+                slots[k] = i
+                rays[k] = Ray.new(root, a[i], b[i])
+                i += 1
+            }
+        }
+    }
+    // Fewer than eight fresh rays remain. Drain the active traversals in
+    // place, then handle the tail with the same single-ray routine.
+    for k in 0..8 {
+        out[slots[k]] = rays[k].finish(mut stacks[k], nodes, leaves, false) >= 0
+    }
+    for k in i..n { out[k] = mesh.is_occluded(a[k], b[k]) }
+}
+
 /// Single-threaded zero-alloc batch occlusion query (`a.len() == 1` or `a.len() == b.len()`).
 pub fn VisibilityMesh.occluded_into(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut out: [bool]) {
-    let n = b.len()
-    if n == 0 { return }
+    if b.is_empty() { return }
     if a.len() == 1 {
-        let eye = a[0]
-        for i in 0..n {
-            out[i] = mesh.is_occluded(eye, b[i])
-        }
+        from_eye(mesh, a[0], b, mut out)
     } else {
-        for i in 0..n {
-            out[i] = mesh.is_occluded(a[i], b[i])
-        }
+        trace_batch(mesh, a, b, mut out)
     }
 }
 
@@ -1344,27 +1361,62 @@ pub fn VisibilityMesh.occluded_into_par(
     mut out: [bool],
 ) needs { std.tasks.Tasks } {
     let n = b.len()
-    if n == 0 { return }
     if n < 512 {
         mesh.occluded_into(a, b, mut out)
         return
     }
-    let chunk: u64 = 256
-    if a.len() == 1 {
-        let eye = a[0]
-        std.tasks.par_for_chunks_mut(mut out, chunk, { chunk_idx, mut slice =>
-            let base = chunk_idx * chunk
-            for j in 0..slice.len() {
-                slice[j] = mesh.is_occluded(eye, b[base + j])
-            }
-        })
+    // Keep a common eye's blockers warm across longer slices. For short
+    // batches, split the work even when a full chunk would span the input.
+    let workers = std.num.max(1u64, std.tasks.Tasks.width())
+    let grain = 1 + (n - 1) / (workers * 4)
+    let chunk = if a.len() == 1 {
+        std.num.min(4096u64, std.num.max(128u64, grain))
     } else {
-        std.tasks.par_for_chunks_mut(mut out, chunk, { chunk_idx, mut slice =>
-            let base = chunk_idx * chunk
-            for j in 0..slice.len() {
-                slice[j] = mesh.is_occluded(a[base + j], b[base + j])
-            }
-        })
+        std.num.min(512u64, std.num.max(64u64, grain))
+    }
+    std.tasks.par_for_chunks_mut(mut out[0..n], chunk, { chunk_idx, mut slice =>
+        let base = chunk_idx * chunk
+        let end = base + slice.len()
+        if a.len() == 1 {
+            from_eye(mesh, a[0], b[base..end], mut slice)
+        } else {
+            trace_batch(mesh, a[base..end], b[base..end], mut slice)
+        }
+    })
+}
+
+@inline(always)
+priv fn overlapping_children(node: Bvh4Node, lo: [f32; 3], hi: [f32; 3]) -> u32 {
+    let mask = (std.simd.f32x4.from_array(node.max_x) >= std.simd.f32x4.splat(lo[0]))
+        & (std.simd.f32x4.from_array(node.min_x) <= std.simd.f32x4.splat(hi[0]))
+        & (std.simd.f32x4.from_array(node.max_y) >= std.simd.f32x4.splat(lo[1]))
+        & (std.simd.f32x4.from_array(node.min_y) <= std.simd.f32x4.splat(hi[1]))
+        & (std.simd.f32x4.from_array(node.max_z) >= std.simd.f32x4.splat(lo[2]))
+        & (std.simd.f32x4.from_array(node.min_z) <= std.simd.f32x4.splat(hi[2]))
+    std.simd.boolx4.bitmask(mask) & node.valid_mask
+}
+
+@inline(always)
+priv fn floor_quad(q: TriQuad4, mask: u32, x: f32, y: f32, low: f32, high: f32, mut best: Option<f32>) {
+    let e1x = std.simd.f32x4.from_array(q.e1x)
+    let e1y = std.simd.f32x4.from_array(q.e1y)
+    let e1z = std.simd.f32x4.from_array(q.e1z)
+    let e2x = std.simd.f32x4.from_array(q.e2x)
+    let e2y = std.simd.f32x4.from_array(q.e2y)
+    let e2z = std.simd.f32x4.from_array(q.e2z)
+    let nx = e1y * e2z - e1z * e2y
+    let ny = e1z * e2x - e1x * e2z
+    let nz = e1x * e2y - e1y * e2x
+    let walkable = nz * nz >= std.simd.f32x4.splat(0.5) * (nx * nx + ny * ny + nz * nz)
+    let (hit, dist) = mt_quad4(x, y, high, 0.0, 0.0, -1.0, q)
+    let within = (dist >= std.simd.f32x4.splat(0.0)) & (dist <= std.simd.f32x4.splat(high - low))
+    let lanes = std.simd.boolx4.bitmask(walkable & hit & within) & mask
+    while lanes != 0 {
+        let k = std.u32.trailing_zeros(lanes).to_u64()
+        lanes &= lanes - 1
+        let z = high - std.simd.f32x4.lane(dist, k)
+        if best is .Some(current) && current >= z { continue }
+        best = .Some(z)
     }
 }
 
@@ -1375,72 +1427,37 @@ pub fn VisibilityMesh.floor(mesh: VisibilityMesh, x: f32, y: f32, low: f32, high
     let hi: [f32; 3] = [x, y, high]
     if !mesh.root_bounds.overlaps(lo, hi) { return .None }
 
-    let has_floor = false
-    let best_z: f32 = std.f32.NEG_INFINITY
-    let span = high - low
+    let best: Option<f32> = .None
     let lquads = mesh.leaf_quads.view_of()
-
     if (mesh.root_ref & LEAF_FLAG) != 0 {
-        let q = lquads[(mesh.root_ref & 0x07FF_FFFF).to_u64()]
-        let vmask = (mesh.root_ref >> 27) & 0xF
-        while vmask != 0 {
-            let lane = std.u32.trailing_zeros(vmask).to_u64()
-            vmask &= vmask - 1
-            let t = q.get(lane)
-            let nx = t.e1y * t.e2z - t.e1z * t.e2y
-            let ny = t.e1z * t.e2x - t.e1x * t.e2z
-            let nz = t.e1x * t.e2y - t.e1y * t.e2x
-            if nz * nz >= 0.5 * (nx * nx + ny * ny + nz * nz) {
-                if mt_ray_t(x, y, high, 0.0, 0.0, -1.0, t) is .Some(rt) && rt >= 0.0 && rt <= span {
-                    let z = high - rt
-                    if !has_floor || z > best_z { best_z = z; has_floor = true }
-                }
-            }
-        }
-        return if has_floor { .Some(best_z) } else { .None }
+        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
+        floor_quad(lquads[lid], (mesh.root_ref >> 27) & 0xF, x, y, low, high, mut best)
+        return best
     }
 
     let nodes = mesh.nodes4.view_of()
-    let stack: [u32; 96] = [0; 96]
+    let stack: [u32; 156] = [0; 156]
     let sp: u64 = 1
     stack[0] = mesh.root_ref
 
     while sp > 0 {
         sp -= 1
-        let node = nodes[stack[sp].to_u64()]
-        for s in 0..4 {
-            let cref = node.child[s]
-            if cref == EMPTY_CHILD { break }
-            if node.max_x[s] < x || node.min_x[s] > x
-                || node.max_y[s] < y || node.min_y[s] > y
-                || node.max_z[s] < low || node.min_z[s] > high
-            {
-                continue
-            }
+        let node_idx = stack[sp].to_u64()
+        let m = overlapping_children(nodes[node_idx], lo, hi)
+        while m != 0 {
+            let slot = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1
+            let cref = nodes[node_idx].child[slot]
             if (cref & LEAF_FLAG) != 0 {
-                let q = lquads[(cref & 0x07FF_FFFF).to_u64()]
-                let vmask = (cref >> 27) & 0xF
-                while vmask != 0 {
-                    let lane = std.u32.trailing_zeros(vmask).to_u64()
-                    vmask &= vmask - 1
-                    let t = q.get(lane)
-                    let nx = t.e1y * t.e2z - t.e1z * t.e2y
-                    let ny = t.e1z * t.e2x - t.e1x * t.e2z
-                    let nz = t.e1x * t.e2y - t.e1y * t.e2x
-                    if nz * nz >= 0.5 * (nx * nx + ny * ny + nz * nz) {
-                        if mt_ray_t(x, y, high, 0.0, 0.0, -1.0, t) is .Some(rt) && rt >= 0.0 && rt <= span {
-                            let z = high - rt
-                            if !has_floor || z > best_z { best_z = z; has_floor = true }
-                        }
-                    }
-                }
+                let lid = (cref & 0x07FF_FFFF).to_u64()
+                floor_quad(lquads[lid], (cref >> 27) & 0xF, x, y, low, high, mut best)
             } else {
                 stack[sp] = cref
                 sp += 1
             }
         }
     }
-    if has_floor { .Some(best_z) } else { .None }
+    best
 }
 
 @inline(always)
@@ -1500,22 +1517,18 @@ pub fn VisibilityMesh.intersects_box(mesh: VisibilityMesh, lo: [f32; 3], hi: [f3
     }
 
     let nodes = mesh.nodes4.view_of()
-    let stack: [u32; 96] = [0; 96]
+    let stack: [u32; 156] = [0; 156]
     let sp: u64 = 1
     stack[0] = mesh.root_ref
 
     while sp > 0 {
         sp -= 1
-        let node = nodes[stack[sp].to_u64()]
-        for s in 0..4 {
-            let cref = node.child[s]
-            if cref == EMPTY_CHILD { break }
-            if node.max_x[s] < lo[0] || node.min_x[s] > hi[0]
-                || node.max_y[s] < lo[1] || node.min_y[s] > hi[1]
-                || node.max_z[s] < lo[2] || node.min_z[s] > hi[2]
-            {
-                continue
-            }
+        let node_idx = stack[sp].to_u64()
+        let m = overlapping_children(nodes[node_idx], lo, hi)
+        while m != 0 {
+            let slot = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1
+            let cref = nodes[node_idx].child[slot]
             if (cref & LEAF_FLAG) != 0 {
                 let q = lquads[(cref & 0x07FF_FFFF).to_u64()]
                 let vmask = (cref >> 27) & 0xF

@@ -56,7 +56,7 @@ SCHEMAS = {
 }
 
 
-def vals_eq(oval, bstr):
+def vals_eq(oval, bstr, exact_floats=False):
     if oval is None:
         return bstr in ("", "null")
     if isinstance(oval, bool):
@@ -67,6 +67,8 @@ def vals_eq(oval, bstr):
         bf = float(bstr)
         if math.isnan(oval) and math.isnan(bf):
             return True
+        if exact_floats:
+            return oval == bf
         return math.isclose(oval, bf, rel_tol=1e-4, abs_tol=1e-3)
     if isinstance(oval, int):
         if bstr in ("", "null"):
@@ -76,10 +78,11 @@ def vals_eq(oval, bstr):
 
 
 def main():
-    if len(sys.argv) < 4:
-        print("Usage: verify_parity.py <oracle_dir> <bloodhound_1w_dir> <bloodhound_par_dir>", file=sys.stderr)
+    if len(sys.argv) != 4 and not (len(sys.argv) == 5 and sys.argv[4] == "--exact-floats"):
+        print("Usage: verify_parity.py <oracle_dir> <bloodhound_1w_dir> <bloodhound_par_dir> [--exact-floats]", file=sys.stderr)
         sys.exit(2)
 
+    exact_floats = len(sys.argv) == 5
     oracle_dir, d1_dir, dpar_dir = sys.argv[1:4]
     byte_diffs = 0
     for name in SCHEMAS:
@@ -98,25 +101,34 @@ def main():
         with open(os.path.join(oracle_dir, name + ".json"), "r", encoding="utf-8") as fh:
             o = json.load(fh)
         with open(os.path.join(dpar_dir, name + ".tsv"), "r", encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-        rows = [ln.split("\t") for ln in lines]
-        if len(o) != len(rows):
-            print(f"  LEN MISMATCH {name}: oracle={len(o)} bloodhound={len(rows)}")
-            grand_diffs += abs(len(o) - len(rows)) + 1
+            lines = fh.readlines()
+        if len(o) != len(lines):
+            print(f"  LEN MISMATCH {name}: oracle={len(o)} bloodhound={len(lines)}")
+            grand_diffs += abs(len(o) - len(lines)) + 1
             continue
         diffs = 0
-        for i, (orow, brow) in enumerate(zip(o, rows)):
+        for i, (orow, line) in enumerate(zip(o, lines)):
+            brow = line.rstrip("\n").split("\t")
+            if len(brow) != len(cols):
+                if diffs < 5:
+                    print(f"  WIDTH MISMATCH {name}[{i}]: expected={len(cols)} actual={len(brow)}")
+                diffs += 1
+                continue
             for ci, col in enumerate(cols):
                 ov = orow[col]
-                bv = brow[ci] if ci < len(brow) else ""
-                if not vals_eq(ov, bv):
+                bv = brow[ci]
+                try:
+                    equal = vals_eq(ov, bv, exact_floats)
+                except ValueError:
+                    equal = False
+                if not equal:
                     if diffs < 5:
                         print(f"  DIFF {name}[{i}].{col}: oracle={ov!r} bloodhound={bv!r}")
                     diffs += 1
-        print(f"  {name:16s}: rows={len(rows):6d}  cols={len(cols):2d}  diffs={diffs}")
+        print(f"  {name:16s}: rows={len(lines):6d}  cols={len(cols):2d}  diffs={diffs}")
         grand_diffs += diffs
-        grand_rows += len(rows)
-        grand_fields += len(rows) * len(cols)
+        grand_rows += len(lines)
+        grand_fields += len(lines) * len(cols)
 
     print(f"PARITY TOTAL: {grand_rows} rows, {grand_fields} fields across 15 datasets -> {grand_diffs} diffs")
     sys.exit(0 if (grand_diffs == 0 and byte_diffs == 0) else 1)

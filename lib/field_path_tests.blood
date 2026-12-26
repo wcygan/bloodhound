@@ -1,0 +1,100 @@
+namespace bloodhound.field_path
+
+test "Huffman lookups and short tails match the bitwise tree" {
+    let tables = FieldPathTables.build()
+    let index = FieldPathIndex.build(tables)
+    // Enumerate every code and every possible truncation, including EOF.
+    for width in 0..18 {
+        for word in 0..(1u64 << width) {
+            let bytes: [u8; 3] = [word.to_u8(), (word >> 8).to_u8(), (word >> 16).to_u8()]
+            let a = bloodhound.bits.BitCursor.new(bytes)
+            a.avail = width.to_u32()
+            let b = a
+            let fast = try read_op(mut a, index)
+            let slow = try read_op_tree(mut b, tables)
+            assert fast == slow
+            assert a.bit_pos() == b.bit_pos()
+        }
+    }
+}
+
+test "each increment run consumes only complete sibling operations" {
+    let tables = FieldPathTables.build()
+    let index = FieldPathIndex.build(tables)
+    for word in 0..PREFIX_SIZE {
+        let bytes: [u8; 8] = [word.to_u8(), (word >> 8).to_u8(), 0, 0, 0, 0, 0, 0]
+        let br = bloodhound.bits.BitCursor.new(bytes)
+        let count = 0u32
+        let delta = 0u32
+        loop {
+            let before = br.bit_pos()
+            let op = read_op_tree(mut br, tables)?
+            let step = if op == 4 { 5 + br.read_ubitvarfp()? } else { op + 1 }
+            if op > 4 || br.bit_pos() > PREFIX_BITS.to_u64() {
+                let run = index.plus[word]
+                assert (run & 255) == before.to_u32()
+                assert ((run >> 8) & 255) == count
+                assert ((run >> 16) & 255) == delta
+                if count == 0 { assert (run >> 31) != 0 }
+                else if (run >> 31) != 0 { assert op > 4 }
+                break
+            }
+            delta += step
+            count += 1
+        }
+    }
+}
+
+test "oversized deltas fail before narrowing the component" {
+    for op in [4u32, 10, 30] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(0x7FFF_FFFF << 4)
+        let br = bloodhound.bits.BitCursor.new(bytes.view_of())
+        let fp = FieldPath.init()
+        fp.d0 = 1
+        assert (try fp.advance(op, mut br)) is .Err(_)
+    }
+    let fp = FieldPath.init()
+    fp.d0 = 1
+    assert (try fp.inc_last(std.i32.MAX)) is .Err(_)
+}
+
+test "unsigned push distances cannot wrap to negative increments" {
+    // Both streams encode u32.MAX, with a zero child count before PushN.
+    let packed: [u8; 5] = [255, 255, 255, 255, 39]
+    let push_n: [u8; 5] = [192, 255, 255, 255, 255]
+    let fp = FieldPath.init()
+    let br = bloodhound.bits.BitCursor.new(packed)
+    assert (try fp.advance(21, mut br)) is .Err(_)
+    fp.d0 = 3
+    br = bloodhound.bits.BitCursor.new(push_n)
+    assert (try fp.advance(25, mut br)) is .Err(_)
+}
+
+test "packed pushes keep the cursor at the first invalid component" {
+    let bytes: [u8; 2] = [0xFF, 0xFF]
+    for op in [11u32, 12] {
+        let a = bloodhound.bits.BitCursor.new(bytes)
+        let b = a
+        let fast = FieldPath.init()
+        fast.d0 = 2047
+        let slow = fast
+        let f = try fast.advance(op, mut a)
+        let s = try apply_rare_op(op, mut slow, mut b)
+        let .Err(fe) = f else { assert false; return }
+        let .Err(se) = s else { assert false; return }
+        assert fe == se
+        assert fast == slow
+        assert a.bit_pos() == b.bit_pos()
+    }
+}
+
+test "read_op rejects a truncated prefix table without indexing past it" {
+    let base = FieldPathTables.build()
+    base.prefix.clear()
+    let index = FieldPathIndex.basic(base)
+    let bytes: [u8; 2] = [255, 255]
+    let br = bloodhound.bits.BitCursor.new(bytes)
+    let .Err(err) = try read_op(mut br, index) else { assert false; return }
+    assert err == bloodhound.error.parse_err("field_path prefix table truncated")
+}

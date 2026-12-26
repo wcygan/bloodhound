@@ -1,0 +1,144 @@
+namespace cli
+
+// BHND v2 stores the name dictionary immediately before the aligned
+// snapshot section. Compare only the names, excluding alignment bytes.
+priv fn section(data: [u8], dir: bloodhound.cache.CacheDir, i: u64) -> [u8] {
+    let lo = dir.sec_off[i]
+    let hi = if i < 14 { dir.sec_off[i + 1] } else { data.len() }
+    if i == 13 {
+        hi = lo
+        for _ in 0..dir.sec_cnt[i].to_u64() { hi += 4 + std.bytes.load_u32_le(data, hi).to_u64() }
+    }
+    data[lo..hi]
+}
+
+priv fn sweep(data: [u8], workers: u64) -> u64 needs { std.tasks.Tasks, std.sys.Stdio } fails { bloodhound.error.Error } {
+    let prep = bloodhound.demo.prepare_demo_par(data)?
+    let all = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+    let complete = bloodhound.demo.parse_match_with_workers(data, prep, all, .Some(64), Set.new(), 0, std.i32.MAX, workers)?
+    let encoded = bloodhound.cache.encode_match(complete)
+    let dir = bloodhound.cache.parse_dir(encoded.view_of())?
+    // Economy boundaries can intern names even on unsampled ticks. Compare
+    // snapshot IDs and their dictionary under the same interning rules.
+    let no_economy = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL ^ bloodhound.datasets.DS_ECONOMY)
+    let reference = bloodhound.demo.parse_match_with_workers(data, prep, no_economy, .Some(64), Set.new(), 0, std.i32.MAX, workers)?
+    // Derive the lightweight shot records independently from full shots.
+    for shot in mut reference.shots {
+        shot.pitch = .None
+        shot.yaw = .None
+        shot.scoped = .None
+        shot.inaccuracy = .None
+        shot.num_bullets_remaining = .None
+    }
+    let reduced = bloodhound.cache.encode_match(reference)
+    let reduced_dir = bloodhound.cache.parse_dir(reduced.view_of())?
+    // Directory order. Player names and snapshot rows use the same flag.
+    let bits: [u32; 15] = [
+        bloodhound.datasets.DS_ROUNDS, bloodhound.datasets.DS_PLAYERS, bloodhound.datasets.DS_KILLS,
+        bloodhound.datasets.DS_DAMAGES, bloodhound.datasets.DS_BOMB, bloodhound.datasets.DS_BLINDS,
+        bloodhound.datasets.DS_SHOTS, bloodhound.datasets.DS_GRENADES, bloodhound.datasets.DS_FIRES,
+        bloodhound.datasets.DS_SMOKES, bloodhound.datasets.DS_ITEM_EVENTS, bloodhound.datasets.DS_CHAT,
+        bloodhound.datasets.DS_ECONOMY, bloodhound.datasets.DS_SNAPSHOTS, bloodhound.datasets.DS_SNAPSHOTS,
+    ]
+    let modes: Vec<u32> = []
+    for i in 0..14 { modes.push(bits[i]) }
+    modes.push(bloodhound.datasets.DS_SHOTS_LITE)
+    modes.push(bloodhound.datasets.DS_ECONOMY | bloodhound.datasets.DS_SNAPSHOTS)
+    modes.push(bloodhound.datasets.DS_EVENT_DATASETS)
+    modes.push(bloodhound.datasets.DS_PROJECTILES)
+    modes.push(bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_ECONOMY)
+    modes.push(bloodhound.datasets.DS_SHOTS | bloodhound.datasets.DS_KILLS
+        | bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_DAMAGES)
+    modes.push(bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_DAMAGES
+        | bloodhound.datasets.DS_ITEM_EVENTS | bloodhound.datasets.DS_SNAPSHOTS)
+    modes.push(bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_PLAYERS | bloodhound.datasets.DS_EVENT_DATASETS)
+    modes.push(bloodhound.datasets.DS_SHOTS_LITE | bloodhound.datasets.DS_GRENADES | bloodhound.datasets.DS_SNAPSHOTS)
+    let checks = 0u64
+    for b in modes {
+        let m = bloodhound.datasets.DatasetMask.of(b)
+        let selected = bloodhound.demo.parse_match_with_workers(data, prep, m, .Some(64), Set.new(), 0, std.i32.MAX, workers)?
+        let out = bloodhound.cache.encode_match(selected)
+        let s = bloodhound.cache.parse_dir(out.view_of())?
+        for i in 0..bits.len() {
+            let lite = i == 6 && m.has(bloodhound.datasets.DS_SHOTS_LITE) && !m.has(bloodhound.datasets.DS_SHOTS)
+            if !lite && !m.has(bits[i]) { continue }
+            let alternate = lite || (i >= 13 && !m.has(bloodhound.datasets.DS_ECONOMY))
+            let expected = if alternate { reduced_dir } else { dir }
+            let x = section(if alternate { reduced.view_of() } else { encoded.view_of() }, expected, i)
+            let y = section(out.view_of(), s, i)
+            if expected.sec_cnt[i] != s.sec_cnt[i] || x != y {
+                let j = 0u64
+                while j < x.len() && j < y.len() && x[j] == y[j] { j += 1 }
+                std.sys.Stdio.eprintln("mask=${b} sec=${i} rows=${expected.sec_cnt[i]}/${s.sec_cnt[i]} bytes=${x.len()}/${y.len()} at=${j}")
+                fail bloodhound.error.parse_err("projection mismatch")
+            }
+            checks += 1
+        }
+        if b == bloodhound.datasets.DS_CHAT {
+            let chat = bloodhound.demo.parse_match_selective(data, prep, m, .Some(64), Set.new(), 0, std.i32.MAX, workers)?
+            if bloodhound.cache.encode_match(chat) != out { fail bloodhound.error.parse_err("selective chat mismatch") }
+            checks += 1
+        }
+    }
+    // Queries at arbitrary ticks on both sides of segment boundaries.
+    for mode in 0..4 {
+        let choice = Set.new<i32>()
+        let step: Option<i32> = .None
+        let begin = 0i32
+        let end = std.i32.MAX
+        let dt = prep.distinct_ticks.view_of()
+        if mode == 0 {
+            for k in prep.keyframes {
+                if k.tick >= 0 {
+                    let _ = choice.insert(k.tick - 1)
+                    let _ = choice.insert(k.tick)
+                    if k.tick < std.i32.MAX { let _ = choice.insert(k.tick + 1) }
+                }
+            }
+        } else if mode == 1 {
+            if dt.len() > 0 {
+                for k in 1..9 { let _ = choice.insert(dt[(dt.len() - 1) * k / 9]) }
+            }
+        } else if mode == 2 {
+            step = .Some(704)
+            if dt.len() > 0 {
+                begin = dt[dt.len() / 3]
+                end = dt[dt.len() / 2]
+            }
+        } else {
+            if dt.len() > 0 {
+                begin = dt[dt.len() / 2]
+                end = std.num.min(begin, std.i32.MAX - 8) + 8
+            }
+        }
+        // An empty set with no step asks for all ticks. Use a tick outside
+        // the query range if there were no keyframes or sampled positions.
+        if mode < 2 && choice.is_empty() { let _ = choice.insert(-1) }
+        let qm = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
+        let baseline = bloodhound.demo.parse_match_with_workers(data, prep, qm, step, choice, begin, end, workers)?
+        let fast = bloodhound.demo.parse_match_selective(data, prep, qm, step, choice, begin, end, workers)?
+        let a = bloodhound.cache.encode_match(baseline)
+        let b = bloodhound.cache.encode_match(fast)
+        if a.view_of() != b.view_of() {
+            std.sys.Stdio.eprintln("sparse query ${mode} differs")
+            fail bloodhound.error.parse_err("sparse query mismatch")
+        }
+        checks += 1
+    }
+    checks
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: verify-queries <demo.dem>"); return 2 }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+        let res = try sweep(map.view_of(), std.tasks.Tasks.width())
+        if (try std.ReadMap.close(move map)).is_err() { std.sys.Stdio.eprintln("could not close demo"); return 1 }
+        match move res {
+            .Ok(count) => std.sys.Stdio.write_out("checked ${count}\n")?
+            .Err(_) => { std.sys.Stdio.eprintln("query checks failed"); return 1 }
+        }
+        0
+    }
+}

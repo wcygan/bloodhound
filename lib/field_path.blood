@@ -99,8 +99,9 @@ pub fn FieldPath.set(mut fp: FieldPath, i: u8, v: i16) {
 
 @inline(always)
 pub fn FieldPath.inc_at(mut fp: FieldPath, i: u8, delta: i32) fails { bloodhound.error.Error } {
-    let val = fp.get(i).to_i32() + delta
-    let max = COMPONENT_MASKS[i.to_u64()].to_i32()
+    // Check the sum before narrowing, even for a maximum-width PlusN.
+    let val = fp.get(i).to_i64() + delta.to_i64()
+    let max = COMPONENT_MASKS[i.to_u64()].to_i64()
     if val < 0 || val > max {
         fail bloodhound.error.parse_err("field path component out of range")
     }
@@ -181,11 +182,76 @@ pub struct PrefixEntry {
     pub op: u8
 }
 
+// All codes are at most 17 bits. Each unresolved 12-bit prefix selects
+// a small continuation table. Short tails still use the bit-by-bit tree.
+const EXTRA_BITS: u32 = 5
+const EXTRA_SIZE: u64 = 1 << EXTRA_BITS.to_u64()
+
+/// A maximal sequence of positive sibling increments wholly in the prefix.
+/// The count determines the payload size, the delta the final field index.
+@derive(Copy)
+priv struct PlusRun {
+    bits: u8
+    count: u8
+    delta: u8
+    stop: bool
+}
+
+priv fn plus_run(prefix: [PrefixEntry], word: u64) -> PlusRun {
+    let run = PlusRun { bits: 0, count: 0, delta: 0, stop: false }
+    while run.bits < PREFIX_BITS.to_u8() {
+        let entry = prefix[word >> run.bits.to_u64()]
+        if entry.bits == 0 || entry.op > 4 {
+            // Stop if the next code fits, or if we have seen enough
+            // bits to rule out even the longest increment opcode (8 bits).
+            run.stop = run.bits <= 4 || (entry.bits > 0 && run.bits + entry.bits <= PREFIX_BITS.to_u8())
+            break
+        }
+        let bits = run.bits + entry.bits
+        let delta = entry.op + 1
+        if entry.op == 4 {
+            // Only the first two ubitvarfp lengths fit beside PlusN in 12 bits.
+            let v = word >> bits.to_u64()
+            if (v & 1) != 0 {
+                delta = 5 + ((v >> 1) & 3).to_u8()
+                bits += 3
+            } else if (v & 2) != 0 {
+                delta = 5 + ((v >> 2) & 15).to_u8()
+                bits += 6
+            } else { break }
+        }
+        if bits > PREFIX_BITS.to_u8() { break }
+        run.bits = bits
+        run.count += 1
+        run.delta += delta
+    }
+    run
+}
+
 /// Precomputed Huffman tree + 12-bit prefix table.
 pub struct FieldPathTables {
     pub nodes: Vec<HuffNode>
     pub root: i16
     pub prefix: Vec<PrefixEntry>
+}
+
+/// Additional read-only tables shared by the workers in one parse.
+/// Keep the original FieldPathTables representation for library callers.
+pub struct FieldPathIndex {
+    pub tables: view FieldPathTables
+    pub prefix: [PrefixEntry]
+    long_prefix: u64
+    extended: Vec<PrefixEntry>
+    // One load per run. Low bytes are bits consumed, field count, index
+    // delta. The top bit ends a group, including an empty group when a
+    // PlusN argument needs more bits than the prefix contains.
+    plus: Vec<u32>
+}
+
+/// Borrow the compiled runs without exposing mutable table entries.
+@inline(always)
+pub fn FieldPathIndex.increment_runs(index: FieldPathIndex) -> [u32] {
+    index.plus.view_of()
 }
 
 @derive(Copy)
@@ -197,9 +263,7 @@ priv struct HeapNode {
 
 priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
     if a.weight == b.weight {
-        // Match pbdems2 / Valve tie-breaking: larger num pops first when weights tie!
-        // In Rust pbdems2: `if self.weight() == other.weight() { self.num().cmp(&other.num()) }`
-        // Inside a max-heap, larger `num` wins!
+        // Source 2 breaks ties by taking the larger node number first.
         a.num > b.num
     } else {
         a.weight < b.weight
@@ -265,26 +329,71 @@ pub fn FieldPathTables.build() -> FieldPathTables {
 
     let prefix: Vec<PrefixEntry> = Vec.with_capacity(PREFIX_SIZE)
     for p in 0..PREFIX_SIZE {
-        let cur = root
-        let bits: u8 = 0
-        let entry = PrefixEntry { bits: 0, op: 0 }
-        loop {
-            let nd = nodes[cur.to_u64()]
-            if nd.left < 0 {
-                entry = PrefixEntry { bits, op: nd.right.to_u8() }
-                break
-            }
-            if bits >= PREFIX_BITS.to_u8() {
-                break
-            }
-            let bit = (p >> bits.to_u64()) & 1
-            cur = if bit == 0 { nd.left } else { nd.right }
-            bits += 1
-        }
-        prefix.push(entry)
+        prefix.push(code_for(nodes.view_of(), root, p, PREFIX_BITS))
     }
-
     FieldPathTables { nodes, root, prefix }
+}
+
+priv fn code_for(nodes: [HuffNode], root: i16, word: u64, width: u32) -> PrefixEntry {
+    let cur = root
+    let bits = 0u32
+    loop {
+        let node = nodes[cur.to_u64()]
+        if node.left < 0 { return PrefixEntry { bits: bits.to_u8(), op: node.right.to_u8() } }
+        if bits >= width { return PrefixEntry { bits: 0, op: 0 } }
+        cur = if ((word >> bits.to_u64()) & 1) == 0 { node.left } else { node.right }
+        bits += 1
+    }
+}
+
+/// One-off readers can use the original tree without any setup or allocation.
+pub fn FieldPathIndex.basic(tables: FieldPathTables) -> FieldPathIndex {
+    FieldPathIndex { tables, prefix: tables.prefix.view_of(), long_prefix: std.u64.MAX, extended: [], plus: [] }
+}
+
+pub fn FieldPathIndex.build(tables: FieldPathTables) -> FieldPathIndex {
+    let prefix = tables.prefix.view_of()
+    if prefix.len() < PREFIX_SIZE { return FieldPathIndex.basic(tables) }
+    let long_prefix = std.u64.MAX
+    let extended: Vec<PrefixEntry> = []
+    let plus: Vec<u32> = Vec.with_capacity(PREFIX_SIZE)
+    for word in 0..PREFIX_SIZE {
+        // All of the longer Source 2 opcodes share a single prefix. Any
+        // other unresolved code still takes the checked tree path.
+        if prefix[word].bits == 0 && extended.is_empty() {
+            long_prefix = word
+            for suffix in 0..EXTRA_SIZE {
+                let code = word | (suffix << PREFIX_BITS.to_u64())
+                extended.push(code_for(tables.nodes.view_of(), tables.root, code, PREFIX_BITS + EXTRA_BITS))
+            }
+        }
+        let r = plus_run(prefix, word)
+        let stop = if r.stop || r.count == 0 { 1u32 << 31 } else { 0 }
+        plus.push(r.bits.to_u32() | (r.count.to_u32() << 8) | (r.delta.to_u32() << 16) | stop)
+    }
+    FieldPathIndex { tables, prefix, long_prefix, extended, plus }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_op(mut br: bloodhound.bits.BitCursor, index: FieldPathIndex) -> u32 fails { bloodhound.error.Error } {
+    if index.prefix.len() < PREFIX_SIZE {
+        fail bloodhound.error.parse_err("field_path prefix table truncated")
+    }
+    if br.avail < PREFIX_BITS + EXTRA_BITS { br.refill() }
+    if br.avail >= PREFIX_BITS {
+        let word = br.buf & (PREFIX_SIZE - 1)
+        let entry = index.prefix[word]
+        if entry.bits == 0 && br.avail >= PREFIX_BITS + EXTRA_BITS && word == index.long_prefix {
+            let suffix = (br.buf >> PREFIX_BITS.to_u64()) & (EXTRA_SIZE - 1)
+            entry = index.extended[suffix]
+        }
+        if entry.bits != 0 {
+            br.consume_unchecked(entry.bits.to_u32())
+            return entry.op.to_u32()
+        }
+    }
+    read_op_tree(mut br, index.tables)?
 }
 
 @cold
@@ -299,7 +408,17 @@ pub fn read_op_tree(mut br: bloodhound.bits.BitCursor, tables: FieldPathTables) 
     }
 }
 
-@cold
+// A full-width unsigned increment must never become a negative delta.
+priv fn read_unsigned_increment(mut br: bloodhound.bits.BitCursor) -> i32 fails { bloodhound.error.Error } {
+    let value = br.read_ubitvar()?
+    if value > 4095 { fail bloodhound.error.parse_err("field path component out of range") }
+    value.to_i32()
+}
+
+// A 31-bit argument plus its opcode bias can exceed i32.MAX. Wrapped
+// biased values are negative and fail the component checks in inc_at/push.
+@inline(never)
+@overflow(wrap)
 pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCursor) fails { bloodhound.error.Error } {
     match op {
         4 => { fp.inc_last(br.read_ubitvarfp()?.to_i32() + 5)? }
@@ -361,30 +480,30 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCurs
             fp.push(br.read_bits(5)?.to_i32())?
         }
         21 => {
-            fp.inc_last(br.read_ubitvar()?.to_i32() + 2)?
+            fp.inc_last(read_unsigned_increment(mut br)? + 2)?
             fp.push(br.read_ubitvarfp()?.to_i32())?
             fp.push(br.read_ubitvarfp()?.to_i32())?
         }
         22 => {
-            fp.inc_last(br.read_ubitvar()?.to_i32() + 2)?
+            fp.inc_last(read_unsigned_increment(mut br)? + 2)?
             fp.push(br.read_bits(5)?.to_i32())?
             fp.push(br.read_bits(5)?.to_i32())?
         }
         23 => {
-            fp.inc_last(br.read_ubitvar()?.to_i32() + 2)?
+            fp.inc_last(read_unsigned_increment(mut br)? + 2)?
             fp.push(br.read_ubitvarfp()?.to_i32())?
             fp.push(br.read_ubitvarfp()?.to_i32())?
             fp.push(br.read_ubitvarfp()?.to_i32())?
         }
         24 => {
-            fp.inc_last(br.read_ubitvar()?.to_i32() + 2)?
+            fp.inc_last(read_unsigned_increment(mut br)? + 2)?
             fp.push(br.read_bits(5)?.to_i32())?
             fp.push(br.read_bits(5)?.to_i32())?
             fp.push(br.read_bits(5)?.to_i32())?
         }
         25 => {
             let n = br.read_ubitvar()?
-            fp.inc_last(br.read_ubitvar()?.to_i32())?
+            fp.inc_last(read_unsigned_increment(mut br)?)?
             for _ in 0..n {
                 fp.push(br.read_ubitvarfp()?.to_i32())?
             }
@@ -448,6 +567,40 @@ pub fn apply_rare_op(op: u32, mut fp: FieldPath, mut br: bloodhound.bits.BitCurs
     }
 }
 
+/// Apply a non-finish opcode. Both the general reader and the fused
+/// entity decoder use the same step, including the short-input fallback.
+@inline(always)
+@overflow(wrap)
+pub fn FieldPath.advance(
+    mut fp: FieldPath, op: u32, mut br: bloodhound.bits.BitCursor,
+) fails { bloodhound.error.Error } {
+    if op <= 4 {
+        let delta = if op == 4 { br.read_ubitvarfp()?.to_i32() + 5 } else { (op + 1).to_i32() }
+        fp.inc_last(delta)?
+    } else if op == 9 && fp.last == 1 {
+        fp.inc_at(1, br.read_ubitvarfp()?.to_i32())?
+        fp.last = 2
+        fp.d2 = 0
+    } else if op == 30 {
+        let root = fp.d0
+        fp = FieldPath.init()
+        fp.d0 = root
+        fp.inc_at(0, br.read_ubitvarfp()?.to_i32() + 1)?
+    } else if (op == 11 || op == 12) && fp.last == 0 && br.avail >= 8 {
+        let width: u32 = if op == 11 { 3 } else { 4 }
+        let mask: u64 = (1 << width.to_u64()) - 1
+        if (try fp.inc_at(0, (br.buf & mask).to_i32() + 2)) is .Err(err) {
+            br.consume_unchecked(width)
+            fail err
+        }
+        fp.d1 = ((br.buf >> width.to_u64()) & mask).to_i16() + 1
+        fp.last = 1
+        br.consume_unchecked(width * 2)
+    } else {
+        apply_rare_op(op, mut fp, mut br)?
+    }
+}
+
 /// Decode all Huffman field paths for one entity delta into reusable `out`.
 @overflow(wrap)
 pub fn read_field_paths(
@@ -457,97 +610,16 @@ pub fn read_field_paths(
 ) fails { bloodhound.error.Error } {
     out.clear()
     let fp = FieldPath.init()
-    let prefix = tables.prefix.view_of()
-    if prefix.len() < 4096 {
+    if tables.prefix.len() < PREFIX_SIZE {
         fail bloodhound.error.parse_err("field_path prefix table truncated")
     }
-    let p4096 = prefix[0..4096]
-
+    let index = FieldPathIndex.basic(tables)
     loop {
-        if br.avail < PREFIX_BITS {
-            br.refill()
-        }
-        let op: u32 = if br.avail >= PREFIX_BITS {
-            let entry = p4096[br.buf & 4095]
-            if entry.bits != 0 {
-                br.consume_unchecked(entry.bits.to_u32())
-                entry.op.to_u32()
-            } else {
-                read_op_tree(mut br, tables)?
-            }
-        } else {
-            read_op_tree(mut br, tables)?
-        }
-
+        let op = read_op(mut br, index)?
         if op == 39 {
             return
         }
-        // Ultra-fast paths for the top 4 ops (~85% of all CS2 entity delta ops)
-        if op == 0 {
-            if fp.last == 0 {
-                fp.d0 += 1
-                out.push(fp)
-                continue
-            } else if fp.last == 1 {
-                fp.d1 += 1
-                out.push(fp)
-                continue
-            }
-            fp.inc_last(1)?
-        } else if op == 1 {
-            if fp.last == 0 {
-                fp.d0 += 2
-                out.push(fp)
-                continue
-            } else if fp.last == 1 {
-                fp.d1 += 2
-                out.push(fp)
-                continue
-            }
-            fp.inc_last(2)?
-        } else if op == 11 && fp.last == 0 {
-            if br.avail < 6 { br.refill() }
-            if br.avail >= 6 {
-                let raw = br.buf & 63
-                br.consume_unchecked(6)
-                fp.d0 += (raw & 7).to_i16() + 2
-                fp.d1 = ((raw >> 3) & 7).to_i16() + 1
-                fp.last = 1
-                out.push(fp)
-                continue
-            }
-            fp.inc_last(br.read_bits(3)?.to_i32() + 2)?
-            fp.push(br.read_bits(3)?.to_i32() + 1)?
-        } else if op <= 3 {
-            if fp.last == 0 {
-                fp.d0 += (op + 1).to_i16()
-            } else if fp.last == 1 {
-                fp.d1 += (op + 1).to_i16()
-            } else {
-                fp.inc_last((op + 1).to_i32())?
-            }
-        } else if op == 11 {
-            fp.inc_last(br.read_bits(3)?.to_i32() + 2)?
-            fp.push(br.read_bits(3)?.to_i32() + 1)?
-        } else if op == 4 {
-            let delta = br.read_ubitvarfp()?.to_i32() + 5
-            if fp.last == 0 {
-                fp.d0 += delta.to_i16()
-            } else if fp.last == 1 {
-                fp.d1 += delta.to_i16()
-            } else {
-                fp.inc_last(delta)?
-            }
-        } else if op == 8 {
-            fp.inc_last(1)?
-            fp.push(br.read_ubitvarfp()?.to_i32())?
-        } else if op == 29 {
-            fp.pop(fp.last.to_u32())?
-            fp.inc_last(1)?
-        } else {
-            apply_rare_op(op, mut fp, mut br)?
-        }
-
+        fp.advance(op, mut br)?
         if fp.d0 < 0 {
             fail bloodhound.error.parse_err("field path missing root component")
         }

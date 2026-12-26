@@ -1,0 +1,131 @@
+namespace bloodhound.stats_tests
+
+const T: str = "terrorist"
+const CT: str = "counter-terrorist"
+
+priv fn round_at(start: i32, winner: str) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num: start / 100 + 1, start_tick: .Some(start), freeze_end_tick: .Some(start + 5),
+        end_tick: start + 99, official_end_tick: .None, winner: if winner == T { 2 } else { 3 },
+        winner_side: winner.clone(), reason: 0, reason_name: "", is_knife_round: false,
+    }
+}
+
+priv fn kill(tick: i32, attacker: u64, victim: u64, side: str) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(attacker),
+        attacker_name: .None, attacker_side: .Some(side.clone()), attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(victim),
+        victim_name: .None, victim_side: .Some(if side == T { CT } else { T }),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None, assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false, hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn stats(m: bloodhound.datasets.MatchData) -> Vec<bloodhound.stats.PlayerStats> {
+    bloodhound.stats.player_stats(m.kills, m.damages, m.blinds, m.shots, m.rounds, 16, true, 64.0)
+}
+
+test "same-tick kills keep input order for openings, trades and assists" {
+    let m = bloodhound.datasets.MatchData.empty()
+    for r in 0..5 { m.rounds.push(round_at(r.to_i32() * 100, CT)) }
+    m.rounds[0].is_knife_round = true
+    m.kills.push(kill(126, 3, 1, CT))
+    m.kills.push(kill(110, 1, 2, T))
+    m.kills.push(kill(110, 1, 4, T))
+    m.kills.push(kill(127, 3, 5, CT))
+    m.kills.push(kill(210, 1, 1, T))
+    m.kills[4].victim_side = .Some(T)
+    m.kills.push(kill(10, 6, 7, T))  // Knife round
+    m.kills[5].weapon = "knife"
+    m.kills.push(kill(104, 8, 9, T)) // Freeze time
+    // Player 5 is both the recorded assister and an active flash thrower.
+    m.kills[1].assister_steamid = .Some(5)
+    m.kills[1].assister_side = .Some(T)
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 105, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(5),
+        attacker_name: .Some("Flash"), attacker_side: .Some(T), attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(2),
+        victim_name: .None, victim_side: .Some(CT), victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 1.0,
+    })
+
+    let rows = stats(m)
+    assert rows.len() == 5
+    assert rows[0].steamid == 1 && rows[0].opening_kills == 1 && rows[0].multikill_2k == 1
+    assert rows[0].rounds_played == 4 && rows[0].kills == 2 && rows[0].deaths == 2
+    assert rows[0].kast == 75.0
+    // One retaliation exactly 16 ticks later can trade only the first death.
+    assert rows[2].steamid == 2 && rows[2].opening_deaths == 1 && rows[2].traded_deaths == 1
+    assert rows[2].kast == 100.0
+    assert rows[3].steamid == 4 && rows[3].traded_deaths == 0 && rows[3].kast == 75.0
+    assert rows[4].steamid == 5 && rows[4].assists == 1 && rows[4].flash_assists == 1
+    assert rows[4].name == "Flash" && rows[4].kast == 100.0
+}
+
+test "trade windows handle the full signed tick range" {
+    let kills: Vec<bloodhound.datasets.Kill> = [
+        kill(std.i32.MIN, 1, 2, T), kill(std.i32.MAX - 1, 1, 4, T), kill(std.i32.MAX, 3, 1, CT),
+    ]
+    let pairs = bloodhound.datasets.trade_pairs(kills, std.i32.MAX)
+    assert pairs.len() == 1 && pairs[0] == (1, 2)
+}
+
+priv fn shot(tick: i32, sid: u64, side: str) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick, entity_id: .None, entity_serial: .None, steamid: .Some(sid), name: .None,
+        side: .Some(side.clone()), x: .None, y: .None, z: .None, pitch: .None, yaw: .None,
+        weapon: "ak47", scoped: .None, inaccuracy: .None, num_bullets_remaining: .None,
+    }
+}
+
+test "clutch rosters fill sparse observations per half and respect substitutions" {
+    let m = bloodhound.datasets.MatchData.empty()
+    for r in 0..4 { m.rounds.push(round_at(r.to_i32() * 100, if r < 2 { T } else { CT })) }
+    m.kills.push(kill(10, 3, 1, CT))
+    m.kills.push(kill(110, 3, 1, CT))
+    m.kills.push(kill(210, 3, 1, T))
+    // Player 2 is observed only at the edges of the match and switches sides.
+    m.shots.push(shot(8, 2, T))
+    m.shots.push(shot(308, 2, CT))
+    // Player 5 replaces 4 after the first round, then switches with 3.
+    m.shots.push(shot(8, 4, CT))
+    m.shots.push(shot(108, 5, CT))
+    m.shots.push(shot(109, 5, CT))
+    m.shots.push(shot(208, 5, T))
+    let rows = stats(m)
+    assert rows.len() == 3 && rows[2].steamid == 2
+    assert rows[2].clutches_played == 3 && rows[2].clutches_won == 3
+    assert rows[2].clutch_1v2 == 3
+}
+
+priv fn damage(tick: i32, amount: i32, post: i32) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(1),
+        attacker_name: .None, attacker_side: .Some(T), attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(2),
+        victim_name: .None, victim_side: .Some(CT), victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "hegrenade", dmg_health: amount, dmg_armor: 0, hitgroup: 0, hitgroup_name: "",
+        health_pre: 5, health_post: post, armor_pre: 0, armor_post: 0,
+    }
+}
+
+test "damage follows victim health across missing attackers and resets per round" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_at(0, T))
+    m.rounds.push(round_at(100, T))
+    m.damages.push(damage(10, 65, 35))
+    m.damages[0].attacker_steamid = .None
+    m.damages.push(damage(11, 70, 0))   // 35 remaining
+    m.damages.push(damage(12, 10, 0))   // Already dead
+    m.damages.push(damage(110, 120, 0)) // New round, 100 remaining
+    m.damages.push(damage(111, 42, 0))  // Missing victim uses health_pre
+    m.damages[4].victim_steamid = .None
+    let rows = stats(m)
+    assert rows.len() == 1 && rows[0].steamid == 1
+    assert rows[0].utility_damage == 140 && rows[0].adr == 70.0
+}

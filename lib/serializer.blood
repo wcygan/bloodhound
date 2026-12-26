@@ -737,6 +737,8 @@ pub fn Schema.resolve_field_key(s: Schema, ser_name: str, path: str) -> Option<u
 priv fn match_field_prefix(send_node: str, var_name: str, parts: [str]) -> Option<u64> {
     let idx: u64 = 0
     if !send_node.is_empty() {
+        // Reject mismatched roots before allocating a component list.
+        if parts.is_empty() || !send_node.starts_with(parts[0]) { return .None }
         let np = send_node.split(".")
         for i in 0..np.len() {
             if idx >= parts.len() || parts[idx] != np[i] { return .None }

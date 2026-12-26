@@ -1,0 +1,20 @@
+namespace cli
+
+test "benchmark outputs reject input aliases and allow cache replacement" {
+    provide { std.sys.MemFs } {
+        let inputs: [str; 2] = ["/match.dem", "/map.nav"]
+        for input in inputs { std.sys.write_text(input, "input")? }
+        std.sys.Fs.symlink("/match.dem", "/linked.dem")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/map.nav"), std.path.OsPath.from_str("/alias"))?
+        assert !separate_output("/./match.dem", inputs)?
+        assert !separate_output("/linked.dem", inputs)?
+        assert !separate_output("/alias", inputs)?
+        let m = bloodhound.datasets.MatchData.empty()
+        assert separate_output("/out.bhc", inputs)?
+        bloodhound.cache.save_file("/out.bhc", m)?
+        assert separate_output("/out.bhc", inputs)?
+        m.map_name = "replacement"
+        bloodhound.cache.save_file("/out.bhc", m)?
+        assert bloodhound.cache.load_file("/out.bhc")?.map_name == "replacement"
+    }
+}

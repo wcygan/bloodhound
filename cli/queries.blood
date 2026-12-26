@@ -1,0 +1,43 @@
+namespace cli
+
+// The caller sets BLOOD_THREADS to size the pool for both phases. Keep the
+// query separate from preparation so a repeated lookup has a clear cost.
+priv fn run_bench_query(
+    path: str, mode: str, check: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let step: Option<i32> = match mode {
+        "every1" => .Some(1)
+        "every4" => .Some(4)
+        "every64" => .Some(64)
+        "midpoint" | "keyframes" => .None
+        _ => { std.sys.Stdio.eprintln("unknown snapshot query"); return 2 }
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let t0 = std.perf.now_ns()
+    let result = try {
+        let data = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(data)?
+        let t1 = std.perf.now_ns()
+        let ticks = Set.new<i32>()
+        if mode == "midpoint" && !prep.distinct_ticks.is_empty() {
+            let _ = ticks.insert(prep.distinct_ticks[prep.distinct_ticks.len() / 2])
+        }
+        if mode == "keyframes" {
+            for keyframe in prep.keyframes { let _ = ticks.insert(keyframe.tick) }
+        }
+        // No interval and an empty set normally select all ticks.
+        if step.is_none() && ticks.is_empty() { let _ = ticks.insert(-1) }
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
+        let m = bloodhound.demo.parse_match_selective(
+            data, prep, mask, step, ticks, 0, std.i32.MAX, std.tasks.Tasks.width(),
+        )?
+        (move m, t1, std.perf.now_ns())
+    }
+    if !close_demo(move map) { return 1 }
+    let .Ok((m, t1, t2)) = move result else { std.sys.Stdio.eprintln("snapshot query failed"); return 1 }
+    if check is .Some(dest) { bloodhound.cache.save_file(dest, m)? }
+    std.sys.Stdio.write_out("query_prepare: ${fmt_ms(t1 - t0)} ms\n")?
+    std.sys.Stdio.write_out("query_${mode}: ${fmt_ms(t2 - t1)} ms (rows=${m.snapshots.len()})\n")?
+    std.sys.Stdio.write_out("query_total: ${fmt_ms(t2 - t0)} ms\n")?
+    0
+}

@@ -1,15 +1,20 @@
 namespace bloodhound.cache
 
-// Fast binary columnar `.bhc` match cache format (`BHND` v2).
-// Includes a fixed 264-byte O(1) section directory header and fixed-stride
-// 112-byte snapshot records so `CacheView` can mmap and query numeric columns
-// directly in < 0.2 ms with zero string cloning, while `load_file` materializes
-// full `MatchData` in ~2–3 ms.
+// The BHND v2 directory indexes 15 sections. Snapshots have a fixed stride
+// for random access through CacheView. Other records use variable-length
+// strings and one-byte option tags.
 
 const CACHE_MAGIC: [u8; 4] = b"BHND"
 const CACHE_VERSION: u32 = 2
 const HEADER_BYTES: u64 = 264
 pub const SNAP_RECORD_BYTES: u64 = 112
+
+// A block of 128 packed records occupies 14 KiB.
+const SNAP_BLOCK_ROWS: u64 = 128
+
+// tick, three option tags, grenade_type length, and a fixed numeric tail.
+const GRENADE_TAIL_BYTES: u64 = 28
+const GRENADE_MIN_BYTES: u64 = 4 + 3 + 4 + GRENADE_TAIL_BYTES
 
 const SEC_ROUNDS: u64 = 0
 const SEC_PLAYERS: u64 = 1
@@ -28,30 +33,22 @@ const SEC_NAMES: u64 = 13
 const SEC_SNAPS: u64 = 14
 const NUM_SECTIONS: u64 = 15
 
-priv fn put_u8(mut b: std.bytes.Bytes, v: u8) { b.push_byte(v) }
+// Minimum encoded row sizes in directory order. Each absent option or
+// boolean costs one byte. Each empty string still has a four-byte length.
+const MIN_ROW_BYTES: [u64; 14] = [
+    28, 4, 60, 56, 16, 24, 21, // rounds through shots
+    GRENADE_MIN_BYTES, 35, 31, 23, 11, 20, 4, // grenades through names
+]
+
 priv fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }
-priv fn put_u16(mut b: std.bytes.Bytes, v: u16) { b.push_u16_le(v) }
 priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
 priv fn put_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.to_u32()) }
 priv fn put_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
 priv fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
 
-priv fn write_u32_at(mut dst: [u8], off: u64, v: u32) {
-    dst[off] = (v & 0xFF).to_u8()
-    dst[off + 1] = ((v >> 8) & 0xFF).to_u8()
-    dst[off + 2] = ((v >> 16) & 0xFF).to_u8()
-    dst[off + 3] = ((v >> 24) & 0xFF).to_u8()
-}
-
-priv fn write_u64_at(mut dst: [u8], off: u64, v: u64) {
-    write_u32_at(mut dst, off, (v & 0xFFFF_FFFF).to_u32())
-    write_u32_at(mut dst, off + 4, (v >> 32).to_u32())
-}
-
 priv fn put_str(mut b: std.bytes.Bytes, s: str) {
-    let bs: [u8] = s
-    b.push_u32_le(bs.len().to_u32())
-    b.push_bytes(bs)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
 }
 
 priv fn put_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
@@ -102,8 +99,11 @@ priv struct CacheReader {
     pos: u64
 }
 
-priv fn CacheReader.new(data: [u8]) -> CacheReader { CacheReader { data, pos: 0 } }
-priv fn CacheReader.at(data: [u8], pos: u64) -> CacheReader { CacheReader { data, pos } }
+// Give each reader exactly its section. A corrupt count or string length
+// must never consume records from the following section.
+priv fn CacheReader.section(data: [u8], dir: CacheDir, section: u64) -> CacheReader {
+    CacheReader { data: data[dir.sec_off[section]..dir.sec_off[section + 1]], pos: 0 }
+}
 
 @inline(always)
 priv fn CacheReader.need(r: CacheReader, n: u64) fails { bloodhound.error.Error } {
@@ -118,14 +118,6 @@ priv fn CacheReader.u8(mut r: CacheReader) -> u8 fails { bloodhound.error.Error 
 @inline(always)
 priv fn CacheReader.bool(mut r: CacheReader) -> bool fails { bloodhound.error.Error } {
     r.u8()? != 0
-}
-
-@inline(always)
-priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { bloodhound.error.Error } {
-    r.need(2)?
-    let v = r.data[r.pos].to_u16() | (r.data[r.pos + 1].to_u16() << 8)
-    r.pos += 2
-    v
 }
 
 @inline(always)
@@ -148,6 +140,7 @@ priv fn CacheReader.f32(mut r: CacheReader) -> f32 fails { bloodhound.error.Erro
     std.f32.from_bits(r.u32()?)
 }
 
+@inline(always)
 priv fn CacheReader.str(mut r: CacheReader) -> str fails { bloodhound.error.Error } {
     let n = r.u32()?.to_u64()
     r.need(n)?
@@ -156,6 +149,7 @@ priv fn CacheReader.str(mut r: CacheReader) -> str fails { bloodhound.error.Erro
     s
 }
 
+@inline(always)
 priv fn CacheReader.opt_str(mut r: CacheReader) -> Option<str> fails { bloodhound.error.Error } {
     if r.u8()? != 0 { .Some(r.str()?) } else { .None }
 }
@@ -180,51 +174,120 @@ priv fn CacheReader.opt_bool(mut r: CacheReader) -> Option<bool> fails { bloodho
     if r.u8()? != 0 { .Some(r.bool()?) } else { .None }
 }
 
-/// Read one fixed-width 112-byte snapshot record directly from raw bytes (zero allocations).
+// Check the whole row once. Inlining lets each projection load just the
+// columns it uses without maintaining a second set of byte offsets.
 @inline(always)
-@overflow(wrap)
 priv fn read_snap_record(data: [u8], off: u64) -> bloodhound.datasets.PlayerTick {
-    let flags = data[off + 12]
-    let side = data[off + 13]
-    let status_bits = data[off + 14].to_u16() | (data[off + 15].to_u16() << 8)
-    let name_idx = data[off + 100].to_u16() | (data[off + 101].to_u16() << 8)
+    let row = data[off..off + SNAP_RECORD_BYTES]
+    let flags = row[12]
+    let side = row[13]
+    let status_bits = std.bytes.load_u16_le(row, 14)
+    let name_idx = std.bytes.load_u16_le(row, 100)
     bloodhound.datasets.PlayerTick {
-        tick: std.bytes.load_u32_le(data, off).to_i32(),
-        steamid: std.bytes.load_u64_le(data, off + 4),
+        tick: std.bytes.load_u32_le(row, 0).to_i32(),
+        steamid: std.bytes.load_u64_le(row, 4),
         has_steamid: (flags & 1) != 0,
         side,
         has_pos: (flags & 2) != 0,
-        x: std.f32.from_bits(std.bytes.load_u32_le(data, off + 16)),
-        y: std.f32.from_bits(std.bytes.load_u32_le(data, off + 20)),
-        z: std.f32.from_bits(std.bytes.load_u32_le(data, off + 24)),
+        x: std.f32.from_bits(std.bytes.load_u32_le(row, 16)),
+        y: std.f32.from_bits(std.bytes.load_u32_le(row, 20)),
+        z: std.f32.from_bits(std.bytes.load_u32_le(row, 24)),
         has_vel: (flags & 4) != 0,
-        vx: std.f32.from_bits(std.bytes.load_u32_le(data, off + 28)),
-        vy: std.f32.from_bits(std.bytes.load_u32_le(data, off + 32)),
-        vz: std.f32.from_bits(std.bytes.load_u32_le(data, off + 36)),
-        velocity: std.f32.from_bits(std.bytes.load_u32_le(data, off + 40)),
-        pitch: std.f32.from_bits(std.bytes.load_u32_le(data, off + 44)),
-        yaw: std.f32.from_bits(std.bytes.load_u32_le(data, off + 48)),
-        health: std.bytes.load_u32_le(data, off + 52).to_i32(),
-        armor: std.bytes.load_u32_le(data, off + 56).to_i32(),
-        equipment_value: std.bytes.load_u32_le(data, off + 60).to_i32(),
-        equipment_value_round_start: std.bytes.load_u32_le(data, off + 64).to_i32(),
-        money: std.bytes.load_u32_le(data, off + 68).to_i32(),
-        active_weapon: data[off + 72],
-        primary_weapon: data[off + 73],
-        secondary_weapon: data[off + 74],
-        he_grenades: std.bytes.load_u32_le(data, off + 76).to_i32(),
-        flashbangs: std.bytes.load_u32_le(data, off + 80).to_i32(),
-        smoke_grenades: std.bytes.load_u32_le(data, off + 84).to_i32(),
-        fire_grenades: std.bytes.load_u32_le(data, off + 88).to_i32(),
-        decoy_grenades: std.bytes.load_u32_le(data, off + 92).to_i32(),
+        vx: std.f32.from_bits(std.bytes.load_u32_le(row, 28)),
+        vy: std.f32.from_bits(std.bytes.load_u32_le(row, 32)),
+        vz: std.f32.from_bits(std.bytes.load_u32_le(row, 36)),
+        velocity: std.f32.from_bits(std.bytes.load_u32_le(row, 40)),
+        pitch: std.f32.from_bits(std.bytes.load_u32_le(row, 44)),
+        yaw: std.f32.from_bits(std.bytes.load_u32_le(row, 48)),
+        health: std.bytes.load_u32_le(row, 52).to_i32(),
+        armor: std.bytes.load_u32_le(row, 56).to_i32(),
+        equipment_value: std.bytes.load_u32_le(row, 60).to_i32(),
+        equipment_value_round_start: std.bytes.load_u32_le(row, 64).to_i32(),
+        money: std.bytes.load_u32_le(row, 68).to_i32(),
+        active_weapon: row[72],
+        primary_weapon: row[73],
+        secondary_weapon: row[74],
+        he_grenades: std.bytes.load_u32_le(row, 76).to_i32(),
+        flashbangs: std.bytes.load_u32_le(row, 80).to_i32(),
+        smoke_grenades: std.bytes.load_u32_le(row, 84).to_i32(),
+        fire_grenades: std.bytes.load_u32_le(row, 88).to_i32(),
+        decoy_grenades: std.bytes.load_u32_le(row, 92).to_i32(),
         status_bits,
-        flash_duration: std.f32.from_bits(std.bytes.load_u32_le(data, off + 96)),
+        flash_duration: std.f32.from_bits(std.bytes.load_u32_le(row, 96)),
         name_idx,
-        inventory_mask: std.bytes.load_u64_le(data, off + 104),
+        inventory_mask: std.bytes.load_u64_le(row, 104),
     }
 }
 
-/// Parsed O(1) section directory of a `.bloodhound` v2 file.
+// Transpose blocks of packed rows into columns. Limit each pass to a few
+// output streams while the source rows are still hot in cache.
+priv fn read_snapshots(data: [u8], n: u64) -> bloodhound.datasets.PlayerTickSoA {
+    let out = bloodhound.datasets.PlayerTickSoA.with_capacity(n)
+    let lo: u64 = 0
+    while lo < n {
+        let hi = std.num.min(lo + SNAP_BLOCK_ROWS, n)
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.tick.push(s.tick)
+            out.steamid.push(s.steamid)
+            out.has_steamid.push(s.has_steamid)
+            out.side.push(s.side)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.has_pos.push(s.has_pos)
+            out.x.push(s.x)
+            out.y.push(s.y)
+            out.z.push(s.z)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.has_vel.push(s.has_vel)
+            out.vx.push(s.vx)
+            out.vy.push(s.vy)
+            out.vz.push(s.vz)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.velocity.push(s.velocity)
+            out.pitch.push(s.pitch)
+            out.yaw.push(s.yaw)
+            out.health.push(s.health)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.armor.push(s.armor)
+            out.equipment_value.push(s.equipment_value)
+            out.equipment_value_round_start.push(s.equipment_value_round_start)
+            out.money.push(s.money)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.active_weapon.push(s.active_weapon)
+            out.primary_weapon.push(s.primary_weapon)
+            out.secondary_weapon.push(s.secondary_weapon)
+            out.status_bits.push(s.status_bits)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.he_grenades.push(s.he_grenades)
+            out.flashbangs.push(s.flashbangs)
+            out.smoke_grenades.push(s.smoke_grenades)
+            out.fire_grenades.push(s.fire_grenades)
+            out.decoy_grenades.push(s.decoy_grenades)
+        }
+        for i in lo..hi {
+            let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
+            out.flash_duration.push(s.flash_duration)
+            out.name_idx.push(s.name_idx)
+            out.inventory_mask.push(s.inventory_mask)
+        }
+        lo = hi
+    }
+    out
+}
+
+/// Parsed O(1) section directory of a `.bhc` v2 file.
 @derive(Copy)
 pub struct CacheDir {
     pub tickrate: f32
@@ -250,26 +313,37 @@ pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
     let tickrate = std.f32.from_bits(std.bytes.load_u32_le(data, 8))
     let map_name_len = std.bytes.load_u32_le(data, 12).to_u64()
     let map_name_off = std.bytes.load_u64_le(data, 16)
-    if map_name_off + map_name_len > data.len() {
+    if map_name_off < HEADER_BYTES || map_name_off > data.len() || map_name_len > data.len() - map_name_off {
         fail bloodhound.error.parse_err("cache: map name out of range")
     }
     let sec_off: [u64; 15] = [0; 15]
     let sec_cnt: [u32; 15] = [0; 15]
+    let previous = map_name_off + map_name_len
     for s in 0..NUM_SECTIONS {
         let h = 24 + s * 16
         sec_off[s] = std.bytes.load_u64_le(data, h)
         sec_cnt[s] = std.bytes.load_u32_le(data, h + 8)
+        if sec_off[s] < previous || sec_off[s] > data.len() {
+            fail bloodhound.error.parse_err("cache: section offset out of range")
+        }
+        previous = sec_off[s]
     }
-    let snap_end = sec_off[SEC_SNAPS] + sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES
-    if snap_end > data.len() {
+    // Bound counts before exposing them through CacheView or reserving
+    // storage. Section readers still check the variable-length payloads.
+    for s in 0..SEC_SNAPS {
+        if sec_cnt[s].to_u64() * MIN_ROW_BYTES[s] > sec_off[s + 1] - sec_off[s] {
+            fail bloodhound.error.parse_err("cache: section truncated")
+        }
+    }
+    if sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES > data.len() - sec_off[SEC_SNAPS] {
         fail bloodhound.error.parse_err("cache: snapshots section truncated")
     }
     CacheDir { tickrate, map_name_off, map_name_len, sec_off, sec_cnt }
 }
 
-/// Zero-copy mmap view over a `.bloodhound` v2 cache file.
-/// Opening reads only the 264-byte header (~20 µs, 0 allocations). Numeric snapshot
-/// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
+/// Zero-copy mmap view over a `.bhc` v2 cache file.
+/// Opening reads only the 264-byte header. Numeric snapshot columns can be
+/// queried directly via `snapshot_at(i)` without cloning any strings.
 pub linear struct CacheView {
     map: std.ReadMap
     pub dir: CacheDir
@@ -318,20 +392,33 @@ pub fn CacheView.snapshot_at(v: CacheView, i: u64) -> bloodhound.datasets.Player
     read_snap_record(v.map.view_of(), off)
 }
 
-/// Zero-copy scan over all snapshots in mmap (no string clones, no intermediate MatchData).
-pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
-    let d = v.map.view_of()
-    let base = v.dir.sec_off[SEC_SNAPS]
-    let n = v.dir.sec_cnt[SEC_SNAPS].to_u64()
-    let alive: u64 = 0
-    let acc: f64 = 0.0
+@inline(always)
+priv fn sum_positions(rows: [u8], n: u64, mut alive: u64, mut acc: f64) {
     for i in 0..n {
-        let s = read_snap_record(d, base + i * SNAP_RECORD_BYTES)
+        let s = read_snap_record(rows, i * SNAP_RECORD_BYTES)
         if s.health > 0 && s.has_pos {
             alive += 1
             acc += s.x.to_f64() + s.y.to_f64() + s.z.to_f64()
         }
     }
+}
+
+/// Zero-copy scan over all snapshots in mmap (no string clones, no intermediate MatchData).
+pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
+    let d = v.map.view_of()
+    let base = v.dir.sec_off[SEC_SNAPS]
+    let n = v.dir.sec_cnt[SEC_SNAPS].to_u64()
+    let rows = d[base..base + n * SNAP_RECORD_BYTES]
+    let alive: u64 = 0
+    let acc: f64 = 0.0
+    // A fixed inner loop lets the compiler overlap four independent row
+    // loads. The accumulator still visits every live position in file order.
+    let full = n / 4
+    let stride = 4 * SNAP_RECORD_BYTES
+    for i in 0..full {
+        sum_positions(rows[i * stride..(i + 1) * stride], 4, mut alive, mut acc)
+    }
+    sum_positions(rows[full * stride..], n % 4, mut alive, mut acc)
     (alive, acc)
 }
 
@@ -340,10 +427,139 @@ pub fn CacheView.decode_all(v: CacheView) -> bloodhound.datasets.MatchData fails
     decode_match(v.map.view_of())?
 }
 
-/// Encode `MatchData` into a compact binary `.bloodhound` v2 buffer with O(1) section directory.
+@inline(always)
+priv fn put_str_at(mut out: [u8], off: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let end = off + bs.len() + 4
+    std.bytes.store_u32_le_slice(mut out, off, bs.len().to_u32())
+    let _ = std.slice.copy_bytes(mut out[off + 4..end], bs)
+    end
+}
+
+priv fn grenade_bytes(rows: [bloodhound.datasets.Grenade]) -> u64 {
+    let size = rows.len() * GRENADE_MIN_BYTES
+    for i in 0..rows.len() {
+        let g = rows[i]
+        size += g.grenade_type.len()
+        if g.thrower_name is .Some(n) { size += 4 + n.len() }
+        if g.thrower_side is .Some(side) { size += 4 + side.len() }
+        if g.thrower_steamid.is_some() { size += 8 }
+    }
+    size
+}
+
+@inline(always)
+priv fn write_grenade_tail(mut tail: [u8], g: bloodhound.datasets.Grenade) {
+    std.bytes.store_u32_le_slice(mut tail, 0, g.entity_id.to_u32())
+    std.bytes.store_u32_le_slice(mut tail, 4, g.entity_serial)
+    std.bytes.store_u32_le_slice(mut tail, 8, std.f32.to_bits(g.x))
+    std.bytes.store_u32_le_slice(mut tail, 12, std.f32.to_bits(g.y))
+    std.bytes.store_u32_le_slice(mut tail, 16, std.f32.to_bits(g.z))
+    std.bytes.store_u32_le_slice(mut tail, 20, g.start_tick.to_u32())
+    std.bytes.store_u32_le_slice(mut tail, 24, g.end_tick.to_u32())
+}
+
+// The caller supplies a zeroed region of exactly grenade_bytes(rows) bytes.
+// Absent option tags stay zero, and the tail uses seven unaligned stores.
+priv fn write_grenades(mut dst: [u8], rows: [bloodhound.datasets.Grenade]) {
+    let pos: u64 = 0
+    for i in 0..rows.len() {
+        let g = rows[i]
+        std.bytes.store_u32_le_slice(mut dst, pos, g.tick.to_u32())
+        pos += 4
+        if g.thrower_name is .Some(n) {
+            dst[pos] = 1
+            pos = put_str_at(mut dst, pos + 1, n)
+        } else {
+            pos += 1
+        }
+        if g.thrower_steamid is .Some(id) {
+            dst[pos] = 1
+            std.bytes.store_u64_le_slice(mut dst, pos + 1, id)
+            pos += 9
+        } else {
+            pos += 1
+        }
+        if g.thrower_side is .Some(side) {
+            dst[pos] = 1
+            pos = put_str_at(mut dst, pos + 1, side)
+        } else {
+            pos += 1
+        }
+        pos = put_str_at(mut dst, pos, g.grenade_type)
+        write_grenade_tail(mut dst[pos..pos + GRENADE_TAIL_BYTES], g)
+        pos += GRENADE_TAIL_BYTES
+    }
+}
+
+// Reverse the transpose in the same block order. The two packed u32
+// stores at 72 and 100 also zero the format's reserved bytes.
+priv fn write_snapshots(mut bytes: [u8], snaps: bloodhound.datasets.PlayerTickSoA) {
+    let sv = snaps.view_of()
+    let ns = snaps.len()
+    let lo: u64 = 0
+    while lo < ns {
+        let hi = std.num.min(lo + SNAP_BLOCK_ROWS, ns)
+        for i in lo..hi {
+            let off = i * SNAP_RECORD_BYTES
+            let tags: u32 = (if sv.has_steamid[i] { 1 } else { 0 })
+                | (if sv.has_pos[i] { 2 } else { 0 })
+                | (if sv.has_vel[i] { 4 } else { 0 })
+                | (sv.side[i].to_u32() << 8) | (sv.status_bits[i].to_u32() << 16)
+            std.bytes.store_u32_le_slice(mut bytes, off, sv.tick[i].to_u32())
+            std.bytes.store_u64_le_slice(mut bytes, off + 4, sv.steamid[i])
+            std.bytes.store_u32_le_slice(mut bytes, off + 12, tags)
+            std.bytes.store_u32_le_slice(mut bytes, off + 16, std.f32.to_bits(sv.x[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 20, std.f32.to_bits(sv.y[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 24, std.f32.to_bits(sv.z[i]))
+        }
+        for i in lo..hi {
+            let off = i * SNAP_RECORD_BYTES
+            std.bytes.store_u32_le_slice(mut bytes, off + 28, std.f32.to_bits(sv.vx[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 32, std.f32.to_bits(sv.vy[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 36, std.f32.to_bits(sv.vz[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 40, std.f32.to_bits(sv.velocity[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 44, std.f32.to_bits(sv.pitch[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 48, std.f32.to_bits(sv.yaw[i]))
+        }
+        for i in lo..hi {
+            let off = i * SNAP_RECORD_BYTES
+            let weapons = sv.active_weapon[i].to_u32()
+                | (sv.primary_weapon[i].to_u32() << 8) | (sv.secondary_weapon[i].to_u32() << 16)
+            std.bytes.store_u32_le_slice(mut bytes, off + 52, sv.health[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 56, sv.armor[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 60, sv.equipment_value[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 64, sv.equipment_value_round_start[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 68, sv.money[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 72, weapons)
+        }
+        for i in lo..hi {
+            let off = i * SNAP_RECORD_BYTES
+            std.bytes.store_u32_le_slice(mut bytes, off + 76, sv.he_grenades[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 80, sv.flashbangs[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 84, sv.smoke_grenades[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 88, sv.fire_grenades[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 92, sv.decoy_grenades[i].to_u32())
+            std.bytes.store_u32_le_slice(mut bytes, off + 96, std.f32.to_bits(sv.flash_duration[i]))
+            std.bytes.store_u32_le_slice(mut bytes, off + 100, sv.name_idx[i].to_u32())
+            std.bytes.store_u64_le_slice(mut bytes, off + 104, sv.inventory_mask[i])
+        }
+        lo = hi
+    }
+}
+
+/// Encode `MatchData` into a compact binary `.bhc` v2 buffer with O(1) section directory.
 pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(4 * 1024 * 1024)
-    // Reserve fixed 264-byte header (patched at end)
+    // Size the two largest sections exactly. Use a capacity hint for
+    // the other rows and let the buffer grow for longer strings.
+    let grenade_size = grenade_bytes(m.grenades.view_of())
+    let snap_size = m.snapshots.len() * SNAP_RECORD_BYTES
+    let capacity = HEADER_BYTES + m.map_name.len() + 7 + grenade_size + snap_size
+        + (m.shots.len() + m.item_events.len()) * 128
+        + (m.kills.len() + m.damages.len() + m.blinds.len()) * 224
+        + (m.players.len() + m.rounds.len() + m.bomb.len() + m.fires.len()
+            + m.smokes.len() + m.chat.len() + m.round_economy.len() + m.player_names.len()) * 96
+    let b = std.bytes.Bytes.with_capacity(capacity)
     b.resize(HEADER_BYTES, 0)
 
     let sec_off: [u64; 15] = [0; 15]
@@ -454,14 +670,8 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     // 7. Grenades
     sec_off[SEC_GRENADES] = b.len()
     sec_cnt[SEC_GRENADES] = m.grenades.len().to_u32()
-    for i in 0..m.grenades.len() {
-        let g = m.grenades[i]
-        put_i32(mut b, g.tick); put_opt_str(mut b, g.thrower_name); put_opt_u64(mut b, g.thrower_steamid)
-        put_opt_str(mut b, g.thrower_side); put_str(mut b, g.grenade_type)
-        put_i32(mut b, g.entity_id); put_u32(mut b, g.entity_serial)
-        put_f32(mut b, g.x); put_f32(mut b, g.y); put_f32(mut b, g.z)
-        put_i32(mut b, g.start_tick); put_i32(mut b, g.end_tick)
-    }
+    b.resize(b.len() + grenade_size, 0)
+    write_grenades(mut b.slice_mut(sec_off[SEC_GRENADES], b.len()), m.grenades.view_of())
 
     // 8. Fires
     sec_off[SEC_FIRES] = b.len()
@@ -521,76 +731,67 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
         put_str(mut b, m.player_names[i])
     }
 
-    // 14. Snapshots (fixed-width 112-byte packed records for O(1) zero-copy mmap reads!)
+    // 14. Fixed-stride snapshots, aligned to eight bytes.
     let pad = (8 - (b.len() & 7)) & 7
-    for _ in 0..pad { b.push_byte(0) }
-    sec_off[SEC_SNAPS] = b.len()
-    let sv = m.snapshots.view_of()
-    let ns = m.snapshots.len()
-    sec_cnt[SEC_SNAPS] = ns.to_u32()
-    for i in 0..ns {
-        let flags: u8 = (if sv.has_steamid[i] { 1 } else { 0 })
-            | (if sv.has_pos[i] { 2 } else { 0 })
-            | (if sv.has_vel[i] { 4 } else { 0 })
-        put_i32(mut b, sv.tick[i])                        // 0..4
-        put_u64(mut b, sv.steamid[i])                     // 4..12
-        put_u8(mut b, flags)                              // 12
-        put_u8(mut b, sv.side[i])                         // 13
-        put_u16(mut b, sv.status_bits[i])                 // 14..16
-        put_f32(mut b, sv.x[i])                           // 16..20
-        put_f32(mut b, sv.y[i])                           // 20..24
-        put_f32(mut b, sv.z[i])                           // 24..28
-        put_f32(mut b, sv.vx[i])                          // 28..32
-        put_f32(mut b, sv.vy[i])                          // 32..36
-        put_f32(mut b, sv.vz[i])                          // 36..40
-        put_f32(mut b, sv.velocity[i])                    // 40..44
-        put_f32(mut b, sv.pitch[i])                       // 44..48
-        put_f32(mut b, sv.yaw[i])                         // 48..52
-        put_i32(mut b, sv.health[i])                      // 52..56
-        put_i32(mut b, sv.armor[i])                       // 56..60
-        put_i32(mut b, sv.equipment_value[i])             // 60..64
-        put_i32(mut b, sv.equipment_value_round_start[i]) // 64..68
-        put_i32(mut b, sv.money[i])                       // 68..72
-        put_u8(mut b, sv.active_weapon[i])                // 72
-        put_u8(mut b, sv.primary_weapon[i])               // 73
-        put_u8(mut b, sv.secondary_weapon[i])             // 74
-        put_u8(mut b, 0)                                  // 75 pad
-        put_i32(mut b, sv.he_grenades[i])                 // 76..80
-        put_i32(mut b, sv.flashbangs[i])                  // 80..84
-        put_i32(mut b, sv.smoke_grenades[i])              // 84..88
-        put_i32(mut b, sv.fire_grenades[i])               // 88..92
-        put_i32(mut b, sv.decoy_grenades[i])              // 92..96
-        put_f32(mut b, sv.flash_duration[i])              // 96..100
-        put_u16(mut b, sv.name_idx[i])                    // 100..102
-        put_u16(mut b, 0)                                 // 102..104 pad
-        put_u64(mut b, sv.inventory_mask[i])              // 104..112
-    }
+    sec_off[SEC_SNAPS] = b.len() + pad
+    sec_cnt[SEC_SNAPS] = m.snapshots.len().to_u32()
+    b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
+    write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
 
-    // Patch 264-byte header directory in place
+    // Patch the directory after all sections have been written.
     let hdr = b.slice_mut(0, HEADER_BYTES)
     for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
-    write_u32_at(mut hdr, 4, CACHE_VERSION)
-    write_u32_at(mut hdr, 8, std.f32.to_bits(m.tickrate))
-    write_u32_at(mut hdr, 12, map_name_len)
-    write_u64_at(mut hdr, 16, map_name_off)
+    std.bytes.store_u32_le_slice(mut hdr, 4, CACHE_VERSION)
+    std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(m.tickrate))
+    std.bytes.store_u32_le_slice(mut hdr, 12, map_name_len)
+    std.bytes.store_u64_le_slice(mut hdr, 16, map_name_off)
     for s in 0..NUM_SECTIONS {
         let h = 24 + s * 16
-        write_u64_at(mut hdr, h, sec_off[s])
-        write_u32_at(mut hdr, h + 8, sec_cnt[s])
-        write_u32_at(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
+        std.bytes.store_u64_le_slice(mut hdr, h, sec_off[s])
+        std.bytes.store_u32_le_slice(mut hdr, h + 8, sec_cnt[s])
+        std.bytes.store_u32_le_slice(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
     }
 
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Decode a `.bloodhound` v2 binary buffer into full `MatchData`.
+@inline(never)
+priv fn read_grenades(data: [u8], dir: CacheDir) -> Vec<bloodhound.datasets.Grenade> fails { bloodhound.error.Error } {
+    let r = CacheReader.section(data, dir, SEC_GRENADES)
+    let ng = dir.sec_cnt[SEC_GRENADES].to_u64()
+    let rows: Vec<bloodhound.datasets.Grenade> = Vec.with_capacity(ng)
+    for _ in 0..ng {
+        let tick = r.i32()?
+        let thrower_name = r.opt_str()?
+        let thrower_steamid = r.opt_u64()?
+        let thrower_side = r.opt_str()?
+        let grenade_type = r.str()?
+        r.need(GRENADE_TAIL_BYTES)?
+        let tail = r.data[r.pos..r.pos + GRENADE_TAIL_BYTES]
+        r.pos += GRENADE_TAIL_BYTES
+        rows.push(bloodhound.datasets.Grenade {
+            tick, thrower_name, thrower_steamid, thrower_side, grenade_type,
+            entity_id: std.bytes.load_u32_le(tail, 0).to_i32(),
+            entity_serial: std.bytes.load_u32_le(tail, 4),
+            x: std.f32.from_bits(std.bytes.load_u32_le(tail, 8)),
+            y: std.f32.from_bits(std.bytes.load_u32_le(tail, 12)),
+            z: std.f32.from_bits(std.bytes.load_u32_le(tail, 16)),
+            start_tick: std.bytes.load_u32_le(tail, 20).to_i32(),
+            end_tick: std.bytes.load_u32_le(tail, 24).to_i32(),
+        })
+    }
+    rows
+}
+
+/// Decode a `.bhc` v2 binary buffer into full `MatchData`.
 pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     let dir = parse_dir(data)?
     let out = bloodhound.datasets.MatchData.empty()
     out.map_name = std.text.from_utf8_lossy(data[dir.map_name_off..dir.map_name_off + dir.map_name_len])
     out.tickrate = dir.tickrate
 
-    let r = CacheReader.at(data, dir.sec_off[SEC_ROUNDS])
+    let r = CacheReader.section(data, dir, SEC_ROUNDS)
+    out.rounds.reserve(dir.sec_cnt[SEC_ROUNDS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_ROUNDS].to_u64() {
         out.rounds.push(bloodhound.datasets.Round {
             round_num: r.i32()?, start_tick: r.opt_i32()?, freeze_end_tick: r.opt_i32()?,
@@ -600,14 +801,16 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_PLAYERS])
+    r = CacheReader.section(data, dir, SEC_PLAYERS)
+    out.players.reserve(dir.sec_cnt[SEC_PLAYERS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_PLAYERS].to_u64() {
         out.players.push(bloodhound.datasets.Player {
             steamid: r.opt_u64()?, name: r.opt_str()?, side: r.opt_str()?, team_clan_name: r.opt_str()?,
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_KILLS])
+    r = CacheReader.section(data, dir, SEC_KILLS)
+    out.kills.reserve(dir.sec_cnt[SEC_KILLS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_KILLS].to_u64() {
         out.kills.push(bloodhound.datasets.Kill {
             tick: r.i32()?,
@@ -628,7 +831,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_DAMAGES])
+    r = CacheReader.section(data, dir, SEC_DAMAGES)
+    out.damages.reserve(dir.sec_cnt[SEC_DAMAGES].to_u64())
     for _ in 0..dir.sec_cnt[SEC_DAMAGES].to_u64() {
         out.damages.push(bloodhound.datasets.Damage {
             tick: r.i32()?,
@@ -644,7 +848,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_BOMB])
+    r = CacheReader.section(data, dir, SEC_BOMB)
+    out.bomb.reserve(dir.sec_cnt[SEC_BOMB].to_u64())
     for _ in 0..dir.sec_cnt[SEC_BOMB].to_u64() {
         out.bomb.push(bloodhound.datasets.BombEvent {
             tick: r.i32()?, event: r.str()?,
@@ -654,7 +859,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_BLINDS])
+    r = CacheReader.section(data, dir, SEC_BLINDS)
+    out.blinds.reserve(dir.sec_cnt[SEC_BLINDS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_BLINDS].to_u64() {
         out.blinds.push(bloodhound.datasets.Blind {
             tick: r.i32()?,
@@ -668,7 +874,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_SHOTS])
+    r = CacheReader.section(data, dir, SEC_SHOTS)
+    out.shots.reserve(dir.sec_cnt[SEC_SHOTS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_SHOTS].to_u64() {
         out.shots.push(bloodhound.datasets.Shot {
             tick: r.i32()?,
@@ -680,20 +887,10 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_GRENADES])
-    let ng = dir.sec_cnt[SEC_GRENADES].to_u64()
-    out.grenades.reserve(ng)
-    for _ in 0..ng {
-        out.grenades.push(bloodhound.datasets.Grenade {
-            tick: r.i32()?, thrower_name: r.opt_str()?, thrower_steamid: r.opt_u64()?,
-            thrower_side: r.opt_str()?, grenade_type: r.str()?,
-            entity_id: r.i32()?, entity_serial: r.u32()?,
-            x: r.f32()?, y: r.f32()?, z: r.f32()?,
-            start_tick: r.i32()?, end_tick: r.i32()?,
-        })
-    }
+    out.grenades = read_grenades(data, dir)?
 
-    r = CacheReader.at(data, dir.sec_off[SEC_FIRES])
+    r = CacheReader.section(data, dir, SEC_FIRES)
+    out.fires.reserve(dir.sec_cnt[SEC_FIRES].to_u64())
     for _ in 0..dir.sec_cnt[SEC_FIRES].to_u64() {
         out.fires.push(bloodhound.datasets.Fire {
             start_tick: r.i32()?, end_tick: r.i32()?,
@@ -703,7 +900,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_SMOKES])
+    r = CacheReader.section(data, dir, SEC_SMOKES)
+    out.smokes.reserve(dir.sec_cnt[SEC_SMOKES].to_u64())
     for _ in 0..dir.sec_cnt[SEC_SMOKES].to_u64() {
         out.smokes.push(bloodhound.datasets.Smoke {
             start_tick: r.i32()?, end_tick: r.i32()?,
@@ -713,7 +911,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_ITEMS])
+    r = CacheReader.section(data, dir, SEC_ITEMS)
+    out.item_events.reserve(dir.sec_cnt[SEC_ITEMS].to_u64())
     for _ in 0..dir.sec_cnt[SEC_ITEMS].to_u64() {
         out.item_events.push(bloodhound.datasets.ItemEvent {
             tick: r.i32()?, entity_id: r.opt_i32()?, entity_serial: r.opt_u32()?,
@@ -723,7 +922,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_CHAT])
+    r = CacheReader.section(data, dir, SEC_CHAT)
+    out.chat.reserve(dir.sec_cnt[SEC_CHAT].to_u64())
     for _ in 0..dir.sec_cnt[SEC_CHAT].to_u64() {
         out.chat.push(bloodhound.datasets.ChatMessage {
             tick: r.i32()?, entity_index: r.opt_i32()?, name: r.opt_str()?,
@@ -731,7 +931,8 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_ECON])
+    r = CacheReader.section(data, dir, SEC_ECON)
+    out.round_economy.reserve(dir.sec_cnt[SEC_ECON].to_u64())
     for _ in 0..dir.sec_cnt[SEC_ECON].to_u64() {
         out.round_economy.push(bloodhound.datasets.RoundEconomy {
             round_num: r.i32()?, side: r.str()?, equipment_value: r.i32()?,
@@ -739,16 +940,15 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         })
     }
 
-    r = CacheReader.at(data, dir.sec_off[SEC_NAMES])
+    r = CacheReader.section(data, dir, SEC_NAMES)
+    out.player_names.reserve(dir.sec_cnt[SEC_NAMES].to_u64())
     for _ in 0..dir.sec_cnt[SEC_NAMES].to_u64() {
         out.player_names.push(r.str()?)
     }
 
     let snap_base = dir.sec_off[SEC_SNAPS]
     let nsnap = dir.sec_cnt[SEC_SNAPS].to_u64()
-    for i in 0..nsnap {
-        out.snapshots.push(read_snap_record(data, snap_base + i * SNAP_RECORD_BYTES))
-    }
+    out.snapshots = read_snapshots(data[snap_base..snap_base + nsnap * SNAP_RECORD_BYTES], nsnap)
 
     out
 }

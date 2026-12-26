@@ -1,0 +1,18 @@
+namespace bloodhound.serializer
+
+test "send node prefix checks preserve dotted field boundaries" {
+    let schema = Schema.empty()
+    let spec = DecoderSpec.scalar(DEC_BOOL)
+    let fields: Vec<SerField> = [
+        SerField { var_name: "x", send_node: "position.detail", spec, child_ser: -1 },
+        SerField { var_name: "x", send_node: "pos.detail", spec, child_ser: -1 },
+        SerField { var_name: "x", send_node: "", spec, child_ser: -1 },
+    ]
+    schema.serializers.push(Serializer { name: "test", fields: move fields })
+    schema.ser_by_name.insert("test", 0)
+    assert schema.resolve_field_key("test", "position.detail.x") == .Some(0)
+    assert schema.resolve_field_key("test", "pos.detail.x") == .Some(1)
+    assert schema.resolve_field_key("test", "x") == .Some(2)
+    assert schema.resolve_field_key("test", "p.detail.x").is_none()
+    assert schema.resolve_field_key("test", "position.x").is_none()
+}

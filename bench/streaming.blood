@@ -1,0 +1,74 @@
+namespace cli
+
+const CHUNK: u64 = 524_288
+const PAGE_STEP: u64 = 16_384
+
+// Four independent reductions avoid serializing all loads behind one XOR.
+@inline(never)
+priv fn checksum(data: [u8]) -> u64 {
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    let d: u64 = 0
+    let i = 0u64
+    while i + 32 <= data.len() {
+        a ^= std.bytes.load_u64_le(data, i)
+        b ^= std.bytes.load_u64_le(data, i + 8)
+        c ^= std.bytes.load_u64_le(data, i + 16)
+        d ^= std.bytes.load_u64_le(data, i + 24)
+        i += 32
+    }
+    while i < data.len() {
+        a ^= data[i].to_u64() << ((i & 7) * 8)
+        i += 1
+    }
+    a ^ b ^ c ^ d
+}
+
+priv fn probe(data: [u8]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let offsets: Vec<u64> = []
+    for i in 0..((data.len() + CHUNK - 1) / CHUNK) { offsets.push(i * CHUNK) }
+    let start = std.perf.now_ns()
+    let pages = std.tasks.par_map_dynamic(offsets.view_of(), 1, { off =>
+        let byte = 0u8
+        let i = off
+        while i < std.num.min(off + CHUNK, data.len()) {
+            byte ^= data[i]
+            i += PAGE_STEP
+        }
+        byte
+    })
+    let first = std.perf.now_ns() - start
+    let check = 0u8
+    for v in pages { check ^= v }
+    let pos = 0u64
+    while pos < data.len() { check ^= data[pos]; pos += PAGE_STEP }
+    if check != 0 { std.sys.Stdio.eprintln("page probes differ"); return 1 }
+    std.sys.Stdio.write_out("bytes=${data.len()} first_touch_ns=${first}\n")?
+
+    for pass in 0..16 {
+        let t0 = std.perf.now_ns()
+        let serial = checksum(data)
+        let t1 = std.perf.now_ns()
+        let chunks = std.tasks.par_map_dynamic(offsets.view_of(), 1, { off =>
+            checksum(data[off..std.num.min(off + CHUNK, data.len())])
+        })
+        let total: u64 = 0
+        for v in chunks { total ^= v }
+        let t2 = std.perf.now_ns()
+        if serial != total { std.sys.Stdio.eprintln("streaming checksums differ"); return 1 }
+        std.sys.Stdio.write_out("pass=${pass} serial_ns=${t1 - t0} parallel_ns=${t2 - t1}\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: streaming <file>"); return 2 }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+        let res = try probe(map.view_of())
+        if (try std.ReadMap.close(move map)).is_err() { std.sys.Stdio.eprintln("could not close file"); return 1 }
+        match res { .Ok(status) => status, .Err(e) => fail e }
+    }
+}

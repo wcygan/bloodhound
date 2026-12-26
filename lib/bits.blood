@@ -155,6 +155,17 @@ pub fn BitCursor.skip_bits(mut c: BitCursor, n: u64) fails { bloodhound.error.Er
         }
         return
     }
+    // Jump past the buffered bits and load directly at the destination.
+    // Keep the eighth byte in reserve, just as refill() does.
+    let extra = n - c.avail.to_u64()
+    let dest = c.byte_pos + (extra >> 3)
+    if dest + 8 <= c.data.len() {
+        let shift = extra & 7
+        c.buf = std.bytes.load_u64_le(c.data, dest) >> shift
+        c.byte_pos = dest + 7
+        c.avail = 56 - shift.to_u32()
+        return
+    }
     c.skip_bits_slow(n)?
 }
 
@@ -197,7 +208,7 @@ pub fn BitCursor.read_f32(mut c: BitCursor) -> f32 fails { bloodhound.error.Erro
     std.f32.from_bits(c.read_bits(32)?.to_u32())
 }
 
-/// Copy `dst.len()` bytes from the bitstream using 64-bit word loads/stores when unaligned.
+/// Copy whole bytes, combining adjacent source bytes when the cursor is unaligned.
 @overflow(wrap)
 pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { bloodhound.error.Error } {
     let len = dst.len()
@@ -210,105 +221,62 @@ pub fn BitCursor.read_bytes_into(mut c: BitCursor, mut dst: [u8]) fails { bloodh
     let byte_off = start_bit >> 3
     let shift = (start_bit & 7).to_u32()
     if shift == 0 {
-        let src = c.data[byte_off..byte_off + len]
-        let i: u64 = 0
-        while i + 8 <= len {
-            let w = std.bytes.load_u64_le(src, i)
-            dst[i] = w.to_u8()
-            dst[i + 1] = (w >> 8).to_u8()
-            dst[i + 2] = (w >> 16).to_u8()
-            dst[i + 3] = (w >> 24).to_u8()
-            dst[i + 4] = (w >> 32).to_u8()
-            dst[i + 5] = (w >> 40).to_u8()
-            dst[i + 6] = (w >> 48).to_u8()
-            dst[i + 7] = (w >> 56).to_u8()
-            i += 8
-        }
-        while i < len {
-            dst[i] = src[i]
-            i += 1
-        }
+        let _ = std.slice.copy_bytes(mut dst, c.data[byte_off..byte_off + len])
     } else {
+        // Two overlapping vector loads provide each byte and its carry bits.
         let src = c.data[byte_off..byte_off + len + 1]
-        let rshift = shift.to_u64()
-        let lshift = 64 - rshift
-        let i: u64 = 0
-        while i + 8 <= len {
-            let w0 = std.bytes.load_u64_le(src, i)
-            let next_b = src[i + 8].to_u64()
-            let w = (w0 >> rshift) | (next_b << lshift)
-            dst[i] = w.to_u8()
-            dst[i + 1] = (w >> 8).to_u8()
-            dst[i + 2] = (w >> 16).to_u8()
-            dst[i + 3] = (w >> 24).to_u8()
-            dst[i + 4] = (w >> 32).to_u8()
-            dst[i + 5] = (w >> 40).to_u8()
-            dst[i + 6] = (w >> 48).to_u8()
-            dst[i + 7] = (w >> 56).to_u8()
-            i += 8
+        let i = 0u64
+        if len >= 64 {
+            let rs = std.simd.u8x64.splat(shift.to_u8())
+            let ls = std.simd.u8x64.splat((8 - shift).to_u8())
+            let last = len - 64
+            while i < last {
+                let lo = std.simd.u8x64.load(src, i)
+                let hi = std.simd.u8x64.load(src, i + 1)
+                std.simd.u8x64.store((lo >> rs) | (hi << ls), mut dst, i)
+                i += 64
+            }
+            let lo = std.simd.u8x64.load(src, last)
+            let hi = std.simd.u8x64.load(src, last + 1)
+            std.simd.u8x64.store((lo >> rs) | (hi << ls), mut dst, last)
+            i = len
+        } else {
+            let rs = std.simd.u8x16.splat(shift.to_u8())
+            let ls = std.simd.u8x16.splat((8 - shift).to_u8())
+            while i + 16 <= len {
+                let lo = std.simd.u8x16.load(src, i)
+                let hi = std.simd.u8x16.load(src, i + 1)
+                std.simd.u8x16.store((lo >> rs) | (hi << ls), mut dst, i)
+                i += 16
+            }
+            // Overlap the final vector to avoid a scalar tail.
+            if len >= 16 && i < len {
+                i = len - 16
+                let lo = std.simd.u8x16.load(src, i)
+                let hi = std.simd.u8x16.load(src, i + 1)
+                std.simd.u8x16.store((lo >> rs) | (hi << ls), mut dst, i)
+                i = len
+            }
         }
-        let rs8 = shift.to_u8()
-        let ls8 = (8 - shift).to_u8()
         while i < len {
-            dst[i] = (src[i] >> rs8) | (src[i + 1] << ls8)
+            dst[i] = (src[i] >> shift.to_u8()) | (src[i + 1] << (8 - shift).to_u8())
             i += 1
         }
     }
     c.skip_bits(len << 3)?
 }
 
-/// Ultra-fast 64-bit word copy from bitstream into a `std.bytes.Bytes` scratch buffer.
-/// Uses `load_u64_le` + `put_u64_le` (1 load + 1 shift-extract + 1 64-bit store per 8 bytes!).
+/// Reuse and grow the scratch buffer only as needed.
+@inline(always)
 @overflow(wrap)
 pub fn BitCursor.read_bytes_into_buf(mut c: BitCursor, len: u64, mut dst: std.bytes.Bytes) fails { bloodhound.error.Error } {
-    if len == 0 { return }
-    let rem_bytes = c.bits_remaining() >> 3
-    if len > rem_bytes {
-        fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
-    }
-    if dst.len() < len {
+    if len > dst.len() {
+        if len > (c.bits_remaining() >> 3) {
+            fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
+        }
         dst.resize(len, 0)
     }
-    let start_bit = c.bit_pos()
-    let byte_off = start_bit >> 3
-    let shift = (start_bit & 7).to_u32()
-    if shift == 0 {
-        dst.copy_from_slice(0, c.data, byte_off, len)
-    } else {
-        let src = c.data[byte_off..byte_off + len + 1]
-        let rshift = shift.to_u64()
-        let lshift = 64 - rshift
-        let i: u64 = 0
-        if len >= 16 {
-            let w0 = std.bytes.load_u64_le(src, 0)
-            while i + 16 <= len {
-                let w1 = std.bytes.load_u64_le(src, i + 8)
-                dst.put_u64_le(i, (w0 >> rshift) | (w1 << lshift))
-                w0 = w1
-                i += 8
-            }
-            let next_b = src[i + 8].to_u64()
-            dst.put_u64_le(i, (w0 >> rshift) | (next_b << lshift))
-            i += 8
-        } else if len >= 8 {
-            let w0 = std.bytes.load_u64_le(src, 0)
-            let next_b = src[8].to_u64()
-            dst.put_u64_le(0, (w0 >> rshift) | (next_b << lshift))
-            i = 8
-        }
-        if i < len {
-            let tail = dst.slice_mut(i, len)
-            let rs8 = shift.to_u8()
-            let ls8 = (8 - shift).to_u8()
-            let k: u64 = 0
-            while i < len {
-                tail[k] = (src[i] >> rs8) | (src[i + 1] << ls8)
-                i += 1
-                k += 1
-            }
-        }
-    }
-    c.skip_bits(len << 3)?
+    c.read_bytes_into(mut dst.slice_mut(0, len))?
 }
 
 /// Zero-copy slice when byte-aligned; returns `.None` if unaligned.
@@ -317,7 +285,7 @@ pub fn BitCursor.try_borrow_bytes(mut c: BitCursor, len: u64) -> Option<[u8]> fa
     let start_bit = c.bit_pos()
     if (start_bit & 7) != 0 { return .None }
     let byte_off = start_bit >> 3
-    if byte_off + len > c.data.len() {
+    if byte_off > c.data.len() || len > c.data.len() - byte_off {
         fail bloodhound.error.Error.Overflow { needed: len << 3, available: c.bits_remaining() }
     }
     c.skip_bits(len << 3)?
@@ -678,11 +646,18 @@ pub fn ByteCursor.read_f32_le(mut c: ByteCursor) -> f32 fails { bloodhound.error
     std.f32.from_bits(c.read_u32_le()?)
 }
 
+// A caller can set pos directly. Validate it before subtracting it from
+// the length, and check the span before computing its end.
 @inline(always)
-pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { bloodhound.error.Error } {
-    if c.pos + n > c.data.len() {
+priv fn ByteCursor.require_span(c: ByteCursor, n: u64) fails { bloodhound.error.Error } {
+    if c.pos > c.data.len() || n > c.remaining() {
         fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
     }
+}
+
+@inline(always)
+pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { bloodhound.error.Error } {
+    c.require_span(n)?
     let out = c.data[c.pos..c.pos + n]
     c.pos += n
     out
@@ -690,9 +665,7 @@ pub fn ByteCursor.read_bytes(mut c: ByteCursor, n: u64) -> [u8] fails { bloodhou
 
 @inline(always)
 pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { bloodhound.error.Error } {
-    if c.pos + n > c.data.len() {
-        fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
-    }
+    c.require_span(n)?
     let start = c.pos
     c.pos += n
     (start, start + n)
@@ -700,21 +673,24 @@ pub fn ByteCursor.read_span(mut c: ByteCursor, n: u64) -> (u64, u64) fails { blo
 
 @inline(always)
 pub fn ByteCursor.skip(mut c: ByteCursor, n: u64) fails { bloodhound.error.Error } {
-    if c.pos + n > c.data.len() {
-        fail bloodhound.error.Error.Overflow { needed: n << 3, available: c.remaining() << 3 }
-    }
+    c.require_span(n)?
     c.pos += n
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn ByteCursor.read_uvarint64(mut c: ByteCursor) -> u64 fails { bloodhound.error.Error } {
-    // Fast single-byte path covers >85% of protobuf tags & small ints.
+    // Most protobuf tags and message lengths take one or two bytes.
     if c.pos < c.data.len() {
         let b0 = c.data[c.pos]
         if (b0 & 0x80) == 0 {
             c.pos += 1
             return b0.to_u64()
+        }
+        if c.pos + 1 < c.data.len() && c.data[c.pos + 1] < 128 {
+            let b1 = c.data[c.pos + 1]
+            c.pos += 2
+            return (b0 & 127).to_u64() | (b1.to_u64() << 7)
         }
     }
     c.read_uvarint64_slow()?
