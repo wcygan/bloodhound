@@ -25,7 +25,7 @@ uvx awpy get tris
 
 ### 1. Symmetrical Non-PGO Benchmark (Default)
 
-Builds `bloodhound` with `blood build --opt 3 --lto thin` and `awpy-oracle` with `cargo build --release`:
+Builds `bloodhound` with `blood build cli.main --opt 3 --lto thin` and `awpy-oracle` with `cargo build --release`:
 
 ```bash
 ./bench/run.sh /path/to/match.dem /path/to/de_mirage.nav /path/to/de_mirage.mesh 5

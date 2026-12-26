@@ -73,7 +73,7 @@ This is a store-backed Blood package (`.blood/` auto-syncs disk edits). Use `blo
   (`blood-lint.json` intentionally allows `unwired_export` for library APIs.)
 - **Release binary build:**
   ```sh
-  blood build --opt 3 --lto thin -o ./bloodhound
+  blood build cli.main --opt 3 --lto thin -o ./bloodhound
   ```
 - **CLI subcommands:**
   ```sh

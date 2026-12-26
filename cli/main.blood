@@ -1,4 +1,4 @@
-namespace bloodhound
+namespace cli
 
 priv fn fmt_ms(ns: u64) -> str {
     let us = ns / 1000

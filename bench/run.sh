@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # Defaults:
 #   - Symmetrical non-PGO release builds:
-#       bloodhound:      blood build --opt 3 --lto thin
+#       bloodhound:      blood build cli.main --opt 3 --lto thin
 #       awpy-oracle: cargo build --release
 #   - Pass --native to also enable RUSTFLAGS="-C target-cpu=native" for awpy-oracle.
 #   - Pass --pgo-train <other.dem> <other.nav> <other.mesh> to test cross-demo PGO
@@ -110,7 +110,7 @@ fi
 BLOODHOUND_BIN="$WORK/bloodhound"
 if [[ -n "$PGO_DEM" ]]; then
   mkdir -p "$WORK/pgo"
-  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/bloodhound-gen")
+  (cd "$ROOT" && blood build cli.main --opt 3 --lto thin --pgo "generate=$WORK/pgo" -o "$WORK/pgo/bloodhound-gen")
   "$WORK/pgo/bloodhound-gen" bench "$PGO_DEM" "$CORES" 1 >/dev/null
   "$WORK/pgo/bloodhound-gen" bench-spatial "$PGO_DEM" "$PGO_NAV" "$PGO_MESH" >/dev/null
   if command -v xcrun >/dev/null 2>&1; then
@@ -118,9 +118,9 @@ if [[ -n "$PGO_DEM" ]]; then
   else
     llvm-profdata merge -o "$WORK/pgo/bloodhound.profdata" "$WORK/pgo"/*.profraw
   fi
-  (cd "$ROOT" && blood build --opt 3 --lto thin --pgo "use=$WORK/pgo/bloodhound.profdata" -o "$BLOODHOUND_BIN")
+  (cd "$ROOT" && blood build cli.main --opt 3 --lto thin --pgo "use=$WORK/pgo/bloodhound.profdata" -o "$BLOODHOUND_BIN")
 else
-  (cd "$ROOT" && blood build --opt 3 --lto thin -o "$BLOODHOUND_BIN")
+  (cd "$ROOT" && blood build cli.main --opt 3 --lto thin -o "$BLOODHOUND_BIN")
 fi
 echo "Built: bloodhound ($(ls -lh "$BLOODHOUND_BIN" | awk '{print $5}')) & awpy-oracle (native=$USE_NATIVE)"
 echo

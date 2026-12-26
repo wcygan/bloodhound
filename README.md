@@ -107,7 +107,7 @@ With **cross-demo PGO** (trained strictly on Nuke, benchmarked on Mirage), cold 
 ```bash
 # Build & verify
 blood check && blood test && blood lint
-blood build --opt 3 --lto thin -o ./bloodhound
+blood build cli.main --opt 3 --lto thin -o ./bloodhound
 
 # Parse a CS2 demo (18 workers, 3 iterations)
 ./bloodhound bench path/to/match.dem 18 3
