@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodhound-cs2"
+version = "0.1.0"
+description = "Fast Python bindings for Bloodhound for CS2 (Counter-Strike 2 demo parser and spatial engine)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+pyarrow = ["pyarrow>=14.0"]
+polars = ["polars>=1.0"]
+all = ["pyarrow>=14.0", "polars>=1.0"]
+dev = ["pytest>=8.0", "pyarrow>=14.0", "polars>=1.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

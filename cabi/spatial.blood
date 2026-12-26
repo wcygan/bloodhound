@@ -1,0 +1,327 @@
+namespace cabi
+
+priv fn parse_observers_json(raw: [u8]) -> Vec<bloodhound.map_control.Observer> fails { std.json.Bad } {
+    let out: Vec<bloodhound.map_control.Observer> = []
+    if raw.len() == 0 { return out }
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(el) = c.next_elem()? else { break }
+        let x = el.f64_or("x", 0.0)?.to_f32()
+        let y = el.f64_or("y", 0.0)?.to_f32()
+        let z = el.f64_or("z", 0.0)?.to_f32()
+        let team_s = el.str_or("team", "ct")?
+        let team = if team_s == "t" || team_s == "terrorist" || team_s == "T" {
+            bloodhound.map_control.Team.T
+        } else {
+            bloodhound.map_control.Team.Ct
+        }
+        let crouched = el.bool_or("crouched", false)?
+        let blind = el.bool_or("blind", false)?
+        let yaw: Option<f32> = match el.opt_f64("yaw")? {
+            .Some(v) => .Some(v.to_f32())
+            .None => .None
+        }
+        out.push(bloodhound.map_control.Observer {
+            pos: [x, y, z], team, crouched, blind, yaw,
+        })
+    }
+    out
+}
+
+priv fn parse_occluders_json(raw: [u8]) -> Vec<bloodhound.map_control.Occluder> fails { std.json.Bad } {
+    let out: Vec<bloodhound.map_control.Occluder> = []
+    if raw.len() == 0 { return out }
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(el) = c.next_elem()? else { break }
+        let x = el.f64_or("x", 0.0)?.to_f32()
+        let y = el.f64_or("y", 0.0)?.to_f32()
+        let z = el.f64_or("z", 0.0)?.to_f32()
+        let r = el.f64_or("radius", 144.0)?.to_f32()
+        out.push(bloodhound.map_control.Occluder {
+            center: [x, y, z], radius: r,
+        })
+    }
+    out
+}
+
+priv fn map_control_to_json(mc: bloodhound.map_control.MapControl) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ct_fraction\":${mc.ct_fraction},\"t_fraction\":${mc.t_fraction},\"contested_fraction\":${mc.contested_fraction},\"neutral_fraction\":${mc.neutral_fraction},\"net_control\":${mc.net_control},\"areas\":[")
+    for i in 0..mc.areas.len() {
+        if i > 0 { b.push_byte(',') }
+        let a = mc.areas[i]
+        b.push_str("{\"area_id\":${a.area_id},\"control\":\"${a.control.as_str()}\",\"ct\":")
+        b.push_str(if a.ct { "true" } else { "false" })
+        b.push_str(",\"t\":")
+        b.push_str(if a.t { "true" } else { "false" })
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b
+}
+
+@export("bh_nav_info_json")
+pub fn bh_nav_info_json(
+    nav_path: [u8],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let path_s = match (try std.text.from_utf8_slice(nav_path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 nav path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let nav_res = try bloodhound.nav.Nav.from_file(path_s)
+        match move nav_res {
+            .Ok(nav) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"area_count\":${nav.area_count()}}")
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .Err(e) => {
+                set_err("failed to load nav: ${e}")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_nav_find_areas")
+pub fn bh_nav_find_areas(
+    nav_path: [u8],
+    coords_xyz: [f32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (coords_xyz.len() % 3) != 0 {
+            set_err("coords_xyz length must be a multiple of 3")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(nav_path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 nav path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let nav_res = try bloodhound.nav.Nav.from_file(path_s)
+        let nav = match move nav_res {
+            .Ok(n) => move n
+            .Err(e) => {
+                set_err("failed to load nav: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let n_pts = coords_xyz.len() / 3
+        let pts: Vec<[f32; 3]> = Vec.with_capacity(n_pts)
+        for i in 0..n_pts {
+            pts.push([coords_xyz[i * 3], coords_xyz[i * 3 + 1], coords_xyz[i * 3 + 2]])
+        }
+        let found = nav.find_areas_par(pts.view_of())
+        let out = std.bytes.Bytes.with_capacity(n_pts * 4)
+        for i in 0..found.len() {
+            match found[i] {
+                .Some(id) => out.push_u32_le(id)
+                .None => out.push_u32_le(0xFFFFFFFF)
+            }
+        }
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}
+
+@export("bh_nav_find_path")
+pub fn bh_nav_find_path(
+    nav_path: [u8],
+    start_area: u32,
+    end_area: u32,
+    weight_mode: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let path_s = match (try std.text.from_utf8_slice(nav_path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 nav path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let nav_res = try bloodhound.nav.Nav.from_file(path_s)
+        let nav = match move nav_res {
+            .Ok(n) => move n
+            .Err(e) => {
+                set_err("failed to load nav: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let weight = if weight_mode == 0 {
+            bloodhound.nav.PathWeight.Hops
+        } else if weight_mode == 1 {
+            bloodhound.nav.PathWeight.Distance
+        } else if weight_mode == 2 {
+            bloodhound.nav.PathWeight.Size
+        } else {
+            bloodhound.nav.PathWeight.TravelTime
+        }
+        let path = nav.find_path(start_area, end_area, weight)
+        let out = std.bytes.Bytes.with_capacity(path.len() * 4)
+        for i in 0..path.len() { out.push_u32_le(path[i]) }
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}
+
+@export("bh_mesh_occluded_batch")
+pub fn bh_mesh_occluded_batch(
+    mesh_path: [u8],
+    segments_xyz: [f32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (segments_xyz.len() % 6) != 0 {
+            set_err("segments_xyz length must be a multiple of 6")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(mesh_path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 mesh path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let mesh_res = try bloodhound.geometry.VisibilityMesh.from_file_par(path_s)
+        let mesh = match move mesh_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to load mesh: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let n_rays = segments_xyz.len() / 6
+        let starts: Vec<[f32; 3]> = Vec.with_capacity(n_rays)
+        let ends: Vec<[f32; 3]> = Vec.with_capacity(n_rays)
+        let occ: Vec<bool> = Vec.with_capacity(n_rays)
+        for i in 0..n_rays {
+            starts.push([segments_xyz[i * 6], segments_xyz[i * 6 + 1], segments_xyz[i * 6 + 2]])
+            ends.push([segments_xyz[i * 6 + 3], segments_xyz[i * 6 + 4], segments_xyz[i * 6 + 5]])
+            occ.push(false)
+        }
+        mesh.occluded_into_par(starts.view_of(), ends.view_of(), mut occ.items.slice_mut(0, n_rays))
+        let out = std.bytes.Bytes.with_capacity(n_rays)
+        for i in 0..n_rays {
+            out.push_byte(if occ[i] { 1 } else { 0 })
+        }
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}
+
+@export("bh_map_control_json")
+pub fn bh_map_control_json(
+    nav_path: [u8],
+    mesh_path: [u8],
+    mode: u32,
+    observers_json: [u8],
+    occluders_json: [u8],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let nav_s = match (try std.text.from_utf8_slice(nav_path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 nav path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let obs = match (try parse_observers_json(observers_json)) {
+            .Ok(v) => move v
+            .Err(_) => {
+                set_err("invalid observers_json")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let occ = match (try parse_occluders_json(occluders_json)) {
+            .Ok(v) => move v
+            .Err(_) => {
+                set_err("invalid occluders_json")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let nav_res = try bloodhound.nav.Nav.from_file(nav_s)
+        let nav = match move nav_res {
+            .Ok(n) => move n
+            .Err(e) => {
+                set_err("failed to load nav: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let params = bloodhound.map_control.Params.default()
+        let mc = if mode == 2 {
+            bloodhound.map_control.reachability_control(nav, obs.view_of(), occ.view_of(), params)
+        } else {
+            let mesh_s = match (try std.text.from_utf8_slice(mesh_path)) {
+                .Ok(s) => s
+                .Err(_) => {
+                    set_err("invalid UTF-8 mesh path")
+                    out_status = -1
+                    return std.ffi.MutPtr.null()
+                }
+            }
+            let mesh_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mesh_s)
+            let mesh = match move mesh_res {
+                .Ok(m) => move m
+                .Err(e) => {
+                    set_err("failed to load mesh: ${e}")
+                    out_status = -1
+                    return std.ffi.MutPtr.null()
+                }
+            }
+            if mode == 1 {
+                bloodhound.map_control.vision_control(nav, mesh, obs.view_of(), occ.view_of(), params)
+            } else {
+                bloodhound.map_control.raycast_control(nav, mesh, obs.view_of(), occ.view_of(), params)
+            }
+        }
+        let out = map_control_to_json(mc)
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}

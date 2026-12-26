@@ -1,0 +1,14 @@
+Package {
+    name: "cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodhound", source: .Path { path: "../lib" } }
+        Dep { name: "export", source: .Path { path: "../export" } }
+    ]
+    ffi: Ffi {
+        symbols: ["malloc", "free", "memcpy", "bh_*"]
+        common: Link {
+            c_sources: ["bh_tls.c"]
+        }
+    }
+}
