@@ -1062,13 +1062,42 @@ priv struct PawnPrefix {
     fields: [FastField; 6]
 }
 
+// An entry proves that a complete field list, including Finish, has
+// no watched fields for this class. The length delimits the values,
+// which may differ on every packet.
+@derive(Copy)
+priv struct PawnSkip {
+    first: u64
+    last: u64
+    first_mask: u64
+    last_mask: u64
+    class_id: u32
+    length: u32
+}
+
+priv struct PawnPaths {
+    prefixes: Vec<PawnPrefix>
+    skips: [PawnSkip; 8]
+}
+
+priv fn empty_pawn_paths() -> PawnPaths {
+    let empty = PawnSkip { first: 0, last: 0, first_mask: 0, last_mask: 0, class_id: 0, length: 0 }
+    PawnPaths { prefixes: [], skips: [empty; 8] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pawn_skip_slot(first: u64, length: u64) -> u64 {
+    (((first & 0xFFFF_FFFF) ^ length) * 0x9E3779B97F4A7C15) >> 61
+}
+
 /// Segment-local scratch tied to one immutable plan and schema. Even a
 /// baseline update cannot change which fields are watched in this segment.
 pub struct SegmentDecoder {
     compiled: view CompiledPlan
     schema: view bloodhound.serializer.Schema
     fpt: view bloodhound.field_path.FieldPathIndex
-    prefixes: Vec<PawnPrefix>
+    pawn_paths: PawnPaths
     heartbeat_class: i32
 }
 
@@ -1088,16 +1117,17 @@ pub fn SegmentDecoder.new(
             break
         }
     }
-    if fpt.increment_runs().is_empty() { return SegmentDecoder { compiled, schema, fpt, prefixes: [], heartbeat_class } }
-    let prefixes: Vec<PawnPrefix> = Vec.with_capacity(256)
+    let pawn_paths = empty_pawn_paths()
+    if fpt.increment_runs().is_empty() { return SegmentDecoder { compiled, schema, fpt, pawn_paths, heartbeat_class } }
+    pawn_paths.prefixes = Vec.with_capacity(256)
     for _ in 0..256 {
-        prefixes.push(PawnPrefix {
+        pawn_paths.prefixes.push(PawnPrefix {
             key: 0, mask: 0, bits: 0, count: 0, limit: 0, class_id: 0,
             path: bloodhound.field_path.FieldPath.init(),
             fields: [FastField { raw: 0 }; 6],
         })
     }
-    SegmentDecoder { compiled, schema, fpt, prefixes, heartbeat_class }
+    SegmentDecoder { compiled, schema, fpt, pawn_paths, heartbeat_class }
 }
 
 @inline(always)
@@ -2379,7 +2409,7 @@ priv fn apply_pawn_fields(
     fpt: bloodhound.field_path.FieldPathIndex,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
-    mut prefixes: [PawnPrefix],
+    mut paths: PawnPaths,
     class_id: u32,
     mut str_scratch: std.bytes.Bytes,
     mut place_dict: Vec<str>,
@@ -2387,11 +2417,39 @@ priv fn apply_pawn_fields(
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
-    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut prefixes, class_id)?
+    let slot = paths.skips.len()
+    let first = 0u64
+    let last = 0u64
+    if bit_len is .Some(n) && n != 0 && !paths.prefixes.is_empty() {
+        let off = start >> 3
+        if off + 16 <= br.data.len() && n <= br.bits_remaining() {
+            // The first load supplies at least 57 bits at any alignment.
+            // Split at bit 56 so the next 64 need just one more load.
+            let shift = start & 7
+            first = std.bytes.load_u64_le(br.data, off) >> shift
+            last = (first >> 56) | (std.bytes.load_u64_le(br.data, off + 8) << (8 - shift))
+            slot = pawn_skip_slot(first, n)
+            let saved = paths.skips[slot]
+            if saved.length.to_u64() == n && saved.class_id == class_id
+                && (first & saved.first_mask) == saved.first && (last & saved.last_mask) == saved.last {
+                br.skip_bits(n)?
+                return
+            }
+        }
+    }
+    let (cnt, raw_limit) = read_and_resolve_fields(mut br, fpt, plan, schema, ser_id, mut ff_buf, mut paths.prefixes.view_of_mut(), class_id)?
     let limit = if bit_len.is_some() { raw_limit } else { cnt }
     if limit == 0 {
         if bit_len is .Some(blen) {
             let consumed = br.bit_pos() - start
+            if slot < paths.skips.len() && consumed <= 120 && consumed <= blen {
+                let lo = (1u64 << std.num.min(56u64, consumed)) - 1
+                let hi = if consumed <= 56 { 0u64 } else { std.u64.MAX >> (120 - consumed) }
+                paths.skips[slot] = PawnSkip {
+                    first: first & lo, last: last & hi, first_mask: lo, last_mask: hi,
+                    class_id, length: blen.to_u32(),
+                }
+            }
             if consumed < blen { br.skip_bits(blen - consumed)? }
         }
         return
@@ -3208,7 +3266,7 @@ pub fn EntityWorld.apply_packet_entities(
     tables: bloodhound.string_table.StringTables,
     fpt: bloodhound.field_path.FieldPathTables,
 ) fails { bloodhound.error.Error } {
-    let empty: Vec<PawnPrefix> = []
+    let empty = empty_pawn_paths()
     let index = bloodhound.field_path.FieldPathIndex.basic(fpt)
     apply_packet_impl(mut w, pkt, schema, compiled, tables, index, mut empty, -1)?
 }
@@ -3219,7 +3277,7 @@ pub fn EntityWorld.apply_segment_packet(
     mut decoder: SegmentDecoder,
     tables: bloodhound.string_table.StringTables,
 ) fails { bloodhound.error.Error } {
-    apply_packet_impl(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.prefixes, decoder.heartbeat_class)?
+    apply_packet_impl(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.pawn_paths, decoder.heartbeat_class)?
 }
 
 priv fn apply_packet_impl(
@@ -3229,7 +3287,7 @@ priv fn apply_packet_impl(
     compiled: CompiledPlan,
     tables: bloodhound.string_table.StringTables,
     fpt: bloodhound.field_path.FieldPathIndex,
-    mut prefixes: Vec<PawnPrefix>,
+    mut pawn_paths: PawnPaths,
     heartbeat_class: i32,
 ) fails { bloodhound.error.Error } {
     if pkt.updated_entries <= 0 { return }
@@ -3329,7 +3387,7 @@ priv fn apply_packet_impl(
                     let upi = pi.to_u64()
                     let was_active = w.pawns[upi].active
                     w.pawns[upi].active = true
-                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     if !was_active {
                         w.pawns[upi].flash_dirty = true
                         w.pawns_item_dirty = true
@@ -3450,7 +3508,7 @@ priv fn apply_packet_impl(
                         let bp = PawnState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
                             let bbr = bloodhound.bits.BitCursor.new(bbytes)
-                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
                         }
                         w.base_pawn = bp
                         w.base_pawn_valid = true
@@ -3464,7 +3522,7 @@ priv fn apply_packet_impl(
                     p.serial = serial
                     p.weapons_dirty = true
                     p.flash_dirty = true
-                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     w.pawns[pi.to_u64()] = p
                     w.updated_pawns.push(pi)
                     w.pawns_flash_dirty = true
@@ -3783,7 +3841,7 @@ pub fn EntityWorld.apply_segment_packet_profiled(
     tables: bloodhound.string_table.StringTables,
     mut counters: EntityDecodeCounters,
 ) fails { bloodhound.error.Error } {
-    apply_packet_impl_profiled(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.prefixes, decoder.heartbeat_class, mut counters)?
+    apply_packet_impl_profiled(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.pawn_paths, decoder.heartbeat_class, mut counters)?
 }
 
 priv fn apply_packet_impl_profiled(
@@ -3793,7 +3851,7 @@ priv fn apply_packet_impl_profiled(
     compiled: CompiledPlan,
     tables: bloodhound.string_table.StringTables,
     fpt: bloodhound.field_path.FieldPathIndex,
-    mut prefixes: Vec<PawnPrefix>,
+    mut pawn_paths: PawnPaths,
     heartbeat_class: i32,
     mut counters: EntityDecodeCounters,
 ) fails { bloodhound.error.Error } {
@@ -3905,7 +3963,7 @@ priv fn apply_packet_impl_profiled(
                     let was_active = w.pawns[upi].active
                     w.pawns[upi].active = true
                     let skip_check = blen.is_some()
-                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
                         counters.fast_skips_limit0 += 1
                     }
@@ -4066,7 +4124,7 @@ priv fn apply_packet_impl_profiled(
                         let bp = PawnState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
                             let bbr = bloodhound.bits.BitCursor.new(bbytes)
-                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
                         }
                         w.base_pawn = bp
                         w.base_pawn_valid = true
@@ -4080,7 +4138,7 @@ priv fn apply_packet_impl_profiled(
                     p.serial = serial
                     p.weapons_dirty = true
                     p.flash_dirty = true
-                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut pawn_paths, cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     w.pawns[pi.to_u64()] = p
                     w.updated_pawns.push(pi)
                     w.pawns_flash_dirty = true
