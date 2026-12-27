@@ -5924,7 +5924,160 @@ priv fn scan_signon_voice_init(data: [u8], signon_end_offset: u64) -> Option<blo
     found
 }
 
+// The projectile trajectory join only reads these three fields. Keep
+// its segment order independent of when the rest of the merge finishes.
+priv struct GrenadePart {
+    first_tick: Option<i32>
+    grenades: Vec<bloodhound.datasets.Grenade>
+    active_grenades_at_end: Vec<ActiveProjSample>
+}
+
+priv struct GrenadeJoin {
+    prev: Map<bloodhound.entity.EntityId, (i32, f32, f32, f32)>
+    ends: Map<(bloodhound.entity.EntityId, i32), i32>
+}
+
+priv fn GrenadeJoin.new() -> GrenadeJoin {
+    GrenadeJoin { prev: Map.new(), ends: Map.new() }
+}
+
+@inline(always)
+priv fn GrenadeJoin.append(
+    mut join: GrenadeJoin, mut rows: Vec<bloodhound.datasets.Grenade>,
+    first_tick: Option<i32>, active: [ActiveProjSample], move grenades: Vec<bloodhound.datasets.Grenade>,
+) {
+    // Stitch grenade trajectories across the segment boundary.
+    let cur_remap_start: Map<bloodhound.entity.EntityId, i32> = Map.new()
+    if join.prev.is_empty() {
+        append_rows(mut rows, move grenades, false)
+    } else {
+        let ft = first_tick ?? -1
+        for g in move grenades {
+            let eid = bloodhound.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
+            if g.start_tick == ft && join.prev.lookup(eid) is .Some((true_st, lx, ly, lz)) {
+                cur_remap_start.insert(eid, true_st)
+                let prev_et = join.ends.lookup((eid, true_st)) ?? g.end_tick
+                if g.end_tick > prev_et {
+                    join.ends.insert((eid, true_st), g.end_tick)
+                } else {
+                    join.ends.insert((eid, true_st), prev_et)
+                }
+                if g.tick == ft && g.x == lx && g.y == ly && g.z == lz {
+                    continue
+                }
+                g.start_tick = true_st
+                rows.push(move g)
+            } else {
+                rows.push(move g)
+            }
+        }
+    }
+    join.prev.clear()
+    for a in active {
+        let true_st = cur_remap_start.lookup(a.entity) ?? a.start_tick
+        join.prev.insert(a.entity, (true_st, a.last_x, a.last_y, a.last_z))
+    }
+}
+
+@inline(always)
+priv fn GrenadeJoin.finish(join: GrenadeJoin, mut rows: Vec<bloodhound.datasets.Grenade>) {
+    // Locate the affected tick range before correcting grenade end ticks.
+    if !join.ends.is_empty() {
+        let sk = join.ends.keys_view()
+        let gn = rows.len()
+        for j in 0..sk.len() {
+            let (eid, st) = sk[j]
+            let .Some(et) = join.ends.lookup((eid, st)) else { continue }
+            // Binary search for first grenade row with tick >= st
+            let lo: u64 = 0
+            let hi: u64 = gn
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if rows[mid].tick < st { lo = mid + 1 } else { hi = mid }
+            }
+            // Stop at the end of this trajectory.
+            let i = lo
+            while i < gn && rows[i].tick <= et {
+                if rows[i].start_tick == st
+                    && rows[i].entity_id == eid.index
+                    && rows[i].entity_serial == eid.serial
+                {
+                    if et > rows[i].end_tick { rows[i].end_tick = et }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn join_grenades(move parts: Vec<GrenadePart>, total: u64) -> Vec<bloodhound.datasets.Grenade> {
+    let join = GrenadeJoin.new()
+    let rows: Vec<bloodhound.datasets.Grenade> = Vec.with_capacity(total)
+    for part in move parts {
+        join.append(mut rows, part.first_tick, part.active_grenades_at_end.view_of(), move part.grenades)
+    }
+    join.finish(mut rows)
+    move rows
+}
+
 pub fn merge_segment_outs(
+    prep: PreparedDemo,
+    mask: bloodhound.datasets.DatasetMask,
+    max_workers: u64,
+    move ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>>,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    // Overlap trajectories with snapshot copies. A projectile-only request
+    // has little other work to hide the handoff. Keep the serial path when
+    // a batch is already merging files concurrently or has only one part.
+    if !mask.has(bloodhound.datasets.DS_GRENADES) || !mask.has(bloodhound.datasets.DS_SNAPSHOTS)
+        || max_workers <= 1 || ordered.len() <= 1 || std.tasks.Tasks.width() <= 1 {
+        return merge_local(prep, mask, max_workers, move ordered)?
+    }
+    let total = 0u64
+    for slot in ordered {
+        // Keep segment error reporting in the original order.
+        if slot is .Some(.Err(_)) { total = 0; break }
+        if slot is .Some(.Ok(part)) { total += part.grenades.len() }
+    }
+    // Smaller copies rarely cover the cost of scheduling another worker.
+    if total < 16_384 { return merge_local(prep, mask, max_workers, move ordered)? }
+
+    // Take the two vectors from owned parts. Mutating a pattern-bound view
+    // would copy the entire segment before handing off the trajectories.
+    let parts: Vec<GrenadePart> = Vec.with_capacity(ordered.len())
+    for i in 0..ordered.len() {
+        let .Some(r) = std.mem.replace(mut ordered[i], .None) else { continue }
+        let part = match move r {
+            .Ok(p) => move p
+            .Err(err) => fail err
+        }
+        parts.push(GrenadePart {
+            first_tick: part.first_tick, grenades: std.mem.take(mut part.grenades),
+            active_grenades_at_end: std.mem.take(mut part.active_grenades_at_end),
+        })
+        ordered[i] = .Some(.Ok(move part))
+    }
+    // The scoped task takes ownership once. It releases the lock before
+    // stitching any rows, and the caller joins it even on a merge error.
+    scope {
+        let transfer = std.sync.Mutex.new(move parts)
+        let trajectories = fork {
+            let pieces = transfer.with { mut value => std.mem.take(mut value) }
+            join_grenades(move pieces, total)
+        }
+        let result = try merge_local(prep, mask, max_workers, move ordered)
+        let rows = std.tasks.Task.join_ok(move trajectories)
+        let _ = std.sync.Mutex.into_inner(move transfer)
+        let out = match move result {
+            .Ok(value) => move value
+            .Err(err) => fail err
+        }
+        out.grenades = move rows
+        move out
+    }
+}
+
+priv fn merge_local(
     prep: PreparedDemo,
     mask: bloodhound.datasets.DatasetMask,
     max_workers: u64,
@@ -5993,10 +6146,7 @@ pub fn merge_segment_outs(
     let carry_total: i32 = 0
     let carry_freeze = false
 
-    // Grenade chain stitching: entity -> (true_start_tick, last_x, last_y, last_z)
-    let prev_active_grenades: Map<bloodhound.entity.EntityId, (i32, f32, f32, f32)> = Map.new()
-    let stitched_grenade_ends: Map<(bloodhound.entity.EntityId, i32), i32> = Map.new()
-    let any_grenade_stitched = false
+    let trajectories = GrenadeJoin.new()
 
     // Open fire/smoke windows across segment boundaries: entity_idx -> (start_tick, Option<global_row_idx>)
     let carry_open_fires: Map<i32, (i32, Option<u64>)> = Map.new()
@@ -6131,38 +6281,11 @@ pub fn merge_segment_outs(
             if part.last_weapon.lookup(k) is .Some(v) { merged_weapon.insert(k, v) }
         }
 
-        // Stitch grenade trajectories across the segment boundary.
-        let cur_remap_start: Map<bloodhound.entity.EntityId, i32> = Map.new()
-        if si == 0 || prev_active_grenades.is_empty() {
-            append_rows(mut out.grenades, move part.grenades, single)
-        } else {
-            let ft = part.first_tick ?? -1
-            for g in move part.grenades {
-                let eid = bloodhound.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
-                if g.start_tick == ft && prev_active_grenades.lookup(eid) is .Some((true_st, lx, ly, lz)) {
-                    any_grenade_stitched = true
-                    cur_remap_start.insert(eid, true_st)
-                    let prev_et = stitched_grenade_ends.lookup((eid, true_st)) ?? g.end_tick
-                    if g.end_tick > prev_et {
-                        stitched_grenade_ends.insert((eid, true_st), g.end_tick)
-                    } else {
-                        stitched_grenade_ends.insert((eid, true_st), prev_et)
-                    }
-                    if g.tick == ft && g.x == lx && g.y == ly && g.z == lz {
-                        continue
-                    }
-                    g.start_tick = true_st
-                    out.grenades.push(move g)
-                } else {
-                    out.grenades.push(move g)
-                }
-            }
-        }
-        prev_active_grenades.clear()
-        for ai in 0..part.active_grenades_at_end.len() {
-            let a = part.active_grenades_at_end[ai]
-            let true_st = cur_remap_start.lookup(a.entity) ?? a.start_tick
-            prev_active_grenades.insert(a.entity, (true_st, a.last_x, a.last_y, a.last_z))
+        if single {
+            out.grenades = move part.grenades
+        } else if tot_grenades > 0 {
+            trajectories.append(mut out.grenades, part.first_tick,
+                part.active_grenades_at_end.view_of(), move part.grenades)
         }
 
         // Stitch fires & smokes across segment boundary
@@ -6556,33 +6679,7 @@ pub fn merge_segment_outs(
     }
     order_item_events_with_sidecars(mut out.item_events, mut out.item_entity_ids, mut out.item_refunds)
 
-    // Locate the affected tick range before correcting grenade end ticks.
-    if any_grenade_stitched {
-        let sk = stitched_grenade_ends.keys_view()
-        let gn = out.grenades.len()
-        for j in 0..sk.len() {
-            let (eid, st) = sk[j]
-            let .Some(et) = stitched_grenade_ends.lookup((eid, st)) else { continue }
-            // Binary search for first grenade row with tick >= st
-            let lo: u64 = 0
-            let hi: u64 = gn
-            while lo < hi {
-                let mid = (lo + hi) >> 1
-                if out.grenades[mid].tick < st { lo = mid + 1 } else { hi = mid }
-            }
-            // Stop at the end of this trajectory.
-            let i = lo
-            while i < gn && out.grenades[i].tick <= et {
-                if out.grenades[i].start_tick == st
-                    && out.grenades[i].entity_id == eid.index
-                    && out.grenades[i].entity_serial == eid.serial
-                {
-                    if et > out.grenades[i].end_tick { out.grenades[i].end_tick = et }
-                }
-                i += 1
-            }
-        }
-    }
+    if !single && tot_grenades > 0 { trajectories.finish(mut out.grenades) }
 
     // Deduplicate players by (steamid, name) in entity-ID order (matching awpy BTreeMap)
     if mask.has(bloodhound.datasets.DS_PLAYERS) {
@@ -6655,15 +6752,15 @@ pub fn merge_segment_outs(
     if want_throws {
         stitch_grenade_throws_and_fires(mut out.grenade_throws, all_infernos.view_of())
         let rs = out.rounds.view_of()
-        for i in 0..out.grenade_throws.len() {
-            out.grenade_throws[i].round_num = round_num_for_tick(rs, out.grenade_throws[i].throw_tick)
+        for row in mut out.grenade_throws {
+            row.round_num = round_num_for_tick(rs, row.throw_tick)
         }
     }
     if want_triggers {
         let debounced = debounce_round_triggers(move all_raw_triggers, PLACE_DEBOUNCE_TICKS, CUE_DEDUP_TICKS)
         let rs = out.rounds.view_of()
-        for i in 0..debounced.len() {
-            debounced[i].round_num = round_num_for_tick(rs, debounced[i].tick)
+        for row in mut debounced {
+            row.round_num = round_num_for_tick(rs, row.tick)
         }
         out.round_triggers = move debounced
     }

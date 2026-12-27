@@ -2196,3 +2196,62 @@ test "pawn observations remap first-use places across segments and preserve an o
     assert table.runs.len() == 3 && table.runs[1].end_tick == 15
     assert table.runs[2].pawn_id == 1 && table.runs[2].place_idx.is_none()
 }
+
+priv fn trajectory_row(tick: i32, start: i32, end: i32, serial: u32, x: f32) -> bloodhound.datasets.Grenade {
+    bloodhound.datasets.Grenade {
+        tick, thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        grenade_type: "smoke", entity_id: 42, entity_serial: serial, x, y: 1.0, z: 2.0,
+        start_tick: start, end_tick: end,
+    }
+}
+
+test "trajectory merge preserves order, duplicate seam suppression and recycled slots" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_GRENADES | bloodhound.datasets.DS_SNAPSHOTS)
+        let plan = bloodhound.entity.CompiledPlan.build(prep.schema, bloodhound.entity.MASK_PROJECTILE)
+        let reference: Vec<u8> = []
+        for workers in [1u64, 4] {
+            let parts: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = []
+            let first = empty_segment(mask, plan)
+            first.first_tick = .Some(1)
+            first.grenades = Vec.with_capacity(16_384)
+            for t in 1..16_385 {
+                first.grenades.push(trajectory_row(t.to_i32(), 1, 16_384, 7, t.to_f32()))
+            }
+            let tr = ActiveProjSample {
+                entity: bloodhound.entity.EntityId { index: 42, serial: 7 },
+                start_tick: 1, end_tick: 16_384, last_x: 16_384.0, last_y: 1.0, last_z: 2.0,
+            }
+            first.active_grenades_at_end.push(tr)
+            parts.push(.Some(.Ok(move first)))
+            parts.push(.None)
+            let second = empty_segment(mask, plan)
+            second.first_tick = .Some(16_385)
+            second.grenades.push(trajectory_row(16_385, 16_385, 16_386, 7, tr.last_x))
+            second.grenades.push(trajectory_row(16_386, 16_385, 16_386, 7, 20.0))
+            tr.start_tick = 16_385
+            tr.end_tick = 16_386
+            tr.last_x = 20.0
+            second.active_grenades_at_end.push(tr)
+            parts.push(.Some(.Ok(move second)))
+            let third = empty_segment(mask, plan)
+            third.first_tick = .Some(16_387)
+            third.grenades.push(trajectory_row(16_387, 16_387, 16_388, 7, tr.last_x))
+            third.grenades.push(trajectory_row(16_389, 16_389, 16_389, 8, tr.last_x))
+            parts.push(.Some(.Ok(move third)))
+            let out = merge_segment_outs(prep, mask, workers, move parts)?
+            assert out.grenades.len() == 16_386
+            for i in 0..16_385 {
+                let row = out.grenades[i]
+                assert row.entity_serial == 7 && row.start_tick == 1 && row.end_tick == 16_388
+                assert row.tick == (if i == 16_384 { 16_386 } else { i.to_i32() + 1 })
+            }
+            assert out.grenades[16_385].entity_serial == 8 && out.grenades[16_385].start_tick == 16_389
+            let bytes = bloodhound.cache.encode_match(out)
+            if workers == 1 { reference = move bytes } else { assert bytes == reference }
+        }
+    }
+}
