@@ -48,3 +48,79 @@ test "search_batch_clips empty" {
         assert stats.demos_total == 0
     }
 }
+
+priv fn put_bits_clip(mut bytes: [u8], pos: u64, value: u64, len: u64) {
+    for i in 0..len {
+        if ((value >> i) & 1) != 0 {
+            let bit = pos + i
+            bytes[bit >> 3] |= 1u8 << (bit & 7).to_u8()
+        }
+    }
+}
+
+priv fn push_clip_msg(mut data: std.bytes.Bytes, cmd: u8, tick: u8, mt: u64, payload: [u8]) {
+    let bits: u64 = if mt < 256 { 10 } else { 14 }
+    let tag: u64 = if bits == 10 { 16 } else { 32 }
+    let packet: [u8; 32] = [0; 32]
+    put_bits_clip(mut packet, 0, (mt & 15) | tag | ((mt >> 4) << 6), bits)
+    put_bits_clip(mut packet, bits, payload.len(), 8)
+    for i in 0..payload.len() {
+        put_bits_clip(mut packet, bits + 8 + i * 8, payload[i].to_u64(), 8)
+    }
+    let len = (bits + 15) / 8 + payload.len()
+    if cmd == 13 {
+        let header: [u8; 7] = [cmd, tick, (len + 4).to_u8(), 18, (len + 2).to_u8(), 26, len.to_u8()]
+        data.push_bytes(header)
+    } else {
+        let header: [u8; 5] = [cmd, tick, (len + 2).to_u8(), 26, len.to_u8()]
+        data.push_bytes(header)
+    }
+    data.push_bytes(packet[0..len])
+}
+
+test "extract_clip_indexed skips unrelated keyframes via ReplayIndex" {
+    provide { std.tasks.PoolTasks } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b"PBDEMS2\x00")
+        data.resize(16, 0)
+        data.push_bytes(b"\x03\x00\x00")
+        // Corrupt packet in segment 0 (tick 1)
+        push_clip_msg(mut data, 7, 1, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), b"\x80")
+        // Valid keyframe at tick 20 with a pawn (class 0, m_iTeamNum=2)
+        let msg: [u8; 10] = [16, 1, 58, 6, 128, 0, 0, 0, 0, 0]
+        put_bits_clip(mut msg, 32 + 34, 2, 3) // PlusOne, Finish
+        put_bits_clip(mut msg, 32 + 37, 2, 8) // team=2
+        push_clip_msg(mut data, 13, 20, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), msg)
+        // Corrupt packet in keyframe 1 (tick 40)
+        push_clip_msg(mut data, 13, 40, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), b"\x80")
+
+        let prep = bloodhound.demo.prepare_demo_par(data.view_of())?
+        let byte = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_U64_FIXED8)
+        let fs: Vec<bloodhound.serializer.SerField> = [
+            bloodhound.serializer.SerField { var_name: "m_iTeamNum", send_node: "", spec: byte, child_ser: -1 },
+        ]
+        prep.schema.classes.push(bloodhound.serializer.ClassEntry {
+            class_id: 0, network_name: "CCSPlayerPawn", table_name: "CCSPlayerPawn",
+        })
+        prep.schema.class_to_ser.push(0)
+        prep.schema.class_to_entry.push(0)
+        prep.schema.serializers.push(bloodhound.serializer.Serializer { name: "CCSPlayerPawn", fields: move fs })
+        prep.schema.ser_by_name.insert("CCSPlayerPawn", 0)
+        prep.schema.max_class_id = 0
+
+        let ridx = bloodhound.demo.ReplayIndex.from_prepared(prep)
+        let spec = bloodhound.clips.ClipSpec {
+            demo_path: "test.dem",
+            round_num: 1,
+            trigger_tick: 20,
+            pre_ticks: 0,
+            post_ticks: 5,
+            focus_steamid: .Some(12345),
+            label: "clutch",
+        }
+        let clip = bloodhound.clips.extract_clip_indexed(data.view_of(), prep, ridx, spec, 1)?
+        assert clip.start_tick == 20 && clip.end_tick == 25
+        assert clip.snapshots.len() == 1 && clip.snapshots.tick[0] == 20
+        assert clip.cs2_console_cmd == "demo_gototick 20; spec_player 12345"
+    }
+}

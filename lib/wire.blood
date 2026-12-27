@@ -20,11 +20,20 @@ pub const NET_SET_CON_VAR: u32 = 6
 pub const SVC_SERVER_INFO: u32 = 40
 pub const SVC_CREATE_STRING_TABLE: u32 = 44
 pub const SVC_UPDATE_STRING_TABLE: u32 = 45
+pub const SVC_VOICE_INIT: u32 = 46
+pub const SVC_VOICE_DATA: u32 = 47
 pub const SVC_PACKET_ENTITIES: u32 = 55
 pub const SVC_USER_MESSAGE: u32 = 72
 pub const SVC_USER_COMMANDS: u32 = 76
 pub const GE_LEGACY_GAME_EVENT_LIST: u32 = 205
 pub const GE_LEGACY_GAME_EVENT: u32 = 207
+// CS2 ECsgoGameEvents (cs_gameevents.proto)
+pub const GE_FIRE_BULLETS: u32 = 452
+pub const GE_PLAYER_BULLET_HIT: u32 = 453
+
+pub const VOICE_FORMAT_STEAM: u8 = 0
+pub const VOICE_FORMAT_ENGINE: u8 = 1
+pub const VOICE_FORMAT_OPUS: u8 = 2
 
 /// Skip one protobuf field value given its 3-bit wire type.
 @inline(always)
@@ -746,4 +755,295 @@ pub fn decode_player_info(body: [u8]) -> PlayerInfoWire fails { bloodhound.error
         }
     }
     p
+}
+
+// ── Tier 1C / 1D: Voice & authoritative bullet-event wire decoders ──
+
+/// Decoded `CMsgVector` or `CMsgQAngle` (fields 1=x, 2=y, 3=z as f32).
+@inline(always)
+pub fn decode_msg_vec3(body: [u8]) -> [f32; 3] fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 5 => { out[0] = cur.read_f32_le()? }
+            2 if wt == 5 => { out[1] = cur.read_f32_le()? }
+            3 if wt == 5 => { out[2] = cur.read_f32_le()? }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    out
+}
+
+/// Decoded `CSVCMsg_VoiceInit` (`SVC_VOICE_INIT = 46`).
+pub struct VoiceInitWire {
+    pub quality: i32
+    pub codec: str
+    pub version: i32
+}
+
+pub fn decode_voice_init(body: [u8]) -> VoiceInitWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let res = VoiceInitWire { quality: 0, codec: "", version: 0 }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 0 => { res.quality = cur.read_uvarint64()?.to_i32() }
+            2 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                res.codec = std.text.from_utf8_lossy(body[a..b])
+            }
+            3 if wt == 0 => { res.version = cur.read_uvarint64()?.to_i32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Decoded `CMsgVoiceAudio` embedded inside `CSVCMsg_VoiceData`.
+pub struct VoiceAudioWire {
+    pub format: u8
+    pub voice_data: Vec<u8>
+    pub sequence_bytes: i32
+    pub section_number: u32
+    pub sample_rate: u32
+    pub uncompressed_sample_offset: u32
+    pub num_packets: u32
+    pub packet_offsets: Vec<u32>
+    pub voice_level: f32
+}
+
+pub fn VoiceAudioWire.empty() -> VoiceAudioWire {
+    VoiceAudioWire {
+        format: VOICE_FORMAT_STEAM,
+        voice_data: [],
+        sequence_bytes: 0,
+        section_number: 0,
+        sample_rate: 0,
+        uncompressed_sample_offset: 0,
+        num_packets: 0,
+        packet_offsets: [],
+        voice_level: 0.0,
+    }
+}
+
+pub fn decode_voice_audio(body: [u8]) -> VoiceAudioWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let res = VoiceAudioWire.empty()
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 0 => { res.format = cur.read_uvarint64()?.to_u8() }
+            2 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                let buf = std.bytes.Bytes.with_capacity(b - a)
+                buf.push_bytes(body[a..b])
+                res.voice_data = std.bytes.Bytes.into_vec(move buf)
+            }
+            3 if wt == 0 => { res.sequence_bytes = cur.read_uvarint64()?.to_i32() }
+            4 if wt == 0 => { res.section_number = cur.read_uvarint64()?.to_u32() }
+            5 if wt == 0 => { res.sample_rate = cur.read_uvarint64()?.to_u32() }
+            6 if wt == 0 => { res.uncompressed_sample_offset = cur.read_uvarint64()?.to_u32() }
+            7 if wt == 0 => { res.num_packets = cur.read_uvarint64()?.to_u32() }
+            8 if wt == 0 => { res.packet_offsets.push(cur.read_uvarint64()?.to_u32()) }
+            8 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                let pcur = bloodhound.bits.ByteCursor.new(body[a..b])
+                while !pcur.is_empty() {
+                    res.packet_offsets.push(pcur.read_uvarint64()?.to_u32())
+                }
+            }
+            9 if wt == 5 => { res.voice_level = cur.read_f32_le()? }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Decoded `CSVCMsg_VoiceData` (`SVC_VOICE_DATA = 47`).
+pub struct VoiceDataWire {
+    pub audio: VoiceAudioWire
+    pub has_audio: bool
+    pub client: i32
+    pub proximity: bool
+    pub xuid: u64
+    pub audible_mask: i32
+    pub tick: u32
+    pub passthrough: i32
+}
+
+pub fn decode_voice_data(body: [u8]) -> VoiceDataWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let res = VoiceDataWire {
+        audio: VoiceAudioWire.empty(),
+        has_audio: false,
+        client: -1,
+        proximity: false,
+        xuid: 0,
+        audible_mask: 0,
+        tick: 0,
+        passthrough: 0,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                res.audio = decode_voice_audio(body[a..b])?
+                res.has_audio = true
+            }
+            2 if wt == 0 => { res.client = cur.read_uvarint64()?.to_i32() }
+            3 if wt == 0 => { res.proximity = cur.read_uvarint64()? != 0 }
+            4 if wt == 1 => { res.xuid = cur.read_u64_le()? }
+            4 if wt == 0 => { res.xuid = cur.read_uvarint64()? }
+            5 if wt == 0 => { res.audible_mask = cur.read_uvarint64()?.to_i32() }
+            6 if wt == 0 => { res.tick = cur.read_uvarint64()?.to_u32() }
+            7 if wt == 0 => { res.passthrough = cur.read_uvarint64()?.to_i32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Decoded `CMsgTEFireBullets` (`GE_FIRE_BULLETS = 452`).
+@derive(Copy)
+pub struct FireBulletsWire {
+    pub origin: [f32; 3]
+    pub angles: [f32; 3]
+    pub weapon_id: u32
+    pub mode: u32
+    pub seed: u32
+    pub player: i32
+    pub inaccuracy: f32
+    pub recoil_index: f32
+    pub spread: f32
+    pub item_def_index: u32
+    pub tick: i32
+    pub aim_punch: [f32; 3]
+    pub attack_tick_frac: f32
+    pub render_tick_frac: f32
+}
+
+pub fn decode_fire_bullets(body: [u8]) -> FireBulletsWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let res = FireBulletsWire {
+        origin: [0.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        weapon_id: 0,
+        mode: 0,
+        seed: 0,
+        player: -1,
+        inaccuracy: 0.0,
+        recoil_index: 0.0,
+        spread: 0.0,
+        item_def_index: 0,
+        tick: 0,
+        aim_punch: [0.0, 0.0, 0.0],
+        attack_tick_frac: 0.0,
+        render_tick_frac: 0.0,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                res.origin = decode_msg_vec3(body[a..b])?
+            }
+            2 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                res.angles = decode_msg_vec3(body[a..b])?
+            }
+            3 if wt == 0 => { res.weapon_id = cur.read_uvarint64()?.to_u32() }
+            4 if wt == 0 => { res.mode = cur.read_uvarint64()?.to_u32() }
+            5 if wt == 0 => { res.seed = cur.read_uvarint64()?.to_u32() }
+            6 if wt == 5 => { res.player = cur.read_u32_le()?.to_i32() }
+            6 if wt == 0 => { res.player = cur.read_uvarint64()?.to_i32() }
+            7 if wt == 5 => { res.inaccuracy = cur.read_f32_le()? }
+            8 if wt == 5 => { res.recoil_index = cur.read_f32_le()? }
+            9 if wt == 5 => { res.spread = cur.read_f32_le()? }
+            11 if wt == 0 => { res.item_def_index = cur.read_uvarint64()?.to_u32() }
+            18 if wt == 0 => { res.tick = cur.read_uvarint64()?.to_i32() }
+            19 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                let ecur = bloodhound.bits.ByteCursor.new(body[a..b])
+                while !ecur.is_empty() {
+                    let etag = ecur.read_uvarint64()?
+                    let ef = etag >> 3
+                    let ewt = etag & 7
+                    match ef {
+                        1 if ewt == 2 => {
+                            let vn = ecur.read_uvarint64()?
+                            let (va, vb) = ecur.read_span(vn)?
+                            res.aim_punch = decode_msg_vec3(body[a + va..a + vb])?
+                        }
+                        3 if ewt == 5 => { res.attack_tick_frac = ecur.read_f32_le()? }
+                        5 if ewt == 5 => { res.render_tick_frac = ecur.read_f32_le()? }
+                        _ => skip_field(mut ecur, ewt)?
+                    }
+                }
+            }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
+}
+
+/// Decoded `CMsgTEPlayerBulletHit` (`GE_PLAYER_BULLET_HIT = 453`).
+@derive(Copy)
+pub struct BulletHitWire {
+    pub attacker: i32
+    pub victim: i32
+    pub pos: [f32; 3]
+    pub penetrated: i32
+    pub thrusmoke: bool
+    pub hitgroup: i32
+}
+
+pub fn decode_bullet_hit(body: [u8]) -> BulletHitWire fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let res = BulletHitWire {
+        attacker: -1,
+        victim: -1,
+        pos: [0.0, 0.0, 0.0],
+        penetrated: 0,
+        thrusmoke: false,
+        hitgroup: 0,
+    }
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let field = tag >> 3
+        let wt = tag & 7
+        match field {
+            1 if wt == 0 => { res.attacker = cur.read_uvarint64()?.to_i32() }
+            2 if wt == 0 => { res.victim = cur.read_uvarint64()?.to_i32() }
+            3 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                res.pos = decode_msg_vec3(body[a..b])?
+            }
+            4 if wt == 0 => { res.penetrated = cur.read_uvarint64()?.to_i32() }
+            5 if wt == 0 => { res.thrusmoke = cur.read_uvarint64()? != 0 }
+            6 if wt == 0 => { res.hitgroup = cur.read_uvarint64()?.to_i32() }
+            _ => skip_field(mut cur, wt)?
+        }
+    }
+    res
 }

@@ -429,3 +429,57 @@ test "opt-in place and throw field groups stay outside FG_ALL and intern places"
     ic.pos[0] = [1.0, 2.0, 3.0]
     assert ic.burning[0] && ic.pos[0][2] == 3.0
 }
+
+test "Tier 3 field groups and sidecars stay excluded from FG_ALL and empty when unused" {
+    let t3_fg = FG_DYNAMIC_OCCLUDERS | FG_SMOKE_VOXELS | FG_GRENADE_PHYSICS | FG_INFERNO_DETAIL
+    assert (FG_ALL & t3_fg) == 0
+    assert (FG_ALL_PROJECTED & t3_fg) == 0
+    assert (MASK_ALL & MASK_OCCLUDER) == 0
+
+    let w = EntityWorld.new(0.015625)
+    assert w.occluders.is_empty() && w.c4_occluder.is_empty()
+    assert w.smoke_voxels.is_empty() && w.grenade_phys.is_empty() && w.inferno_detail.is_empty()
+    assert w.custom_entities.is_empty() && w.updated_custom.is_empty()
+
+    assert occluder_kind_for_class("CPropDoorRotating") == bloodhound.datasets.OCCLUDER_DOOR
+    assert occluder_kind_for_class("CBreakableProp") == bloodhound.datasets.OCCLUDER_BREAKABLE
+    assert occluder_kind_for_class("CCSPlayerPawn") == 0
+
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_BOOL)) == bloodhound.datasets.PROP_KIND_BOOL
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_I64)) == bloodhound.datasets.PROP_KIND_INT
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_U64)) == bloodhound.datasets.PROP_KIND_UINT
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_F32_NOSCALE)) == bloodhound.datasets.PROP_KIND_FLOAT
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_STRING)) == bloodhound.datasets.PROP_KIND_STR
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_VEC3)) == bloodhound.datasets.PROP_KIND_VEC3
+    assert prop_kind_for_spec(bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_BINARY_BLOCK)) == bloodhound.datasets.PROP_KIND_BYTES
+}
+
+test "CompiledPlan.build_custom resolves wildcard and class-specific fields without touching unmatched classes" {
+    let s = bloodhound.serializer.Schema.empty()
+    let f_hp = bloodhound.serializer.SerField {
+        var_name: "m_iHealth", send_node: "",
+        spec: bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_I64), child_ser: -1,
+    }
+    let f_str = bloodhound.serializer.SerField {
+        var_name: "m_iszPlayerName", send_node: "",
+        spec: bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_STRING), child_ser: -1,
+    }
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 0, network_name: "CCSPlayerPawn", table_name: "CCSPlayerPawn" })
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 1, network_name: "CCSPlayerController", table_name: "CCSPlayerController" })
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 2, network_name: "CChicken", table_name: "CChicken" })
+    s.class_to_ser = [0, 1, 2]
+    s.class_to_entry = [0, 1, 2]
+    s.serializers.push(bloodhound.serializer.Serializer { name: "CCSPlayerPawn", fields: [f_hp] })
+    s.serializers.push(bloodhound.serializer.Serializer { name: "CCSPlayerController", fields: [f_str] })
+    s.serializers.push(bloodhound.serializer.Serializer { name: "CChicken", fields: [] })
+    s.ser_by_name.insert("CCSPlayerPawn", 0)
+    s.ser_by_name.insert("CCSPlayerController", 1)
+    s.ser_by_name.insert("CChicken", 2)
+    s.max_class_id = 2
+
+    let (plan, kinds) = CompiledPlan.build_custom(s, [("CCSPlayerPawn", "m_iHealth"), ("*", "m_iszPlayerName")])
+    assert plan.plans[0].kind == CLS_CUSTOM_ONLY && ff_slot(plan.plans[0].d0[0]) == 1
+    assert plan.plans[1].kind == CLS_CUSTOM_ONLY && ff_slot(plan.plans[1].d0[0]) == 2
+    assert plan.plans[2].kind == CLS_IGNORE
+    assert kinds.len() == 2 && kinds[0] == bloodhound.datasets.PROP_KIND_INT && kinds[1] == bloodhound.datasets.PROP_KIND_STR
+}

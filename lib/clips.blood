@@ -57,10 +57,11 @@ priv fn clip_dataset_mask() -> bloodhound.datasets.DatasetMask {
     )
 }
 
-/// Stage-2 single-clip extractor reusing a pre-indexed `PreparedDemo`.
-pub fn extract_clip(
+/// Stage-2 single-clip extractor reusing a pre-indexed `PreparedDemo` and `ReplayIndex`.
+pub fn extract_clip_indexed(
     data: [u8],
     prep: bloodhound.demo.PreparedDemo,
+    ridx: bloodhound.demo.ReplayIndex,
     spec: ClipSpec,
     tick_step: i32,
 ) -> ClipResult needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
@@ -77,41 +78,16 @@ pub fn extract_clip(
     }
     let step = if tick_step <= 0 { 1 } else { tick_step }
     let workers = std.tasks.Tasks.width()
-    let parsed = bloodhound.demo.parse_match_selective(
+    let parsed = bloodhound.demo.read_range(
         data,
         prep,
+        ridx,
         clip_dataset_mask(),
-        .Some(step),
-        Set.new(),
         start_tick,
         end_tick,
+        .Some(step),
         workers,
     )?
-
-    let kills: Vec<bloodhound.datasets.Kill> = []
-    for k in move parsed.kills {
-        if k.tick >= start_tick && k.tick <= end_tick {
-            kills.push(move k)
-        }
-    }
-    let damages: Vec<bloodhound.datasets.Damage> = []
-    for d in move parsed.damages {
-        if d.tick >= start_tick && d.tick <= end_tick {
-            damages.push(move d)
-        }
-    }
-    let shots: Vec<bloodhound.datasets.Shot> = []
-    for s in move parsed.shots {
-        if s.tick >= start_tick && s.tick <= end_tick {
-            shots.push(move s)
-        }
-    }
-    let bomb: Vec<bloodhound.datasets.BombEvent> = []
-    for b in move parsed.bomb {
-        if b.tick >= start_tick && b.tick <= end_tick {
-            bomb.push(move b)
-        }
-    }
 
     let tr = if parsed.tickrate > 0.0 { parsed.tickrate } else { bloodhound.demo.DEFAULT_TICKRATE }
     let duration_sec = (end_tick - start_tick).to_f32() / tr
@@ -129,11 +105,22 @@ pub fn extract_clip(
         label: spec.label.clone(),
         cs2_console_cmd,
         snapshots: move parsed.snapshots,
-        kills: move kills,
-        damages: move damages,
-        shots: move shots,
-        bomb: move bomb,
+        kills: move parsed.kills,
+        damages: move parsed.damages,
+        shots: move parsed.shots,
+        bomb: move parsed.bomb,
     }
+}
+
+/// Stage-2 single-clip extractor reusing a pre-indexed `PreparedDemo`.
+pub fn extract_clip(
+    data: [u8],
+    prep: bloodhound.demo.PreparedDemo,
+    spec: ClipSpec,
+    tick_step: i32,
+) -> ClipResult needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let ridx = bloodhound.demo.ReplayIndex.from_prepared(prep)
+    extract_clip_indexed(data, prep, ridx, spec, tick_step)?
 }
 
 /// Extract one or more clip windows from a single `.dem` file, mapping and indexing it once.
@@ -149,6 +136,7 @@ pub fn extract_clips_from_file(
     let res: Result<Vec<ClipResult>, bloodhound.error.Error> = try {
         let data = map.view_of()
         let prep = bloodhound.demo.prepare_demo_par(data)?
+        let ridx = bloodhound.demo.ReplayIndex.from_prepared(prep)
         let out: Vec<ClipResult> = Vec.with_capacity(specs.len())
         for i in 0..specs.len() {
             let s = specs[i]
@@ -161,7 +149,7 @@ pub fn extract_clips_from_file(
                 focus_steamid: s.focus_steamid,
                 label: s.label.clone(),
             }
-            out.push(extract_clip(data, prep, spec, tick_step)?)
+            out.push(extract_clip_indexed(data, prep, ridx, spec, tick_step)?)
         }
         move out
     }
