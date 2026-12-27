@@ -1,0 +1,1087 @@
+namespace bloodhound.economy
+
+// Layer-2 per-player and per-team round economy ledger.
+// - Reconciles `item_events` (purchase, drop, pickup, explicit or buy-zone-inferred refund)
+//   with `snapshots` (money, equipment value, grenades on death) and `round_economy`.
+// - Emits exact `WeaponDropEdge` transfers between teammates, `PlayerRoundBuy` rows, and
+//   `TeamRoundBuy` summaries with equipment deltas.
+
+/// Configurable matching windows for economy ledger reconstruction.
+@derive(Copy, Eq)
+pub struct EconomyOptions {
+    pub drop_match_window_ticks: i32
+    pub buy_grace_ticks: i32
+    pub include_knife_rounds: bool
+}
+
+pub fn EconomyOptions.default() -> EconomyOptions {
+    EconomyOptions {
+        drop_match_window_ticks: 640,
+        buy_grace_ticks: 1280,
+        include_knife_rounds: false,
+    }
+}
+
+/// One teammate-to-teammate weapon transfer within a round.
+pub struct WeaponDropEdge {
+    pub round_num: i32
+    pub tick: i32
+    pub from_steamid: u64
+    pub to_steamid: u64
+    pub item_name: str
+    pub item_cost_est: i32
+}
+
+/// Reconciled per-player economy, buy/refund breakdown, drops, saves, and wasted utility.
+pub struct PlayerRoundBuy {
+    pub round_num: i32
+    pub steamid: u64
+    pub side: str
+    pub start_money: i32
+    pub freeze_end_money: i32
+    pub round_end_money: i32
+    pub gross_spent: i32
+    pub refunded_amount: i32
+    pub net_spent: i32
+    pub items_bought: Vec<str>
+    pub items_refunded: Vec<str>
+    pub drops_given: u32
+    pub drops_received: u32
+    pub saved_equip_value: i32
+    pub unused_nades_on_death: u32
+    pub unused_nade_value_on_death: i32
+    pub survived: bool
+}
+
+/// Reconciled per-team round economy summary with opponent equipment delta and drop edges.
+pub struct TeamRoundBuy {
+    pub round_num: i32
+    pub side: str
+    pub n_players: i32
+    pub buy_type: str
+    pub start_money_sum: i32
+    pub freeze_end_money_sum: i32
+    pub round_end_money_sum: i32
+    pub gross_spent_sum: i32
+    pub refunded_sum: i32
+    pub net_spent_sum: i32
+    pub team_equip_value: i32
+    pub opponent_equip_value: i32
+    pub equip_value_delta: i32
+    pub saved_equip_sum: i32
+    pub drops_given_sum: u32
+    pub drops_received_sum: u32
+    pub unused_nades_on_death_sum: u32
+    pub unused_nade_value_on_death_sum: i32
+    pub survivors: i32
+    pub drop_edges: Vec<WeaponDropEdge>
+}
+
+/// Complete match economy ledger across all rounds.
+pub struct RoundBuyLedger {
+    pub players: Vec<PlayerRoundBuy>
+    pub teams: Vec<TeamRoundBuy>
+    pub drop_edges: Vec<WeaponDropEdge>
+}
+
+// ── CS2 Competitive Item Cost Catalog ──
+
+const COST_HE: i32 = 300
+const COST_FLASH: i32 = 200
+const COST_SMOKE: i32 = 300
+const COST_MOLOTOV: i32 = 400
+const COST_INCENDIARY: i32 = 500
+const COST_DECOY: i32 = 50
+
+/// Standard CS2 competitive price estimate for an item name (accepts optional `weapon_` prefix).
+/// Returns 0 for default spawn weapons, knives, C4, or unrecognized items.
+pub fn item_cost_estimate(item: str) -> i32 {
+    let key: view str = if item.starts_with("weapon_") { item[7..] } else { item[..] }
+    match key {
+        // Rifles
+        "ak47" => 2700
+        "galilar" => 1800
+        "sg556" => 3000
+        "m4a1" => 2900
+        "m4a1_silencer" => 2900
+        "famas" => 1950
+        "aug" => 3300
+        "awp" => 4750
+        "ssg08" => 1700
+        "scar20" => 5000
+        "g3sg1" => 5000
+        // SMGs
+        "mac10" => 1050
+        "mp9" => 1250
+        "mp7" => 1500
+        "mp5sd" => 1500
+        "ump45" => 1200
+        "p90" => 2350
+        "bizon" => 1400
+        // Heavy
+        "nova" => 1050
+        "xm1014" => 2000
+        "mag7" => 1300
+        "sawedoff" => 1100
+        "m249" => 5200
+        "negev" => 1700
+        // Pistols
+        "p250" => 300
+        "elite" => 300
+        "fiveseven" => 500
+        "tec9" => 500
+        "cz75a" => 500
+        "deagle" => 700
+        "revolver" => 600
+        // Grenades
+        "hegrenade" => COST_HE
+        "flashbang" => COST_FLASH
+        "smokegrenade" => COST_SMOKE
+        "molotov" => COST_MOLOTOV
+        "incendiary" | "incgrenade" => COST_INCENDIARY
+        "decoy" => COST_DECOY
+        // Gear
+        "taser" => 200
+        "kevlar" | "vest" | "item_kevlar" => 650
+        "vesthelm" | "item_assaultsuit" => 1000
+        "helmet" => 350
+        "defuser" | "item_defuser" => 400
+        _ => 0
+    }
+}
+
+priv fn is_non_drop_item(item: str) -> bool {
+    let key: view str = if item.starts_with("weapon_") { item[7..] } else { item[..] }
+    key == "c4" || key.contains("knife") || key.contains("bayonet") || key.is_empty()
+}
+
+// ── Internal helpers ──
+
+priv fn side_code_str(s: str) -> u8 {
+    match s {
+        "terrorist" | "T" | "t" => 2
+        "counter-terrorist" | "CT" | "ct" => 3
+        _ => 0
+    }
+}
+
+priv fn side_code_opt(s: Option<str>) -> u8 {
+    match s {
+        .Some(v) => side_code_str(v)
+        .None => 0
+    }
+}
+
+priv fn canonical_side(code: u8) -> str {
+    if code == 3 { "counter-terrorist" } else if code == 2 { "terrorist" } else { "" }
+}
+
+priv fn round_start_tick(r: bloodhound.datasets.Round) -> i32 {
+    match r.start_tick {
+        .Some(t) => t
+        .None => match r.freeze_end_tick {
+            .Some(t) => t
+            .None => r.end_tick
+        }
+    }
+}
+
+priv fn round_freeze_end(r: bloodhound.datasets.Round) -> i32 {
+    match r.freeze_end_tick {
+        .Some(t) => t
+        .None => round_start_tick(r)
+    }
+}
+
+priv fn round_official_end(r: bloodhound.datasets.Round) -> i32 {
+    match r.official_end_tick {
+        .Some(oe) if oe > r.end_tick => oe
+        _ => r.end_tick
+    }
+}
+
+priv fn lower_bound_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] < val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn round_index_for_tick(
+    tick: i32,
+    starts: [i32],
+    official_ends: [i32],
+) -> Option<u64> {
+    if starts.is_empty() || tick < starts[0] { return .None }
+    let pp = bloodhound.datasets.partition_point_i32(starts, tick)
+    if pp == 0 { return .None }
+    let r = pp - 1
+    if tick <= official_ends[r] { .Some(r) } else { .None }
+}
+
+priv fn clamp_nonneg(v: i32) -> i32 {
+    if v > 0 { v } else { 0 }
+}
+
+@derive(Copy)
+priv struct NadeCounts {
+    tick: i32
+    valid: bool
+    he: i32
+    fl: i32
+    sm: i32
+    fi: i32
+    dc: i32
+}
+
+priv fn empty_nades() -> NadeCounts {
+    NadeCounts { tick: std.i32.MIN, valid: false, he: 0, fl: 0, sm: 0, fi: 0, dc: 0 }
+}
+
+@derive(Copy)
+priv struct SnapEconSummary {
+    side: u8
+    has_start: bool
+    start_money: i32
+    start_armor: i32
+    start_helmet: bool
+    start_defuser: bool
+    has_freeze: bool
+    freeze_end_money: i32
+    freeze_end_equip: i32
+    freeze_armor: i32
+    freeze_helmet: bool
+    freeze_defuser: bool
+    has_end: bool
+    round_end_money: i32
+    round_end_equip: i32
+    last_buy_win_money: i32
+    has_buy_win_money: bool
+    buy_win_money_gain: i32
+}
+
+priv fn empty_snap_summary() -> SnapEconSummary {
+    SnapEconSummary {
+        side: 0,
+        has_start: false,
+        start_money: 0,
+        start_armor: 0,
+        start_helmet: false,
+        start_defuser: false,
+        has_freeze: false,
+        freeze_end_money: 0,
+        freeze_end_equip: 0,
+        freeze_armor: 0,
+        freeze_helmet: false,
+        freeze_defuser: false,
+        has_end: false,
+        round_end_money: 0,
+        round_end_equip: 0,
+        last_buy_win_money: 0,
+        has_buy_win_money: false,
+        buy_win_money_gain: 0,
+    }
+}
+
+priv fn estimate_untracked_gear_spent(sum: SnapEconSummary) -> i32 {
+    if !sum.has_start || !sum.has_freeze { return 0 }
+    let gear: i32 = 0
+    if !sum.start_helmet && sum.freeze_helmet {
+        if sum.start_armor >= 100 { gear += 350 } else { gear += 1000 }
+    } else if sum.freeze_armor > sum.start_armor {
+        gear += 650
+    }
+    if !sum.start_defuser && sum.freeze_defuser {
+        gear += 400
+    }
+    gear
+}
+
+priv struct PurchaseRec {
+    tick: i32
+    steamid: u64
+    item: str
+    cost: i32
+    refunded: bool
+}
+
+priv struct DropRec {
+    tick: i32
+    steamid: u64
+    side: u8
+    item: str
+    original_owner: Option<u64>
+    near_buy_zone: bool
+    matched: bool
+}
+
+priv struct PlayerEconAcc {
+    steamid: u64
+    side: u8
+    items_bought: Vec<str>
+    items_refunded: Vec<str>
+    purchase_gross: i32
+    refunded_amount: i32
+    drops_given: u32
+    drops_received: u32
+}
+
+priv fn new_player_acc(steamid: u64, side: u8) -> PlayerEconAcc {
+    PlayerEconAcc {
+        steamid,
+        side,
+        items_bought: [],
+        items_refunded: [],
+        purchase_gross: 0,
+        refunded_amount: 0,
+        drops_given: 0,
+        drops_received: 0,
+    }
+}
+
+priv fn get_or_add_pacc(
+    mut accs: Vec<PlayerEconAcc>,
+    mut idx_map: Map<u64, u64>,
+    sid: u64,
+    side: u8,
+) -> u64 {
+    if idx_map.lookup(sid) is .Some(idx) {
+        if accs[idx].side == 0 && (side == 2 || side == 3) {
+            accs[idx].side = side
+        }
+        return idx
+    }
+    let idx = accs.len()
+    idx_map.insert(sid, idx)
+    accs.push(new_player_acc(sid, side))
+    idx
+}
+
+priv struct RoundItemBucket {
+    items: Vec<u64>
+    kills: Vec<u64>
+    shots: Vec<u64>
+}
+
+priv fn clone_drop_edges(edges: [WeaponDropEdge]) -> Vec<WeaponDropEdge> {
+    let out: Vec<WeaponDropEdge> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        out.push(WeaponDropEdge {
+            round_num: e.round_num,
+            tick: e.tick,
+            from_steamid: e.from_steamid,
+            to_steamid: e.to_steamid,
+            item_name: e.item_name.clone(),
+            item_cost_est: e.item_cost_est,
+        })
+    }
+    out
+}
+
+/// Build the per-player and per-team round economy ledger using default options.
+pub fn build_round_buy_states(m: bloodhound.datasets.MatchData) -> RoundBuyLedger {
+    build_round_buy_states_with(m, EconomyOptions.default())
+}
+
+/// Build the per-player and per-team round economy ledger with explicit options.
+pub fn build_round_buy_states_with(
+    m: bloodhound.datasets.MatchData,
+    opts: EconomyOptions,
+) -> RoundBuyLedger {
+    let nr = m.rounds.len()
+    if nr == 0 {
+        return RoundBuyLedger { players: [], teams: [], drop_edges: [] }
+    }
+
+    let starts: Vec<i32> = Vec.with_capacity(nr)
+    let official_ends: Vec<i32> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        starts.push(round_start_tick(m.rounds[r]))
+        official_ends.push(round_official_end(m.rounds[r]))
+    }
+    let sview = starts.view_of()
+    let oeview = official_ends.view_of()
+
+    // Index existing RoundEconomy rows by (round_num, side_code) for exact reconciliation.
+    let econ_ref: Map<(i32, u8), (i32, str)> = Map.new()
+    for i in 0..m.round_economy.len() {
+        let re = m.round_economy[i]
+        let sc = side_code_str(re.side)
+        if sc == 2 || sc == 3 {
+            econ_ref.insert((re.round_num, sc), (re.equipment_value, re.buy_type.clone()))
+        }
+    }
+
+    // Bucket item_events, kills, and grenade shots by round in chronological order.
+    let buckets: Vec<RoundItemBucket> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        buckets.push(RoundItemBucket { items: [], kills: [], shots: [] })
+    }
+
+    let ie_order: Vec<u64> = Vec.with_capacity(m.item_events.len())
+    let ie_sorted = true
+    for i in 0..m.item_events.len() {
+        ie_order.push(i)
+        if i > 0 && m.item_events[i].tick < m.item_events[i - 1].tick { ie_sorted = false }
+    }
+    if !ie_sorted {
+        ie_order.sort_by { a, b =>
+            let ta = m.item_events[a].tick
+            let tb = m.item_events[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+    for oi in 0..ie_order.len() {
+        let ii = ie_order[oi]
+        if round_index_for_tick(m.item_events[ii].tick, sview, oeview) is .Some(r) {
+            buckets[r].items.push(ii)
+        }
+    }
+
+    for ki in 0..m.kills.len() {
+        if round_index_for_tick(m.kills[ki].tick, sview, oeview) is .Some(r) {
+            buckets[r].kills.push(ki)
+        }
+    }
+
+    for si in 0..m.shots.len() {
+        let w = m.shots[si].weapon
+        if w.contains("hegrenade") || w.contains("flashbang") || w.contains("smokegrenade")
+            || w.contains("molotov") || w.contains("incgrenade") || w.contains("incendiary")
+            || w.contains("decoy")
+        {
+            if round_index_for_tick(m.shots[si].tick, sview, oeview) is .Some(r) {
+                buckets[r].shots.push(si)
+            }
+        }
+    }
+
+    let snap_v = m.snapshots.view_of()
+
+    // Detect pistol rounds (first non-knife round + first halftime side flip) for fallback buy_type.
+    let round_sides: Vec<Map<u64, u8>> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        let smap: Map<u64, u8> = Map.new()
+        let snap_lo = lower_bound_i32(snap_v.tick, starts[r])
+        let snap_hi = bloodhound.datasets.partition_point_i32(snap_v.tick, official_ends[r])
+        let i = snap_lo
+        while i < snap_hi {
+            if snap_v.has_steamid[i] {
+                let sc = snap_v.side[i]
+                if sc == 2 || sc == 3 { smap.insert(snap_v.steamid[i], sc) }
+            }
+            i += 1
+        }
+        let ritems = buckets[r].items.view_of()
+        for ii_pos in 0..ritems.len() {
+            let ie = m.item_events[ritems[ii_pos]]
+            if ie.steamid is .Some(sid) {
+                let sc = side_code_opt(ie.side)
+                if sc == 2 || sc == 3 { smap.insert(sid, sc) }
+            }
+        }
+        let rkills = buckets[r].kills.view_of()
+        for ki_pos in 0..rkills.len() {
+            let k = m.kills[rkills[ki_pos]]
+            if k.attacker_steamid is .Some(sid) {
+                let sc = side_code_opt(k.attacker_side)
+                if sc == 2 || sc == 3 { smap.insert(sid, sc) }
+            }
+            if k.victim_steamid is .Some(sid) {
+                let sc = side_code_opt(k.victim_side)
+                if sc == 2 || sc == 3 { smap.insert(sid, sc) }
+            }
+        }
+        round_sides.push(move smap)
+    }
+
+    let is_pistol: Vec<bool> = Vec.filled(nr, false)
+    let non_knife: Vec<u64> = []
+    for r in 0..nr {
+        if !m.rounds[r].is_knife_round && round_sides[r].len() > 0 {
+            non_knife.push(r)
+        }
+    }
+    if !non_knife.is_empty() {
+        is_pistol[non_knife[0]] = true
+        for k in 1..non_knife.len() {
+            if bloodhound.datasets.sides_flipped(round_sides[non_knife[k - 1]], round_sides[non_knife[k]]) {
+                is_pistol[non_knife[k]] = true
+                break
+            }
+        }
+    }
+
+    let out_players: Vec<PlayerRoundBuy> = []
+    let out_teams: Vec<TeamRoundBuy> = []
+    let out_drops: Vec<WeaponDropEdge> = []
+
+    // Reusable per-round scratch structures
+    let death_ticks: Map<u64, i32> = Map.new()
+    let snap_summaries: Map<u64, SnapEconSummary> = Map.new()
+    let death_nades: Map<u64, NadeCounts> = Map.new()
+    let first_kill_tick_by_player: Map<u64, i32> = Map.new()
+    let paccs: Vec<PlayerEconAcc> = []
+    let p_idx: Map<u64, u64> = Map.new()
+    let purchases: Vec<PurchaseRec> = []
+    let drops: Vec<DropRec> = []
+
+    for r in 0..nr {
+        let round = m.rounds[r]
+        if round.is_knife_round && !opts.include_knife_rounds { continue }
+
+        let r_start = starts[r]
+        let r_freeze = round_freeze_end(round)
+        let r_off_end = official_ends[r]
+        let buy_win_end_64 = r_freeze.to_i64() + opts.buy_grace_ticks.to_i64()
+        let buy_win_end: i32 = if buy_win_end_64 > r_off_end.to_i64() { r_off_end } else { buy_win_end_64.to_i32() }
+
+        death_ticks.clear()
+        first_kill_tick_by_player.clear()
+        snap_summaries.clear()
+        death_nades.clear()
+        paccs.clear()
+        p_idx.clear()
+        purchases.clear()
+        drops.clear()
+
+        // 1. Record deaths and earliest kill tick per player in this round.
+        let rkills = buckets[r].kills.view_of()
+        for ki_pos in 0..rkills.len() {
+            let k = m.kills[rkills[ki_pos]]
+            if k.victim_steamid is .Some(vsid) {
+                if death_ticks.lookup(vsid) is .Some(prev) {
+                    if k.tick < prev { death_ticks.insert(vsid, k.tick) }
+                } else {
+                    death_ticks.insert(vsid, k.tick)
+                }
+            }
+            if k.attacker_steamid is .Some(asid) {
+                if first_kill_tick_by_player.lookup(asid) is .Some(prev) {
+                    if k.tick < prev { first_kill_tick_by_player.insert(asid, k.tick) }
+                } else {
+                    first_kill_tick_by_player.insert(asid, k.tick)
+                }
+            }
+        }
+
+        // Seed player accumulators from all players observed in this round.
+        let obs_sids = round_sides[r].keys_view()
+        for i in 0..obs_sids.len() {
+            let sid = obs_sids[i]
+            let sc = round_sides[r].lookup(sid) ?? 0
+            if sc == 2 || sc == 3 {
+                let _ = get_or_add_pacc(mut paccs, mut p_idx, sid, sc)
+            }
+        }
+
+        // 2. Scan snapshots in [r_start, r_off_end] for money, equipment, and pre-death nades.
+        let snap_lo = lower_bound_i32(snap_v.tick, r_start)
+        let snap_hi = bloodhound.datasets.partition_point_i32(snap_v.tick, r_off_end)
+        let si = snap_lo
+        while si < snap_hi {
+            if snap_v.has_steamid[si] {
+                let sc = snap_v.side[si]
+                if sc == 2 || sc == 3 {
+                    let sid = snap_v.steamid[si]
+                    let t = snap_v.tick[si]
+                    let mon = snap_v.money[si]
+                    let eq = snap_v.equipment_value[si]
+
+                    let sum = snap_summaries.lookup(sid) ?? empty_snap_summary()
+                    let sb = snap_v.status_bits[si]
+                    let arm = clamp_nonneg(snap_v.armor[si])
+                    let helm = (sb & (1 << 0)) != 0
+                    let defu = (sb & (1 << 1)) != 0
+                    sum.side = sc
+                    if !sum.has_start {
+                        sum.has_start = true
+                        sum.start_money = mon
+                        sum.start_armor = arm
+                        sum.start_helmet = helm
+                        sum.start_defuser = defu
+                    }
+                    if t <= r_freeze {
+                        sum.has_freeze = true
+                        sum.freeze_end_money = mon
+                        sum.freeze_end_equip = eq
+                        sum.freeze_armor = arm
+                        sum.freeze_helmet = helm
+                        sum.freeze_defuser = defu
+                    } else if !sum.has_freeze {
+                        sum.has_freeze = true
+                        sum.freeze_end_money = mon
+                        sum.freeze_end_equip = eq
+                        sum.freeze_armor = arm
+                        sum.freeze_helmet = helm
+                        sum.freeze_defuser = defu
+                    }
+                    sum.has_end = true
+                    sum.round_end_money = mon
+                    sum.round_end_equip = eq
+
+                    // Track money increases during buy window before any kill reward for this player
+                    if t <= buy_win_end {
+                        let before_first_kill = match first_kill_tick_by_player.lookup(sid) {
+                            .Some(fk) => t < fk
+                            .None => true
+                        }
+                        if before_first_kill {
+                            if sum.has_buy_win_money && mon > sum.last_buy_win_money {
+                                sum.buy_win_money_gain += mon - sum.last_buy_win_money
+                            }
+                            sum.last_buy_win_money = mon
+                            sum.has_buy_win_money = true
+                        }
+                    }
+                    snap_summaries.insert(sid, sum)
+
+                    // Track latest pre-death grenade counts for players who die this round
+                    if death_ticks.lookup(sid) is .Some(dt) && t <= dt {
+                        death_nades.insert(sid, NadeCounts {
+                            tick: t,
+                            valid: true,
+                            he: clamp_nonneg(snap_v.he_grenades[si]),
+                            fl: clamp_nonneg(snap_v.flashbangs[si]),
+                            sm: clamp_nonneg(snap_v.smoke_grenades[si]),
+                            fi: clamp_nonneg(snap_v.fire_grenades[si]),
+                            dc: clamp_nonneg(snap_v.decoy_grenades[si]),
+                        })
+                    }
+                }
+            }
+            si += 1
+        }
+
+        // Subtract any grenades thrown strictly after the last pre-death snapshot up to death_tick.
+        let rshots = buckets[r].shots.view_of()
+        for sh_pos in 0..rshots.len() {
+            let sh = m.shots[rshots[sh_pos]]
+            let .Some(sid) = sh.steamid else { continue }
+            let .Some(dt) = death_ticks.lookup(sid) else { continue }
+            if sh.tick > dt { continue }
+            if death_nades.lookup(sid) is .Some(nc) && nc.valid && sh.tick > nc.tick {
+                let upd = nc
+                let w = sh.weapon
+                if w.contains("hegrenade") && upd.he > 0 { upd.he -= 1 }
+                else if w.contains("flashbang") && upd.fl > 0 { upd.fl -= 1 }
+                else if w.contains("smokegrenade") && upd.sm > 0 { upd.sm -= 1 }
+                else if (w.contains("molotov") || w.contains("incgrenade") || w.contains("incendiary")) && upd.fi > 0 { upd.fi -= 1 }
+                else if w.contains("decoy") && upd.dc > 0 { upd.dc -= 1 }
+                death_nades.insert(sid, upd)
+            }
+        }
+
+        // 3. Reconcile item_events: purchases, explicit refunds, teammate drops/pickups.
+        let round_ct_drops: Vec<WeaponDropEdge> = []
+        let round_t_drops: Vec<WeaponDropEdge> = []
+
+        let ritems = buckets[r].items.view_of()
+        for ii_pos in 0..ritems.len() {
+            let ie = m.item_events[ritems[ii_pos]]
+            let .Some(sid) = ie.steamid else { continue }
+            let sc = side_code_opt(ie.side)
+            let pside = if sc == 2 || sc == 3 { sc } else { round_sides[r].lookup(sid) ?? 0 }
+            let pi = get_or_add_pacc(mut paccs, mut p_idx, sid, pside)
+            let eff_side = paccs[pi].side
+
+            if ie.action == "purchase" {
+                let cost = match ie.cost {
+                    .Some(c) if c > 0 => c
+                    _ => item_cost_estimate(ie.item)
+                }
+                paccs[pi].items_bought.push(ie.item.clone())
+                paccs[pi].purchase_gross += cost
+                purchases.push(PurchaseRec {
+                    tick: ie.tick,
+                    steamid: sid,
+                    item: ie.item.clone(),
+                    cost,
+                    refunded: false,
+                })
+            } else if ie.action == "refund" {
+                let cost = match ie.cost {
+                    .Some(c) if c > 0 => c
+                    _ => item_cost_estimate(ie.item)
+                }
+                paccs[pi].items_refunded.push(ie.item.clone())
+                paccs[pi].refunded_amount += cost
+                // Mark most recent matching unrefunded purchase if present
+                let k = purchases.len()
+                while k > 0 {
+                    k -= 1
+                    if !purchases[k].refunded && purchases[k].steamid == sid && purchases[k].item == ie.item {
+                        purchases[k].refunded = true
+                        break
+                    }
+                }
+            } else if ie.action == "drop" {
+                if !is_non_drop_item(ie.item) {
+                    drops.push(DropRec {
+                        tick: ie.tick,
+                        steamid: sid,
+                        side: eff_side,
+                        item: ie.item.clone(),
+                        original_owner: ie.original_owner_steamid,
+                        near_buy_zone: ie.near_buy_zone ?? false,
+                        matched: false,
+                    })
+                }
+            } else if ie.action == "pickup" {
+                if is_non_drop_item(ie.item) { continue }
+                // Try matching to the most recent unmatched teammate drop of the same item within window.
+                let best_drop: Option<u64> = .None
+                let k = drops.len()
+                while k > 0 {
+                    k -= 1
+                    let d = drops[k]
+                    if d.matched || d.item != ie.item || d.steamid == sid { continue }
+                    if eff_side != 0 && d.side != 0 && d.side != eff_side { continue }
+                    let dt = ie.tick - d.tick
+                    if dt < 0 || dt > opts.drop_match_window_ticks { continue }
+                    // Prefer exact original_owner match when present
+                    if ie.original_owner_steamid is .Some(oo) && (d.steamid == oo || d.original_owner == .Some(oo)) {
+                        best_drop = .Some(k)
+                        break
+                    }
+                    if best_drop.is_none() {
+                        best_drop = .Some(k)
+                    }
+                }
+
+                let donor_opt: Option<u64> = match best_drop {
+                    .Some(di) => {
+                        drops[di].matched = true
+                        .Some(drops[di].steamid)
+                    }
+                    .None => {
+                        // Direct buy-menu drop or missed drop tick during buy window with same-team original_owner
+                        if ie.tick <= buy_win_end {
+                            match ie.original_owner_steamid {
+                                .Some(oo) if oo != sid => {
+                                    let oo_side = round_sides[r].lookup(oo) ?? 0
+                                    if eff_side != 0 && oo_side == eff_side { .Some(oo) } else { .None }
+                                }
+                                _ => .None
+                            }
+                        } else { .None }
+                    }
+                }
+
+                if donor_opt is .Some(donor) {
+                    let cost_est = item_cost_estimate(ie.item)
+                    let di_idx = get_or_add_pacc(mut paccs, mut p_idx, donor, eff_side)
+                    paccs[di_idx].drops_given += 1
+                    paccs[pi].drops_received += 1
+
+                    let edge = WeaponDropEdge {
+                        round_num: round.round_num,
+                        tick: ie.tick,
+                        from_steamid: donor,
+                        to_steamid: sid,
+                        item_name: ie.item.clone(),
+                        item_cost_est: cost_est,
+                    }
+                    if eff_side == 3 {
+                        round_ct_drops.push(WeaponDropEdge {
+                            round_num: edge.round_num, tick: edge.tick,
+                            from_steamid: edge.from_steamid, to_steamid: edge.to_steamid,
+                            item_name: edge.item_name.clone(), item_cost_est: edge.item_cost_est,
+                        })
+                    } else if eff_side == 2 {
+                        round_t_drops.push(WeaponDropEdge {
+                            round_num: edge.round_num, tick: edge.tick,
+                            from_steamid: edge.from_steamid, to_steamid: edge.to_steamid,
+                            item_name: edge.item_name.clone(), item_cost_est: edge.item_cost_est,
+                        })
+                    }
+                    out_drops.push(move edge)
+                }
+            }
+        }
+
+        // 4. Infer buy-zone sell-back refunds from unmatched near_buy_zone drops + money reconciliation.
+        // Pass 0: exact/strict match (pcost <= discrepancy or pcost <= observed money gain).
+        // Pass 1: tolerance up to $1400 (vest+helm+defuser) when freeze discrepancy > 0 proves a refund occurred.
+        for pass in 0..2 {
+            for di in 0..drops.len() {
+                if drops[di].matched || !drops[di].near_buy_zone || drops[di].tick > buy_win_end { continue }
+                let d_sid = drops[di].steamid
+                let d_tick = drops[di].tick
+                let d_item = drops[di].item.clone()
+                let .Some(pi) = p_idx.lookup(d_sid) else { continue }
+                let .Some(sum) = snap_summaries.lookup(d_sid) else { continue }
+
+                // Find an unrefunded purchase of the same item by this player at or before d_tick
+                let match_p: Option<u64> = .None
+                let k = purchases.len()
+                while k > 0 {
+                    k -= 1
+                    let pr = purchases[k]
+                    if !pr.refunded && pr.steamid == d_sid && pr.item == d_item && pr.tick <= d_tick {
+                        match_p = .Some(k)
+                        break
+                    }
+                }
+                let .Some(pk) = match_p else { continue }
+                let pcost = purchases[pk].cost
+                if pcost <= 0 { continue }
+
+                let gear_spent = estimate_untracked_gear_spent(sum)
+                let freeze_net_items = if sum.has_start && sum.has_freeze {
+                    clamp_nonneg(clamp_nonneg(sum.start_money - sum.freeze_end_money) - gear_spent)
+                } else { -1 }
+                let item_net_so_far = clamp_nonneg(paccs[pi].purchase_gross - paccs[pi].refunded_amount)
+                let freeze_discrepancy = if freeze_net_items >= 0 && d_tick <= r_freeze {
+                    item_net_so_far - freeze_net_items
+                } else { 0 }
+
+                let confirmed = if pass == 0 {
+                    freeze_discrepancy >= pcost || sum.buy_win_money_gain >= pcost
+                } else {
+                    freeze_discrepancy > 0 && pcost <= freeze_discrepancy + 1400
+                }
+
+                if confirmed {
+                    drops[di].matched = true
+                    purchases[pk].refunded = true
+                    paccs[pi].items_refunded.push(move d_item)
+                    paccs[pi].refunded_amount += pcost
+                    if sum.buy_win_money_gain >= pcost {
+                        let upd = sum
+                        upd.buy_win_money_gain -= pcost
+                        snap_summaries.insert(d_sid, upd)
+                    }
+                }
+            }
+        }
+
+        // 5. Build PlayerRoundBuy rows and accumulate team totals.
+        let ct_n: i32 = 0
+        let ct_start_m: i32 = 0
+        let ct_freeze_m: i32 = 0
+        let ct_end_m: i32 = 0
+        let ct_gross: i32 = 0
+        let ct_ref: i32 = 0
+        let ct_net: i32 = 0
+        let ct_eq_sum: i32 = 0
+        let ct_saved: i32 = 0
+        let ct_dg: u32 = 0
+        let ct_dr: u32 = 0
+        let ct_unades: u32 = 0
+        let ct_unade_val: i32 = 0
+        let ct_surv: i32 = 0
+
+        let t_n: i32 = 0
+        let t_start_m: i32 = 0
+        let t_freeze_m: i32 = 0
+        let t_end_m: i32 = 0
+        let t_gross: i32 = 0
+        let t_ref: i32 = 0
+        let t_net: i32 = 0
+        let t_eq_sum: i32 = 0
+        let t_saved: i32 = 0
+        let t_dg: u32 = 0
+        let t_dr: u32 = 0
+        let t_unades: u32 = 0
+        let t_unade_val: i32 = 0
+        let t_surv: i32 = 0
+
+        for pi in 0..paccs.len() {
+            let acc = paccs[pi]
+            if acc.side != 2 && acc.side != 3 { continue }
+            let sid = acc.steamid
+            let sum = snap_summaries.lookup(sid) ?? empty_snap_summary()
+
+            let start_m = if sum.has_start { sum.start_money } else { 0 }
+            let freeze_m = if sum.has_freeze { sum.freeze_end_money } else { start_m }
+            let end_m = if sum.has_end { sum.round_end_money } else { freeze_m }
+            let freeze_eq = if sum.has_freeze { sum.freeze_end_equip } else { 0 }
+            let end_eq = if sum.has_end { sum.round_end_equip } else { freeze_eq }
+
+            // Reconcile net_spent and gross_spent so armor/kit buys not in item_events are captured
+            // while maintaining the exact invariant: gross_spent - refunded_amount == net_spent.
+            let ref_amt = acc.refunded_amount
+            let net_from_items = clamp_nonneg(acc.purchase_gross - ref_amt)
+            let freeze_spent = if sum.has_start && sum.has_freeze {
+                clamp_nonneg(start_m - freeze_m)
+            } else { 0 }
+            let net_spent = if freeze_spent > net_from_items { freeze_spent } else { net_from_items }
+            let gross_spent = net_spent + ref_amt
+
+            let survived = death_ticks.lookup(sid).is_none()
+            let saved_eq: i32 = if survived { clamp_nonneg(end_eq) } else { 0 }
+
+            let unused_cnt: u32 = 0
+            let unused_val: i32 = 0
+            if !survived {
+                if death_nades.lookup(sid) is .Some(nc) && nc.valid {
+                    let fire_cost = if acc.side == 3 { COST_INCENDIARY } else { COST_MOLOTOV }
+                    let tot = nc.he + nc.fl + nc.sm + nc.fi + nc.dc
+                    unused_cnt = clamp_nonneg(tot).to_u32()
+                    unused_val = nc.he * COST_HE
+                        + nc.fl * COST_FLASH
+                        + nc.sm * COST_SMOKE
+                        + nc.fi * fire_cost
+                        + nc.dc * COST_DECOY
+                }
+            }
+
+            let items_b: Vec<str> = Vec.with_capacity(acc.items_bought.len())
+            for k in 0..acc.items_bought.len() { items_b.push(acc.items_bought[k].clone()) }
+            let items_r: Vec<str> = Vec.with_capacity(acc.items_refunded.len())
+            for k in 0..acc.items_refunded.len() { items_r.push(acc.items_refunded[k].clone()) }
+
+            out_players.push(PlayerRoundBuy {
+                round_num: round.round_num,
+                steamid: sid,
+                side: canonical_side(acc.side),
+                start_money: start_m,
+                freeze_end_money: freeze_m,
+                round_end_money: end_m,
+                gross_spent,
+                refunded_amount: ref_amt,
+                net_spent,
+                items_bought: move items_b,
+                items_refunded: move items_r,
+                drops_given: acc.drops_given,
+                drops_received: acc.drops_received,
+                saved_equip_value: saved_eq,
+                unused_nades_on_death: unused_cnt,
+                unused_nade_value_on_death: unused_val,
+                survived,
+            })
+
+            if acc.side == 3 {
+                ct_n += 1
+                ct_start_m += start_m
+                ct_freeze_m += freeze_m
+                ct_end_m += end_m
+                ct_gross += gross_spent
+                ct_ref += ref_amt
+                ct_net += net_spent
+                ct_eq_sum += freeze_eq
+                ct_saved += saved_eq
+                ct_dg += acc.drops_given
+                ct_dr += acc.drops_received
+                ct_unades += unused_cnt
+                ct_unade_val += unused_val
+                if survived { ct_surv += 1 }
+            } else {
+                t_n += 1
+                t_start_m += start_m
+                t_freeze_m += freeze_m
+                t_end_m += end_m
+                t_gross += gross_spent
+                t_ref += ref_amt
+                t_net += net_spent
+                t_eq_sum += freeze_eq
+                t_saved += saved_eq
+                t_dg += acc.drops_given
+                t_dr += acc.drops_received
+                t_unades += unused_cnt
+                t_unade_val += unused_val
+                if survived { t_surv += 1 }
+            }
+        }
+
+        // Reconcile team equipment value & buy_type with m.round_economy when present.
+        let (ct_team_eq, ct_bt): (i32, str) = match econ_ref.get_view((round.round_num, 3u8)) {
+            .Some(pair) => (pair.0, pair.1.clone())
+            .None => (
+                ct_eq_sum,
+                if is_pistol[r] { "pistol" } else { bloodhound.datasets.buy_type(ct_eq_sum) },
+            )
+        }
+        let (t_team_eq, t_bt): (i32, str) = match econ_ref.get_view((round.round_num, 2u8)) {
+            .Some(pair) => (pair.0, pair.1.clone())
+            .None => (
+                t_eq_sum,
+                if is_pistol[r] { "pistol" } else { bloodhound.datasets.buy_type(t_eq_sum) },
+            )
+        }
+
+        if ct_n > 0 {
+            out_teams.push(TeamRoundBuy {
+                round_num: round.round_num,
+                side: canonical_side(3),
+                n_players: ct_n,
+                buy_type: ct_bt,
+                start_money_sum: ct_start_m,
+                freeze_end_money_sum: ct_freeze_m,
+                round_end_money_sum: ct_end_m,
+                gross_spent_sum: ct_gross,
+                refunded_sum: ct_ref,
+                net_spent_sum: ct_net,
+                team_equip_value: ct_team_eq,
+                opponent_equip_value: t_team_eq,
+                equip_value_delta: ct_team_eq - t_team_eq,
+                saved_equip_sum: ct_saved,
+                drops_given_sum: ct_dg,
+                drops_received_sum: ct_dr,
+                unused_nades_on_death_sum: ct_unades,
+                unused_nade_value_on_death_sum: ct_unade_val,
+                survivors: ct_surv,
+                drop_edges: clone_drop_edges(round_ct_drops.view_of()),
+            })
+        }
+        if t_n > 0 {
+            out_teams.push(TeamRoundBuy {
+                round_num: round.round_num,
+                side: canonical_side(2),
+                n_players: t_n,
+                buy_type: t_bt,
+                start_money_sum: t_start_m,
+                freeze_end_money_sum: t_freeze_m,
+                round_end_money_sum: t_end_m,
+                gross_spent_sum: t_gross,
+                refunded_sum: t_ref,
+                net_spent_sum: t_net,
+                team_equip_value: t_team_eq,
+                opponent_equip_value: ct_team_eq,
+                equip_value_delta: t_team_eq - ct_team_eq,
+                saved_equip_sum: t_saved,
+                drops_given_sum: t_dg,
+                drops_received_sum: t_dr,
+                unused_nades_on_death_sum: t_unades,
+                unused_nade_value_on_death_sum: t_unade_val,
+                survivors: t_surv,
+                drop_edges: clone_drop_edges(round_t_drops.view_of()),
+            })
+        }
+    }
+
+    // Deterministic output ordering
+    out_players.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else {
+            let sc = a.side.cmp(b.side)
+            if sc != Ordering.Equal { sc } else { a.steamid.cmp(b.steamid) }
+        }
+    }
+    out_teams.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else { a.side.cmp(b.side) }
+    }
+    out_drops.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else if a.tick < b.tick { Ordering.Less }
+        else if a.tick > b.tick { Ordering.Greater }
+        else if a.from_steamid < b.from_steamid { Ordering.Less }
+        else if a.from_steamid > b.from_steamid { Ordering.Greater }
+        else { a.to_steamid.cmp(b.to_steamid) }
+    }
+
+    RoundBuyLedger {
+        players: move out_players,
+        teams: move out_teams,
+        drop_edges: move out_drops,
+    }
+}

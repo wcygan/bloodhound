@@ -1,0 +1,372 @@
+namespace bloodhound.credit_graph_tests
+
+const CT: str = "counter-terrorist"
+const T: str = "terrorist"
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_round(round_num: i32, start: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(start),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick + 32),
+        winner: 3,
+        winner_side: CT,
+        reason: 8,
+        reason_name: "ct_win",
+        is_knife_round: false,
+    }
+}
+
+priv fn make_kill(
+    tick: i32, att: u64, att_side: str, vic: u64, vic_side: str,
+    ax: Option<f32>, ay: Option<f32>, az: Option<f32>,
+    vx: Option<f32>, vy: Option<f32>, vz: Option<f32>,
+) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: ax, attacker_y: ay, attacker_z: az,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: vx, victim_y: vy, victim_z: vz,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false,
+        dominated: 0, noscope: false, penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn make_dmg(
+    tick: i32, att: u64, att_side: str, vic: u64, vic_side: str,
+    dmg: i32, hp_pre: i32, hp_post: i32,
+) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "ak47", dmg_health: dmg, dmg_armor: 0,
+        hitgroup: 2, hitgroup_name: "chest",
+        health_pre: hp_pre, health_post: hp_post, armor_pre: 100, armor_post: 100,
+    }
+}
+
+priv fn make_blind(tick: i32, att: u64, att_side: str, vic: u64, vic_side: str, dur: f32) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: dur,
+    }
+}
+
+priv fn push_snap_pos(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+    hp: i32,
+    weapon_id: u8,
+    flash_dur: f32,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x, y, z,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0,
+        health: hp, armor: 100,
+        equipment_value: 4000, equipment_value_round_start: 4000, money: 1000,
+        active_weapon: weapon_id, primary_weapon: weapon_id, secondary_weapon: 29,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: flash_dur,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn add_wall_x(mut mesh: bloodhound.geometry.Mesh, x: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
+    let base = mesh.vertices.len().to_u32()
+    mesh.vertices.push([x, y0, z0])
+    mesh.vertices.push([x, y1, z0])
+    mesh.vertices.push([x, y1, z1])
+    mesh.vertices.push([x, y0, z1])
+    mesh.triangles.push([base, base + 1, base + 2])
+    mesh.triangles.push([base, base + 2, base + 3])
+}
+
+priv fn make_quad_area(id: u32, x0: f32, x1: f32, y0: f32, y1: f32, move conns: Vec<u32>) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x0, y0, 0.0],
+        [x1, y0, 0.0],
+        [x1, y1, 0.0],
+        [x0, y1, 0.0],
+    ]
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, move conns, [], [])
+}
+
+test "credit_graph: multi-contributor overkill capping, flash assists, multikills, and trades" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 1000))
+
+    // 3 CT (1, 2, 3) vs 3 T (11, 12, 13)
+    push_snap_pos(mut m.snapshots, 64, 1, 3, 0.0, 0.0, 0.0, 100, bloodhound.tables.WPN_M4A1_SILENCER, 0.0)
+    push_snap_pos(mut m.snapshots, 64, 2, 3, 100.0, 0.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+    push_snap_pos(mut m.snapshots, 64, 3, 3, 500.0, 0.0, 0.0, 100, bloodhound.tables.WPN_AWP, 0.0)
+    push_snap_pos(mut m.snapshots, 64, 11, 2, 200.0, 0.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+    push_snap_pos(mut m.snapshots, 64, 12, 2, 250.0, 0.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+    push_snap_pos(mut m.snapshots, 64, 13, 2, 300.0, 0.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+
+    // CT 2 flashes T 11 at tick 180 (duration 2.0s = 128 ticks)
+    m.blinds.push(make_blind(180, 2, CT, 11, T, 2.0))
+    // CT 3 deals 45 dmg to T 11, CT 2 deals 20 dmg to T 11, CT 1 overkills T 11 for 110 raw (35 capped)
+    m.damages.push(make_dmg(170, 3, CT, 11, T, 45, 100, 55))
+    m.damages.push(make_dmg(185, 2, CT, 11, T, 20, 55, 35))
+    m.damages.push(make_dmg(200, 1, CT, 11, T, 110, 35, 0))
+    // Kill 0 (opening kill): CT 1 kills T 11 at tick 200
+    m.kills.push(make_kill(200, 1, CT, 11, T, .Some(0.0), .Some(0.0), .Some(0.0), .Some(200.0), .Some(0.0), .Some(0.0)))
+
+    // Kill 1: T 12 trades T 11 by killing CT 1 at tick 264 (64 ticks later, within 336-tick trade window)
+    m.damages.push(make_dmg(264, 12, T, 1, CT, 100, 100, 0))
+    m.kills.push(make_kill(264, 12, T, 1, CT, .Some(250.0), .Some(0.0), .Some(0.0), .Some(0.0), .Some(0.0), .Some(0.0)))
+
+    // Kill 2: CT 2 trades CT 1 by killing T 12 at tick 320 (56 ticks later)
+    m.damages.push(make_dmg(300, 2, CT, 12, T, 40, 100, 60))
+    m.damages.push(make_dmg(320, 2, CT, 12, T, 60, 60, 0))
+    m.kills.push(make_kill(320, 2, CT, 12, T, .Some(100.0), .Some(0.0), .Some(0.0), .Some(250.0), .Some(0.0), .Some(0.0)))
+
+    // Kill 3: CT 2 gets 2nd kill (multikill_index == 2) on T 13 at tick 400
+    m.damages.push(make_dmg(400, 2, CT, 13, T, 100, 100, 0))
+    m.kills.push(make_kill(400, 2, CT, 13, T, .Some(100.0), .Some(0.0), .Some(0.0), .Some(300.0), .Some(0.0), .Some(0.0)))
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let cg = bloodhound.credit_graph.build_credit_graph(m, tl, opts)
+
+    assert cg.kills.len() == 4
+
+    // Kill 0: opening kill, 3 contributors (45, 35, 20 -> sum 1.0), damage assist CT 3 (>=40), flash assist CT 2, traded by Kill 1
+    let k0 = cg.kills[0]
+    assert k0.kill_idx == 0 && k0.opening_kill_in_round && k0.multikill_index == 1
+    assert k0.state_before_id.is_some() && k0.state_after_id.is_some()
+    assert k0.state_before_id != k0.state_after_id
+    assert k0.contributors.len() == 3
+    assert k0.contributors[0].steamid == 3 && k0.contributors[0].hp_capped_dmg == 45 && approx_eq(k0.contributors[0].share_of_victim_hp, 0.45, 1e-4)
+    assert k0.contributors[1].steamid == 1 && k0.contributors[1].raw_dmg == 110 && k0.contributors[1].hp_capped_dmg == 35 && approx_eq(k0.contributors[1].share_of_victim_hp, 0.35, 1e-4)
+    assert k0.contributors[2].steamid == 2 && k0.contributors[2].hp_capped_dmg == 20 && approx_eq(k0.contributors[2].share_of_victim_hp, 0.20, 1e-4)
+    assert k0.damage_assisters.len() == 1 && k0.damage_assisters[0] == 3
+    assert k0.flash_assisters.len() == 1 && k0.flash_assisters[0] == 2
+    assert k0.is_trade_of_kill_idx.is_none()
+    assert k0.traded_by_kill_idx == .Some(1)
+
+    // Kill 1: trade of Kill 0 (+64 ticks), and itself traded by Kill 2
+    let k1 = cg.kills[1]
+    assert !k1.opening_kill_in_round && k1.multikill_index == 1
+    assert k1.is_trade_of_kill_idx == .Some(0)
+    assert k1.traded_by_kill_idx == .Some(2)
+    assert k1.trade_delay_ticks == .Some(64)
+
+    // Kill 2 & Kill 3: CT 2 multikill_index 1 then 2; Kill 2 trades Kill 1 (+56 ticks)
+    let k2 = cg.kills[2]
+    assert k2.is_trade_of_kill_idx == .Some(1) && k2.trade_delay_ticks == .Some(56)
+    assert k2.multikill_index == 1
+    let k3 = cg.kills[3]
+    assert k3.multikill_index == 2 && k3.is_trade_of_kill_idx.is_none()
+
+    // DeathResponseEdges for Kill 1 (CT 1 died; living CT teammates: CT 2 and CT 3)
+    let found_ct2 = false
+    let found_ct3 = false
+    for i in 0..cg.death_responses.len() {
+        let e = cg.death_responses[i]
+        if e.death_kill_idx == 1 && e.teammate_steamid == 2 {
+            found_ct2 = true
+            assert e.dist_to_victim is .Some(dv) && approx_eq(dv, 100.0, 1e-3)
+            assert e.dist_to_killer is .Some(dk) && approx_eq(dk, 150.0, 1e-3)
+            assert e.nav_time_to_victim_s.is_none() && e.had_los_to_killer_at_death.is_none()
+            assert e.teammate_weapon == "ak47"
+            assert e.dealt_damage_in_window == 100
+            assert e.got_revenge_kill && e.revenge_delay_ticks == .Some(56)
+        }
+        if e.death_kill_idx == 1 && e.teammate_steamid == 3 {
+            found_ct3 = true
+            assert e.dist_to_victim is .Some(dv) && approx_eq(dv, 500.0, 1e-3)
+            assert e.teammate_weapon == "awp"
+            assert e.dealt_damage_in_window == 0 && !e.got_revenge_kill && e.revenge_delay_ticks.is_none()
+        }
+    }
+    assert found_ct2 && found_ct3
+}
+
+test "credit_graph_spatial: nav travel times, LOS at death vs behind wall -> peek into LOS" {
+    // 3-area L-shaped nav corridor:
+    //   Area 1: x in [0, 200],   y in [0, 200]   (centroid 100, 100, 0) — CT 2 hides behind wall at x=200
+    //   Area 2: x in [0, 200],   y in [200, 400] (centroid 100, 300, 0) — clear sightline past wall end y=200!
+    //   Area 3: x in [200, 400], y in [200, 400] (centroid 300, 300, 0) — Victim CT 1 & Killer T 11
+    // Wall at x = 200 spanning y in [0, 200], z in [0, 200] blocks Area 1 -> Area 3,
+    // while Area 2 -> Area 3 is completely open!
+    let a1 = make_quad_area(1, 0.0, 200.0, 0.0, 200.0, [2])
+    let a2 = make_quad_area(2, 0.0, 200.0, 200.0, 400.0, [1, 3])
+    let a3 = make_quad_area(3, 200.0, 400.0, 200.0, 400.0, [2])
+    let nav = bloodhound.nav.Nav.from_areas([move a1, move a2, move a3])
+
+    let raw_mesh = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw_mesh, 200.0, 0.0, 200.0, 0.0, 200.0)
+    let vis = bloodhound.geometry.VisibilityMesh.build(raw_mesh)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 500))
+
+    // Tick 100 (death_tick):
+    //   CT 1 (victim) at (250, 250, 0) [Area 3]
+    //   T 11 (killer) at (350, 250, 0) [Area 3] — line from (100, 100) to (350, 250) crosses x=200 at y=160 (HIT WALL!)
+    //   CT 2 (teammate behind wall) at (100, 100, 0) [Area 1]
+    //   CT 3 (teammate with direct LOS) at (100, 300, 0) [Area 2] — line from (100, 300) to (350, 250) crosses x=200 at y=280 (CLEAR!)
+    push_snap_pos(mut m.snapshots, 100, 1, 3, 250.0, 250.0, 0.0, 100, bloodhound.tables.WPN_M4A1, 0.0)
+    push_snap_pos(mut m.snapshots, 100, 2, 3, 100.0, 100.0, 0.0, 80, bloodhound.tables.WPN_M4A1_SILENCER, 0.0)
+    push_snap_pos(mut m.snapshots, 100, 3, 3, 100.0, 300.0, 0.0, 100, bloodhound.tables.WPN_AWP, 1.2)
+    push_snap_pos(mut m.snapshots, 100, 11, 2, 350.0, 250.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+
+    // Tick 160 (inside response window): CT 2 swings into Area 2 at (100, 300, 0) -> gains LOS to T 11!
+    push_snap_pos(mut m.snapshots, 160, 2, 3, 100.0, 300.0, 0.0, 80, bloodhound.tables.WPN_M4A1_SILENCER, 0.0)
+    push_snap_pos(mut m.snapshots, 160, 3, 3, 100.0, 300.0, 0.0, 100, bloodhound.tables.WPN_AWP, 0.0)
+    push_snap_pos(mut m.snapshots, 160, 11, 2, 350.0, 250.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+
+    // Kill 0: T 11 kills CT 1 at tick 100
+    m.kills.push(make_kill(100, 11, T, 1, CT, .Some(350.0), .Some(250.0), .Some(0.0), .Some(250.0), .Some(250.0), .Some(0.0)))
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let cg = bloodhound.credit_graph.build_credit_graph_spatial(m, tl, nav, vis, opts)
+
+    assert cg.death_responses.len() == 2
+
+    // CT 2 (behind wall at death, swings to Area 2 at tick 160):
+    //   Area 1 -> Area 2 centroid dist = 200 units -> 200 / 250 = 0.8s (first LOS area!)
+    //   Area 1 -> Area 3 centroid dist = 200 + 200 = 400 units -> 400 / 250 = 1.6s (victim & killer area)
+    let e2 = cg.death_responses[0]
+    assert e2.teammate_steamid == 2 && e2.teammate_hp == 80 && !e2.teammate_flashed
+    assert e2.had_los_to_killer_at_death == .Some(false)
+    assert e2.had_los_during_window == .Some(true)
+    assert e2.nav_time_to_los_killer_s is .Some(tlos) && approx_eq(tlos, 0.8, 0.02)
+    assert e2.nav_time_to_victim_s is .Some(tvic) && approx_eq(tvic, 1.6, 0.02)
+    assert e2.nav_time_to_killer_s is .Some(tkil) && approx_eq(tkil, 1.6, 0.02)
+
+    // CT 3 (direct LOS at death from Area 2, flashed 1.2s):
+    //   had_los_to_killer_at_death = true -> nav_time_to_los_killer_s = 0.0
+    //   Area 2 -> Area 3 = 200 / 250 = 0.8s
+    let e3 = cg.death_responses[1]
+    assert e3.teammate_steamid == 3 && e3.teammate_flashed
+    assert e3.had_los_to_killer_at_death == .Some(true)
+    assert e3.had_los_during_window == .Some(true)
+    assert e3.nav_time_to_los_killer_s is .Some(tlos3) && approx_eq(tlos3, 0.0, 1e-4)
+    assert e3.nav_time_to_killer_s is .Some(tkil3) && approx_eq(tkil3, 0.8, 0.02)
+}
+
+test "credit_graph: trades never cross round boundaries and custom flash_window_ticks respected" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 10, 100))
+    m.rounds.push(make_round(2, 150, 160, 300))
+
+    // Kill 0 in round 1 at tick 95: T 11 kills CT 1
+    m.kills.push(make_kill(95, 11, T, 1, CT, .None, .None, .None, .None, .None, .None))
+    // Kill 1 in round 2 at tick 170 (only 75 ticks later, but NEXT round!): CT 2 kills T 11
+    m.kills.push(make_kill(170, 2, CT, 11, T, .None, .None, .None, .None, .None, .None))
+
+    // Blind on T 11 at tick 155 (duration 3.0s = 192 ticks) by CT 3; kill at 170 (15 ticks later)
+    m.blinds.push(make_blind(155, 3, CT, 11, T, 3.0))
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    opts.flash_window_ticks = 10 // tighter than 15 ticks -> excludes blind at 155
+    let cg = bloodhound.credit_graph.build_credit_graph(m, tl, opts)
+
+    assert cg.kills.len() == 2
+    assert cg.kills[0].traded_by_kill_idx.is_none()
+    assert cg.kills[1].is_trade_of_kill_idx.is_none()
+    assert cg.kills[1].opening_kill_in_round
+    assert cg.kills[1].flash_assisters.is_empty()
+
+    // With wider flash_window_ticks = 64, blind at 155 IS attributed
+    opts.flash_window_ticks = 64
+    let cg2 = bloodhound.credit_graph.build_credit_graph(m, tl, opts)
+    assert cg2.kills[1].flash_assisters.len() == 1 && cg2.kills[1].flash_assisters[0] == 3
+}
+
+test "credit_graph_spatial: teammate stays behind wall (no LOS in window), world death, recorded flash assist" {
+    let a1 = make_quad_area(1, 0.0, 200.0, 0.0, 200.0, [2])
+    let a2 = make_quad_area(2, 0.0, 200.0, 200.0, 400.0, [1, 3])
+    let a3 = make_quad_area(3, 200.0, 400.0, 200.0, 400.0, [2])
+    let nav = bloodhound.nav.Nav.from_areas([move a1, move a2, move a3])
+
+    let raw_mesh = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw_mesh, 200.0, 0.0, 200.0, 0.0, 200.0)
+    let vis = bloodhound.geometry.VisibilityMesh.build(raw_mesh)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 500))
+
+    // Tick 100 and Tick 200: CT 2 stays behind wall in Area 1 (never peeks!)
+    push_snap_pos(mut m.snapshots, 100, 1, 3, 250.0, 250.0, 0.0, 100, bloodhound.tables.WPN_M4A1, 0.0)
+    push_snap_pos(mut m.snapshots, 100, 2, 3, 100.0, 100.0, 0.0, 100, bloodhound.tables.WPN_M4A1, 0.0)
+    push_snap_pos(mut m.snapshots, 100, 11, 2, 350.0, 250.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+    push_snap_pos(mut m.snapshots, 200, 2, 3, 100.0, 100.0, 0.0, 100, bloodhound.tables.WPN_M4A1, 0.0)
+    push_snap_pos(mut m.snapshots, 200, 11, 2, 350.0, 250.0, 0.0, 100, bloodhound.tables.WPN_AK47, 0.0)
+
+    // Kill 0: T 11 kills CT 1 with recorded kill-event flash assist from T 12 (no Blind row)
+    let k0 = make_kill(100, 11, T, 1, CT, .Some(350.0), .Some(250.0), .Some(0.0), .Some(250.0), .Some(250.0), .Some(0.0))
+    k0.assist_flash = true
+    k0.assister_steamid = .Some(12)
+    k0.assister_side = .Some(T)
+    m.kills.push(move k0)
+
+    // Kill 1: CT 2 dies to world (no attacker_steamid) at tick 250
+    let k_world = bloodhound.datasets.Kill {
+        tick: 250,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .None, attacker_name: .None, attacker_side: .None,
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(2), victim_name: .None, victim_side: .Some(CT),
+        victim_x: .Some(100.0), victim_y: .Some(100.0), victim_z: .Some(0.0),
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "world", headshot: false, assist_flash: false,
+        dominated: 0, noscope: false, penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 0, hitgroup_name: "generic",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+    m.kills.push(move k_world)
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let cg = bloodhound.credit_graph.build_credit_graph_spatial(
+        m, tl, nav, vis, bloodhound.credit_graph.KillCreditOptions.default(),
+    )
+
+    assert cg.kills.len() == 2
+    assert cg.kills[0].flash_assisters.len() == 1 && cg.kills[0].flash_assisters[0] == 12
+    assert cg.kills[1].killer_steamid.is_none() && cg.kills[1].multikill_index == 0
+
+    // CT 2 stayed behind wall across the entire response window -> both LOS booleans false, nav_time_to_los = 0.8s
+    assert cg.death_responses.len() == 1
+    let e = cg.death_responses[0]
+    assert e.teammate_steamid == 2
+    assert e.had_los_to_killer_at_death == .Some(false)
+    assert e.had_los_during_window == .Some(false)
+    assert e.nav_time_to_los_killer_s is .Some(tlos) && approx_eq(tlos, 0.8, 0.02)
+}
