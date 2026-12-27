@@ -1005,3 +1005,94 @@ test "pawn observations distinguish absent, empty and observed fields in BHND" {
     std.bytes.store_u32_le(mut data.items, off, std.u32.MAX)
     assert (try decode_match(data)).is_err()
 }
+
+test "event decode keeps the roster and extensions while snapshot rows stay in the bounded view" {
+    provide { std.sys.MemFs } {
+        let m = sample_v3_match()
+        m.players.push(bloodhound.datasets.Player {
+            steamid: .Some(5), name: .Some("starter"), side: .Some("t"), team_clan_name: .None,
+        })
+        m.round_economy.push(bloodhound.datasets.RoundEconomy {
+            round_num: 2, side: "t", equipment_value: 3100, buy_type: "full", n_players: 1,
+        })
+        m.player_names.push("starter")
+        m.player_names.push("late arrival")
+        m.snapshots = bloodhound.datasets.PlayerTickSoA.new()
+        m.snapshots.inv_dict.push("knife")
+        for i in 0..4 {
+            let row = sample_snapshot(i)
+            row.tick = 200 + i.to_i32() * 4
+            row.has_steamid = i != 1
+            row.steamid = if i == 1 { 0 } else if i == 2 { 7 } else { 5 }
+            row.side = if i == 3 { 3 } else { 2 }
+            row.name_idx = if i == 2 { 1 } else { 0 }
+            m.snapshots.push(row)
+            m.snapshots.inv_idx.push(0)
+        }
+        let body = encode_match(m)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(body)
+        bytes.push_str("host metadata")
+        std.sys.Fs.write("/events.bhc", std.bytes.Bytes.into_vec(move bytes))?
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/events.bhc"))?
+        let view = CacheView.from_mapping(move map, body.len())?
+        defer CacheView.close(move view)?
+        let events = view.decode_events()?
+        assert events.snapshots.len() == 0 && events.snapshots.steamid.is_empty()
+        assert events.snapshots.inv_idx.is_empty() && events.snapshots.inv_dict.is_empty()
+        assert events.rounds.len() == 1 && events.shot_contexts.len() == 2
+        assert events.grenade_throws.len() == 2 && events.round_triggers.len() == 2
+        assert events.player_names.len() == 2 && events.place_names.len() == 2
+        assert events.players.len() == 1 && events.players[0].steamid == .Some(5)
+        assert events.round_economy.len() == 1 && events.round_economy[0].equipment_value == 3100
+        let full = view.decode_all()?
+        assert view.snapshot_count() == 4 && full.snapshots.has_inventory()
+        for i in 0..view.snapshot_count() {
+            let s = view.snapshot_at(i)?
+            assert s.tick == full.snapshots.tick[i] && s.has_steamid == full.snapshots.has_steamid[i]
+            assert s.steamid == full.snapshots.steamid[i] && s.side == full.snapshots.side[i]
+            assert s.name_idx == full.snapshots.name_idx[i]
+            if i == 2 { assert events.player_names[s.name_idx.to_u64()] == "late arrival" }
+        }
+        assert !view.snapshot_at(1)?.has_steamid
+        assert view.snapshot_at(0)?.steamid == view.snapshot_at(3)?.steamid
+        assert view.snapshot_at(0)?.side != view.snapshot_at(3)?.side
+        assert (try view.snapshot_at(4)).is_err()
+        full.snapshots = bloodhound.datasets.PlayerTickSoA.new()
+        assert encode_match(events) == encode_match(full)
+        assert encode_match(decode_events(body)?) == encode_match(full)
+    }
+}
+
+test "event decode validates omitted snapshots and inventory before returning" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let empty = encode_match(m)
+    assert encode_match(decode_events(empty)?) == empty
+    m.snapshots.push(sample_snapshot(0))
+    let body = encode_match(m)
+    let old = v3_no_ext_to_v2(body)
+    assert encode_match(decode_events(old)?) == empty
+    assert (try decode_events(body[..body.len() - 1])).is_err()
+    let len = body.len()
+    for _ in 0..SNAP_RECORD_BYTES { body.push(0) }
+    std.bytes.store_u64_le(mut body.items, 24 + SEC_SNAPS * 16, len)
+    assert parse_dir(body)?.sec_off[SEC_SNAPS] == len
+    assert (try decode_events(body[..len])).is_err()
+    let bad_name = bloodhound.datasets.MatchData.empty()
+    bad_name.player_names.push("n")
+    bad_name.snapshots.push(sample_snapshot(0))
+    let names = encode_match(bad_name)
+    let names_dir = parse_dir(names)?
+    // A corrupt string cannot read into the omitted snapshot table.
+    let over = names_dir.sec_off[SEC_SNAPS] - names_dir.sec_off[SEC_NAMES] - 4 + 1
+    std.bytes.store_u32_le(mut names.items, names_dir.sec_off[SEC_NAMES], over.to_u32())
+    assert (try decode_events(names)).is_err()
+    let ext = encode_match(sample_v3_match())
+    let dir = parse_dir(ext)?
+    let .Some((off, size)) = find_ext(ext, dir, EXT_TAG_SNAPSHOT_INVENTORY) else { assert false; return }
+    std.bytes.store_u32_le(mut ext.items, off + size - 12, 3)
+    assert (try decode_events(ext)).is_err() && (try decode_match(ext)).is_err()
+    std.bytes.store_u32_le(mut ext.items, off + size - 12, 2)
+    std.bytes.store_u32_le(mut ext.items, off + 4, size.to_u32())
+    assert (try decode_events(ext)).is_err() && (try decode_match(ext)).is_err()
+}
