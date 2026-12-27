@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gc
+import math
 import os
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,8 +16,197 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import bloodhound  # noqa: E402
 
 
+def _make_synthetic_nav_v30() -> bytes:
+    """Build a minimal valid Source 2 .nav v30 binary with 3 connected square areas (1 <-> 2 <-> 3)."""
+    buf = bytearray()
+    # Header: magic, version=30, sub_version=0, unk1=1 (is_analyzed)
+    buf += struct.pack("<IIII", 0xFEEDFACE, 30, 0, 1)
+    areas = [
+        (1, 0.0, 0.0, 0.0, [2]),
+        (2, 100.0, 0.0, 0.0, [1, 3]),
+        (3, 200.0, 0.0, 0.0, [2]),
+    ]
+    buf += struct.pack("<I", len(areas))
+    for area_id, x, y, z, conns in areas:
+        corners = [
+            (x, y, z),
+            (x + 50.0, y, z),
+            (x + 50.0, y + 50.0, z),
+            (x, y + 50.0, z),
+        ]
+        # area_id (u32), dyn_flags (i64), hull_index (u8), corner_count (u32)
+        buf += struct.pack("<IqBI", area_id, 0, 0, len(corners))
+        for cx, cy, cz in corners:
+            buf += struct.pack("<fff", cx, cy, cz)
+        # 4 skipped bytes before connections
+        buf += b"\x00" * 4
+        # Per-corner connection lists: put all connections on corner 0, 0 on corners 1..3
+        for ci in range(len(corners)):
+            if ci == 0:
+                buf += struct.pack("<I", len(conns))
+                for target_id in conns:
+                    buf += struct.pack("<II", target_id, 0)
+            else:
+                buf += struct.pack("<I", 0)
+        # 5 skipped bytes, ladders_above count=0, ladders_below count=0
+        buf += b"\x00" * 5
+        buf += struct.pack("<II", 0, 0)
+    return bytes(buf)
+
+
+def _make_synthetic_mesh_wall(x0: float = 75.0) -> bytes:
+    """Build a valid AWMH v1 .mesh binary containing a 2-triangle wall at x = x0."""
+    verts = [
+        (x0, -100.0, -100.0),
+        (x0, 100.0, -100.0),
+        (x0, 100.0, 100.0),
+        (x0, -100.0, 100.0),
+    ]
+    tris = [(0, 1, 2), (0, 2, 3)]
+    buf = bytearray(b"AWMH")
+    buf += struct.pack("<III", 1, len(verts), len(tris))
+    for vx, vy, vz in verts:
+        buf += struct.pack("<fff", vx, vy, vz)
+    for i0, i1, i2 in tris:
+        buf += struct.pack("<III", i0, i1, i2)
+    return bytes(buf)
+
+
+def _make_synthetic_bhc_v2() -> bytes:
+    """Build a valid BHND v2 .bhc file with 2 rounds, 2 players, and 2 snapshots."""
+    def put_str(out: bytearray, s: str) -> None:
+        raw = s.encode("utf-8")
+        out += struct.pack("<I", len(raw)) + raw
+
+    def put_opt_str(out: bytearray, s: str | None) -> None:
+        if s is None:
+            out.append(0)
+        else:
+            out.append(1)
+            put_str(out, s)
+
+    def put_opt_i32(out: bytearray, v: int | None) -> None:
+        if v is None:
+            out.append(0)
+        else:
+            out.append(1)
+            out += struct.pack("<i", v)
+
+    def put_opt_u64(out: bytearray, v: int | None) -> None:
+        if v is None:
+            out.append(0)
+        else:
+            out.append(1)
+            out += struct.pack("<Q", v)
+
+    header_bytes = 264
+    snap_record_bytes = 112
+    buf = bytearray(header_bytes)
+
+    map_name_off = len(buf)
+    map_bs = b"de_mirage"
+    buf += map_bs
+
+    sec_off = [0] * 15
+    sec_cnt = [0] * 15
+
+    # Section 0: Rounds (2 rows, with one nullable official_end_tick=None to test Arrow nulls)
+    sec_off[0] = len(buf)
+    sec_cnt[0] = 2
+    rounds = [
+        (1, 100, 200, 1200, 1264, 3, "ct", 7, "ct_win", False),
+        (2, 1400, None, 2600, None, 2, "t", 1, "bomb_exploded", False),
+    ]
+    for rnum, st, ft, et, oet, win, wside, reason, rname, knife in rounds:
+        buf += struct.pack("<i", rnum)
+        put_opt_i32(buf, st)
+        put_opt_i32(buf, ft)
+        buf += struct.pack("<i", et)
+        put_opt_i32(buf, oet)
+        buf += struct.pack("<i", win)
+        put_str(buf, wside)
+        buf += struct.pack("<i", reason)
+        put_str(buf, rname)
+        buf.append(1 if knife else 0)
+
+    # Section 1: Players (2 rows, including a None clan name)
+    sec_off[1] = len(buf)
+    sec_cnt[1] = 2
+    players = [
+        (76561198000000001, "alpha", "ct", "TeamA"),
+        (76561198000000002, "bravo", "t", None),
+    ]
+    for sid, name, side, clan in players:
+        put_opt_u64(buf, sid)
+        put_opt_str(buf, name)
+        put_opt_str(buf, side)
+        put_opt_str(buf, clan)
+
+    # Sections 2..12: empty
+    for s in range(2, 13):
+        sec_off[s] = len(buf)
+        sec_cnt[s] = 0
+
+    # Section 13: Player names dictionary
+    sec_off[13] = len(buf)
+    sec_cnt[13] = 2
+    put_str(buf, "alpha")
+    put_str(buf, "bravo")
+
+    # Section 14: Snapshots (8-byte aligned, 112 bytes each)
+    pad = (8 - (len(buf) & 7)) & 7
+    buf += b"\x00" * pad
+    sec_off[14] = len(buf)
+    sec_cnt[14] = 2
+
+    def pack_snap(
+        tick: int,
+        steamid: int,
+        side: int,
+        x: float,
+        y: float,
+        z: float,
+        health: int,
+        name_idx: int,
+    ) -> bytes:
+        rec = bytearray(snap_record_bytes)
+        tags = 1 | 2 | 4 | (side << 8)
+        struct.pack_into("<iQIfff", rec, 0, tick, steamid, tags, x, y, z)
+        struct.pack_into("<ffffff", rec, 28, 1.0, 2.0, 0.0, 2.236, 0.0, 90.0)
+        struct.pack_into("<iiiiiI", rec, 52, health, 100, 4700, 4700, 1200, 1 | (1 << 8) | (2 << 16))
+        struct.pack_into("<iiiiifIQ", rec, 76, 1, 2, 1, 0, 0, 0.0, name_idx, 0)
+        return bytes(rec)
+
+    buf += pack_snap(256, 76561198000000001, 3, 10.0, 20.0, 30.0, 100, 0)
+    buf += pack_snap(320, 76561198000000002, 2, 40.0, 50.0, 60.0, 0, 1)  # dead -> excluded from sum_alive_positions
+
+    # Patch 264-byte header
+    buf[0:4] = b"BHND"
+    struct.pack_into("<IfIQ", buf, 4, 2, 64.0, len(map_bs), map_name_off)
+    for s in range(15):
+        h = 24 + s * 16
+        stride = snap_record_bytes if s == 14 else 0
+        struct.pack_into("<QII", buf, h, sec_off[s], sec_cnt[s], stride)
+
+    return bytes(buf)
+
+
 class TestPurePythonHelpers(unittest.TestCase):
-    def test_datasets_to_flags(self) -> None:
+    def test_flag_alignment_and_zero_collision(self) -> None:
+        self.assertEqual(bloodhound.DS_SNAP_INVENTORY, 1 << 15)
+        self.assertEqual(bloodhound.DS_SHOT_CONTEXT, 1 << 16)
+        self.assertEqual(bloodhound.DS_SUBTICK, 1 << 17)
+        self.assertEqual(bloodhound.DS_GRENADE_THROWS, 1 << 18)
+        self.assertEqual(bloodhound.DS_ROUND_TRIGGERS, 1 << 19)
+        self.assertEqual(bloodhound.DS_MECHANICS, 1 << 28)
+        self.assertEqual(bloodhound.DS_ENGAGEMENTS, 1 << 29)
+        self.assertEqual(bloodhound.DS_SPATIAL_EVAL, 1 << 30)
+        self.assertEqual(bloodhound.DS_PLAYER_STATS, 1 << 31)
+        self.assertEqual(bloodhound.DS_PLAYER_STATS & bloodhound.DS_SHOT_CONTEXT, 0)
+        self.assertEqual(bloodhound.DS_ALL & bloodhound.DS_SHOT_CONTEXT, 0)
+        self.assertEqual(bloodhound.DS_ALL & bloodhound.DS_MECHANICS, 0)
+
+    def test_datasets_to_flags_and_presets(self) -> None:
         self.assertEqual(bloodhound.datasets_to_flags(None), bloodhound.DS_ALL)
         self.assertEqual(bloodhound.datasets_to_flags("all"), bloodhound.DS_ALL)
         self.assertEqual(
@@ -25,6 +217,18 @@ class TestPurePythonHelpers(unittest.TestCase):
             bloodhound.datasets_to_flags("kills,damages"),
             bloodhound.DS_KILLS | bloodhound.DS_DAMAGES,
         )
+        self.assertEqual(
+            bloodhound.datasets_to_flags(["shot_contexts", "grenade_throws", "round_triggers", "mechanics"]),
+            bloodhound.DS_SHOT_CONTEXT
+            | bloodhound.DS_SUBTICK
+            | bloodhound.DS_GRENADE_THROWS
+            | bloodhound.DS_ROUND_TRIGGERS
+            | bloodhound.DS_MECHANICS,
+        )
+        self.assertEqual(bloodhound.datasets_to_flags(preset="awpy"), bloodhound.DS_PRESET_AWPY)
+        self.assertEqual(bloodhound.datasets_to_flags(preset="mechanics"), bloodhound.DS_PRESET_MECHANICS)
+        self.assertEqual(bloodhound.datasets_to_flags(preset="tactical"), bloodhound.DS_PRESET_TACTICAL)
+
         inv = bloodhound.datasets_to_flags(["rounds"], with_inventory=True)
         self.assertTrue(inv & bloodhound.DS_SNAPSHOTS)
         self.assertTrue(inv & bloodhound.DS_SNAP_INVENTORY)
@@ -32,6 +236,10 @@ class TestPurePythonHelpers(unittest.TestCase):
             bloodhound.datasets_to_flags(["not_a_dataset"])
         with self.assertRaises(ValueError):
             bloodhound.datasets_to_flags([])
+        with self.assertRaises(ValueError):
+            bloodhound.datasets_to_flags(["rounds"], preset="awpy")
+        with self.assertRaises(ValueError):
+            bloodhound.datasets_to_flags(preset="invalid_preset")
 
     def test_unpack_bhipc1_bundle(self) -> None:
         payload_a = b"AAA"
@@ -89,12 +297,250 @@ class TestNativeLibrary(unittest.TestCase):
     def test_abi_version_and_errors(self) -> None:
         if self.lib_path is None:
             self.skipTest("libbloodhound shared library not built")
-        self.assertEqual(bloodhound.abi_version(), 1)
+        self.assertEqual(bloodhound.abi_version(), 2)
         with self.assertRaises(bloodhound.BloodhoundError) as ctx:
             bloodhound.demo_info("/nonexistent/bloodhound-missing.dem")
         self.assertIn("failed", str(ctx.exception).lower())
         with self.assertRaises(bloodhound.BloodhoundError):
             bloodhound.parse_match_bytes(b"")
+        with self.assertRaises(bloodhound.BloodhoundError):
+            bloodhound.arrow_stream("/nonexistent/missing.dem", "rounds")
+        with self.assertRaises(bloodhound.BloodhoundError):
+            bloodhound.arrow_stream_bytes(b"", "rounds")
+        with self.assertRaises(bloodhound.BloodhoundError):
+            bloodhound.read_events("/nonexistent/missing.dem")
+        with self.assertRaises(bloodhound.BloodhoundError):
+            bloodhound.extract_clips(
+                "/nonexistent/missing.dem",
+                [{"round_num": 1, "trigger_tick": 100, "pre_ticks": 64, "post_ticks": 64}],
+            )
+
+    def test_spatial_handles_and_caches(self) -> None:
+        if self.lib_path is None:
+            self.skipTest("libbloodhound shared library not built")
+
+        with tempfile.TemporaryDirectory(prefix="bh-py-spatial-") as td:
+            tmp = Path(td)
+            nav_path = tmp / "test.nav"
+            blnav_path = tmp / "test.blnav"
+            mesh_path = tmp / "test.mesh"
+            blmesh_path = tmp / "test.blmesh"
+            blpvs_path = tmp / "test.blpvs"
+
+            nav_path.write_bytes(_make_synthetic_nav_v30())
+            mesh_path.write_bytes(_make_synthetic_mesh_wall(75.0))
+
+            # Open persistent Nav, save .blnav, reopen via cache
+            with bloodhound.Nav.open(nav_path) as nav:
+                self.assertFalse(nav.closed)
+                self.assertEqual(nav.info(), {"area_count": 3})
+                self.assertEqual(bloodhound.nav_info(nav), {"area_count": 3})
+
+                areas = nav.find_areas([(25.0, 25.0, 0.0), (125.0, 25.0, 0.0), (999.0, 999.0, 0.0)])
+                self.assertEqual(areas, [1, 2, None])
+                self.assertEqual(bloodhound.nav_find_areas(nav, [(225.0, 25.0, 0.0)]), [3])
+
+                path = nav.find_path(1, 3, weight="distance")
+                self.assertEqual(path, [1, 2, 3])
+
+                nav.save_cache(blnav_path)
+                self.assertTrue(blnav_path.is_file())
+
+                with bloodhound.Nav.open(blnav_path, cache=True) as nav_cached:
+                    self.assertEqual(nav_cached.info(), {"area_count": 3})
+                    self.assertEqual(nav_cached.find_path(1, 3, weight="hops"), [1, 2, 3])
+
+                # NavAlt handle
+                with nav.build_alt() as alt:
+                    self.assertEqual(alt.info(), {"n": 3})
+                    self.assertEqual(nav.find_path(1, 3, weight="distance", alt=alt), [1, 2, 3])
+                    self.assertEqual(alt.find_path(nav, 3, 1, weight="travel_time"), [3, 2, 1])
+
+                # AllPairsDist handle
+                with nav.build_all_pairs() as apd:
+                    self.assertEqual(apd.info(), {"n": 3})
+                    dists = apd.distances(nav, [(1, 3), (2, 2), (1, 9999)])
+                    self.assertAlmostEqual(dists[0], 200.0, places=3)
+                    self.assertAlmostEqual(dists[1], 0.0, places=6)
+                    self.assertTrue(math.isinf(dists[2]))
+                    self.assertAlmostEqual(apd.distance(nav, 1, 2), 100.0, places=3)
+
+                    # Reachability map control via handle + AllPairsDist
+                    observers = [{"x": 25.0, "y": 25.0, "z": 0.0, "team": "ct"}]
+                    mc_reach_path = bloodhound.map_control(nav_path, mode="reachability", observers=observers)
+                    mc_reach_handle = bloodhound.map_control(nav, mode="reachability", observers=observers)
+                    mc_reach_apd = bloodhound.map_control(
+                        nav, mode="reachability", observers=observers, all_pairs=apd
+                    )
+                    self.assertEqual(mc_reach_handle, mc_reach_path)
+                    self.assertEqual(mc_reach_apd, mc_reach_path)
+
+                # VisibilityMesh + MapControlPvs handles
+                with bloodhound.VisibilityMesh.open(mesh_path) as mesh:
+                    self.assertEqual(mesh.info(), {"tri_count": 2})
+                    rays = [
+                        ((25.0, 25.0, 0.0), (125.0, 25.0, 0.0)),   # blocked by wall at x=75
+                        ((125.0, 25.0, 0.0), (225.0, 25.0, 0.0)),  # clear
+                    ]
+                    self.assertEqual(mesh.occluded(rays), [True, False])
+                    self.assertEqual(bloodhound.mesh_occluded(mesh, rays), [True, False])
+
+                    mesh.save_cache(blmesh_path)
+                    with bloodhound.VisibilityMesh.open(blmesh_path, cache=True) as mesh_cached:
+                        self.assertEqual(mesh_cached.info(), {"tri_count": 2})
+                        self.assertEqual(mesh_cached.occluded(rays), [True, False])
+
+                    with bloodhound.MapControlPvs.build(nav, mesh) as pvs:
+                        pvs_info = pvs.info()
+                        self.assertEqual(pvs_info["area_count"], 3)
+                        self.assertGreater(pvs_info["total_pairs"], 0)
+                        pvs.save_cache(blpvs_path)
+
+                        with bloodhound.MapControlPvs.open_cache(blpvs_path) as pvs_cached:
+                            self.assertEqual(pvs_cached.info()["area_count"], 3)
+                            observers = [{"x": 25.0, "y": 25.0, "z": 0.0, "team": "ct", "yaw": 0.0}]
+                            mc_ray_path = bloodhound.map_control(
+                                nav_path, mesh_path, mode="raycast", observers=observers
+                            )
+                            mc_ray_h = bloodhound.map_control(nav, mesh, mode="raycast", observers=observers)
+                            mc_ray_pvs = bloodhound.map_control(
+                                nav, mesh, mode="raycast", observers=observers, pvs=pvs_cached
+                            )
+                            self.assertEqual(mc_ray_h, mc_ray_path)
+                            self.assertEqual(mc_ray_pvs, mc_ray_path)
+
+                            mc_vis_h = bloodhound.map_control(nav, mesh, mode="vision", observers=observers)
+                            mc_vis_pvs = bloodhound.map_control(
+                                nav, mesh, mode="vision", observers=observers, pvs=pvs_cached
+                            )
+                            self.assertEqual(mc_vis_pvs, mc_vis_h)
+
+            # Context-manager close & use-after-close safety
+            self.assertTrue(nav.closed)
+            nav.close()  # idempotent
+            with self.assertRaises(bloodhound.BloodhoundError):
+                nav.info()
+
+    def test_schema_cache_handle(self) -> None:
+        if self.lib_path is None:
+            self.skipTest("libbloodhound shared library not built")
+
+        with bloodhound.SchemaCache() as sc:
+            self.assertFalse(sc.closed)
+            self.assertEqual(len(sc), 0)
+            sc.clear()
+            batch = sc.parse_batch(["/nonexistent/missing.dem"], datasets=["rounds"], backend="ipc")
+            self.assertEqual(len(batch), 1)
+            self.assertFalse(batch[0].ok)
+            self.assertTrue(batch[0].error)
+
+        self.assertTrue(sc.closed)
+        sc.close()
+        with self.assertRaises(bloodhound.BloodhoundError):
+            _ = len(sc)
+
+    def test_cache_view_and_arrow_c_stream_interop(self) -> None:
+        if self.lib_path is None:
+            self.skipTest("libbloodhound shared library not built")
+
+        with tempfile.TemporaryDirectory(prefix="bh-py-cache-") as td:
+            bhc_path = Path(td) / "synthetic.bhc"
+            bhc_path.write_bytes(_make_synthetic_bhc_v2())
+
+            with bloodhound.CacheView.open(bhc_path) as view:
+                info = view.info()
+                self.assertEqual(info["map_name"], "de_mirage")
+                self.assertEqual(info["rounds"], 2)
+                self.assertEqual(info["players"], 2)
+                self.assertEqual(info["snapshots"], 2)
+
+                snap0 = view.snapshot_at(0)
+                self.assertEqual(snap0["tick"], 256)
+                self.assertEqual(snap0["health"], 100)
+                self.assertEqual(snap0["steamid"], 76561198000000001)
+
+                with self.assertRaises(bloodhound.BloodhoundError):
+                    view.snapshot_at(99)
+
+                pos_sum = view.sum_positions()
+                self.assertEqual(pos_sum["alive"], 1)
+                self.assertAlmostEqual(pos_sum["pos_sum"], 60.0, places=5)
+
+                # Decode via IPC bundle
+                ipc_tables = view.decode(["rounds", "players", "snapshots"], backend="ipc")
+                self.assertEqual(set(ipc_tables.keys()), {"rounds", "players", "snapshots"})
+                self.assertTrue(all(len(v) > 0 for v in ipc_tables.values()))
+
+                # ArrowStream error handling + unconsumed close/GC safety
+                with self.assertRaises(bloodhound.BloodhoundError):
+                    view.arrow_stream("not_a_dataset")
+
+                for _ in range(4):
+                    s_unconsumed = view.arrow_stream("rounds")
+                    self.assertFalse(s_unconsumed.closed)
+                    cap = s_unconsumed.__arrow_c_stream__()
+                    self.assertTrue(s_unconsumed.closed)
+                    with self.assertRaises(ValueError):
+                        s_unconsumed.__arrow_c_stream__()
+                    del cap
+                    del s_unconsumed
+                gc.collect()
+
+                # Zero-copy Arrow C Data Interface interop with PyArrow
+                try:
+                    import pyarrow as pa
+                except ImportError:
+                    pa = None
+                if pa is not None:
+                    with view.arrow_stream("rounds") as r_stream:
+                        pa_rounds = pa.table(r_stream)
+                    self.assertEqual(pa_rounds.num_rows, 2)
+                    self.assertEqual(pa_rounds.column("round_num").to_pylist(), [1, 2])
+                    self.assertEqual(pa_rounds.column("winner_side").to_pylist(), ["ct", "t"])
+                    self.assertEqual(pa_rounds.column("official_end_tick").to_pylist(), [1264, None])
+                    self.assertEqual(pa_rounds.column("is_knife_round").to_pylist(), [False, False])
+
+                    with view.arrow_stream("players") as p_stream:
+                        reader = pa.RecordBatchReader.from_stream(p_stream)
+                        pa_players = reader.read_all()
+                    self.assertEqual(pa_players.num_rows, 2)
+                    self.assertEqual(pa_players.column("name").to_pylist(), ["alpha", "bravo"])
+                    self.assertEqual(pa_players.column("team_clan_name").to_pylist(), ["TeamA", None])
+
+                    with view.arrow_stream("snapshots") as s_stream:
+                        pa_snaps = s_stream.to_pyarrow()
+                    self.assertEqual(pa_snaps.num_rows, 2)
+                    self.assertEqual(pa_snaps.column("tick").to_pylist(), [256, 320])
+                    self.assertEqual(pa_snaps.column("health").to_pylist(), [100, 0])
+
+                # Zero-copy Arrow C Data Interface interop with Polars
+                try:
+                    import polars as pl
+                except ImportError:
+                    pl = None
+                if pl is not None:
+                    with view.arrow_stream("rounds") as r_stream:
+                        pl_rounds = r_stream.to_polars()
+                    self.assertEqual(pl_rounds.height, 2)
+                    self.assertEqual(pl_rounds["winner_side"].to_list(), ["ct", "t"])
+                    self.assertEqual(pl_rounds["official_end_tick"].to_list(), [1264, None])
+
+                    with view.arrow_stream("players") as p_stream:
+                        pl_players = pl.DataFrame(p_stream)
+                    self.assertEqual(pl_players.height, 2)
+                    self.assertEqual(pl_players["name"].to_list(), ["alpha", "bravo"])
+                    self.assertEqual(pl_players["team_clan_name"].to_list(), ["TeamA", None])
+
+            # Verify exported Arrow/Polars data survives CacheView.close() + GC
+            gc.collect()
+            if "pa_rounds" in locals():
+                self.assertEqual(pa_rounds.column("winner_side").to_pylist(), ["ct", "t"])
+            if "pl_rounds" in locals():
+                self.assertEqual(pl_rounds["winner_side"].to_list(), ["ct", "t"])
+
+            self.assertTrue(view.closed)
+            with self.assertRaises(bloodhound.BloodhoundError):
+                view.info()
 
     def test_live_demo_if_configured(self) -> None:
         demo = os.environ.get("BLOODHOUND_TEST_DEMO")
@@ -110,29 +556,43 @@ class TestNativeLibrary(unittest.TestCase):
         ipc_tables = bloodhound.parse_match(demo, backend="ipc")
         self.assertEqual(set(ipc_tables.keys()), set(bloodhound.ALL_DATASETS))
 
+        mech_tables = bloodhound.parse_match(demo, preset="mechanics", backend="ipc")
+        self.assertIn("shot_contexts", mech_tables)
+        self.assertIn("grenade_throws", mech_tables)
+
         subset = bloodhound.parse_match(demo, datasets=["rounds", "kills"], backend="ipc")
         self.assertEqual(set(subset.keys()), {"rounds", "kills"})
 
-        batch = bloodhound.parse_batch(
-            [demo, "/nonexistent/missing.dem"],
-            datasets=["rounds"],
-            backend="ipc",
-        )
-        self.assertEqual(len(batch), 2)
-        self.assertTrue(batch[0].ok)
-        self.assertFalse(batch[1].ok)
-        self.assertTrue(batch[1].error)
+        with bloodhound.SchemaCache() as sc:
+            batch = bloodhound.parse_batch(
+                [demo, "/nonexistent/missing.dem"],
+                datasets=["rounds"],
+                backend="ipc",
+                schema_cache=sc,
+            )
+            self.assertEqual(len(batch), 2)
+            self.assertTrue(batch[0].ok)
+            self.assertFalse(batch[1].ok)
+            self.assertTrue(batch[1].error)
+            self.assertGreater(len(sc), 0)
 
         # In-memory bytes API matches path-based API.
         raw_bytes = Path(demo).read_bytes()
         mem_tables = bloodhound.parse_match_bytes(raw_bytes, datasets=["rounds", "kills"], backend="ipc")
         self.assertEqual(mem_tables, subset)
 
+        events = bloodhound.read_events(demo, filter=["round_start", "player_death"])
+        self.assertIsInstance(events, list)
+
         try:
-            import pyarrow  # noqa: F401
+            import pyarrow as pa
         except ImportError:
             pass
         else:
+            with bloodhound.arrow_stream(demo, "rounds") as r_stream:
+                pa_rounds_stream = pa.table(r_stream)
+            self.assertEqual(pa_rounds_stream.num_rows, len(info["rounds"]))
+
             pa_tables = bloodhound.parse_match(demo, backend="pyarrow")
             self.assertEqual(pa_tables["rounds"].num_rows, len(info["rounds"]))
             self.assertEqual(set(pa_tables.keys()), set(bloodhound.ALL_DATASETS))
@@ -145,10 +605,14 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertGreater(inv_col.length() - inv_col.null_count, 0)
 
         try:
-            import polars  # noqa: F401
+            import polars as pl
         except ImportError:
             pass
         else:
+            with bloodhound.arrow_stream(demo, "rounds") as r_stream:
+                pl_rounds_stream = r_stream.to_polars()
+            self.assertEqual(pl_rounds_stream.height, len(info["rounds"]))
+
             pl_tables = bloodhound.parse_match(demo, backend="polars")
             self.assertEqual(pl_tables["rounds"].height, len(info["rounds"]))
             self.assertEqual(set(pl_tables.keys()), set(bloodhound.ALL_DATASETS))
@@ -157,8 +621,6 @@ class TestNativeLibrary(unittest.TestCase):
         demo = os.environ.get("BLOODHOUND_TEST_DEMO")
         if not demo or self.lib_path is None:
             self.skipTest("set BLOODHOUND_TEST_DEMO and build cabi to run GC stress tests")
-
-        import gc
 
         # Verify 1w and default-worker IPC bundles are byte-identical.
         t_1w = bloodhound.parse_match(demo, workers=1, backend="ipc")
@@ -181,13 +643,11 @@ class TestNativeLibrary(unittest.TestCase):
             gc.collect()
         self.assertGreater(retained[0].num_rows, 0)
         self.assertGreater(retained[1].num_rows, 0)
-        # Force validation read of retained zero-copy Arrow columns post-GC.
         _ = retained[0].column("tick").to_pylist()
         _ = retained[1].column("x").to_pylist()
         del retained
         gc.collect()
 
-        # Verify batch zero-copy pyarrow tables remain valid after list slice drop.
         batch = bloodhound.parse_batch([demo, "/nonexistent/missing.dem"], backend="pyarrow")
         self.assertTrue(batch[0].ok)
         self.assertFalse(batch[1].ok)
@@ -199,7 +659,6 @@ class TestNativeLibrary(unittest.TestCase):
         del snaps
         gc.collect()
 
-        # Verify polars zero-copy path still valid after GC.
         try:
             import polars  # noqa: F401
         except ImportError:

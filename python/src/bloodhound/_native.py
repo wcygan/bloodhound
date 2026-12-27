@@ -13,7 +13,7 @@ from typing import Any, Iterable, Literal, Mapping, Sequence
 
 Backend = Literal["polars", "pyarrow", "ipc"]
 
-# Dataset flag bits matching cabi/lib.blood and lib/datasets.blood.
+# Dataset flag bits matching cabi/lib.blood (ABI v2) and lib/datasets.blood.
 DS_ROUNDS = 1 << 0
 DS_PLAYERS = 1 << 1
 DS_KILLS = 1 << 2
@@ -30,7 +30,14 @@ DS_CHAT = 1 << 12
 DS_SNAPSHOTS = 1 << 13
 DS_ECONOMY = 1 << 14
 DS_SNAP_INVENTORY = 1 << 15
-DS_PLAYER_STATS = 1 << 16
+DS_SHOT_CONTEXT = 1 << 16
+DS_SUBTICK = 1 << 17
+DS_GRENADE_THROWS = 1 << 18
+DS_ROUND_TRIGGERS = 1 << 19
+DS_MECHANICS = 1 << 28
+DS_ENGAGEMENTS = 1 << 29
+DS_SPATIAL_EVAL = 1 << 30
+DS_PLAYER_STATS = 1 << 31
 
 ALL_DATASETS: tuple[str, ...] = (
     "rounds",
@@ -50,7 +57,14 @@ ALL_DATASETS: tuple[str, ...] = (
     "snapshots",
 )
 
-DATASET_FLAGS: dict[str, int] = {
+EXTENDED_DATASETS: tuple[str, ...] = (
+    "shot_contexts",
+    "grenade_throws",
+    "round_triggers",
+    "mechanics",
+)
+
+CORE_DATASET_FLAGS: dict[str, int] = {
     "rounds": DS_ROUNDS,
     "players": DS_PLAYERS,
     "kills": DS_KILLS,
@@ -68,7 +82,25 @@ DATASET_FLAGS: dict[str, int] = {
     "snapshots": DS_SNAPSHOTS,
 }
 
-DS_ALL = sum(DATASET_FLAGS.values())
+DATASET_FLAGS: dict[str, int] = {
+    **CORE_DATASET_FLAGS,
+    "shot_contexts": DS_SHOT_CONTEXT | DS_SUBTICK,
+    "subtick": DS_SUBTICK,
+    "grenade_throws": DS_GRENADE_THROWS,
+    "round_triggers": DS_ROUND_TRIGGERS,
+    "mechanics": DS_MECHANICS | DS_SUBTICK,
+}
+
+DS_ALL = sum(CORE_DATASET_FLAGS.values())
+DS_PRESET_AWPY = DS_ALL
+DS_PRESET_MECHANICS = DS_ALL | DS_SHOT_CONTEXT | DS_SUBTICK | DS_GRENADE_THROWS
+DS_PRESET_TACTICAL = DS_PRESET_MECHANICS | DS_ROUND_TRIGGERS
+
+PRESET_FLAGS: dict[str, int] = {
+    "awpy": DS_PRESET_AWPY,
+    "mechanics": DS_PRESET_MECHANICS,
+    "tactical": DS_PRESET_TACTICAL,
+}
 
 _WEIGHT_MODES: dict[str, int] = {
     "hops": 0,
@@ -82,6 +114,15 @@ _CONTROL_MODES: dict[str, int] = {
     "vision": 1,
     "reachability": 2,
 }
+
+_ARROW_STREAM_CAPSULE_NAME = b"arrow_array_stream"
+_PYCAPSULE_DESTRUCTOR = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _PYCAPSULE_DESTRUCTOR]
+_PyCapsule_New.restype = ctypes.py_object
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
 
 
 class BloodhoundError(RuntimeError):
@@ -164,6 +205,9 @@ class _NativeLib:
         c_u64 = ctypes.c_uint64
         c_u8 = ctypes.c_uint8
         c_f32_p = ctypes.POINTER(ctypes.c_float)
+        c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+        c_u64_p = ctypes.POINTER(c_u64)
+        c_i32_p = ctypes.POINTER(c_i32)
 
         lib.bh_abi_version.argtypes = []
         lib.bh_abi_version.restype = c_u32
@@ -174,44 +218,59 @@ class _NativeLib:
         lib.bh_last_error.argtypes = [u8_p, c_size]
         lib.bh_last_error.restype = c_u64
 
-        lib.bh_parse_info_json.argtypes = [
-            ctypes.c_char_p, c_size, c_u8, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_parse_info_json.argtypes = [ctypes.c_char_p, c_size, c_u8, c_u64_p, c_i32_p]
         lib.bh_parse_info_json.restype = u8_p
 
-        lib.bh_parse_match_ipc.argtypes = [
-            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_parse_match_ipc.argtypes = [ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p]
         lib.bh_parse_match_ipc.restype = u8_p
 
-        lib.bh_parse_match_ipc_bytes.argtypes = [
-            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_parse_match_ipc_bytes.argtypes = [ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p]
         lib.bh_parse_match_ipc_bytes.restype = u8_p
 
-        lib.bh_batch_parse_ipc.argtypes = [
-            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_batch_parse_ipc.argtypes = [ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p]
         lib.bh_batch_parse_ipc.restype = u8_p
 
-        lib.bh_nav_info_json.argtypes = [
-            ctypes.c_char_p, c_size, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+        lib.bh_batch_parse_ipc_cached.argtypes = [
+            c_u64, ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p
         ]
+        lib.bh_batch_parse_ipc_cached.restype = u8_p
+
+        lib.bh_read_events_json.argtypes = [ctypes.c_char_p, c_size, ctypes.c_char_p, c_size, c_u64_p, c_i32_p]
+        lib.bh_read_events_json.restype = u8_p
+
+        lib.bh_extract_clips_json.argtypes = [
+            ctypes.c_char_p, c_size, ctypes.c_char_p, c_size, c_i32, c_u64_p, c_i32_p
+        ]
+        lib.bh_extract_clips_json.restype = u8_p
+
+        # Arrow C Data Interface stream bridge
+        lib.bh_arrow_dataset_stream.argtypes = [
+            ctypes.c_char_p, c_size, ctypes.c_char_p, c_size, c_i32, c_u32, c_u8, c_i32_p
+        ]
+        lib.bh_arrow_dataset_stream.restype = c_u64
+
+        lib.bh_arrow_dataset_stream_bytes.argtypes = [
+            ctypes.c_char_p, c_size, ctypes.c_char_p, c_size, c_i32, c_u32, c_u8, c_i32_p
+        ]
+        lib.bh_arrow_dataset_stream_bytes.restype = c_u64
+
+        lib.bh_cache_view_arrow_stream.argtypes = [c_u64, ctypes.c_char_p, c_size, c_u8, c_i32_p]
+        lib.bh_cache_view_arrow_stream.restype = c_u64
+
+        lib.bh_arrow_stream_free.argtypes = [c_u64]
+        lib.bh_arrow_stream_free.restype = c_u8
+
+        # Path-based spatial helpers
+        lib.bh_nav_info_json.argtypes = [ctypes.c_char_p, c_size, c_u64_p, c_i32_p]
         lib.bh_nav_info_json.restype = u8_p
 
-        lib.bh_nav_find_areas.argtypes = [
-            ctypes.c_char_p, c_size, c_f32_p, c_size, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_nav_find_areas.argtypes = [ctypes.c_char_p, c_size, c_f32_p, c_size, c_u64_p, c_i32_p]
         lib.bh_nav_find_areas.restype = u8_p
 
-        lib.bh_nav_find_path.argtypes = [
-            ctypes.c_char_p, c_size, c_u32, c_u32, c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_nav_find_path.argtypes = [ctypes.c_char_p, c_size, c_u32, c_u32, c_u32, c_u64_p, c_i32_p]
         lib.bh_nav_find_path.restype = u8_p
 
-        lib.bh_mesh_occluded_batch.argtypes = [
-            ctypes.c_char_p, c_size, c_f32_p, c_size, ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
-        ]
+        lib.bh_mesh_occluded_batch.argtypes = [ctypes.c_char_p, c_size, c_f32_p, c_size, c_u64_p, c_i32_p]
         lib.bh_mesh_occluded_batch.restype = u8_p
 
         lib.bh_map_control_json.argtypes = [
@@ -220,9 +279,119 @@ class _NativeLib:
             c_u32,
             ctypes.c_char_p, c_size,
             ctypes.c_char_p, c_size,
-            ctypes.POINTER(c_u64), ctypes.POINTER(c_i32),
+            c_u64_p, c_i32_p,
         ]
         lib.bh_map_control_json.restype = u8_p
+
+        # Opaque persistent handles: Nav, VisibilityMesh, MapControlPvs, NavAlt, AllPairsDist
+        lib.bh_nav_open.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_nav_open.restype = c_u64
+        lib.bh_nav_open_cache.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_nav_open_cache.restype = c_u64
+        lib.bh_nav_save_cache.argtypes = [c_u64, ctypes.c_char_p, c_size]
+        lib.bh_nav_save_cache.restype = c_u8
+        lib.bh_nav_free.argtypes = [c_u64]
+        lib.bh_nav_free.restype = c_u8
+        lib.bh_nav_handle_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_nav_handle_info_json.restype = u8_p
+        lib.bh_nav_handle_find_areas.argtypes = [c_u64, c_f32_p, c_size, c_u64_p, c_i32_p]
+        lib.bh_nav_handle_find_areas.restype = u8_p
+        lib.bh_nav_handle_find_path.argtypes = [c_u64, c_u32, c_u32, c_u32, c_u64_p, c_i32_p]
+        lib.bh_nav_handle_find_path.restype = u8_p
+        lib.bh_nav_handle_find_path_alt.argtypes = [c_u64, c_u64, c_u32, c_u32, c_u32, c_u64_p, c_i32_p]
+        lib.bh_nav_handle_find_path_alt.restype = u8_p
+
+        lib.bh_mesh_open.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_mesh_open.restype = c_u64
+        lib.bh_mesh_open_cache.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_mesh_open_cache.restype = c_u64
+        lib.bh_mesh_save_cache.argtypes = [c_u64, ctypes.c_char_p, c_size]
+        lib.bh_mesh_save_cache.restype = c_u8
+        lib.bh_mesh_free.argtypes = [c_u64]
+        lib.bh_mesh_free.restype = c_u8
+        lib.bh_mesh_handle_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_mesh_handle_info_json.restype = u8_p
+        lib.bh_mesh_handle_occluded_batch.argtypes = [c_u64, c_f32_p, c_size, c_u64_p, c_i32_p]
+        lib.bh_mesh_handle_occluded_batch.restype = u8_p
+
+        lib.bh_pvs_open_cache.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_pvs_open_cache.restype = c_u64
+        lib.bh_pvs_build.argtypes = [c_u64, c_u64]
+        lib.bh_pvs_build.restype = c_u64
+        lib.bh_pvs_save_cache.argtypes = [c_u64, ctypes.c_char_p, c_size]
+        lib.bh_pvs_save_cache.restype = c_u8
+        lib.bh_pvs_free.argtypes = [c_u64]
+        lib.bh_pvs_free.restype = c_u8
+        lib.bh_pvs_handle_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_pvs_handle_info_json.restype = u8_p
+
+        lib.bh_alt_build.argtypes = [c_u64]
+        lib.bh_alt_build.restype = c_u64
+        lib.bh_alt_free.argtypes = [c_u64]
+        lib.bh_alt_free.restype = c_u8
+        lib.bh_alt_handle_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_alt_handle_info_json.restype = u8_p
+
+        lib.bh_all_pairs_build.argtypes = [c_u64]
+        lib.bh_all_pairs_build.restype = c_u64
+        lib.bh_all_pairs_free.argtypes = [c_u64]
+        lib.bh_all_pairs_free.restype = c_u8
+        lib.bh_all_pairs_handle_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_all_pairs_handle_info_json.restype = u8_p
+        lib.bh_all_pairs_distances.argtypes = [c_u64, c_u64, c_u32_p, c_size, c_u64_p, c_i32_p]
+        lib.bh_all_pairs_distances.restype = u8_p
+
+        lib.bh_map_control_handle_json.argtypes = [
+            c_u64, c_u64, c_u64, c_u64, c_u32,
+            ctypes.c_char_p, c_size,
+            ctypes.c_char_p, c_size,
+            c_u64_p, c_i32_p,
+        ]
+        lib.bh_map_control_handle_json.restype = u8_p
+
+        lib.bh_engagements_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_u64, c_u64, c_u64, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_engagements_ipc.restype = u8_p
+
+        lib.bh_spatial_eval_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_u64, c_u64, c_u64, c_u64, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_spatial_eval_ipc.restype = u8_p
+
+        # SchemaCache & CacheView handles
+        lib.bh_schema_cache_new.argtypes = []
+        lib.bh_schema_cache_new.restype = c_u64
+        lib.bh_schema_cache_free.argtypes = [c_u64]
+        lib.bh_schema_cache_free.restype = c_u8
+        lib.bh_schema_cache_len.argtypes = [c_u64]
+        lib.bh_schema_cache_len.restype = c_u64
+        lib.bh_schema_cache_clear.argtypes = [c_u64]
+        lib.bh_schema_cache_clear.restype = c_u8
+
+        lib.bh_cache_view_open.argtypes = [ctypes.c_char_p, c_size]
+        lib.bh_cache_view_open.restype = c_u64
+        lib.bh_cache_view_free.argtypes = [c_u64]
+        lib.bh_cache_view_free.restype = c_u8
+        lib.bh_cache_view_info_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_cache_view_info_json.restype = u8_p
+        lib.bh_cache_view_snapshot_json.argtypes = [c_u64, c_u64, c_u64_p, c_i32_p]
+        lib.bh_cache_view_snapshot_json.restype = u8_p
+        lib.bh_cache_view_sum_positions_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_cache_view_sum_positions_json.restype = u8_p
+        lib.bh_cache_view_decode_ipc.argtypes = [c_u64, c_u32, c_u32, c_u64_p, c_i32_p]
+        lib.bh_cache_view_decode_ipc.restype = u8_p
+
+        # Keep the PyCapsule destructor callback alive for the lifetime of this _NativeLib.
+        # Uses c_void_p (raw PyObject*) so ctypes does not INCREF/DECREF a dying capsule.
+        def _destroy_arrow_stream_capsule(capsule_ptr: int) -> None:
+            if not capsule_ptr:
+                return
+            ptr = _PyCapsule_GetPointer(capsule_ptr, _ARROW_STREAM_CAPSULE_NAME)
+            if ptr:
+                lib.bh_arrow_stream_free(int(ptr))
+
+        self._arrow_stream_capsule_dtor = _PYCAPSULE_DESTRUCTOR(_destroy_arrow_stream_capsule)
 
         # Optional Blood cdylib trap diagnostics.
         self._has_trap_syms = hasattr(lib, "blood_last_trap_code") and hasattr(
@@ -249,13 +418,19 @@ class _NativeLib:
                 return f"Blood runtime trap (code={code})"
         return ""
 
+    def raise_last_error(self, ctx: str, status: int | None = None) -> None:
+        err = self.last_error()
+        if err:
+            raise BloodhoundError(f"{ctx} failed: {err}")
+        if status is not None:
+            raise BloodhoundError(f"{ctx} failed (status={status})")
+        raise BloodhoundError(f"{ctx} failed")
+
     def take_buffer(self, ptr: int | None, out_len: int, status: int, ctx: str) -> bytes:
         if not ptr or status != 0:
             if ptr:
                 self._lib.bh_free_buffer(ptr, out_len)
-            err = self.last_error()
-            detail = f": {err}" if err else f" (status={status})"
-            raise BloodhoundError(f"{ctx} failed{detail}")
+            self.raise_last_error(ctx, status)
         try:
             if out_len == 0:
                 return b""
@@ -269,13 +444,18 @@ class _NativeLib:
         if not ptr or status != 0:
             if ptr:
                 self._lib.bh_free_buffer(ptr, out_len)
-            err = self.last_error()
-            detail = f": {err}" if err else f" (status={status})"
-            raise BloodhoundError(f"{ctx} failed{detail}")
+            self.raise_last_error(ctx, status)
         if out_len == 0:
             self._lib.bh_free_buffer(ptr, 0)
             return None
         return _NativeBufferOwner(self, ptr, out_len)
+
+    def make_arrow_stream_capsule(self, ptr: int) -> Any:
+        return _PyCapsule_New(
+            ctypes.c_void_p(ptr),
+            _ARROW_STREAM_CAPSULE_NAME,
+            self._arrow_stream_capsule_dtor,
+        )
 
 
 class _NativeBufferOwner:
@@ -376,10 +556,19 @@ def _encode_path(path: str | os.PathLike[str]) -> bytes:
 def datasets_to_flags(
     datasets: str | Iterable[str] | None = None,
     *,
+    preset: str | None = None,
     with_inventory: bool = False,
 ) -> int:
-    """Convert dataset names (or ``"all"`` / ``None``) into the C ABI bitmask."""
-    if datasets is None or datasets == "all":
+    """Convert dataset names (or a preset / ``"all"`` / ``None``) into the C ABI bitmask."""
+    if preset is not None and datasets is not None:
+        raise ValueError("Pass either datasets or preset, not both")
+    if preset is not None:
+        key = preset.strip().lower()
+        if key not in PRESET_FLAGS:
+            valid = ", ".join(PRESET_FLAGS)
+            raise ValueError(f"Unknown preset {preset!r}. Valid presets: {valid}")
+        flags = PRESET_FLAGS[key]
+    elif datasets is None or datasets == "all":
         flags = DS_ALL
     elif isinstance(datasets, str):
         parts = [p.strip() for p in datasets.split(",") if p.strip()]
@@ -400,7 +589,7 @@ def _names_to_flags(names: Iterable[str]) -> int:
         elif key in DATASET_FLAGS:
             flags |= DATASET_FLAGS[key]
         else:
-            valid = ", ".join(ALL_DATASETS)
+            valid = ", ".join((*ALL_DATASETS, *EXTENDED_DATASETS))
             raise ValueError(f"Unknown dataset {name!r}. Valid names: {valid}")
     if flags == 0:
         raise ValueError("At least one dataset must be selected")
@@ -432,16 +621,6 @@ def _unpack_ipc_entries(mv: memoryview) -> list[tuple[str, int, int]]:
         return entries
 
     if total >= 16 and mv[:4].tobytes() == b"BHIP":
-        # export.arrow format:
-        #   magic:      "BHIP" (4B)
-        #   version:    u32_le = 1 (4B)
-        #   count:      u32_le (4B)
-        #   reserved:   u32_le = 0 (4B)
-        #   entries[count]:
-        #     name_len: u32_le (4B)
-        #     data_off: u64_le (8B, offset from bundle start)
-        #     data_len: u64_le (8B)
-        #     name:     utf8 bytes[name_len]
         ver, count, _reserved = struct.unpack_from("<III", mv, 4)
         if ver != 1:
             raise BloodhoundError(f"Unsupported BHIP bundle version: {ver}")
@@ -585,6 +764,535 @@ def _decode_owned_ipc_bundle(owner: _NativeBufferOwner | None, backend: Backend)
             owner.close()
 
 
+def _decode_owned_ipc_single(owner: _NativeBufferOwner | None, backend: Backend) -> Any:
+    if owner is None:
+        raise BloodhoundError("Empty Arrow IPC buffer")
+    keep_owner = backend == "pyarrow" or (backend == "polars" and _get_pyarrow() is not None)
+    try:
+        if backend == "ipc":
+            return owner.as_memoryview().tobytes()
+        if backend == "pyarrow":
+            pa, pa_ipc = _require_pyarrow()
+            return pa_ipc.open_file(pa.foreign_buffer(owner.address, owner.length, base=owner)).read_all()
+        if backend == "polars":
+            pl = _require_polars()
+            pa_pair = _get_pyarrow()
+            if pa_pair is not None:
+                pa, pa_ipc = pa_pair
+                return pl.from_arrow(
+                    pa_ipc.open_file(pa.foreign_buffer(owner.address, owner.length, base=owner)).read_all()
+                )
+            return pl.read_ipc(owner.as_memoryview().tobytes())
+        raise ValueError(f"Unknown backend {backend!r}. Expected 'polars', 'pyarrow', or 'ipc'.")
+    finally:
+        if not keep_owner:
+            owner.close()
+
+
+# ── Arrow C Data Interface wrapper ───────────────────────────────────────
+
+
+class ArrowStream:
+    """Zero-copy Arrow C Data Interface stream (`__arrow_c_stream__`) from libbloodhound."""
+
+    __slots__ = ("_lib", "_ptr")
+
+    def __init__(self, native_lib: _NativeLib, ptr: int) -> None:
+        self._lib = native_lib
+        self._ptr = int(ptr)
+
+    @property
+    def closed(self) -> bool:
+        return self._ptr == 0
+
+    def __enter__(self) -> ArrowStream:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        ptr = self._ptr
+        if ptr:
+            self._ptr = 0
+            self._lib._lib.bh_arrow_stream_free(ptr)
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        if requested_schema is not None:
+            raise NotImplementedError("Bloodhound ArrowStream does not support requested_schema casting")
+        ptr = self._ptr
+        if ptr == 0:
+            raise ValueError("ArrowStream has already been consumed or closed")
+        # Transfer ownership of `ptr` to the PyCapsule destructor.
+        self._ptr = 0
+        return self._lib.make_arrow_stream_capsule(ptr)
+
+    def to_pyarrow(self) -> Any:
+        pa, _ = _require_pyarrow()
+        return pa.table(self)
+
+    def to_polars(self) -> Any:
+        pl = _require_polars()
+        return pl.DataFrame(self)
+
+
+# ── Opaque persistent handles ────────────────────────────────────────────
+
+
+class _BaseHandle:
+    """Base lifecycle manager for opaque uint64 handles in libbloodhound."""
+
+    __slots__ = ("_lib", "_handle")
+    _FREE_FN: str = ""
+    _KIND: str = "handle"
+
+    def __init__(self, native_lib: _NativeLib, handle: int) -> None:
+        if not handle:
+            raise BloodhoundError(f"Invalid null {self._KIND} handle")
+        self._lib = native_lib
+        self._handle = int(handle)
+
+    @property
+    def closed(self) -> bool:
+        return self._handle == 0
+
+    def _require_handle(self) -> int:
+        h = self._handle
+        if h == 0:
+            raise BloodhoundError(f"{self._KIND} handle is closed")
+        return h
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            getattr(self._lib._lib, self._FREE_FN)(h)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class NavAlt(_BaseHandle):
+    """Persistent ALT landmark heuristics handle for accelerated A* pathfinding."""
+
+    _FREE_FN = "bh_alt_free"
+    _KIND = "NavAlt"
+
+    @classmethod
+    def build(cls, nav: Nav) -> NavAlt:
+        nav_h = nav._require_handle()
+        h = int(nav._lib._lib.bh_alt_build(nav_h))
+        if not h:
+            nav._lib.raise_last_error("bh_alt_build")
+        return cls(nav._lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_alt_handle_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_alt_handle_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def find_path(
+        self,
+        nav: Nav,
+        start_area: int,
+        end_area: int,
+        *,
+        weight: str = "distance",
+    ) -> list[int]:
+        return nav.find_path(start_area, end_area, weight=weight, alt=self)
+
+
+class AllPairsDist(_BaseHandle):
+    """Persistent all-pairs shortest-path distance matrix handle."""
+
+    _FREE_FN = "bh_all_pairs_free"
+    _KIND = "AllPairsDist"
+
+    @classmethod
+    def build(cls, nav: Nav) -> AllPairsDist:
+        nav_h = nav._require_handle()
+        h = int(nav._lib._lib.bh_all_pairs_build(nav_h))
+        if not h:
+            nav._lib.raise_last_error("bh_all_pairs_build")
+        return cls(nav._lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_all_pairs_handle_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_all_pairs_handle_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def distances(self, nav: Nav, pairs: Sequence[tuple[int, int]]) -> list[float]:
+        h = self._require_handle()
+        nav_h = nav._require_handle()
+        flat = (ctypes.c_uint32 * (len(pairs) * 2))()
+        for i, (src, dst) in enumerate(pairs):
+            flat[i * 2] = int(src)
+            flat[i * 2 + 1] = int(dst)
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_all_pairs_distances(
+            h, nav_h, flat, len(pairs) * 2, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_all_pairs_distances")
+        return list(struct.unpack(f"<{len(raw) // 8}d", raw)) if raw else []
+
+    def distance(self, nav: Nav, start_area: int, end_area: int) -> float:
+        return self.distances(nav, [(start_area, end_area)])[0]
+
+
+class Nav(_BaseHandle):
+    """Persistent loaded CS2 navigation mesh handle (supports `.nav` and `.blnav`)."""
+
+    _FREE_FN = "bh_nav_free"
+    _KIND = "Nav"
+
+    @classmethod
+    def open(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        cache: bool = False,
+        lib_path: str | os.PathLike[str] | None = None,
+    ) -> Nav:
+        lib = _load(lib_path)
+        pbytes = _encode_path(path)
+        fn = lib._lib.bh_nav_open_cache if cache else lib._lib.bh_nav_open
+        h = int(fn(pbytes, len(pbytes)))
+        if not h:
+            lib.raise_last_error("bh_nav_open_cache" if cache else "bh_nav_open")
+        return cls(lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_nav_handle_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_nav_handle_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def save_cache(self, path: str | os.PathLike[str]) -> None:
+        h = self._require_handle()
+        pbytes = _encode_path(path)
+        ok = int(self._lib._lib.bh_nav_save_cache(h, pbytes, len(pbytes)))
+        if not ok:
+            self._lib.raise_last_error("bh_nav_save_cache")
+
+    def find_areas(self, points: Sequence[tuple[float, float, float]]) -> list[int | None]:
+        h = self._require_handle()
+        flat = (ctypes.c_float * (len(points) * 3))()
+        for i, (x, y, z) in enumerate(points):
+            flat[i * 3] = x
+            flat[i * 3 + 1] = y
+            flat[i * 3 + 2] = z
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_nav_handle_find_areas(
+            h, flat, len(points) * 3, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_nav_handle_find_areas")
+        ids = struct.unpack(f"<{len(raw) // 4}I", raw) if raw else ()
+        return [None if v == 0xFFFFFFFF else v for v in ids]
+
+    def find_path(
+        self,
+        start_area: int,
+        end_area: int,
+        *,
+        weight: str = "distance",
+        alt: NavAlt | None = None,
+    ) -> list[int]:
+        h = self._require_handle()
+        mode = _WEIGHT_MODES.get(weight.lower())
+        if mode is None:
+            raise ValueError(f"Unknown weight {weight!r}. Expected one of: {list(_WEIGHT_MODES)}")
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        if alt is not None:
+            alt_h = alt._require_handle()
+            ptr = self._lib._lib.bh_nav_handle_find_path_alt(
+                h, alt_h, int(start_area), int(end_area), mode, ctypes.byref(out_len), ctypes.byref(out_status)
+            )
+            ctx = "bh_nav_handle_find_path_alt"
+        else:
+            ptr = self._lib._lib.bh_nav_handle_find_path(
+                h, int(start_area), int(end_area), mode, ctypes.byref(out_len), ctypes.byref(out_status)
+            )
+            ctx = "bh_nav_handle_find_path"
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, ctx)
+        return list(struct.unpack(f"<{len(raw) // 4}I", raw)) if raw else []
+
+    def build_alt(self) -> NavAlt:
+        return NavAlt.build(self)
+
+    def build_all_pairs(self) -> AllPairsDist:
+        return AllPairsDist.build(self)
+
+
+class VisibilityMesh(_BaseHandle):
+    """Persistent loaded CS2 visibility BVH4 handle (supports `.mesh` and `.blmesh`)."""
+
+    _FREE_FN = "bh_mesh_free"
+    _KIND = "VisibilityMesh"
+
+    @classmethod
+    def open(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        cache: bool = False,
+        lib_path: str | os.PathLike[str] | None = None,
+    ) -> VisibilityMesh:
+        lib = _load(lib_path)
+        pbytes = _encode_path(path)
+        fn = lib._lib.bh_mesh_open_cache if cache else lib._lib.bh_mesh_open
+        h = int(fn(pbytes, len(pbytes)))
+        if not h:
+            lib.raise_last_error("bh_mesh_open_cache" if cache else "bh_mesh_open")
+        return cls(lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_mesh_handle_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_mesh_handle_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def save_cache(self, path: str | os.PathLike[str]) -> None:
+        h = self._require_handle()
+        pbytes = _encode_path(path)
+        ok = int(self._lib._lib.bh_mesh_save_cache(h, pbytes, len(pbytes)))
+        if not ok:
+            self._lib.raise_last_error("bh_mesh_save_cache")
+
+    def occluded(
+        self,
+        segments: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
+    ) -> list[bool]:
+        h = self._require_handle()
+        flat = (ctypes.c_float * (len(segments) * 6))()
+        for i, ((ax, ay, az), (bx, by, bz)) in enumerate(segments):
+            off = i * 6
+            flat[off] = ax
+            flat[off + 1] = ay
+            flat[off + 2] = az
+            flat[off + 3] = bx
+            flat[off + 4] = by
+            flat[off + 5] = bz
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_mesh_handle_occluded_batch(
+            h, flat, len(segments) * 6, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_mesh_handle_occluded_batch")
+        return [b != 0 for b in raw]
+
+
+class MapControlPvs(_BaseHandle):
+    """Persistent exact volumetric Potentially Visible Set handle (supports `.blpvs`)."""
+
+    _FREE_FN = "bh_pvs_free"
+    _KIND = "MapControlPvs"
+
+    @classmethod
+    def open_cache(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        lib_path: str | os.PathLike[str] | None = None,
+    ) -> MapControlPvs:
+        lib = _load(lib_path)
+        pbytes = _encode_path(path)
+        h = int(lib._lib.bh_pvs_open_cache(pbytes, len(pbytes)))
+        if not h:
+            lib.raise_last_error("bh_pvs_open_cache")
+        return cls(lib, h)
+
+    @classmethod
+    def build(cls, nav: Nav, mesh: VisibilityMesh) -> MapControlPvs:
+        nav_h = nav._require_handle()
+        mesh_h = mesh._require_handle()
+        h = int(nav._lib._lib.bh_pvs_build(nav_h, mesh_h))
+        if not h:
+            nav._lib.raise_last_error("bh_pvs_build")
+        return cls(nav._lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_pvs_handle_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_pvs_handle_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def save_cache(self, path: str | os.PathLike[str]) -> None:
+        h = self._require_handle()
+        pbytes = _encode_path(path)
+        ok = int(self._lib._lib.bh_pvs_save_cache(h, pbytes, len(pbytes)))
+        if not ok:
+            self._lib.raise_last_error("bh_pvs_save_cache")
+
+
+class SchemaCache(_BaseHandle):
+    """Persistent cross-demo Source 2 schema cache handle for multi-demo batch parsing."""
+
+    _FREE_FN = "bh_schema_cache_free"
+    _KIND = "SchemaCache"
+
+    def __init__(
+        self,
+        *,
+        lib_path: str | os.PathLike[str] | None = None,
+        _native_lib: _NativeLib | None = None,
+        _handle: int | None = None,
+    ) -> None:
+        if _native_lib is not None and _handle is not None:
+            super().__init__(_native_lib, _handle)
+            return
+        lib = _load(lib_path)
+        h = int(lib._lib.bh_schema_cache_new())
+        if not h:
+            lib.raise_last_error("bh_schema_cache_new")
+        super().__init__(lib, h)
+
+    @classmethod
+    def new(cls, *, lib_path: str | os.PathLike[str] | None = None) -> SchemaCache:
+        return cls(lib_path=lib_path)
+
+    def __len__(self) -> int:
+        h = self._require_handle()
+        return int(self._lib._lib.bh_schema_cache_len(h))
+
+    def clear(self) -> None:
+        h = self._require_handle()
+        ok = int(self._lib._lib.bh_schema_cache_clear(h))
+        if not ok:
+            self._lib.raise_last_error("bh_schema_cache_clear")
+
+    def parse_batch(
+        self,
+        paths: Sequence[str | os.PathLike[str]],
+        *,
+        datasets: str | Iterable[str] | None = None,
+        preset: str | None = None,
+        tick_step: int = 64,
+        with_inventory: bool = False,
+        workers: int = 0,
+        backend: Backend = "pyarrow",
+    ) -> list[BatchItem]:
+        return parse_batch(
+            paths,
+            datasets=datasets,
+            preset=preset,
+            tick_step=tick_step,
+            with_inventory=with_inventory,
+            workers=workers,
+            backend=backend,
+            schema_cache=self,
+        )
+
+
+class CacheView(_BaseHandle):
+    """Persistent zero-copy mmap handle for a BHND v2 `.bhc` binary cache file."""
+
+    _FREE_FN = "bh_cache_view_free"
+    _KIND = "CacheView"
+
+    @classmethod
+    def open(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        lib_path: str | os.PathLike[str] | None = None,
+    ) -> CacheView:
+        lib = _load(lib_path)
+        pbytes = _encode_path(path)
+        h = int(lib._lib.bh_cache_view_open(pbytes, len(pbytes)))
+        if not h:
+            lib.raise_last_error("bh_cache_view_open")
+        return cls(lib, h)
+
+    def info(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_cache_view_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def snapshot_at(self, index: int) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_cache_view_snapshot_json(
+            h, int(index), ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_snapshot_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def sum_positions(self) -> dict[str, Any]:
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_cache_view_sum_positions_json(
+            h, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_sum_positions_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def decode(
+        self,
+        datasets: str | Iterable[str] | None = None,
+        *,
+        preset: str | None = None,
+        with_inventory: bool = False,
+        workers: int = 0,
+        backend: Backend = "pyarrow",
+    ) -> dict[str, Any]:
+        h = self._require_handle()
+        flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_cache_view_decode_ipc(
+            h, flags, int(workers), ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        owner = self._lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_decode_ipc")
+        return _decode_owned_ipc_bundle(owner, backend)
+
+    def arrow_stream(self, dataset: str, *, with_inventory: bool = False) -> ArrowStream:
+        h = self._require_handle()
+        name_b = dataset.encode("utf-8")
+        out_status = ctypes.c_int32(0)
+        ptr = int(
+            self._lib._lib.bh_cache_view_arrow_stream(
+                h, name_b, len(name_b), 1 if with_inventory else 0, ctypes.byref(out_status)
+            )
+        )
+        if not ptr or out_status.value != 0:
+            if ptr:
+                self._lib._lib.bh_arrow_stream_free(ptr)
+            self._lib.raise_last_error("bh_cache_view_arrow_stream", out_status.value)
+        return ArrowStream(self._lib, ptr)
+
+
+# ── Top-level functional entrypoints ─────────────────────────────────────
+
+
 def abi_version(lib_path: str | os.PathLike[str] | None = None) -> int:
     """Return the C ABI version number exported by libbloodhound."""
     return int(_load(lib_path)._lib.bh_abi_version())
@@ -612,6 +1320,7 @@ def parse_match(
     path: str | os.PathLike[str],
     *,
     datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
     tick_step: int = 64,
     with_inventory: bool = False,
     workers: int = 0,
@@ -620,7 +1329,7 @@ def parse_match(
     cli_fallback: bool = False,
 ) -> dict[str, Any]:
     """Parse a CS2 ``.dem`` file and return datasets as Arrow/Polars/IPC tables."""
-    flags = datasets_to_flags(datasets, with_inventory=with_inventory)
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
     try:
         lib = _load(lib_path)
     except LibraryNotFoundError:
@@ -657,6 +1366,7 @@ def parse_match_bytes(
     data: bytes | bytearray | memoryview,
     *,
     datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
     tick_step: int = 64,
     with_inventory: bool = False,
     workers: int = 0,
@@ -664,7 +1374,7 @@ def parse_match_bytes(
     lib_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Parse an in-memory CS2 ``.dem`` buffer and return requested datasets."""
-    flags = datasets_to_flags(datasets, with_inventory=with_inventory)
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
     buf = bytes(data) if not isinstance(data, bytes) else data
     lib = _load(lib_path)
     out_len = ctypes.c_uint64(0)
@@ -686,31 +1396,49 @@ def parse_batch(
     paths: Sequence[str | os.PathLike[str]],
     *,
     datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
     tick_step: int = 64,
     with_inventory: bool = False,
     workers: int = 0,
     backend: Backend = "pyarrow",
+    schema_cache: SchemaCache | None = None,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> list[BatchItem]:
     """Parse multiple CS2 ``.dem`` files with per-demo error isolation."""
     str_paths = [os.fspath(p) for p in paths]
     if not str_paths:
         return []
-    flags = datasets_to_flags(datasets, with_inventory=with_inventory)
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
     payload = "\n".join(str_paths).encode("utf-8")
-    lib = _load(lib_path)
     out_len = ctypes.c_uint64(0)
     out_status = ctypes.c_int32(0)
-    ptr = lib._lib.bh_batch_parse_ipc(
-        payload,
-        len(payload),
-        flags,
-        int(tick_step),
-        int(workers),
-        ctypes.byref(out_len),
-        ctypes.byref(out_status),
-    )
-    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_batch_parse_ipc")
+    if schema_cache is not None:
+        lib = schema_cache._lib
+        cache_h = schema_cache._require_handle()
+        ptr = lib._lib.bh_batch_parse_ipc_cached(
+            cache_h,
+            payload,
+            len(payload),
+            flags,
+            int(tick_step),
+            int(workers),
+            ctypes.byref(out_len),
+            ctypes.byref(out_status),
+        )
+        ctx = "bh_batch_parse_ipc_cached"
+    else:
+        lib = _load(lib_path)
+        ptr = lib._lib.bh_batch_parse_ipc(
+            payload,
+            len(payload),
+            flags,
+            int(tick_step),
+            int(workers),
+            ctypes.byref(out_len),
+            ctypes.byref(out_status),
+        )
+        ctx = "bh_batch_parse_ipc"
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, ctx)
     if owner is None:
         raise BloodhoundError("Empty batch bundle response")
     keep_owner = backend == "pyarrow" or (backend == "polars" and _get_pyarrow() is not None)
@@ -737,12 +1465,193 @@ def parse_batch(
             owner.close()
 
 
+def arrow_stream(
+    path: str | os.PathLike[str],
+    dataset: str,
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    with_inventory: bool = False,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> ArrowStream:
+    """Parse one dataset from a CS2 ``.dem`` file and return an Arrow C Stream (`__arrow_c_stream__`)."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    name_b = dataset.encode("utf-8")
+    out_status = ctypes.c_int32(0)
+    ptr = int(
+        lib._lib.bh_arrow_dataset_stream(
+            pbytes,
+            len(pbytes),
+            name_b,
+            len(name_b),
+            int(tick_step),
+            int(workers),
+            1 if with_inventory else 0,
+            ctypes.byref(out_status),
+        )
+    )
+    if not ptr or out_status.value != 0:
+        if ptr:
+            lib._lib.bh_arrow_stream_free(ptr)
+        lib.raise_last_error("bh_arrow_dataset_stream", out_status.value)
+    return ArrowStream(lib, ptr)
+
+
+def arrow_stream_bytes(
+    data: bytes | bytearray | memoryview,
+    dataset: str,
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    with_inventory: bool = False,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> ArrowStream:
+    """Parse one dataset from an in-memory ``.dem`` buffer and return an ``ArrowStream``."""
+    lib = _load(lib_path)
+    buf = bytes(data) if not isinstance(data, bytes) else data
+    name_b = dataset.encode("utf-8")
+    out_status = ctypes.c_int32(0)
+    ptr = int(
+        lib._lib.bh_arrow_dataset_stream_bytes(
+            buf,
+            len(buf),
+            name_b,
+            len(name_b),
+            int(tick_step),
+            int(workers),
+            1 if with_inventory else 0,
+            ctypes.byref(out_status),
+        )
+    )
+    if not ptr or out_status.value != 0:
+        if ptr:
+            lib._lib.bh_arrow_stream_free(ptr)
+        lib.raise_last_error("bh_arrow_dataset_stream_bytes", out_status.value)
+    return ArrowStream(lib, ptr)
+
+
+def read_events(
+    path: str | os.PathLike[str],
+    *,
+    filter: str | Iterable[str] | None = None,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read raw Source 2 game events from a ``.dem`` file, optionally filtered by event names."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    if filter is None:
+        filter_b = b""
+    elif isinstance(filter, str):
+        filter_b = filter.encode("utf-8")
+    else:
+        filter_b = ",".join(filter).encode("utf-8")
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_read_events_json(
+        pbytes, len(pbytes), filter_b, len(filter_b), ctypes.byref(out_len), ctypes.byref(out_status)
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_read_events_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def extract_clips(
+    path: str | os.PathLike[str],
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    tick_step: int = 64,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract replay clip windows around trigger ticks from a ``.dem`` file."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    specs_b = json.dumps(list(specs)).encode("utf-8")
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_extract_clips_json(
+        pbytes, len(pbytes), specs_b, len(specs_b), int(tick_step), ctypes.byref(out_len), ctypes.byref(out_status)
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_extract_clips_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def engagements(
+    path: str | os.PathLike[str],
+    nav: Nav,
+    mesh: VisibilityMesh,
+    *,
+    pvs: MapControlPvs | None = None,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+) -> Any:
+    """Compute Layer-2 engagements table for a demo using persistent spatial handles."""
+    lib = nav._lib
+    nav_h = nav._require_handle()
+    mesh_h = mesh._require_handle()
+    pvs_h = pvs._require_handle() if pvs is not None else 0
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_engagements_ipc(
+        pbytes,
+        len(pbytes),
+        nav_h,
+        mesh_h,
+        pvs_h,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_engagements_ipc")
+    return _decode_owned_ipc_single(owner, backend)
+
+
+def spatial_eval(
+    path: str | os.PathLike[str],
+    nav: Nav,
+    mesh: VisibilityMesh,
+    *,
+    pvs: MapControlPvs | None = None,
+    all_pairs: AllPairsDist | None = None,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+) -> Any:
+    """Compute Layer-2 tick-level spatial evaluation summary using persistent spatial handles."""
+    lib = nav._lib
+    nav_h = nav._require_handle()
+    mesh_h = mesh._require_handle()
+    pvs_h = pvs._require_handle() if pvs is not None else 0
+    apd_h = all_pairs._require_handle() if all_pairs is not None else 0
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_spatial_eval_ipc(
+        pbytes,
+        len(pbytes),
+        nav_h,
+        mesh_h,
+        pvs_h,
+        apd_h,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_spatial_eval_ipc")
+    return _decode_owned_ipc_single(owner, backend)
+
+
 def nav_info(
-    nav_path: str | os.PathLike[str],
+    nav_path: str | os.PathLike[str] | Nav,
     *,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Return summary metadata for a CS2 ``.nav`` file."""
+    """Return summary metadata for a CS2 ``.nav`` file or open ``Nav`` handle."""
+    if isinstance(nav_path, Nav):
+        return nav_path.info()
     lib = _load(lib_path)
     pbytes = _encode_path(nav_path)
     out_len = ctypes.c_uint64(0)
@@ -753,12 +1662,14 @@ def nav_info(
 
 
 def nav_find_areas(
-    nav_path: str | os.PathLike[str],
+    nav_path: str | os.PathLike[str] | Nav,
     points: Sequence[tuple[float, float, float]],
     *,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> list[int | None]:
     """Map 3D points ``(x, y, z)`` to nav area IDs (or ``None`` if outside the mesh)."""
+    if isinstance(nav_path, Nav):
+        return nav_path.find_areas(points)
     lib = _load(lib_path)
     pbytes = _encode_path(nav_path)
     flat = (ctypes.c_float * (len(points) * 3))()
@@ -772,19 +1683,24 @@ def nav_find_areas(
         pbytes, len(pbytes), flat, len(points) * 3, ctypes.byref(out_len), ctypes.byref(out_status)
     )
     raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_nav_find_areas")
-    ids = struct.unpack(f"<{len(raw) // 4}I", raw)
+    ids = struct.unpack(f"<{len(raw) // 4}I", raw) if raw else ()
     return [None if v == 0xFFFFFFFF else v for v in ids]
 
 
 def nav_find_path(
-    nav_path: str | os.PathLike[str],
+    nav_path: str | os.PathLike[str] | Nav,
     start_area: int,
     end_area: int,
     *,
     weight: str = "distance",
+    alt: NavAlt | None = None,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> list[int]:
     """Compute a path of nav area IDs between ``start_area`` and ``end_area``."""
+    if isinstance(nav_path, Nav):
+        return nav_path.find_path(start_area, end_area, weight=weight, alt=alt)
+    if alt is not None:
+        raise ValueError("alt handle requires a persistent Nav handle")
     mode = _WEIGHT_MODES.get(weight.lower())
     if mode is None:
         raise ValueError(f"Unknown weight {weight!r}. Expected one of: {list(_WEIGHT_MODES)}")
@@ -800,12 +1716,14 @@ def nav_find_path(
 
 
 def mesh_occluded(
-    mesh_path: str | os.PathLike[str],
+    mesh_path: str | os.PathLike[str] | VisibilityMesh,
     segments: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
     *,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> list[bool]:
     """Test line-of-sight occlusion for a batch of ``((ax, ay, az), (bx, by, bz))`` rays."""
+    if isinstance(mesh_path, VisibilityMesh):
+        return mesh_path.occluded(segments)
     lib = _load(lib_path)
     pbytes = _encode_path(mesh_path)
     flat = (ctypes.c_float * (len(segments) * 6))()
@@ -827,12 +1745,14 @@ def mesh_occluded(
 
 
 def map_control(
-    nav_path: str | os.PathLike[str],
-    mesh_path: str | os.PathLike[str] | None = None,
+    nav_path: str | os.PathLike[str] | Nav,
+    mesh_path: str | os.PathLike[str] | VisibilityMesh | None = None,
     *,
     mode: str = "raycast",
     observers: Sequence[Mapping[str, Any]] = (),
     occluders: Sequence[Mapping[str, Any]] = (),
+    pvs: MapControlPvs | None = None,
+    all_pairs: AllPairsDist | None = None,
     lib_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Compute exact ``raycast``, ``vision``, or ``reachability`` map control."""
@@ -841,20 +1761,59 @@ def map_control(
         raise ValueError(f"Unknown mode {mode!r}. Expected one of: {list(_CONTROL_MODES)}")
     if mode_id != 2 and mesh_path is None:
         raise ValueError(f"mode={mode!r} requires mesh_path")
-    lib = _load(lib_path)
-    nav_b = _encode_path(nav_path)
-    mesh_b = _encode_path(mesh_path) if mesh_path is not None else b""
+
     obs_b = json.dumps(list(observers)).encode("utf-8")
     occ_b = json.dumps(list(occluders)).encode("utf-8")
     out_len = ctypes.c_uint64(0)
     out_status = ctypes.c_int32(0)
+
+    if isinstance(nav_path, Nav):
+        lib = nav_path._lib
+        nav_h = nav_path._require_handle()
+        if mode_id != 2:
+            if not isinstance(mesh_path, VisibilityMesh):
+                raise TypeError("When passing a Nav handle, mesh_path must be a VisibilityMesh handle")
+            mesh_h = mesh_path._require_handle()
+        else:
+            mesh_h = mesh_path._require_handle() if isinstance(mesh_path, VisibilityMesh) else 0
+        pvs_h = pvs._require_handle() if pvs is not None else 0
+        apd_h = all_pairs._require_handle() if all_pairs is not None else 0
+        ptr = lib._lib.bh_map_control_handle_json(
+            nav_h,
+            mesh_h,
+            pvs_h,
+            apd_h,
+            mode_id,
+            obs_b,
+            len(obs_b),
+            occ_b,
+            len(occ_b),
+            ctypes.byref(out_len),
+            ctypes.byref(out_status),
+        )
+        raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_map_control_handle_json")
+        return json.loads(raw.decode("utf-8"))
+
+    if pvs is not None or all_pairs is not None:
+        raise ValueError("pvs/all_pairs handles require persistent Nav/VisibilityMesh handles")
+    if isinstance(mesh_path, VisibilityMesh):
+        raise TypeError("VisibilityMesh handle requires a Nav handle")
+
+    lib = _load(lib_path)
+    nav_b = _encode_path(nav_path)
+    mesh_b = _encode_path(mesh_path) if mesh_path is not None else b""
     ptr = lib._lib.bh_map_control_json(
-        nav_b, len(nav_b),
-        mesh_b, len(mesh_b),
+        nav_b,
+        len(nav_b),
+        mesh_b,
+        len(mesh_b),
         mode_id,
-        obs_b, len(obs_b),
-        occ_b, len(occ_b),
-        ctypes.byref(out_len), ctypes.byref(out_status),
+        obs_b,
+        len(obs_b),
+        occ_b,
+        len(occ_b),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
     )
     raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_map_control_json")
     return json.loads(raw.decode("utf-8"))

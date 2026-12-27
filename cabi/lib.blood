@@ -1,10 +1,22 @@
 namespace cabi
 
-pub const BH_ABI_VERSION: u32 = 1
+pub const BH_ABI_VERSION: u32 = 2
 
-// Dataset flag bits (matching bloodhound.datasets.DS_*).
-pub const BH_DS_PLAYER_STATS: u32 = 1 << 16
+// Dataset flag bits. Bits 0..30 are strictly aligned 1:1 with
+// `bloodhound.datasets.DS_*` (0..19 are real parse bits; 20..27 reserved).
+// Derived Layer-2 flags live at 28..30; `BH_DS_PLAYER_STATS` moved to bit 31
+// so it can never collide with `DS_SHOT_CONTEXT` (bit 16).
 pub const BH_DS_SNAP_INVENTORY: u32 = 1 << 15
+pub const BH_DS_SHOT_CONTEXT: u32 = 1 << 16
+pub const BH_DS_SUBTICK: u32 = 1 << 17
+pub const BH_DS_GRENADE_THROWS: u32 = 1 << 18
+pub const BH_DS_ROUND_TRIGGERS: u32 = 1 << 19
+pub const BH_DS_MECHANICS: u32 = 1 << 28
+pub const BH_DS_ENGAGEMENTS: u32 = 1 << 29
+pub const BH_DS_SPATIAL_EVAL: u32 = 1 << 30
+pub const BH_DS_PLAYER_STATS: u32 = 1 << 31
+
+priv const BH_DS_PARSE_BITS: u32 = 0x000F_FFFFu32
 
 extern service CMem {
     fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
@@ -21,6 +33,15 @@ extern service BhErr {
     fn clear() = "bh_err_clear";
     fn set(msg: [u8]) = "bh_err_set";
     fn copy(mut out: [u8]) -> std.ffi.CSize = "bh_err_copy";
+}
+
+extern service BhArrow {
+    fn alloc() -> u64 = "bh_c_arrow_stream_alloc";
+    fn add_field(stream: u64, name: [u8], format: [u8], nullable: u8) -> u8 = "bh_c_arrow_stream_add_field";
+    fn set_fixed(stream: u64, col: u64, length: u64, null_count: u64, offset: u64, has_validity: u8, validity: [u8], values: [u8]) -> u8 = "bh_c_arrow_stream_set_fixed";
+    fn set_binary(stream: u64, col: u64, length: u64, null_count: u64, offset: u64, has_validity: u8, validity: [u8], offsets: [u8], data: [u8]) -> u8 = "bh_c_arrow_stream_set_binary";
+    fn finalize(stream: u64) -> u8 = "bh_c_arrow_stream_finalize";
+    fn destroy(stream: u64) = "bh_c_arrow_stream_destroy";
 }
 
 priv fn set_err(msg: str) needs { BhErr } {
@@ -223,6 +244,12 @@ pub fn bh_parse_info_json(
     }
 }
 
+priv const EXTRA_NONE: i32 = 0
+priv const EXTRA_SHOT_CONTEXT: i32 = 1
+priv const EXTRA_GRENADE_THROWS: i32 = 2
+priv const EXTRA_ROUND_TRIGGERS: i32 = 3
+priv const EXTRA_MECHANICS: i32 = 4
+
 priv fn datasets_from_flags(lib_bits: u32, want_stats: bool) -> Vec<bloodhound.export.Dataset> {
     let out: Vec<bloodhound.export.Dataset> = []
     if (lib_bits & bloodhound.datasets.DS_ROUNDS) != 0 { out.push(.Rounds) }
@@ -243,11 +270,45 @@ priv fn datasets_from_flags(lib_bits: u32, want_stats: bool) -> Vec<bloodhound.e
     out
 }
 
+priv fn extras_from_flags(ds_flags: u32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if (ds_flags & BH_DS_SHOT_CONTEXT) != 0 { out.push(EXTRA_SHOT_CONTEXT) }
+    if (ds_flags & BH_DS_GRENADE_THROWS) != 0 { out.push(EXTRA_GRENADE_THROWS) }
+    if (ds_flags & BH_DS_ROUND_TRIGGERS) != 0 { out.push(EXTRA_ROUND_TRIGGERS) }
+    if (ds_flags & BH_DS_MECHANICS) != 0 { out.push(EXTRA_MECHANICS) }
+    out
+}
+
+priv fn extra_name(kind: i32) -> str {
+    match kind {
+        EXTRA_SHOT_CONTEXT => "shot_contexts"
+        EXTRA_GRENADE_THROWS => "grenade_throws"
+        EXTRA_ROUND_TRIGGERS => "round_triggers"
+        EXTRA_MECHANICS => "mechanics"
+        _ => ""
+    }
+}
+
+priv fn table_names(
+    datasets: [bloodhound.export.Dataset],
+    extras: [i32],
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(datasets.len() + extras.len())
+    for i in 0..datasets.len() {
+        out.push(datasets[i].name().clone())
+    }
+    for i in 0..extras.len() {
+        out.push(extra_name(extras[i]))
+    }
+    out
+}
+
 @derive(Copy)
 priv struct EncTask {
     demo_idx: u64
     ds_idx: u64
     ds: bloodhound.export.Dataset
+    extra: i32
     priority: u64
     est_rows: u64
 }
@@ -260,6 +321,16 @@ priv fn ds_priority(d: bloodhound.export.Dataset) -> u64 {
         .Damages => 3
         .ItemEvents => 4
         .Kills => 5
+        _ => 6
+    }
+}
+
+priv fn extra_priority(kind: i32) -> u64 {
+    match kind {
+        EXTRA_SHOT_CONTEXT => 1
+        EXTRA_GRENADE_THROWS => 1
+        EXTRA_ROUND_TRIGGERS => 3
+        EXTRA_MECHANICS => 2
         _ => 6
     }
 }
@@ -313,14 +384,85 @@ priv fn encode_one_dataset(
     }
 }
 
+priv fn extra_est_rows(kind: i32, m: bloodhound.datasets.MatchData) -> u64 {
+    match kind {
+        EXTRA_SHOT_CONTEXT => m.shot_contexts.len(),
+        EXTRA_GRENADE_THROWS => m.grenade_throws.len(),
+        EXTRA_ROUND_TRIGGERS => m.round_triggers.len(),
+        EXTRA_MECHANICS => m.shot_contexts.len(),
+        _ => 0
+    }
+}
+
+priv fn encode_one_extra(
+    kind: i32,
+    m: bloodhound.datasets.MatchData,
+    arrow_opts: arrow.IpcWriteOptions,
+) -> Result<Vec<u8>, str> {
+    match kind {
+        EXTRA_SHOT_CONTEXT => match (try bloodhound.export.encode_shot_contexts_ipc(m.shot_contexts.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("shot_contexts arrow IPC encode failed: ${e}")
+        }
+        EXTRA_GRENADE_THROWS => match (try bloodhound.export.encode_grenade_throws_ipc(m.grenade_throws.view_of(), m.place_names.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("grenade_throws arrow IPC encode failed: ${e}")
+        }
+        EXTRA_ROUND_TRIGGERS => match (try bloodhound.export.encode_round_triggers_ipc(m.round_triggers.view_of(), m.place_names.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("round_triggers arrow IPC encode failed: ${e}")
+        }
+        EXTRA_MECHANICS => {
+            let mech = bloodhound.mechanics.analyze_shots(m.shot_contexts.view_of())
+            match (try bloodhound.export.encode_mechanics_ipc(mech.view_of(), arrow_opts)) {
+                .Ok(buf) => .Ok(move buf)
+                .Err(e) => .Err("mechanics arrow IPC encode failed: ${e}")
+            }
+        }
+        _ => .Err("unknown extra table")
+    }
+}
+
+priv fn encode_one_task(
+    t: EncTask,
+    m: bloodhound.datasets.MatchData,
+    want_inv: bool,
+    arrow_opts: arrow.IpcWriteOptions,
+) -> Result<Vec<u8>, str> {
+    if t.extra == EXTRA_NONE {
+        encode_one_dataset(t.ds, m, want_inv, arrow_opts)
+    } else {
+        encode_one_extra(t.extra, m, arrow_opts)
+    }
+}
+
+priv fn make_task(
+    demo_idx: u64,
+    ds_idx: u64,
+    d: bloodhound.export.Dataset,
+    extra: i32,
+    m: bloodhound.datasets.MatchData,
+) -> EncTask {
+    let prio = if extra == EXTRA_NONE { ds_priority(d) } else { extra_priority(extra) }
+    let rows = if extra == EXTRA_NONE { ds_est_rows(d, m) } else { extra_est_rows(extra, m) }
+    EncTask {
+        demo_idx,
+        ds_idx,
+        ds: d,
+        extra,
+        priority: prio,
+        est_rows: rows,
+    }
+}
+
 priv fn build_bhip_header(
-    datasets: [bloodhound.export.Dataset],
+    names: [str],
     tables: [Vec<u8>],
 ) -> (std.bytes.Bytes, Vec<u64>, Vec<u64>, u64) {
-    let count = datasets.len()
+    let count = names.len()
     let header_len: u64 = 16
     for i in 0..count {
-        header_len += 20 + datasets[i].name().len()
+        header_len += 20 + names[i].len()
     }
     let rem = header_len & 7
     let pad_header: u64 = if rem == 0 { 0 } else { 8 - rem }
@@ -344,7 +486,7 @@ priv fn build_bhip_header(
     hdr.push_u32_le(count.to_u32())
     hdr.push_u32_le(0)
     for i in 0..count {
-        let name = datasets[i].name()
+        let name = names[i]
         hdr.push_u32_le(name.len().to_u32())
         hdr.push_u64_le(offs[i])
         hdr.push_u64_le(tables[i].len())
@@ -380,6 +522,33 @@ priv fn write_tables_to_ptr(
     }
 }
 
+priv fn pack_bhip_to_malloc(
+    names: [str],
+    tables: [Vec<u8>],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> needs { CMem, BhBuf, BhErr } {
+    let (hdr, offs, pads, total) = build_bhip_header(names, tables)
+    let alloc_n = if total == 0 { 1 } else { total }
+    let p = CMem.malloc(std.ffi.CSize.from_u64(alloc_n))
+    if p.is_null() {
+        set_err("allocation failed")
+        out_len = 0
+        out_status = -2
+        return std.ffi.MutPtr.null()
+    }
+    BhBuf.copy_at(p, std.ffi.CSize.from_u64(total), std.ffi.CSize.from_u64(0), hdr.view_of())
+    let n = names.len()
+    let jobs: Vec<CopyJob> = Vec.with_capacity(n)
+    for i in 0..n {
+        jobs.push(CopyJob { dst_off: offs[i], table_idx: i, pad: pads[i] })
+    }
+    write_tables_to_ptr(p, total, jobs.view_of(), tables)
+    out_len = total
+    out_status = 0
+    p
+}
+
 priv fn encode_match_to_malloc(
     m: bloodhound.datasets.MatchData,
     ds_flags: u32,
@@ -389,20 +558,32 @@ priv fn encode_match_to_malloc(
 ) -> std.ffi.MutPtr<u8> needs { std.tasks.Tasks, CMem, BhBuf, BhErr } {
     let want_stats = (ds_flags & BH_DS_PLAYER_STATS) != 0
     let want_inv = (ds_flags & BH_DS_SNAP_INVENTORY) != 0
-    let lib_bits = ds_flags & 0xFFFF
+    let lib_bits = ds_flags & BH_DS_PARSE_BITS
     let datasets = datasets_from_flags(lib_bits, want_stats)
+    let extras = extras_from_flags(ds_flags)
     let nd = datasets.len()
+    let ne = extras.len()
+    let nt = nd + ne
+    let names = table_names(datasets.view_of(), extras.view_of())
     let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
     let arrow_opts = opts.arrow_options()
 
-    let ordered: Vec<Vec<u8>> = Vec.with_capacity(nd)
-    for _ in 0..nd { ordered.push([]) }
+    let ordered: Vec<Vec<u8>> = Vec.with_capacity(nt)
+    for _ in 0..nt { ordered.push([]) }
 
-    if nd > 0 {
-        if workers <= 1 || nd == 1 {
-            for i in 0..nd {
-                match encode_one_dataset(datasets[i], m, want_inv, arrow_opts) {
-                    .Ok(buf) => { ordered[i] = move buf }
+    if nt > 0 {
+        let tasks: Vec<EncTask> = Vec.with_capacity(nt)
+        for i in 0..nd {
+            tasks.push(make_task(0, i, datasets[i], EXTRA_NONE, m))
+        }
+        for ei in 0..ne {
+            tasks.push(make_task(0, nd + ei, .Rounds, extras[ei], m))
+        }
+        if workers <= 1 || nt == 1 {
+            for i in 0..tasks.len() {
+                let t = tasks[i]
+                match encode_one_task(t, m, want_inv, arrow_opts) {
+                    .Ok(buf) => { ordered[t.ds_idx] = move buf }
                     .Err(msg) => {
                         set_err(msg)
                         out_len = 0
@@ -412,23 +593,12 @@ priv fn encode_match_to_malloc(
                 }
             }
         } else {
-            let tasks: Vec<EncTask> = Vec.with_capacity(nd)
-            for i in 0..nd {
-                let d = datasets[i]
-                tasks.push(EncTask {
-                    demo_idx: 0,
-                    ds_idx: i,
-                    ds: d,
-                    priority: ds_priority(d),
-                    est_rows: ds_est_rows(d, m),
-                })
-            }
             tasks.sort_by { a, b =>
                 let pc = a.priority.cmp(b.priority)
                 if pc != Ordering.Equal { pc } else { b.est_rows.cmp(a.est_rows) }
             }
             let enc_res = std.tasks.par_map_dynamic(tasks.view_of(), 1, { t =>
-                encode_one_dataset(t.ds, m, want_inv, arrow_opts)
+                encode_one_task(t, m, want_inv, arrow_opts)
             })
             let first_err: Option<str> = .None
             let ki = tasks.len()
@@ -451,35 +621,38 @@ priv fn encode_match_to_malloc(
         }
     }
 
-    let (hdr, offs, pads, total) = build_bhip_header(datasets.view_of(), ordered.view_of())
-    let alloc_n = if total == 0 { 1 } else { total }
-    let p = CMem.malloc(std.ffi.CSize.from_u64(alloc_n))
-    if p.is_null() {
-        set_err("allocation failed")
-        out_len = 0
-        out_status = -2
-        return std.ffi.MutPtr.null()
-    }
-    BhBuf.copy_at(p, std.ffi.CSize.from_u64(total), std.ffi.CSize.from_u64(0), hdr.view_of())
-    let jobs: Vec<CopyJob> = Vec.with_capacity(nd)
-    for i in 0..nd {
-        jobs.push(CopyJob { dst_off: offs[i], table_idx: i, pad: pads[i] })
-    }
-    write_tables_to_ptr(p, total, jobs.view_of(), ordered.view_of())
-    out_len = total
-    out_status = 0
-    p
+    pack_bhip_to_malloc(names.view_of(), ordered.view_of(), mut out_len, mut out_status)
 }
 
 priv fn build_parse_mask(ds_flags: u32) -> bloodhound.datasets.DatasetMask {
     let want_stats = (ds_flags & BH_DS_PLAYER_STATS) != 0
-    let lib_bits = ds_flags & 0xFFFF
-    let parse_bits = if want_stats {
-        lib_bits | bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_DAMAGES | bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_SHOTS_LITE
-    } else {
-        lib_bits
+    let want_mech = (ds_flags & BH_DS_MECHANICS) != 0
+    let want_eng = (ds_flags & BH_DS_ENGAGEMENTS) != 0
+    let want_sp = (ds_flags & BH_DS_SPATIAL_EVAL) != 0
+    let lib_bits = ds_flags & BH_DS_PARSE_BITS
+    let parse_bits = lib_bits
+    if want_stats {
+        parse_bits = parse_bits | bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_DAMAGES | bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_SHOTS_LITE
+    }
+    if want_mech {
+        parse_bits = parse_bits | bloodhound.datasets.DS_SHOT_CONTEXT
+    }
+    if want_eng {
+        parse_bits = parse_bits | bloodhound.datasets.DS_SNAPSHOTS | bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_DAMAGES | bloodhound.datasets.DS_SHOTS | bloodhound.datasets.DS_SMOKES
+    }
+    if want_sp {
+        parse_bits = parse_bits | bloodhound.datasets.DS_SNAPSHOTS | bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_SMOKES | bloodhound.datasets.DS_FIRES | bloodhound.datasets.DS_BOMB
     }
     bloodhound.demo.normalize_mask(bloodhound.datasets.DatasetMask.of(parse_bits))
+}
+
+priv fn reject_spatial_flags(ds_flags: u32) -> bool needs { BhErr } {
+    if (ds_flags & (BH_DS_ENGAGEMENTS | BH_DS_SPATIAL_EVAL)) != 0 {
+        set_err("engagements/spatial_eval require spatial entrypoints (bh_engagements_ipc / bh_spatial_eval_ipc)")
+        true
+    } else {
+        false
+    }
 }
 
 priv fn parse_and_encode_malloc(
@@ -490,6 +663,11 @@ priv fn parse_and_encode_malloc(
     mut out_len: u64,
     mut out_status: i32,
 ) -> std.ffi.MutPtr<u8> needs { std.tasks.Tasks, CMem, BhBuf, BhErr } {
+    if reject_spatial_flags(ds_flags) {
+        out_len = 0
+        out_status = -1
+        return std.ffi.MutPtr.null()
+    }
     let mask = build_parse_mask(ds_flags)
     let snap_every: Option<i32> = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && tick_step > 0 {
         .Some(tick_step)
@@ -579,6 +757,221 @@ pub fn bh_parse_match_ipc(
     }
 }
 
+priv fn batch_parse_with_cache(
+    paths_nl: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u32,
+    mut cache: bloodhound.batch.SchemaCache,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> needs { std.sys.Fs, std.tasks.Tasks, CMem, BhBuf, BhErr } {
+    out_len = 0
+    if reject_spatial_flags(ds_flags) {
+        out_status = -1
+        return std.ffi.MutPtr.null()
+    }
+    let list_s = match (try std.text.from_utf8_slice(paths_nl)) {
+        .Ok(s) => s
+        .Err(_) => {
+            set_err("invalid UTF-8 paths_nl")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+    }
+    let raw_lines = list_s.split("\n")
+    let paths: Vec<str> = []
+    for i in 0..raw_lines.len() {
+        let trimmed = raw_lines[i].trim()
+        if !trimmed.is_empty() { paths.push(trimmed) }
+    }
+    let n_demos = paths.len()
+    if n_demos == 0 {
+        let hdr = std.bytes.Bytes.with_capacity(16)
+        hdr.push_str("BHBAT1")
+        hdr.push_byte(0)
+        hdr.push_byte(0)
+        hdr.push_u32_le(1)
+        hdr.push_u32_le(0)
+        let p = alloc_copy(hdr.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        return p
+    }
+
+    let want_stats = (ds_flags & BH_DS_PLAYER_STATS) != 0
+    let want_inv = (ds_flags & BH_DS_SNAP_INVENTORY) != 0
+    let lib_bits = ds_flags & BH_DS_PARSE_BITS
+    let datasets = datasets_from_flags(lib_bits, want_stats)
+    let extras = extras_from_flags(ds_flags)
+    let nd = datasets.len()
+    let ne = extras.len()
+    let nt = nd + ne
+    let names = table_names(datasets.view_of(), extras.view_of())
+    let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
+    let arrow_opts = opts.arrow_options()
+
+    let mask = build_parse_mask(ds_flags)
+    let bopts = bloodhound.batch.BatchOptions.default()
+    bopts.mask = mask
+    bopts.snap_every = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && tick_step > 0 {
+        .Some(tick_step)
+    } else {
+        .None
+    }
+    bopts.max_workers = workers.to_u64()
+    let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+
+    let (items, _) = bloodhound.batch.parse_batch(paths.view_of(), bopts, mut cache)
+
+    // Move MatchData out of Result ONCE so workers borrow `matches[mi]` with zero enum copies.
+    let demo_errs: Vec<Option<str>> = Vec.with_capacity(n_demos)
+    let demo_match_idx: Vec<i64> = Vec.with_capacity(n_demos)
+    for _ in 0..n_demos {
+        demo_errs.push(.None)
+        demo_match_idx.push(-1)
+    }
+    let matches: Vec<bloodhound.datasets.MatchData> = Vec.with_capacity(n_demos)
+    let di_pop = n_demos
+    while di_pop > 0 {
+        di_pop -= 1
+        let .Ok(item) = try items.pop() else { break }
+        match move item.result {
+            .Err(e) => {
+                demo_errs[item.index] = .Some("parse_match failed: ${e}")
+            }
+            .Ok(m) => {
+                demo_match_idx[item.index] = matches.len().to_i64()
+                matches.push(move m)
+            }
+        }
+    }
+
+    let flat_tables: Vec<Vec<u8>> = Vec.with_capacity(n_demos * nt)
+    let tasks: Vec<EncTask> = Vec.with_capacity(n_demos * nt)
+    let mview = matches.view_of()
+
+    for di in 0..n_demos {
+        for _ in 0..nt { flat_tables.push([]) }
+        let mi = demo_match_idx[di]
+        if mi >= 0 {
+            let m = mview[mi.to_u64()]
+            for si in 0..nd {
+                tasks.push(make_task(di, si, datasets[si], EXTRA_NONE, m))
+            }
+            for ei in 0..ne {
+                tasks.push(make_task(di, nd + ei, .Rounds, extras[ei], m))
+            }
+        }
+    }
+
+    if !tasks.is_empty() {
+        if w <= 1 || tasks.len() == 1 {
+            for ti in 0..tasks.len() {
+                let t = tasks[ti]
+                let mi = demo_match_idx[t.demo_idx]
+                if mi >= 0 {
+                    match encode_one_task(t, mview[mi.to_u64()], want_inv, arrow_opts) {
+                        .Ok(buf) => { flat_tables[t.demo_idx * nt + t.ds_idx] = move buf }
+                        .Err(msg) => {
+                            if demo_errs[t.demo_idx].is_none() {
+                                demo_errs[t.demo_idx] = .Some(msg)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Schedule heaviest tables across ALL demos first (LPT) to saturate all cores.
+            tasks.sort_by { a, b =>
+                let pc = a.priority.cmp(b.priority)
+                if pc != Ordering.Equal { pc } else { b.est_rows.cmp(a.est_rows) }
+            }
+            let midx_view = demo_match_idx.view_of()
+            let enc_res = std.tasks.par_map_dynamic(tasks.view_of(), 1, { t =>
+                let mi = midx_view[t.demo_idx]
+                encode_one_task(t, mview[mi.to_u64()], want_inv, arrow_opts)
+            })
+            let ki = tasks.len()
+            while ki > 0 {
+                ki -= 1
+                let .Ok(res_item) = try enc_res.pop() else { break }
+                let t = tasks[ki]
+                match move res_item {
+                    .Ok(buf) => { flat_tables[t.demo_idx * nt + t.ds_idx] = move buf }
+                    .Err(msg) => {
+                        if demo_errs[t.demo_idx].is_none() {
+                            demo_errs[t.demo_idx] = .Some(msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Size the entire BHBAT1 buffer once, then copy headers and disjoint payloads directly.
+    let hdr_parts: Vec<(u64, std.bytes.Bytes)> = Vec.with_capacity(1 + n_demos * 2)
+    let copy_jobs: Vec<CopyJob> = Vec.with_capacity(n_demos * nt)
+    let bat_hdr = std.bytes.Bytes.with_capacity(16)
+    bat_hdr.push_str("BHBAT1")
+    bat_hdr.push_byte(0)
+    bat_hdr.push_byte(0)
+    bat_hdr.push_u32_le(1)
+    bat_hdr.push_u32_le(n_demos.to_u32())
+    hdr_parts.push((0, move bat_hdr))
+
+    let cursor: u64 = 16
+    let fview = flat_tables.view_of()
+    for di in 0..n_demos {
+        match demo_errs[di] {
+            .Some(msg) => {
+                let emsg = std.bytes.of_str(msg)
+                let ih = std.bytes.Bytes.with_capacity(12 + emsg.len())
+                ih.push_u32_le(0xFFFFFFFF)
+                ih.push_u64_le(emsg.len())
+                ih.push_bytes(emsg.view_of())
+                let len = ih.len()
+                hdr_parts.push((cursor, move ih))
+                cursor += len
+            }
+            .None => {
+                let base_idx = di * nt
+                let slice = fview[base_idx..base_idx + nt]
+                let (bhip_hdr, rel_offs, pads, bundle_len) = build_bhip_header(names.view_of(), slice)
+                let ih = std.bytes.Bytes.with_capacity(12)
+                ih.push_u32_le(0)
+                ih.push_u64_le(bundle_len)
+                hdr_parts.push((cursor, move ih))
+                let bundle_start = cursor + 12
+                hdr_parts.push((bundle_start, move bhip_hdr))
+                for si in 0..nt {
+                    copy_jobs.push(CopyJob {
+                        dst_off: bundle_start + rel_offs[si],
+                        table_idx: base_idx + si,
+                        pad: pads[si],
+                    })
+                }
+                cursor = bundle_start + bundle_len
+            }
+        }
+    }
+
+    let alloc_n = if cursor == 0 { 1 } else { cursor }
+    let p = CMem.malloc(std.ffi.CSize.from_u64(alloc_n))
+    if p.is_null() {
+        set_err("allocation failed")
+        out_status = -2
+        return std.ffi.MutPtr.null()
+    }
+    let cap_sz = std.ffi.CSize.from_u64(cursor)
+    for hi in 0..hdr_parts.len() {
+        BhBuf.copy_at(p, cap_sz, std.ffi.CSize.from_u64(hdr_parts[hi].0), hdr_parts[hi].1.view_of())
+    }
+    write_tables_to_ptr(p, cursor, copy_jobs.view_of(), fview)
+    out_len = cursor
+    out_status = 0
+    p
+}
+
 /// Parses a newline-separated list of demo paths into a single BHBAT1 bundle
 /// using `bloodhound.batch.parse_batch`, a shared `SchemaCache`, parallel LPT
 /// Arrow IPC encoding across all demos & datasets, and direct zero-realloc
@@ -595,206 +988,680 @@ pub fn bh_batch_parse_ipc(
 ) -> std.ffi.MutPtr<u8> {
     provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
         BhErr.clear()
+        let cache = bloodhound.batch.SchemaCache.new()
+        batch_parse_with_cache(paths_nl, ds_flags, tick_step, workers, mut cache, mut out_len, mut out_status)
+    }
+}
+
+/// Parses a newline-separated list of demo paths into a BHBAT1 bundle while
+/// reusing a caller-owned `SchemaCache` handle across calls.
+@export("bh_batch_parse_ipc_cached")
+pub fn bh_batch_parse_ipc_cached(
+    cache_h: u64,
+    paths_nl: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
         out_len = 0
-        let list_s = match (try std.text.from_utf8_slice(paths_nl)) {
+        if cache_h == 0 {
+            set_err("invalid schema cache handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box_mut(cache_h, { mut cache: bloodhound.batch.SchemaCache =>
+            let len_local: u64 = 0
+            let status_local: i32 = -1
+            let ptr = batch_parse_with_cache(paths_nl, ds_flags, tick_step, workers, mut cache, mut len_local, mut status_local)
+            (ptr, len_local, status_local)
+        })
+        match res {
+            .Some((p, n, st)) => {
+                out_len = n
+                out_status = st
+                p
+            }
+            .None => {
+                set_err("invalid or busy schema cache handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+// ── Raw legacy events JSON ───────────────────────────────────────────────
+
+priv fn parse_filter_csv(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() == 0 { return out }
+    let s = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(v) => v
+        .Err(_) => return out
+    }
+    let normalized = s.replace(",", "\n")
+    let lines = normalized.split("\n")
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+@export("bh_read_events_json")
+pub fn bh_read_events_json(
+    path: [u8],
+    filter_csv: [u8],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if path.len() == 0 {
+            set_err("empty demo path")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(path)) {
             .Ok(s) => s
             .Err(_) => {
-                set_err("invalid UTF-8 paths_nl")
+                set_err("invalid UTF-8 demo path")
                 out_status = -1
                 return std.ffi.MutPtr.null()
             }
         }
-        let raw_lines = list_s.split("\n")
-        let paths: Vec<str> = []
-        for i in 0..raw_lines.len() {
-            let trimmed = raw_lines[i].trim()
-            if !trimmed.is_empty() { paths.push(trimmed) }
-        }
-        let n_demos = paths.len()
-        if n_demos == 0 {
-            let hdr = std.bytes.Bytes.with_capacity(16)
-            hdr.push_str("BHBAT1")
-            hdr.push_byte(0)
-            hdr.push_byte(0)
-            hdr.push_u32_le(1)
-            hdr.push_u32_le(0)
-            let p = alloc_copy(hdr.view_of(), mut out_len)
-            if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
-            return p
-        }
-
-        let want_stats = (ds_flags & BH_DS_PLAYER_STATS) != 0
-        let want_inv = (ds_flags & BH_DS_SNAP_INVENTORY) != 0
-        let lib_bits = ds_flags & 0xFFFF
-        let datasets = datasets_from_flags(lib_bits, want_stats)
-        let nd = datasets.len()
-        let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
-        let arrow_opts = opts.arrow_options()
-
-        let mask = build_parse_mask(ds_flags)
-        let bopts = bloodhound.batch.BatchOptions.default()
-        bopts.mask = mask
-        bopts.snap_every = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && tick_step > 0 {
-            .Some(tick_step)
-        } else {
-            .None
-        }
-        bopts.max_workers = workers.to_u64()
-        let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
-
-        let cache = bloodhound.batch.SchemaCache.new()
-        let (items, _) = bloodhound.batch.parse_batch(paths.view_of(), bopts, mut cache)
-
-        // Move MatchData out of Result ONCE so workers borrow `matches[mi]` with zero enum copies.
-        let demo_errs: Vec<Option<str>> = Vec.with_capacity(n_demos)
-        let demo_match_idx: Vec<i64> = Vec.with_capacity(n_demos)
-        for _ in 0..n_demos {
-            demo_errs.push(.None)
-            demo_match_idx.push(-1)
-        }
-        let matches: Vec<bloodhound.datasets.MatchData> = Vec.with_capacity(n_demos)
-        let di_pop = n_demos
-        while di_pop > 0 {
-            di_pop -= 1
-            let .Ok(item) = try items.pop() else { break }
-            match move item.result {
-                .Err(e) => {
-                    demo_errs[item.index] = .Some("parse_match failed: ${e}")
-                }
-                .Ok(m) => {
-                    demo_match_idx[item.index] = matches.len().to_i64()
-                    matches.push(move m)
-                }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
             }
         }
-
-        let flat_tables: Vec<Vec<u8>> = Vec.with_capacity(n_demos * nd)
-        let tasks: Vec<EncTask> = Vec.with_capacity(n_demos * nd)
-        let mview = matches.view_of()
-
-        for di in 0..n_demos {
-            for _ in 0..nd { flat_tables.push([]) }
-            let mi = demo_match_idx[di]
-            if mi >= 0 {
-                let m = mview[mi.to_u64()]
-                for si in 0..nd {
-                    let d = datasets[si]
-                    tasks.push(EncTask {
-                        demo_idx: di,
-                        ds_idx: si,
-                        ds: d,
-                        priority: ds_priority(d),
-                        est_rows: ds_est_rows(d, m),
-                    })
-                }
+        let data = map.view_of()
+        let prep_res = try bloodhound.demo.prepare_demo_par(data)
+        let prep = match move prep_res {
+            .Ok(p) => move p
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("prepare_demo failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
             }
         }
-
-        if !tasks.is_empty() {
-            if w <= 1 || tasks.len() == 1 {
-                for ti in 0..tasks.len() {
-                    let t = tasks[ti]
-                    let mi = demo_match_idx[t.demo_idx]
-                    if mi >= 0 {
-                        match encode_one_dataset(t.ds, mview[mi.to_u64()], want_inv, arrow_opts) {
-                            .Ok(buf) => { flat_tables[t.demo_idx * nd + t.ds_idx] = move buf }
-                            .Err(msg) => {
-                                if demo_errs[t.demo_idx].is_none() {
-                                    demo_errs[t.demo_idx] = .Some(msg)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Schedule heaviest tables across ALL demos first (LPT) to saturate all cores.
-                tasks.sort_by { a, b =>
-                    let pc = a.priority.cmp(b.priority)
-                    if pc != Ordering.Equal { pc } else { b.est_rows.cmp(a.est_rows) }
-                }
-                let midx_view = demo_match_idx.view_of()
-                let enc_res = std.tasks.par_map_dynamic(tasks.view_of(), 1, { t =>
-                    let mi = midx_view[t.demo_idx]
-                    encode_one_dataset(t.ds, mview[mi.to_u64()], want_inv, arrow_opts)
-                })
-                let ki = tasks.len()
-                while ki > 0 {
-                    ki -= 1
-                    let .Ok(res_item) = try enc_res.pop() else { break }
-                    let t = tasks[ki]
-                    match move res_item {
-                        .Ok(buf) => { flat_tables[t.demo_idx * nd + t.ds_idx] = move buf }
-                        .Err(msg) => {
-                            if demo_errs[t.demo_idx].is_none() {
-                                demo_errs[t.demo_idx] = .Some(msg)
-                            }
-                        }
-                    }
-                }
+        let names = parse_filter_csv(filter_csv)
+        let filter: Set<str> = Set.new()
+        for i in 0..names.len() {
+            filter.insert(names[i].clone())
+        }
+        let ev_res = try bloodhound.demo.read_events(data, prep, filter)
+        let evs = match move ev_res {
+            .Ok(v) => move v
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("read_events failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
             }
         }
-
-        // Size the entire BHBAT1 buffer once, then copy headers and disjoint payloads directly.
-        let hdr_parts: Vec<(u64, std.bytes.Bytes)> = Vec.with_capacity(1 + n_demos * 2)
-        let copy_jobs: Vec<CopyJob> = Vec.with_capacity(n_demos * nd)
-        let bat_hdr = std.bytes.Bytes.with_capacity(16)
-        bat_hdr.push_str("BHBAT1")
-        bat_hdr.push_byte(0)
-        bat_hdr.push_byte(0)
-        bat_hdr.push_u32_le(1)
-        bat_hdr.push_u32_le(n_demos.to_u32())
-        hdr_parts.push((0, move bat_hdr))
-
-        let cursor: u64 = 16
-        let fview = flat_tables.view_of()
-        for di in 0..n_demos {
-            match demo_errs[di] {
-                .Some(msg) => {
-                    let emsg = std.bytes.of_str(msg)
-                    let ih = std.bytes.Bytes.with_capacity(12 + emsg.len())
-                    ih.push_u32_le(0xFFFFFFFF)
-                    ih.push_u64_le(emsg.len())
-                    ih.push_bytes(emsg.view_of())
-                    let len = ih.len()
-                    hdr_parts.push((cursor, move ih))
-                    cursor += len
-                }
-                .None => {
-                    let base_idx = di * nd
-                    let slice = fview[base_idx..base_idx + nd]
-                    let (bhip_hdr, rel_offs, pads, bundle_len) = build_bhip_header(datasets.view_of(), slice)
-                    let ih = std.bytes.Bytes.with_capacity(12)
-                    ih.push_u32_le(0)
-                    ih.push_u64_le(bundle_len)
-                    hdr_parts.push((cursor, move ih))
-                    let bundle_start = cursor + 12
-                    hdr_parts.push((bundle_start, move bhip_hdr))
-                    for si in 0..nd {
-                        copy_jobs.push(CopyJob {
-                            dst_off: bundle_start + rel_offs[si],
-                            table_idx: base_idx + si,
-                            pad: pads[si],
-                        })
-                    }
-                    cursor = bundle_start + bundle_len
-                }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0x5B)
+        for i in 0..evs.len() {
+            if i > 0 { b.push_byte(0x2C) }
+            let e = evs[i]
+            b.push_str("{\"tick\":${e.tick},\"event_id\":${e.event_id},\"name\":")
+            push_json_str(mut b, e.name)
+            b.push_str(",\"keys\":{")
+            for ki in 0..e.keys.len() {
+                if ki > 0 { b.push_byte(0x2C) }
+                push_json_str(mut b, e.keys[ki].0)
+                b.push_byte(0x3A)
+                push_json_str(mut b, e.keys[ki].1)
             }
+            b.push_str("}}")
         }
-
-        let alloc_n = if cursor == 0 { 1 } else { cursor }
-        let p = CMem.malloc(std.ffi.CSize.from_u64(alloc_n))
-        if p.is_null() {
-            set_err("allocation failed")
-            out_status = -2
+        b.push_byte(0x5D)
+        let ok_close = close_map_ok(move map)
+        if !ok_close {
+            out_status = -1
             return std.ffi.MutPtr.null()
         }
-        let cap_sz = std.ffi.CSize.from_u64(cursor)
-        for hi in 0..hdr_parts.len() {
-            BhBuf.copy_at(p, cap_sz, std.ffi.CSize.from_u64(hdr_parts[hi].0), hdr_parts[hi].1.view_of())
-        }
-        write_tables_to_ptr(p, cursor, copy_jobs.view_of(), fview)
-        out_len = cursor
-        out_status = 0
+        let p = alloc_copy(b.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
         p
+    }
+}
+
+// ── Clip extraction JSON ────────────────────────────────────────────────
+
+priv fn parse_clip_specs(
+    raw: [u8],
+    default_path: str,
+) -> Vec<bloodhound.clips.ClipSpec> fails { std.json.Bad } {
+    let out: Vec<bloodhound.clips.ClipSpec> = []
+    if raw.len() == 0 { return out }
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(el) = c.next_elem()? else { break }
+        let dp = match el.opt_str("demo_path")? {
+            .Some(s) => if s.is_empty() { default_path.clone() } else { s }
+            .None => default_path.clone()
+        }
+        let round_num = el.i64_or("round_num", 0)?.to_i32()
+        let trigger_tick = el.i64_or("trigger_tick", 0)?.to_i32()
+        let pre_ticks = el.i64_or("pre_ticks", 0)?.to_i32()
+        let post_ticks = el.i64_or("post_ticks", 0)?.to_i32()
+        let focus = el.opt_u64("focus_steamid")?
+        let label = el.str_or("label", "")?
+        out.push(bloodhound.clips.ClipSpec {
+            demo_path: dp,
+            round_num,
+            trigger_tick,
+            pre_ticks,
+            post_ticks,
+            focus_steamid: focus,
+            label,
+        })
+    }
+    out
+}
+
+priv fn push_json_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => b.push_str("${x}")
+        .None => b.push_str("null")
+    }
+}
+
+priv fn push_json_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(x) => b.push_str(if x { "true" } else { "false" })
+        .None => b.push_str("null")
+    }
+}
+
+priv fn write_clip_json(mut b: std.bytes.Bytes, c: bloodhound.clips.ClipResult) {
+    b.push_str("{\"demo_path\":"); push_json_str(mut b, c.demo_path)
+    b.push_str(",\"map_name\":"); push_json_str(mut b, c.map_name)
+    b.push_str(",\"round_num\":${c.round_num},\"start_tick\":${c.start_tick},\"trigger_tick\":${c.trigger_tick},\"end_tick\":${c.end_tick},\"duration_sec\":${c.duration_sec},\"focus_steamid\":")
+    push_json_opt_u64(mut b, c.focus_steamid)
+    b.push_str(",\"label\":"); push_json_str(mut b, c.label)
+    b.push_str(",\"cs2_console_cmd\":"); push_json_str(mut b, c.cs2_console_cmd)
+    let snaps = c.snapshots
+    let ns = snaps.len()
+    b.push_str(",\"snapshot_count\":${ns},\"snapshots\":[")
+    for i in 0..ns {
+        if i > 0 { b.push_byte(0x2C) }
+        b.push_str("{\"tick\":${snaps.tick[i]},\"steamid\":")
+        if snaps.has_steamid[i] { b.push_u64(snaps.steamid[i]) } else { b.push_str("null") }
+        b.push_str(",\"side\":${snaps.side[i]},\"has_pos\":")
+        b.push_str(if snaps.has_pos[i] { "true" } else { "false" })
+        b.push_str(",\"x\":${snaps.x[i]},\"y\":${snaps.y[i]},\"z\":${snaps.z[i]},\"pitch\":${snaps.pitch[i]},\"yaw\":${snaps.yaw[i]},\"health\":${snaps.health[i]},\"armor\":${snaps.armor[i]},\"equipment_value\":${snaps.equipment_value[i]},\"money\":${snaps.money[i]},\"active_weapon\":${snaps.active_weapon[i]},\"primary_weapon\":${snaps.primary_weapon[i]},\"secondary_weapon\":${snaps.secondary_weapon[i]},\"status_bits\":${snaps.status_bits[i]},\"name_idx\":${snaps.name_idx[i]},\"inventory_mask\":${snaps.inventory_mask[i]}}")
+    }
+    b.push_str("],\"kills\":[")
+    for i in 0..c.kills.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let k = c.kills[i]
+        b.push_str("{\"tick\":${k.tick},\"attacker_steamid\":"); push_json_opt_u64(mut b, k.attacker_steamid)
+        b.push_str(",\"attacker_name\":"); push_json_opt_str(mut b, k.attacker_name)
+        b.push_str(",\"victim_steamid\":"); push_json_opt_u64(mut b, k.victim_steamid)
+        b.push_str(",\"victim_name\":"); push_json_opt_str(mut b, k.victim_name)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, k.weapon)
+        b.push_str(",\"headshot\":")
+        b.push_str(if k.headshot { "true}" } else { "false}" })
+    }
+    b.push_str("],\"damages\":[")
+    for i in 0..c.damages.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let d = c.damages[i]
+        b.push_str("{\"tick\":${d.tick},\"attacker_steamid\":"); push_json_opt_u64(mut b, d.attacker_steamid)
+        b.push_str(",\"victim_steamid\":"); push_json_opt_u64(mut b, d.victim_steamid)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, d.weapon)
+        b.push_str(",\"dmg_health\":${d.dmg_health},\"dmg_armor\":${d.dmg_armor},\"hitgroup\":${d.hitgroup}}")
+    }
+    b.push_str("],\"shots\":[")
+    for i in 0..c.shots.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let s = c.shots[i]
+        b.push_str("{\"tick\":${s.tick},\"steamid\":"); push_json_opt_u64(mut b, s.steamid)
+        b.push_str(",\"name\":"); push_json_opt_str(mut b, s.name)
+        b.push_str(",\"side\":"); push_json_opt_str(mut b, s.side)
+        b.push_str(",\"weapon\":"); push_json_str(mut b, s.weapon)
+        b.push_str(",\"x\":"); push_json_opt_f32(mut b, s.x)
+        b.push_str(",\"y\":"); push_json_opt_f32(mut b, s.y)
+        b.push_str(",\"z\":"); push_json_opt_f32(mut b, s.z)
+        b.push_str(",\"pitch\":"); push_json_opt_f32(mut b, s.pitch)
+        b.push_str(",\"yaw\":"); push_json_opt_f32(mut b, s.yaw)
+        b.push_str(",\"scoped\":"); push_json_opt_bool(mut b, s.scoped)
+        b.push_str(",\"inaccuracy\":"); push_json_opt_f32(mut b, s.inaccuracy)
+        b.push_str(",\"num_bullets_remaining\":"); push_json_opt_i32(mut b, s.num_bullets_remaining)
+        b.push_byte(0x7D)
+    }
+    b.push_str("],\"bomb\":[")
+    for i in 0..c.bomb.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let e = c.bomb[i]
+        b.push_str("{\"tick\":${e.tick},\"event\":"); push_json_str(mut b, e.event)
+        b.push_str(",\"steamid\":"); push_json_opt_u64(mut b, e.steamid)
+        b.push_str(",\"bombsite\":"); push_json_opt_str(mut b, e.bombsite)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+}
+
+@export("bh_extract_clips_json")
+pub fn bh_extract_clips_json(
+    path: [u8],
+    specs_json: [u8],
+    tick_step: i32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if path.len() == 0 {
+            set_err("empty demo path")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 demo path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let specs = match (try parse_clip_specs(specs_json, path_s)) {
+            .Ok(v) => move v
+            .Err(_) => {
+                set_err("invalid specs_json")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let res = try bloodhound.clips.extract_clips_from_file(path_s, specs.view_of(), tick_step)
+        let clips = match move res {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_err("extract_clips failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0x5B)
+        for i in 0..clips.len() {
+            if i > 0 { b.push_byte(0x2C) }
+            write_clip_json(mut b, clips[i])
+        }
+        b.push_byte(0x5D)
+        let p = alloc_copy(b.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}
+
+// ── Arrow C Data Interface bridge ────────────────────────────────────────
+
+priv fn arrow_format_for(dt: arrow.DataType) -> str {
+    match dt {
+        .Null => "n"
+        .Boolean => "b"
+        .Int8 => "c"
+        .Int16 => "s"
+        .Int32 => "i"
+        .Int64 => "l"
+        .UInt8 => "C"
+        .UInt16 => "S"
+        .UInt32 => "I"
+        .UInt64 => "L"
+        .Float32 => "f"
+        .Float64 => "g"
+        .Utf8 => "u"
+        .LargeUtf8 => "U"
+        .Binary => "z"
+        .LargeBinary => "Z"
+        .FixedSizeBinary { byte_width } => "w:${byte_width}"
+        _ => ""
+    }
+}
+
+priv fn batch_to_arrow_stream(batch: arrow.RecordBatch) -> Result<u64, str> needs { BhArrow } {
+    let ptr = BhArrow.alloc()
+    if ptr == 0 { return .Err("arrow stream allocation failed") }
+    let schema = batch.schema()
+    let fields = schema.fields.view_of()
+    let n_fields = fields.len()
+    for i in 0..n_fields {
+        let f = fields[i]
+        let fmt = arrow_format_for(f.data_type)
+        if fmt.is_empty() {
+            BhArrow.destroy(ptr)
+            return .Err("unsupported Arrow column type")
+        }
+        let name_b = std.bytes.of_str(f.name)
+        let fmt_b = std.bytes.of_str(fmt)
+        let nullable: u8 = if f.nullable { 1u8 } else { 0u8 }
+        if BhArrow.add_field(ptr, name_b.view_of(), fmt_b.view_of(), nullable) == 0 {
+            BhArrow.destroy(ptr)
+            return .Err("arrow schema field allocation failed")
+        }
+    }
+    let empty: [u8] = []
+    for i in 0..n_fields {
+        let col = batch.column(i)
+        match col {
+            .Primitive(p) => {
+                let nulls = p.nulls_view()
+                let has_val: u8 = if nulls.has_bitmap() { 1u8 } else { 0u8 }
+                let validity: [u8] = if has_val != 0 { nulls.raw_bytes() } else { empty }
+                let ok = BhArrow.set_fixed(ptr, i, p.len(), p.null_count(), p.offset(), has_val, validity, p.raw_values())
+                if ok == 0 {
+                    BhArrow.destroy(ptr)
+                    return .Err("arrow primitive column allocation failed")
+                }
+            }
+            .Boolean(b) => {
+                let nulls = b.nulls_view()
+                let has_val: u8 = if nulls.has_bitmap() { 1u8 } else { 0u8 }
+                let validity: [u8] = if has_val != 0 { nulls.raw_bytes() } else { empty }
+                let ok = BhArrow.set_fixed(ptr, i, b.len(), b.null_count(), b.offset(), has_val, validity, b.values_bytes())
+                if ok == 0 {
+                    BhArrow.destroy(ptr)
+                    return .Err("arrow boolean column allocation failed")
+                }
+            }
+            .Binary(b) => {
+                let nulls = b.nulls_view()
+                let has_val: u8 = if nulls.has_bitmap() { 1u8 } else { 0u8 }
+                let validity: [u8] = if has_val != 0 { nulls.raw_bytes() } else { empty }
+                let ok = BhArrow.set_binary(ptr, i, b.len(), b.null_count(), b.offset(), has_val, validity, b.offsets_bytes(), b.data_bytes())
+                if ok == 0 {
+                    BhArrow.destroy(ptr)
+                    return .Err("arrow binary column allocation failed")
+                }
+            }
+            _ => {
+                BhArrow.destroy(ptr)
+                return .Err("unsupported Arrow array variant")
+            }
+        }
+    }
+    if BhArrow.finalize(ptr) == 0 {
+        BhArrow.destroy(ptr)
+        return .Err("arrow stream finalize failed")
+    }
+    .Ok(ptr)
+}
+
+priv fn batch_for_dataset_name(
+    name: str,
+    m: bloodhound.datasets.MatchData,
+    with_inv: bool,
+) -> Result<arrow.RecordBatch, str> {
+    match bloodhound.export.Dataset.from_name(name) {
+        .Some(d) => {
+            let st: Vec<bloodhound.stats.PlayerStats> = match d {
+                .PlayerStats => bloodhound.stats.player_stats(
+                    m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+                    m.shots.view_of(), m.rounds.view_of(),
+                    bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+                )
+                _ => []
+            }
+            let inv: [str] = []
+            match (try bloodhound.export.dataset_batch_opt(d, m, st.view_of(), inv, with_inv)) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("arrow batch build failed: ${e}")
+            }
+        }
+        .None => match name {
+            "shot_contexts" => match (try bloodhound.export.shot_contexts_batch(m.shot_contexts.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("shot_contexts batch build failed: ${e}")
+            }
+            "grenade_throws" => match (try bloodhound.export.grenade_throws_batch(m.grenade_throws.view_of(), m.place_names.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("grenade_throws batch build failed: ${e}")
+            }
+            "round_triggers" => match (try bloodhound.export.round_triggers_batch(m.round_triggers.view_of(), m.place_names.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("round_triggers batch build failed: ${e}")
+            }
+            "mechanics" => {
+                let mech = bloodhound.mechanics.analyze_shots(m.shot_contexts.view_of())
+                match (try bloodhound.export.mechanics_batch(mech.view_of())) {
+                    .Ok(b) => .Ok(move b)
+                    .Err(e) => .Err("mechanics batch build failed: ${e}")
+                }
+            }
+            _ => .Err("unknown dataset '${name}'")
+        }
+    }
+}
+
+priv fn parse_mask_for_table_name(name: str, with_inv: bool) -> Option<u32> {
+    match bloodhound.export.Dataset.from_name(name) {
+        .Some(d) => {
+            let bits = d.to_mask_bits()
+            let with_snap_inv = if with_inv { bits | bloodhound.datasets.DS_SNAP_INVENTORY } else { bits }
+            .Some(with_snap_inv)
+        }
+        .None => match name {
+            "shot_contexts" => .Some(bloodhound.datasets.DS_SHOT_CONTEXT | bloodhound.datasets.DS_SUBTICK)
+            "grenade_throws" => .Some(bloodhound.datasets.DS_GRENADE_THROWS)
+            "round_triggers" => .Some(bloodhound.datasets.DS_ROUND_TRIGGERS)
+            "mechanics" => .Some(bloodhound.datasets.DS_SHOT_CONTEXT | bloodhound.datasets.DS_SUBTICK)
+            _ => .None
+        }
+    }
+}
+
+priv fn stream_from_demo_bytes(
+    data: [u8],
+    name_s: str,
+    tick_step: i32,
+    workers: u32,
+    inv: bool,
+    mut out_status: i32,
+) -> u64 needs { std.tasks.Tasks, BhErr, BhArrow } {
+    let mask_bits = match parse_mask_for_table_name(name_s, inv) {
+        .Some(b) => b
+        .None => {
+            set_err("unknown dataset '${name_s}'")
+            return 0
+        }
+    }
+    let mask = bloodhound.demo.normalize_mask(bloodhound.datasets.DatasetMask.of(mask_bits))
+    let step = if tick_step > 0 { tick_step } else { 64 }
+    let snap_every: Option<i32> = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) { .Some(step) } else { .None }
+    let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+    let prep_res = try bloodhound.demo.prepare_demo_par(data)
+    let prep = match move prep_res {
+        .Ok(p) => move p
+        .Err(e) => {
+            set_err("prepare_demo failed: ${e}")
+            return 0
+        }
+    }
+    let m_res = try bloodhound.demo.parse_match_with_workers(data, prep, mask, snap_every, Set.new(), 0, 2_147_483_647, w)
+    let m = match move m_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_err("parse_match failed: ${e}")
+            return 0
+        }
+    }
+    let batch_res = batch_for_dataset_name(name_s, m, inv)
+    let batch = match batch_res {
+        .Ok(b) => move b
+        .Err(msg) => {
+            set_err(msg)
+            return 0
+        }
+    }
+    match batch_to_arrow_stream(batch) {
+        .Ok(ptr) => {
+            out_status = 0
+            ptr
+        }
+        .Err(msg) => {
+            set_err(msg)
+            0
+        }
+    }
+}
+
+@export("bh_arrow_dataset_stream")
+pub fn bh_arrow_dataset_stream(
+    path: [u8],
+    dataset_name: [u8],
+    tick_step: i32,
+    workers: u32,
+    with_inventory: u8,
+    mut out_status: i32,
+) -> u64 {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, BhErr, BhArrow } {
+        BhErr.clear()
+        out_status = -1
+        if path.len() == 0 {
+            set_err("empty demo path")
+            return 0
+        }
+        let path_s = match (try std.text.from_utf8_slice(path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 demo path")
+                return 0
+            }
+        }
+        let name_s = match (try std.text.from_utf8_slice(dataset_name)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 dataset name")
+                return 0
+            }
+        }
+        let inv = with_inventory != 0
+        if parse_mask_for_table_name(name_s, inv).is_none() {
+            set_err("unknown dataset '${name_s}'")
+            return 0
+        }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                return 0
+            }
+        }
+        let ptr = stream_from_demo_bytes(map.view_of(), name_s, tick_step, workers, inv, mut out_status)
+        let saved_status = out_status
+        if !close_map_ok(move map) && saved_status == 0 {
+            if ptr != 0 { BhArrow.destroy(ptr) }
+            out_status = -1
+            return 0
+        }
+        ptr
+    }
+}
+
+@export("bh_arrow_dataset_stream_bytes")
+pub fn bh_arrow_dataset_stream_bytes(
+    data: [u8],
+    dataset_name: [u8],
+    tick_step: i32,
+    workers: u32,
+    with_inventory: u8,
+    mut out_status: i32,
+) -> u64 {
+    provide { std.tasks.PoolTasks, BhErr, BhArrow } {
+        BhErr.clear()
+        out_status = -1
+        if data.len() == 0 {
+            set_err("empty demo buffer")
+            return 0
+        }
+        let name_s = match (try std.text.from_utf8_slice(dataset_name)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 dataset name")
+                return 0
+            }
+        }
+        stream_from_demo_bytes(data, name_s, tick_step, workers, with_inventory != 0, mut out_status)
+    }
+}
+
+@export("bh_cache_view_arrow_stream")
+pub fn bh_cache_view_arrow_stream(
+    handle: u64,
+    dataset_name: [u8],
+    with_inventory: u8,
+    mut out_status: i32,
+) -> u64 {
+    provide { std.sys.SystemFs, BhErr, BhArrow } {
+        BhErr.clear()
+        out_status = -1
+        let name_s = match (try std.text.from_utf8_slice(dataset_name)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 dataset name")
+                return 0
+            }
+        }
+        let inv = with_inventory != 0
+        if parse_mask_for_table_name(name_s, inv).is_none() {
+            set_err("unknown dataset '${name_s}'")
+            return 0
+        }
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_decode_match(v)
+        })
+        let m = match res {
+            .Some(.Ok(md)) => move md
+            .Some(.Err(msg)) => {
+                set_err(msg)
+                return 0
+            }
+            .None => {
+                set_err("invalid or busy cache view handle")
+                return 0
+            }
+        }
+        let batch = match batch_for_dataset_name(name_s, m, inv) {
+            .Ok(b) => move b
+            .Err(msg) => {
+                set_err(msg)
+                return 0
+            }
+        }
+        match batch_to_arrow_stream(batch) {
+            .Ok(ptr) => {
+                out_status = 0
+                ptr
+            }
+            .Err(msg) => {
+                set_err(msg)
+                0
+            }
+        }
+    }
+}
+
+@export("bh_arrow_stream_free")
+pub fn bh_arrow_stream_free(ptr: u64) -> u8 {
+    provide { BhArrow } {
+        if ptr == 0 { return 0u8 }
+        BhArrow.destroy(ptr)
+        1u8
     }
 }
