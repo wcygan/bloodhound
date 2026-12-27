@@ -272,3 +272,86 @@ test "hot obb dda cache and raycast paths allocate nothing" {
     let hits = exercise_hot_paths(mesh, scene, obb, smoke)
     assert hits > 0
 }
+
+test "match data adapter bridges dynamic occluders and rle smoke voxel frames" {
+    let m = bloodhound.datasets.MatchData.empty()
+    // Door at x=0, breakable at x=100 (intact at tick 50, broken at tick 80), C4 ignored.
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 10,
+        entity_id: 11,
+        entity_serial: 1u32,
+        class_kind: bloodhound.datasets.OCCLUDER_DOOR,
+        pos: [0.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        state_bits: 0u32,
+        health: 100,
+        c4_blow_time: 0.0,
+        c4_defuse_countdown: 0.0,
+        c4_being_defused: false,
+    })
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 50,
+        entity_id: 12,
+        entity_serial: 1u32,
+        class_kind: bloodhound.datasets.OCCLUDER_BREAKABLE,
+        pos: [100.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        state_bits: 0u32,
+        health: 50,
+        c4_blow_time: 0.0,
+        c4_defuse_countdown: 0.0,
+        c4_being_defused: false,
+    })
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 80,
+        entity_id: 12,
+        entity_serial: 1u32,
+        class_kind: bloodhound.datasets.OCCLUDER_BREAKABLE,
+        pos: [100.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        state_bits: 0u32,
+        health: 0,
+        c4_blow_time: 0.0,
+        c4_defuse_countdown: 0.0,
+        c4_being_defused: false,
+    })
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 60,
+        entity_id: 13,
+        entity_serial: 1u32,
+        class_kind: bloodhound.datasets.OCCLUDER_C4,
+        pos: [200.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        state_bits: 0u32,
+        health: 0,
+        c4_blow_time: 40.0,
+        c4_defuse_countdown: 0.0,
+        c4_being_defused: false,
+    })
+
+    // Smoke voxel frame centered at [300, 0, 0] with center voxel (8,8,8) filled.
+    let raw: Vec<u8> = Vec.filled(bloodhound.datasets.VOXEL_GRID_SIZE, 0u8)
+    raw[8u64 + 8u64 * 16u64 + 8u64 * 256u64] = 1u8
+    let rle = bloodhound.datasets.rle_encode_voxels(raw.view_of())
+    m.smoke_voxels.push(bloodhound.datasets.SmokeVoxelFrame {
+        tick: 40,
+        entity_id: 21,
+        entity_serial: 1u32,
+        voxel_update: 1,
+        random_seed: 42,
+        detonation_pos: [300.0, 0.0, 0.0],
+        rle_voxels: move rle,
+    })
+
+    let s60 = VisibilityScene.from_match_at_tick(m, 60, [10.0, 20.0, 30.0], 10.0)
+    assert s60.obbs.len() == 2
+    assert s60.smokes.len() == 1
+    assert s60.occludes_dynamic([-40.0, 0.0, 0.0], [40.0, 0.0, 0.0])
+    assert s60.occludes_dynamic([60.0, 0.0, 0.0], [140.0, 0.0, 0.0])
+    assert s60.occludes_dynamic([250.0, 5.0, 5.0], [350.0, 5.0, 5.0])
+
+    let s90 = VisibilityScene.from_match_at_tick(m, 90, [10.0, 20.0, 30.0], 10.0)
+    assert s90.obbs.len() == 1
+    assert s90.occludes_dynamic([-40.0, 0.0, 0.0], [40.0, 0.0, 0.0])
+    assert !s90.occludes_dynamic([60.0, 0.0, 0.0], [140.0, 0.0, 0.0])
+}

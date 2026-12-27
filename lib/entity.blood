@@ -2042,10 +2042,10 @@ priv fn EntityWorld.invalidate_baselines_if_needed(mut w: EntityWorld, rev: u64)
     w.base_gr_valid = false
     w.base_c4_valid = false
     w.base_team_valid = false
-    for i in 0..w.base_wpn_valid.len() { w.base_wpn_valid[i] = false }
-    for i in 0..w.base_proj_valid.len() { w.base_proj_valid[i] = false }
-    for i in 0..w.base_occ_valid.len() { w.base_occ_valid[i] = false }
-    for i in 0..w.base_custom_valid.len() { w.base_custom_valid[i] = false }
+    for v in mut w.base_wpn_valid { v = false }
+    for v in mut w.base_proj_valid { v = false }
+    for v in mut w.base_occ_valid { v = false }
+    for v in mut w.base_custom_valid { v = false }
 }
 
 @cold

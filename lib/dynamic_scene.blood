@@ -892,3 +892,118 @@ pub fn raycast_hit(
         entity_id: best_entity,
     })
 }
+
+/// Convert a Layer-1 `DynamicOccluderEvent` into a `DynamicObb`.
+/// Breakable entities with `health <= 0` are marked non-solid.
+pub fn DynamicObb.from_occluder_event(
+    ev: bloodhound.datasets.DynamicOccluderEvent,
+    half_extents: [f32; 3],
+) -> DynamicObb {
+    let kind = match ev.class_kind {
+        1u8 => DynamicKind.Door
+        2u8 => DynamicKind.Breakable
+        _ => DynamicKind.Prop
+    }
+    let solid = ev.class_kind != bloodhound.datasets.OCCLUDER_BREAKABLE || ev.health > 0
+    let eid: u32 = if ev.entity_id >= 0 { ev.entity_id.to_u32() } else { 0u32 }
+    DynamicObb.from_pos_angles_extents(eid, ev.pos, ev.angles, half_extents, solid, kind)
+}
+
+/// Lift a Layer-1 RLE 16^3 `SmokeVoxelFrame` into a 32^3 `SmokeVoxelVolume`
+/// centered on `frame.detonation_pos`. Each 16^3 voxel maps to a 2x2x2 block
+/// in the 32^3 grid so the physical extent is `32 * cell_size` centered on detonation.
+pub fn SmokeVoxelVolume.from_voxel_frame(
+    frame: bloodhound.datasets.SmokeVoxelFrame,
+    cell_size: f32,
+    threshold: u32,
+) -> SmokeVoxelVolume {
+    let cs: f32 = if cell_size > 0.0 { cell_size } else { SMOKE_DEFAULT_CELL_SIZE }
+    let half_span = 16.0 * cs
+    let origin: [f32; 3] = [
+        frame.detonation_pos[0] - half_span,
+        frame.detonation_pos[1] - half_span,
+        frame.detonation_pos[2] - half_span,
+    ]
+    let eid: u32 = if frame.entity_id >= 0 { frame.entity_id.to_u32() } else { 0u32 }
+    let vol = SmokeVoxelVolume.empty_with_cell(eid, origin, cs)
+    let thr = std.num.max(1u32, threshold)
+    vol.density_threshold = thr
+    let grid = bloodhound.datasets.decode_voxel_grid_4096(frame.rle_voxels.view_of())
+    for gz in 0..16u64 {
+        for gy in 0..16u64 {
+            for gx in 0..16u64 {
+                let v = grid[gx + gy * 16u64 + gz * 256u64].to_u32()
+                if v >= thr {
+                    let bx = (gx * 2u64).to_i64()
+                    let by = (gy * 2u64).to_i64()
+                    let bz = (gz * 2u64).to_i64()
+                    for dz in 0..2i64 {
+                        for dy in 0..2i64 {
+                            for dx in 0..2i64 {
+                                set_cell_bit(mut vol, bx + dx, by + dy, bz + dz, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vol
+}
+
+/// Build a `VisibilityScene` at `tick` from Layer-1 `MatchData.dynamic_occluders`
+/// (doors and breakables; C4 is excluded) and `MatchData.smoke_voxels`.
+/// Selects the latest state per `entity_id` with event tick `<= tick`.
+pub fn VisibilityScene.from_match_at_tick(
+    m: bloodhound.datasets.MatchData,
+    tick: i32,
+    default_obb_extents: [f32; 3],
+    smoke_cell_size: f32,
+) -> VisibilityScene {
+    let scene = VisibilityScene.empty()
+
+    let latest_occ: Map<i32, u64> = Map.new()
+    for i in 0..m.dynamic_occluders.len() {
+        let ev = m.dynamic_occluders[i]
+        if ev.tick > tick || ev.class_kind == bloodhound.datasets.OCCLUDER_C4 { continue }
+        match latest_occ.lookup(ev.entity_id) {
+            .Some(prev) => {
+                if ev.tick >= m.dynamic_occluders[prev].tick {
+                    latest_occ.insert(ev.entity_id, i)
+                }
+            }
+            .None => latest_occ.insert(ev.entity_id, i)
+        }
+    }
+    let occ_keys = latest_occ.keys_view()
+    for ki in 0..occ_keys.len() {
+        if latest_occ.lookup(occ_keys[ki]) is .Some(idx) {
+            let obb = DynamicObb.from_occluder_event(m.dynamic_occluders[idx], default_obb_extents)
+            if obb.solid {
+                scene.push_obb(obb)
+            }
+        }
+    }
+
+    let latest_smoke: Map<i32, u64> = Map.new()
+    for i in 0..m.smoke_voxels.len() {
+        let fr = m.smoke_voxels[i]
+        if fr.tick > tick { continue }
+        match latest_smoke.lookup(fr.entity_id) {
+            .Some(prev) => {
+                if fr.tick >= m.smoke_voxels[prev].tick {
+                    latest_smoke.insert(fr.entity_id, i)
+                }
+            }
+            .None => latest_smoke.insert(fr.entity_id, i)
+        }
+    }
+    let smoke_keys = latest_smoke.keys_view()
+    for ki in 0..smoke_keys.len() {
+        if latest_smoke.lookup(smoke_keys[ki]) is .Some(idx) {
+            let vol = SmokeVoxelVolume.from_voxel_frame(m.smoke_voxels[idx], smoke_cell_size, 1u32)
+            scene.push_smoke(move vol)
+        }
+    }
+    scene
+}

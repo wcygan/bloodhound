@@ -49,20 +49,7 @@ priv fn ext_resolve_place(place_names: [str], idx: u16) -> Option<str> {
 
 priv fn ext_write_file_bytes(out_dir: str, filename: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let path = std.path.join(out_dir, filename)
-    let (tmp, fd) = open_unique_tmp(out_dir, filename)?
-    let wr = try std.sys.Fs.write_all(fd, data.view_of())
-    let cr = try std.sys.Fs.close(move fd)
-    if wr.is_err() || cr.is_err() {
-        let _ = try std.sys.Fs.remove(tmp)
-        wr?
-        cr?
-    }
-    let rr = try std.sys.Fs.rename(tmp, path)
-    if rr.is_err() {
-        let _ = try std.sys.Fs.remove(tmp)
-        rr?
-    }
+    write_file_bytes(out_dir, filename, data)?
 }
 
 priv fn ext_write_text_file(out_dir: str, stem: str, fmt: ExportFormat, data: Vec<u8>) needs { std.sys.Fs } fails { ExportError } {
