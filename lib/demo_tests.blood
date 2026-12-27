@@ -512,6 +512,33 @@ priv fn test_segments() -> Vec<SegmentPlan> {
     plan
 }
 
+test "sparse final waves give early finishers short segments without changing merge indices" {
+    let plan: Vec<SegmentPlan> = []
+    for i in 0..10 {
+        plan.push(SegmentPlan {
+            seg_idx: i, is_first: i == 0,
+            pre_tick_offset: i * 100, kf_offset: i * 100,
+            kf_tick: i.to_i32(), end_offset: if i == 0 { 0 } else { i * 101 + 25 },
+        })
+    }
+    // Nine nonempty ranges. Two full waves and one extra job.
+    schedule_segments(mut plan, 4)
+    let order: [u64; 10] = [9, 8, 7, 6, 4, 3, 5, 2, 1, 0]
+    for i in 0..plan.len() {
+        assert plan[i].seg_idx == order[i]
+        assert plan[i].pre_tick_offset == order[i] * 100
+    }
+    // One full wave, or no remainder, keeps the ordinary descending order.
+    for width in [8u64, 9, 1] {
+        schedule_segments(mut plan, width)
+        for i in 0..plan.len() { assert plan[i].seg_idx == 9 - i }
+    }
+    // No need to move work earlier for a one-byte final job.
+    plan[8].end_offset = plan[8].pre_tick_offset + 1
+    schedule_segments(mut plan, 4)
+    for i in 0..plan.len() { assert plan[i].seg_idx == 9 - i }
+}
+
 test "sparse snapshot queries decode through the last selected tick in each keyframe" {
     let plan = test_segments()
     let ticks: [i32; 8] = [0, 1, 10, 19, 20, 22, 30, 31]
