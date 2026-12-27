@@ -550,6 +550,36 @@ test "segment tables borrow only consecutive unchanged keyframe overlays" {
     }
 }
 
+test "empty segment keeps its trace position without decoder allocations" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        let bits = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_SUBTICK
+            | bloodhound.datasets.DS_FLASH_EVIDENCE | bloodhound.datasets.DS_SNAP_INVENTORY
+        let mask = bloodhound.datasets.DatasetMask.of(bits)
+        let plan = bloodhound.entity.CompiledPlan.build(prep.schema, bloodhound.entity.MASK_PAWN)
+        let index = bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+        let seg = SegmentPlan {
+            seg_idx: 3, is_first: false, pre_tick_offset: 19,
+            kf_offset: 19, kf_tick: 0, end_offset: 19,
+        }
+        let (part, span, _, peak) = decode_segment_worker_profiled(
+            data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 10_240, 900,
+        )?
+        assert span.seg_idx == 3 && span.start_ns > 0
+        assert span.heap_allocs == 0 && span.heap_bytes == 0 && peak == 0
+        assert span.decompressed_bytes == 0 && span.entity_updates == 0
+        assert part.first_tick.is_none() && part.snapshots.len() == 0
+        assert part.flash.enabled && !part.has_subtick_usercmds
+        // Even a one-byte malformed command must still go through framing.
+        seg.pre_tick_offset -= 1
+        assert (try decode_segment_worker(
+            data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 10_240, 900,
+        )).is_err()
+    }
+}
+
 priv fn test_segments() -> Vec<SegmentPlan> {
     let plan: Vec<SegmentPlan> = []
     for i in 0..4 {

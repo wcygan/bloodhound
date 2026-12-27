@@ -4608,6 +4608,29 @@ priv fn apply_segment_table_message(
     }
 }
 
+// Signon can end exactly at the first keyframe. Keep the empty segment
+// in merge and trace order, without building a decoder or entity world.
+@budget(max_heap_allocs: 0)
+priv fn empty_segment(mask: bloodhound.datasets.DatasetMask) -> SegmentOut {
+    SegmentOut {
+        first_tick: .None, rounds_seg: [], player_obs: [],
+        kills: [], damages: [], bomb: [], blinds: [], shots: [], grenades: [],
+        fires: [], smokes: [], item_events: [], chat: [],
+        snapshots: bloodhound.datasets.PlayerTickSoA.new(), econ_samples: [],
+        player_names: [], place_names: [], grenade_throws: [], inferno_records: [],
+        open_throws_at_end: [], raw_triggers: [], final_pawn_place: Map.new(),
+        last_flash: Map.new(), last_weapon: Map.new(), pending_damage_weapons: [],
+        proj_events: [], open_fires_at_end: [], open_smokes_at_end: [],
+        orphan_projs: [], active_grenades_at_end: [], initial_pawn_items: [],
+        final_money: Map.new(), shot_contexts: [], shot_ctx_slots: [], subtick_tail: [],
+        has_subtick_usercmds: false, voice: bloodhound.voice.VoiceIndex.empty(),
+        fire_bullets: [], bullet_hits: [], player_pings: [], player_radio: [],
+        dynamic_occluders: [], smoke_voxels: [], grenade_physics: [], inferno_detail: [],
+        c4_timer_seconds: .None, defuse_events: [], item_entity_ids: [],
+        item_refunds: [], refund_events: [], flash: FlashEvidence.new(mask),
+    }
+}
+
 pub fn decode_segment_worker(
     data: [u8],
     seg: SegmentPlan,
@@ -4622,6 +4645,7 @@ pub fn decode_segment_worker(
     snap_reserve: u64,
     last_tick: i32,
 ) -> SegmentOut fails { bloodhound.error.Error } {
+    if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() { return empty_segment(mask) }
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
@@ -7286,6 +7310,16 @@ pub fn decode_segment_worker_profiled(
     // work stolen by this lane or run inline on the calling thread.
     let allocs_before = std.perf.heap_allocs()
     let bytes_before = std.perf.heap_bytes()
+    if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() {
+        let out = empty_segment(mask)
+        let span = bloodhound.profile.WorkerSpan.zero()
+        span.seg_idx = seg.seg_idx.to_u32()
+        span.start_ns = t_start
+        span.dur_ns = std.perf.now_ns() - t_start
+        span.heap_allocs = std.perf.heap_allocs() - allocs_before
+        span.heap_bytes = std.perf.heap_bytes() - bytes_before
+        return (move out, span, raw_tid, 0)
+    }
     let decompressed_bytes: u64 = 0
     let ent_counters = bloodhound.entity.EntityDecodeCounters.zero()
     let tables = segment_tables(prep, seg)
