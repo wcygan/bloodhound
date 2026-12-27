@@ -381,3 +381,123 @@ test "raycast_field_into hot loop has zero heap allocations" {
     }
     assert min_d > 0.0 && min_d < 500.0
 }
+
+test "extract_feature_frame_with_ammo_into populates clip ammo with fallback sentinel" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    // Row 0: valid T player.
+    soa.push(make_tick(
+        100, 1001, true, 2, true,
+        10.0, 20.0, 30.0,
+        1.0, 0.0, 0.0,
+        0.0, 45.0,
+        85, 90, 4200, 7, 0, 0.0,
+    ))
+    // Row 1: spectator skipped.
+    soa.push(make_tick(100, 1002, true, 1, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0, 0, 0, 0, 0.0))
+    // Row 2: valid CT player with negative ammo -> MISSING_FEATURE.
+    soa.push(make_tick(
+        100, 1004, true, 3, true,
+        13.0, 24.0, 30.0,
+        0.0, 0.0, 0.0,
+        0.0, 180.0,
+        100, 50, 800, 4, 0, 0.0,
+    ))
+    // Row 3: missing position skipped.
+    soa.push(make_tick(100, 1003, true, 3, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0, 0, 0, 0, 0.0))
+
+    let ammo: Vec<i16> = [30, 10, -1, 50]
+    let feats: Vec<f32> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_FLOATS)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_FLOATS { feats.push(999.0) }
+    let valid: Vec<u8> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES { valid.push(9) }
+
+    let view = soa.view_of()
+    let written = bloodhound.ml_features.extract_feature_frame_with_ammo_into(
+        view, ammo.view_of(), 0, soa.len(), .Some([10.0, 20.0, 35.0]), 12.0,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert written == 2
+    assert valid[0] == 1 && valid[1] == 1 && valid[2] == 0
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], 30.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_POS_X], 10.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_ROUND_TIME_S], 12.0)
+    let b1 = bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_SIDE_ID], 3.0)
+
+    // Mismatched clip_ammo length (or empty) falls back to MISSING_FEATURE.
+    let short_ammo: Vec<i16> = [30]
+    let w_short = bloodhound.ml_features.extract_feature_frame_with_ammo_into(
+        view, short_ammo.view_of(), 0, soa.len(), .None, 5.0,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert w_short == 2
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+
+    let empty_ammo: [i16] = []
+    let w_empty = bloodhound.ml_features.extract_feature_frame_with_ammo_into(
+        view, empty_ammo, 0, soa.len(), .None, 5.0,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert w_empty == 2
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn extract_frame_with_ammo_zero_alloc_loop(
+    view: bloodhound.datasets.PlayerTickSoAView,
+    ammo: [i16],
+    row_end: u64,
+    mut feats: [f32],
+    mut valid: [u8],
+) -> u64 {
+    let total: u64 = 0
+    for i in 0..64 {
+        total += bloodhound.ml_features.extract_feature_frame_with_ammo_into(
+            view, ammo, 0, row_end, .Some([100.0, 200.0, 0.0]), i.to_f32(),
+            mut feats, mut valid,
+        )
+    }
+    total
+}
+
+test "extract_feature_frame_with_ammo_into hot loop has zero heap allocations" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    let ammo: Vec<i16> = []
+    for p in 0..10u64 {
+        let side: u8 = if p < 5 { 2 } else { 3 }
+        soa.push(make_tick(
+            128, 76561198000000000 + p, true, side, true,
+            p.to_f32() * 10.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 90.0,
+            100, 100, 4000, 1, 1, 0.0,
+        ))
+        if p == 3 {
+            ammo.push(-1)
+        } else {
+            ammo.push((p * 3 + 2).to_i16())
+        }
+    }
+    let feats: Vec<f32> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_FLOATS)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_FLOATS { feats.push(0.0) }
+    let valid: Vec<u8> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES { valid.push(0) }
+
+    let total = extract_frame_with_ammo_zero_alloc_loop(
+        soa.view_of(), ammo.view_of(), soa.len(),
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert total == 640
+    assert valid[0] == 1 && valid[9] == 1
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], 2.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_ROUND_TIME_S], 63.0)
+
+    // Slot 3 (ammo[3] == -1) falls back to MISSING_FEATURE.
+    let b3 = 3 * bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[b3 + bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+    // Slot 9 has ammo[9] = 29.
+    let b9 = 9 * bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[b9 + bloodhound.ml_features.FEAT_AMMO_CLIP], 29.0)
+}

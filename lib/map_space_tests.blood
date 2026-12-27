@@ -18,6 +18,7 @@ priv fn test_manifest(move sections: Vec<bloodhound.map_space.VerticalSection>, 
         radar_size_px: 1024,
         vertical_sections: move sections,
         callouts: move callouts,
+        c4_radius: bloodhound.map_space.C4_RADIUS_DEFAULT,
     }
 }
 
@@ -91,18 +92,26 @@ test "resolve_callout picks the highest-priority containing hull deterministical
     assert bloodhound.map_space.resolve_callout(mirage, [100000.0, 100000.0, 0.0]).is_none()
 }
 
-test "C4ShockwaveGrid analytical fallback and baked grid damage" {
-    assert approx(bloodhound.map_space.estimate_c4_damage(0.0, 500.0, 0), 500.0)
-    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 0), 250.0)
-    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 100), 125.0)
-    assert approx(bloodhound.map_space.estimate_c4_damage(500.0, 500.0, 0), 0.0)
-    assert approx(bloodhound.map_space.estimate_c4_damage(600.0, 500.0, 0), 0.0)
+test "C4ShockwaveGrid analytical Gaussian fallback and baked grid damage" {
+    // CS2 Gaussian: d = (dist * (500 / radius) - 75.68) / 789.2, base = 450.7 * exp(-d^2).
+    assert approx(bloodhound.map_space.estimate_c4_damage(0.0, 500.0, 0), 446.57446)
+    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 0), 429.23868)
+    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 100), 214.61934)
+    assert approx(bloodhound.map_space.estimate_c4_damage(500.0, 500.0, 0), 337.55396)
+    assert approx(bloodhound.map_space.estimate_c4_damage(600.0, 500.0, 0), 289.86514)
+    assert approx(bloodhound.map_space.estimate_c4_damage(100.0, 650.0, 0), 450.69888)
+    // Cutoff at radius * 3.5.
+    assert bloodhound.map_space.estimate_c4_damage(1749.0, 500.0, 0) > 0.0
+    assert approx(bloodhound.map_space.estimate_c4_damage(1750.0, 500.0, 0), 0.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(2000.0, 500.0, 0), 0.0)
     assert approx(bloodhound.map_space.estimate_c4_damage(10.0, 0.0, 0), 0.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(-1.0, 500.0, 0), 0.0)
+    assert approx(bloodhound.map_space.c4_blast_base_damage(0.0, 500.0), 446.57446)
 
     let empty = bloodhound.map_space.C4ShockwaveGrid.empty()
     assert !empty.is_baked()
     assert empty.sample_base([0.0, 0.0, 0.0]).is_none()
-    assert approx(bloodhound.map_space.c4_damage_at(empty, [0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 0.0)
+    assert approx(bloodhound.map_space.c4_damage_at(empty, [0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 337.55396)
 
     let damage: Vec<f32> = []
     damage.push(10.0)
@@ -125,8 +134,8 @@ test "C4ShockwaveGrid analytical fallback and baked grid damage" {
     assert approx(grid.damage_at([0.0, 0.0, 0.0], [115.0, 5.0, 0.0], 500.0, 0), 20.0)
     assert approx(grid.damage_at([0.0, 0.0, 0.0], [115.0, 5.0, 0.0], 500.0, 100), 10.0)
     // Outside the grid falls back to analytical around blast_origin [0,0,0].
-    assert approx(grid.damage_at([0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 0.0)
-    assert approx(grid.damage_at([0.0, 0.0, 0.0], [250.0, 0.0, 0.0], 500.0, 0), 250.0)
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 337.55396)
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [250.0, 0.0, 0.0], 500.0, 0), 429.23868)
 }
 
 test "BLC4 v1 binary encode/decode round trip and validation" {
@@ -236,4 +245,134 @@ test "built-in active-duty presets pin transforms, sections, and asset digests" 
     assert approx(vertigo.manifest.scale, 4.0)
     assert vertigo.manifest.vertical_sections[0].altitude_min == -10000.0
     assert vertigo.manifest.vertical_sections[0].altitude_max == 11700.0
+
+    // Per-map CS2 c4_radius convar values pinned on presets.
+    let m_mirage = bloodhound.map_space.MapSpace.for_map("de_mirage") ?? bloodhound.map_space.MapSpace.empty()
+    let m_inferno = bloodhound.map_space.MapSpace.for_map("de_inferno") ?? bloodhound.map_space.MapSpace.empty()
+    let m_nuke = bloodhound.map_space.MapSpace.for_map("de_nuke") ?? bloodhound.map_space.MapSpace.empty()
+    let m_ancient = bloodhound.map_space.MapSpace.for_map("de_ancient") ?? bloodhound.map_space.MapSpace.empty()
+    let m_anubis = bloodhound.map_space.MapSpace.for_map("de_anubis") ?? bloodhound.map_space.MapSpace.empty()
+    let m_dust2 = bloodhound.map_space.MapSpace.for_map("de_dust2") ?? bloodhound.map_space.MapSpace.empty()
+    let m_vertigo = bloodhound.map_space.MapSpace.for_map("de_vertigo") ?? bloodhound.map_space.MapSpace.empty()
+    let m_train = bloodhound.map_space.MapSpace.for_map("de_train") ?? bloodhound.map_space.MapSpace.empty()
+    let m_overpass = bloodhound.map_space.MapSpace.for_map("de_overpass") ?? bloodhound.map_space.MapSpace.empty()
+    assert approx(m_mirage.manifest.c4_radius, 650.0)
+    assert approx(m_inferno.manifest.c4_radius, 620.0)
+    assert approx(m_nuke.manifest.c4_radius, 650.0)
+    assert approx(m_ancient.manifest.c4_radius, 650.0)
+    assert approx(m_anubis.manifest.c4_radius, 650.0)
+    assert approx(m_dust2.manifest.c4_radius, 500.0)
+    assert approx(m_vertigo.manifest.c4_radius, 500.0)
+    assert approx(m_train.manifest.c4_radius, 650.0)
+    assert approx(m_overpass.manifest.c4_radius, 650.0)
+}
+
+test "nav-derived callout hulls tighten resolution and exact find_area lookup" {
+    let nav = bloodhound.nav.Nav.from_areas([
+        bloodhound.nav.NavArea.new(
+            10, 0, 0,
+            [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]],
+            [], [], [],
+        ),
+        bloodhound.nav.NavArea.new(
+            20, 0, 0,
+            [[200.0, 0.0, 0.0], [250.0, 0.0, 0.0], [250.0, 100.0, 0.0], [200.0, 100.0, 0.0]],
+            [], [], [],
+        ),
+    ])
+    let hulls = bloodhound.map_space.callouts_from_nav(nav)
+    assert hulls.len() == 2
+    assert hulls[0].name == bloodhound.map_space.nav_area_callout_name(10)
+    assert hulls[0].name == "area_10"
+    assert approx(hulls[0].min[0], 0.0) && approx(hulls[0].max[0], 100.0)
+    assert approx(hulls[0].min[1], 0.0) && approx(hulls[0].max[1], 100.0)
+    assert hulls[0].contains([50.0, 50.0, 0.0])
+    // Smaller footprint (area 20) gets higher priority than area 10.
+    assert hulls[1].priority > hulls[0].priority
+
+    let coarse: Vec<bloodhound.map_space.CalloutHull> = []
+    coarse.push(bloodhound.map_space.CalloutHull {
+        name: "Coarse Site", min: [0.0, 0.0, -50.0], max: [300.0, 200.0, 50.0], priority: 10,
+    })
+    let ms = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], move coarse))
+    let with_nav = bloodhound.map_space.MapSpace.with_nav_callouts(ms, nav)
+    assert with_nav.manifest.callouts.len() == 3
+    // Nav hulls outrank the coarse fallback inside nav areas.
+    assert bloodhound.map_space.resolve_callout(with_nav, [50.0, 50.0, 0.0]) is .Some("area_10")
+    assert bloodhound.map_space.resolve_callout(with_nav, [225.0, 50.0, 0.0]) is .Some("area_20")
+    // Off-nav points still fall back to the coarse manifest hull.
+    assert bloodhound.map_space.resolve_callout(with_nav, [280.0, 150.0, 0.0]) is .Some("Coarse Site")
+    assert bloodhound.map_space.resolve_callout(with_nav, [500.0, 500.0, 0.0]).is_none()
+
+    // Exact nav lookup resolves by area membership and falls back to hulls off-nav.
+    assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [10.0, 90.0, 0.5]) is .Some("area_10")
+    assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [249.0, 1.0, 0.0]) is .Some("area_20")
+    assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [280.0, 150.0, 0.0]) is .Some("Coarse Site")
+    assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [600.0, 600.0, 0.0]).is_none()
+}
+
+priv fn wall_mesh_at_x(x0: f32, half_y: f32, half_z: f32) -> bloodhound.geometry.Mesh {
+    let verts: Vec<[f32; 3]> = [
+        [x0, -half_y, -half_z],
+        [x0, half_y, -half_z],
+        [x0, half_y, half_z],
+        [x0, -half_y, half_z],
+    ]
+    let tris: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    bloodhound.geometry.Mesh { vertices: move verts, triangles: move tris }
+}
+
+test "bake_c4_shockwave_grid attenuates occluded cells and round-trips through BLC4" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(wall_mesh_at_x(25.0, 500.0, 500.0))
+    // Bomb at origin with a wall at x = 25; grid half_extent 200 with cell_size 100 -> 4x4x4 cells.
+    let grid = bloodhound.map_space.bake_c4_shockwave_grid(
+        mesh, [0.0, 0.0, 0.0], 500.0, 200.0, 100.0, 0.75,
+    )
+    assert grid.is_baked()
+    assert grid.nx == 4 && grid.ny == 4 && grid.nz == 4
+    assert grid.base_damage.len() == 64
+    assert approx(grid.origin[0], -200.0) && approx(grid.origin[1], -200.0) && approx(grid.origin[2], -200.0)
+    assert approx(grid.cell_size, 100.0)
+
+    // Equal-distance cells on each side of the wall: ix=1 center x=-50
+    // (unoccluded) vs ix=2 center x=+50 (ray crosses wall at x=25 -> 0.75x).
+    let iy: u64 = 1
+    let iz: u64 = 1
+    let left_idx = 1 + 4 * (iy + 4 * iz)
+    let right_idx = 2 + 4 * (iy + 4 * iz)
+    let base_left = grid.base_damage[left_idx]
+    let base_right = grid.base_damage[right_idx]
+    assert base_left > 0.0
+    assert approx(base_right, base_left * 0.75)
+
+    // Sampling inside the baked grid uses the attenuated cell; armor still applies.
+    let left_center: [f32; 3] = [-50.0, -50.0, -50.0]
+    let right_center: [f32; 3] = [50.0, -50.0, -50.0]
+    assert grid.sample_base(left_center) is .Some(v) && approx(v, base_left)
+    assert grid.sample_base(right_center) is .Some(v) && approx(v, base_right)
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], right_center, 500.0, 100), base_right * 0.5)
+
+    // Encode/decode round trip through BLC4 v1.
+    let raw = bloodhound.map_space.encode_c4_shockwave_grid(grid)
+    assert raw.len() == 36 + 64 * 4
+    let dec = bloodhound.map_space.decode_c4_shockwave_grid(raw)?
+    assert dec.is_baked()
+    assert dec.nx == 4 && dec.ny == 4 && dec.nz == 4
+    assert approx(dec.base_damage[left_idx], base_left)
+    assert approx(dec.base_damage[right_idx], base_right)
+
+    // Empty mesh applies no wall attenuation.
+    let empty_mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let open = bloodhound.map_space.bake_c4_shockwave_grid(
+        empty_mesh, [0.0, 0.0, 0.0], 500.0, 200.0, 100.0, 0.75,
+    )
+    assert open.is_baked()
+    assert approx(open.base_damage[right_idx], base_left)
+
+    // Invalid arguments return the empty grid.
+    assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, 200.0, 0.0, 0.75).is_baked()
+    assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, -1.0, 100.0, 0.75).is_baked()
+    assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 0.0, 200.0, 100.0, 0.75).is_baked()
+    assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, 20.0, 100.0, 0.75).is_baked()
+    assert bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, 50.0, 100.0, 0.75).nx == 1
 }

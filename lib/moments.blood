@@ -207,6 +207,8 @@ priv struct EventRec {
     flashed: bool
     airborne: bool
     order: u32
+    source_kind: u8
+    source_idx: u64
 }
 
 pub fn side_code(s: str) -> u8 {
@@ -406,6 +408,8 @@ priv fn collect_events_into(
                 flashed,
                 airborne,
                 order,
+                source_kind: 1u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -434,6 +438,8 @@ priv fn collect_events_into(
                 flashed,
                 airborne,
                 order,
+                source_kind: 2u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -463,6 +469,8 @@ priv fn collect_events_into(
                 flashed: self_flashed,
                 airborne,
                 order,
+                source_kind: 3u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -498,6 +506,8 @@ priv fn collect_events_into(
                 flashed,
                 airborne,
                 order,
+                source_kind: 4u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -527,6 +537,8 @@ priv fn collect_events_into(
                 flashed,
                 airborne,
                 order,
+                source_kind: 5u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -556,6 +568,8 @@ priv fn collect_events_into(
                     flashed,
                     airborne,
                     order,
+                    source_kind: 6u8,
+                    source_idx: i + 1,
                 })
                 order += 1
             }
@@ -583,6 +597,8 @@ priv fn collect_events_into(
                     flashed,
                     airborne,
                     order,
+                    source_kind: 7u8,
+                    source_idx: i + 1,
                 })
                 order += 1
             }
@@ -613,6 +629,8 @@ priv fn collect_events_into(
                 flashed,
                 airborne,
                 order,
+                source_kind: 8u8,
+                source_idx: i + 1,
             })
             order += 1
         }
@@ -658,6 +676,13 @@ priv struct Hit {
     end_tick: i32
     focus: Option<u64>
     triggers: Vec<i32>
+    source_kind: u8
+    source_idx: u64
+}
+
+priv fn same_event_id(a: Hit, b: Hit) -> bool {
+    a.source_kind != 0 && a.source_idx != 0
+        && a.source_kind == b.source_kind && a.source_idx == b.source_idx
 }
 
 priv fn single_trigger(t: i32) -> Vec<i32> {
@@ -753,6 +778,8 @@ priv fn eval_event_match(events: [EventRec], f: EventFilter) -> Vec<Hit> {
                 end_tick: e.tick,
                 focus: e.actor,
                 triggers: single_trigger(e.tick),
+                source_kind: e.source_kind,
+                source_idx: e.source_idx,
             })
         }
     }
@@ -769,6 +796,8 @@ priv fn eval_spatial_box(events: [EventRec], lo: [f32; 3], hi: [f32; 3]) -> Vec<
                 end_tick: e.tick,
                 focus: e.actor,
                 triggers: single_trigger(e.tick),
+                source_kind: e.source_kind,
+                source_idx: e.source_idx,
             })
         }
     }
@@ -791,6 +820,8 @@ priv fn eval_not(
                 end_tick: span.end_tick,
                 focus: .None,
                 triggers: single_trigger(span.start_tick),
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
         return move out
@@ -848,6 +879,8 @@ priv fn append_complement(
                     end_tick: gap_end.to_i32(),
                     focus: lane,
                     triggers: single_trigger(cur.to_i32()),
+                    source_kind: 0u8,
+                    source_idx: 0u64,
                 })
             }
         }
@@ -860,6 +893,8 @@ priv fn append_complement(
             end_tick: end_limit.to_i32(),
             focus: lane,
             triggers: single_trigger(cur.to_i32()),
+            source_kind: 0u8,
+            source_idx: 0u64,
         })
     }
 }
@@ -884,6 +919,8 @@ priv fn eval_and(mut left_hits: Vec<Hit>, mut right_hits: Vec<Hit>) -> Vec<Hit> 
                 end_tick: en,
                 focus: merge_focus(a.focus, b.focus),
                 triggers: combine_triggers(a.triggers.view_of(), b.triggers.view_of()),
+                source_kind: if same_event_id(a, b) { a.source_kind } else { 0u8 },
+                source_idx: if same_event_id(a, b) { a.source_idx } else { 0u64 },
             })
         }
     }
@@ -970,6 +1007,8 @@ priv fn eval_count_at_least(
                 end_tick: mut_end,
                 focus,
                 triggers: move trigs,
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
         i += 1
@@ -993,10 +1032,9 @@ priv fn eval_sequence(
         for j in 0..second_hits.len() {
             let b = second_hits[j]
             if b.start_tick < a.start_tick { continue }
-            if b.start_tick == a.start_tick && b.end_tick == a.end_tick && focus_compatible(a.focus, b.focus) {
-                // Avoid pairing a match with itself when first and second overlap exactly.
-                if merge_focus(a.focus, b.focus) == a.focus { continue }
-            }
+            // Only block a match pairing with the exact same underlying source event,
+            // allowing distinct same-tick events (for example Shot -> Kill) by one actor.
+            if same_event_id(a, b) { continue }
             let gap = b.start_tick.to_i64() - a.end_tick.to_i64()
             if gap > max_gap_ticks.to_i64() { break }
             if same_actor {
@@ -1016,6 +1054,8 @@ priv fn eval_sequence(
                 end_tick: en,
                 focus,
                 triggers: combine_triggers(a.triggers.view_of(), b.triggers.view_of()),
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
     }
@@ -1037,6 +1077,8 @@ priv fn eval_within(inner_hits: Vec<Hit>, pad_pre: i32, pad_post: i32, span: Rou
             end_tick: en,
             focus: h.focus,
             triggers: h.triggers.clone(),
+            source_kind: h.source_kind,
+            source_idx: h.source_idx,
         })
     }
     out
@@ -1058,6 +1100,8 @@ priv fn eval_round_state(
                 end_tick: span.end_tick,
                 focus: .None,
                 triggers: single_trigger(span.start_tick),
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
         return move out
@@ -1097,6 +1141,8 @@ priv fn eval_round_state(
                     end_tick: t - 1,
                     focus: .None,
                     triggers: single_trigger(seg_start),
+                    source_kind: 0u8,
+                    source_idx: 0u64,
                 })
             }
             state = trans_state[idx]
@@ -1109,6 +1155,8 @@ priv fn eval_round_state(
                 end_tick: span.end_tick,
                 focus: .None,
                 triggers: single_trigger(seg_start),
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
         return move out
@@ -1164,6 +1212,8 @@ priv fn eval_round_state(
                 end_tick: cur_end,
                 focus: .None,
                 triggers: single_trigger(cur_start),
+                source_kind: 0u8,
+                source_idx: 0u64,
             })
         }
     }
@@ -1173,6 +1223,8 @@ priv fn eval_round_state(
             end_tick: cur_end,
             focus: .None,
             triggers: single_trigger(cur_start),
+            source_kind: 0u8,
+            source_idx: 0u64,
         })
     }
     out
@@ -1227,6 +1279,8 @@ priv fn Hit.clone_hit(h: Hit) -> Hit {
         end_tick: h.end_tick,
         focus: h.focus,
         triggers: h.triggers.clone(),
+        source_kind: h.source_kind,
+        source_idx: h.source_idx,
     }
 }
 
@@ -1283,6 +1337,10 @@ priv fn merge_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
                 if h.end_tick > out[last].end_tick { out[last].end_tick = h.end_tick }
                 out[last].focus = merge_focus(out[last].focus, h.focus)
                 out[last].triggers = combine_triggers(out[last].triggers.view_of(), h.triggers.view_of())
+                if !same_event_id(out[last], h) {
+                    out[last].source_kind = 0u8
+                    out[last].source_idx = 0u64
+                }
             } else {
                 out.push(h.clone_hit())
             }
