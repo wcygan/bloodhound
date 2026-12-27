@@ -244,8 +244,145 @@ pub fn WorkerSpan.trace_heap(sp: WorkerSpan) -> TraceHeap {
     TraceHeap { heap_allocs: sp.heap_allocs, heap_bytes: sp.heap_bytes }
 }
 
+/// Maximum number of custom numeric counters allowed on a single `TraceEvent`.
+pub const MAX_TRACE_COUNTERS: u64 = 16
+
+/// Maximum UTF-8/ASCII byte length of a custom `TraceEvent` counter key.
+pub const MAX_TRACE_COUNTER_KEY_LEN: u64 = 31
+
+/// Validation error returned when adding a custom numeric counter to `TraceCounters`.
+@derive(Copy, Eq, Show)
+pub enum TraceCounterError {
+    EmptyKey
+    KeyTooLong
+    InvalidKeyChar
+    ReservedKey
+    DuplicateKey
+    Full
+}
+
+/// One validated fixed-key numeric counter (`[A-Za-z0-9_]{1,31}` -> `u64`).
+/// Stored inline with zero heap allocations.
+@derive(Copy, Eq)
+pub struct TraceCounter {
+    priv key: [u8; 31]
+    priv key_len: u8
+    pub value: u64
+}
+
+priv fn TraceCounter.empty() -> TraceCounter {
+    TraceCounter { key: [0; 31], key_len: 0, value: 0 }
+}
+
+priv fn is_valid_counter_key_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn validate_counter_key(key: str) fails { TraceCounterError } {
+    let n = key.len()
+    if n == 0 { fail .EmptyKey }
+    if n > MAX_TRACE_COUNTER_KEY_LEN { fail .KeyTooLong }
+    for i in 0..n {
+        if !is_valid_counter_key_byte(key.byte(i)) { fail .InvalidKeyChar }
+    }
+    if key == "heap_allocs" || key == "heap_bytes" { fail .ReservedKey }
+}
+
+priv fn counter_key_matches(c: TraceCounter, key: str) -> bool {
+    let n = key.len()
+    if c.key_len.to_u64() != n { return false }
+    for i in 0..n {
+        if c.key[i] != key.byte(i) { return false }
+    }
+    true
+}
+
+priv fn make_trace_counter(key: str, value: u64) -> TraceCounter {
+    let c = TraceCounter.empty()
+    let n = key.len()
+    for i in 0..n {
+        c.key[i] = key.byte(i)
+    }
+    c.key_len = n.to_u8()
+    c.value = value
+    c
+}
+
+/// Bounded collection of unique, validated numeric counters merged into
+/// a generic `TraceEvent`'s single JSON `"args"` object.
+///
+/// Stored behind a `Vec<TraceCounter>` (24 bytes inline) so ordinary events
+/// with no counters pay zero heap allocations and stay compact.
+///
+/// By construction:
+/// - At most `MAX_TRACE_COUNTERS` (16) entries.
+/// - Keys match `[A-Za-z0-9_]{1,31}` (JSON-safe without escaping, no paths/spaces).
+/// - Keys `"heap_allocs"` and `"heap_bytes"` are rejected so merging with `TraceHeap` never collides.
+/// - Duplicate keys are rejected.
+/// - Zero values remain explicitly present in the trace JSON; absence means not inserted.
+@derive(Eq)
+pub struct TraceCounters {
+    priv items: Vec<TraceCounter>
+}
+
+pub fn TraceCounters.empty() -> TraceCounters {
+    TraceCounters { items: Vec.new() }
+}
+
+pub fn TraceCounters.len(cs: TraceCounters) -> u64 {
+    cs.items.len()
+}
+
+pub fn TraceCounters.is_empty(cs: TraceCounters) -> bool {
+    cs.items.is_empty()
+}
+
+pub fn TraceCounters.contains(cs: TraceCounters, key: str) -> bool {
+    for i in 0..cs.items.len() {
+        if counter_key_matches(cs.items[i], key) { return true }
+    }
+    false
+}
+
+pub fn TraceCounters.get(cs: TraceCounters, key: str) -> Option<u64> {
+    for i in 0..cs.items.len() {
+        if counter_key_matches(cs.items[i], key) { return .Some(cs.items[i].value) }
+    }
+    .None
+}
+
+/// Validate and append `(key, value)` to `cs`.
+/// Fails on empty/overlong/invalid keys, reserved heap keys, duplicate keys, or when full.
+pub fn TraceCounters.push(mut cs: TraceCounters, key: str, value: u64) fails { TraceCounterError } {
+    validate_counter_key(key)?
+    let n = cs.items.len()
+    for i in 0..n {
+        if counter_key_matches(cs.items[i], key) { fail .DuplicateKey }
+    }
+    if n >= MAX_TRACE_COUNTERS { fail .Full }
+    cs.items.push(make_trace_counter(key, value))
+}
+
+/// Build a validated `TraceCounters` from `(key, value)` pairs.
+pub fn TraceCounters.from_pairs(pairs: [(str, u64)]) -> TraceCounters fails { TraceCounterError } {
+    let cap = if pairs.len() < MAX_TRACE_COUNTERS { pairs.len() } else { MAX_TRACE_COUNTERS }
+    let cs = TraceCounters { items: Vec.with_capacity(cap) }
+    for i in 0..pairs.len() {
+        cs.push(pairs[i].0, pairs[i].1)?
+    }
+    cs
+}
+
+priv fn TraceCounters.encoded_bytes_upper_bound(cs: TraceCounters) -> u64 {
+    let total: u64 = 0
+    for i in 0..cs.items.len() {
+        total += cs.items[i].key_len.to_u64() + 24
+    }
+    total
+}
+
 /// Generic Chrome Trace complete (`"X"`) event for CLI/C ABI traces.
-/// Never store file paths, demo names, player names, or SteamIDs in `name` or `cat`.
+/// Never store file paths, demo names, player names, or SteamIDs in `name`, `cat`, or counter keys.
 pub struct TraceEvent {
     pub name: str
     pub cat: str
@@ -254,6 +391,8 @@ pub struct TraceEvent {
     pub dur_ns: u64
     /// Leave absent for unmeasured events. For a segment use .Some(sp.trace_heap()).
     pub heap: Option<TraceHeap> = .None
+    /// Optional bounded numeric counters merged into the event's single `"args"` object.
+    pub counters: TraceCounters = TraceCounters.empty()
 }
 
 // ── Zero-alloc JSON encoding into caller-owned `std.bytes.Bytes` ────────
@@ -463,9 +602,25 @@ priv fn push_heap_fields(mut b: std.bytes.Bytes, heap: TraceHeap) {
     b.push_u64(heap.heap_bytes)
 }
 
+priv fn push_counter_fields(mut b: std.bytes.Bytes, counters: TraceCounters, lead_comma: bool) {
+    let n = counters.items.len()
+    for i in 0..n {
+        if i > 0 || lead_comma { b.push_byte(',') }
+        let c = counters.items[i]
+        b.push_byte('"')
+        let klen = c.key_len.to_u64()
+        for k in 0..klen {
+            b.push_byte(c.key[k])
+        }
+        b.push_str("\":")
+        b.push_u64(c.value)
+    }
+}
+
 priv fn push_complete_event(
     mut b: std.bytes.Bytes, name: str, cat: str, tid: u32,
     rel_start_ns: u64, dur_ns: u64, heap: Option<TraceHeap>,
+    counters: TraceCounters,
 ) {
     b.push_str(",{\"name\":")
     push_json_str(mut b, name)
@@ -477,9 +632,18 @@ priv fn push_complete_event(
     push_us_from_ns(mut b, rel_start_ns)
     b.push_str(",\"dur\":")
     push_us_from_ns(mut b, dur_ns)
-    if heap is .Some(h) {
+    let has_heap = heap is .Some(_)
+    let has_counters = !counters.is_empty()
+    if has_heap || has_counters {
         b.push_str(",\"args\":{")
-        push_heap_fields(mut b, h)
+        let need_comma = false
+        if heap is .Some(h) {
+            push_heap_fields(mut b, h)
+            need_comma = true
+        }
+        if has_counters {
+            push_counter_fields(mut b, counters, need_comma)
+        }
         b.push_byte('}')
     }
     b.push_byte('}')
@@ -523,29 +687,30 @@ pub fn encode_chrome_trace_parse(
         push_meta_thread(mut b, (w + 1).to_u32(), "worker ${w}")
     }
 
+    let no_counters = TraceCounters.empty()
     if profile.prep_ns > 0 {
         let rel = if prep_start_ns >= t0_ns { prep_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "prep", "phase", 0, rel, profile.prep_ns, .None)
+        push_complete_event(mut b, "prep", "phase", 0, rel, profile.prep_ns, .None, no_counters)
     }
     if profile.keyframe_scan_ns > 0 {
         let rel = if scan_start_ns >= t0_ns { scan_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "keyframe_scan", "phase", 0, rel, profile.keyframe_scan_ns, .None)
+        push_complete_event(mut b, "keyframe_scan", "phase", 0, rel, profile.keyframe_scan_ns, .None, no_counters)
     }
     if profile.parse_ns > 0 {
         let rel = if parse_start_ns >= t0_ns { parse_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "parse", "phase", 0, rel, profile.parse_ns, .None)
+        push_complete_event(mut b, "parse", "phase", 0, rel, profile.parse_ns, .None, no_counters)
     }
     if profile.merge_ns > 0 {
         let rel = if merge_start_ns >= t0_ns { merge_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "merge", "phase", 0, rel, profile.merge_ns, .None)
+        push_complete_event(mut b, "merge", "phase", 0, rel, profile.merge_ns, .None, no_counters)
     }
     if profile.stats_ns > 0 {
         let rel = if stats_start_ns >= t0_ns { stats_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "stats", "phase", 0, rel, profile.stats_ns, .None)
+        push_complete_event(mut b, "stats", "phase", 0, rel, profile.stats_ns, .None, no_counters)
     }
     if profile.l2_ns > 0 {
         let rel = if stats_start_ns >= t0_ns { (stats_start_ns - t0_ns) + profile.stats_ns } else { 0 }
-        push_complete_event(mut b, "l2", "phase", 0, rel, profile.l2_ns, .None)
+        push_complete_event(mut b, "l2", "phase", 0, rel, profile.l2_ns, .None, no_counters)
     }
 
     for i in 0..spans.len() {
@@ -586,6 +751,10 @@ pub fn encode_chrome_trace_events(
     let capacity = 512 + events.len() * 144
     for ev in events {
         if ev.heap is .Some(_) { capacity += 80 }
+        if !ev.counters.is_empty() {
+            if ev.heap is .None { capacity += 12 }
+            capacity += ev.counters.encoded_bytes_upper_bound()
+        }
     }
     let b = std.bytes.Bytes.with_capacity(capacity)
     b.push_str("{\"traceEvents\":[")
@@ -600,7 +769,7 @@ pub fn encode_chrome_trace_events(
     for i in 0..events.len() {
         let ev = events[i]
         let rel = if ev.start_ns >= t0_ns { ev.start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, ev.name, ev.cat, ev.tid, rel, ev.dur_ns, ev.heap)
+        push_complete_event(mut b, ev.name, ev.cat, ev.tid, rel, ev.dur_ns, ev.heap, ev.counters)
     }
     b.push_str("],\"displayTimeUnit\":\"ms\"}")
     std.bytes.Bytes.into_str_lossy(move b)

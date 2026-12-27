@@ -9,6 +9,20 @@ namespace bloodhound.stats
 const DEFAULT_TICKRATE: f32 = 64.0
 const MAX_CLUTCH: u64 = 5
 
+/// Inclusive tick interval `[start_tick, end_tick]` selecting eligible events.
+@derive(Copy, Eq)
+pub struct TickInterval {
+    pub start_tick: i32
+    pub end_tick: i32
+}
+
+/// Output of `player_stats_selected` computed in a single trade-pairing pass.
+/// `trade_pairs` holds `(death_idx, revenge_idx)` pairs in original `kills` indices.
+pub struct SelectedPlayerStats {
+    pub players: Vec<PlayerStats>
+    pub trade_pairs: Vec<(u64, u64)>
+}
+
 pub struct PlayerStats {
     pub steamid: u64
     pub name: str
@@ -155,6 +169,58 @@ priv fn is_utility_weapon(w: str) -> bool {
         || w.contains("incendiary")
 }
 
+priv fn normalize_intervals(intervals: [TickInterval]) -> Vec<(i32, i32)> {
+    let valid: Vec<(i32, i32)> = Vec.with_capacity(intervals.len())
+    for i in 0..intervals.len() {
+        let iv = intervals[i]
+        if iv.start_tick <= iv.end_tick {
+            valid.push((iv.start_tick, iv.end_tick))
+        }
+    }
+    if valid.len() <= 1 { return move valid }
+    let sorted = for i in 1..valid.len() {
+        let prev = valid[i - 1]
+        let cur = valid[i]
+        if cur.0 < prev.0 || (cur.0 == prev.0 && cur.1 < prev.1) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !sorted {
+        valid.sort_by { a, b =>
+            if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) }
+        }
+    }
+    let merged: Vec<(i32, i32)> = Vec.with_capacity(valid.len())
+    let cur_lo = valid[0].0
+    let cur_hi = valid[0].1
+    for i in 1..valid.len() {
+        let next = valid[i]
+        if next.0.to_i64() <= cur_hi.to_i64() + 1 {
+            if next.1 > cur_hi { cur_hi = next.1 }
+        } else {
+            merged.push((cur_lo, cur_hi))
+            cur_lo = next.0
+            cur_hi = next.1
+        }
+    }
+    merged.push((cur_lo, cur_hi))
+    move merged
+}
+
+// `merged` holds non-empty, sorted, disjoint inclusive (start, end) pairs.
+priv fn event_selected(tick: i32, has_intervals: bool, merged: [(i32, i32)]) -> bool {
+    if !has_intervals { return true }
+    let lo: u64 = 0
+    let hi = merged.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if merged[mid].0 <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && tick <= merged[lo - 1].1
+}
+
 /// Compute per-player match statistics with exact awpy 3.7.0 parity.
 pub fn player_stats(
     kills: [bloodhound.datasets.Kill],
@@ -166,6 +232,76 @@ pub fn player_stats(
     exclude_knife_rounds: bool,
     tickrate_in: f32,
 ) -> Vec<PlayerStats> {
+    let empty: [(i32, i32)] = []
+    let res = compute_player_stats_core(
+        kills, damages, blinds, shots, rounds,
+        trade_window, exclude_knife_rounds, tickrate_in,
+        false, empty, true,
+    )
+    move res.players
+}
+
+/// Compute per-player statistics over eligible events and return source-index
+/// trade pairs from the same pairing pass.
+///
+/// `live_intervals`:
+/// - `.None`: no extra tick interval restriction (round freeze windows and
+///   `exclude_knife_rounds` still apply before trade pairing).
+/// - `.Some([])`: explicitly empty selection; returns empty stats and trade pairs.
+/// - `.Some(intervals)`: includes only events whose tick falls in at least one
+///   inclusive `[start_tick, end_tick]` interval. Inverted intervals are empty.
+///
+/// Eligibility is applied before trade pairing, preserving
+/// `(tick, original_index)` order, strict `revenge_tick > death_tick`,
+/// inclusive `trade_window`, single-use revenge semantics, and original `kills`
+/// row indices.
+pub fn player_stats_selected(
+    kills: [bloodhound.datasets.Kill],
+    damages: [bloodhound.datasets.Damage],
+    blinds: [bloodhound.datasets.Blind],
+    shots: [bloodhound.datasets.Shot],
+    rounds: [bloodhound.datasets.Round],
+    trade_window: i32,
+    exclude_knife_rounds: bool,
+    tickrate_in: f32,
+    live_intervals: Option<[TickInterval]>,
+) -> SelectedPlayerStats {
+    match live_intervals {
+        .None => {
+            let empty: [(i32, i32)] = []
+            compute_player_stats_core(
+                kills, damages, blinds, shots, rounds,
+                trade_window, exclude_knife_rounds, tickrate_in,
+                false, empty, false,
+            )
+        }
+        .Some(raw) => {
+            let merged = normalize_intervals(raw)
+            if merged.is_empty() {
+                return SelectedPlayerStats { players: [], trade_pairs: [] }
+            }
+            compute_player_stats_core(
+                kills, damages, blinds, shots, rounds,
+                trade_window, exclude_knife_rounds, tickrate_in,
+                true, merged.view_of(), false,
+            )
+        }
+    }
+}
+
+priv fn compute_player_stats_core(
+    kills: [bloodhound.datasets.Kill],
+    damages: [bloodhound.datasets.Damage],
+    blinds: [bloodhound.datasets.Blind],
+    shots: [bloodhound.datasets.Shot],
+    rounds: [bloodhound.datasets.Round],
+    trade_window: i32,
+    exclude_knife_rounds: bool,
+    tickrate_in: f32,
+    has_intervals: bool,
+    intervals: [(i32, i32)],
+    pair_before_filter: bool,
+) -> SelectedPlayerStats {
     let tr = valid_tickrate(tickrate_in)
     let tr64 = tr.to_f64()
     let total_rounds = rounds.len()
@@ -189,11 +325,22 @@ pub fn player_stats(
     let sview = starts.view_of()
     let wview = windows.view_of()
 
-    let (order, tpairs) = bloodhound.datasets.ordered_trades(kills, trade_window)
+    let (order, tpairs) = if pair_before_filter {
+        bloodhound.datasets.ordered_trades(kills, trade_window)
+    } else {
+        let eligible: Vec<u64> = Vec.with_capacity(kills.len())
+        for ki in 0..kills.len() {
+            let tick = kills[ki].tick
+            if !event_selected(tick, has_intervals, intervals) { continue }
+            if round_of(tick, sview, wview) is .Some(r) && !is_knife[r] {
+                eligible.push(ki)
+            }
+        }
+        bloodhound.datasets.ordered_trades_selected(kills, eligible.view_of(), trade_window)
+    }
 
     // Trade flags
-    let victim_traded: Vec<bool> = Vec.with_capacity(kills.len())
-    for _ in 0..kills.len() { victim_traded.push(false) }
+    let victim_traded: Vec<bool> = Vec.filled(kills.len(), false)
     for i in 0..tpairs.len() {
         victim_traded[tpairs[i].0] = true
     }
@@ -202,6 +349,7 @@ pub fn player_stats(
     let blinds_by_victim: Map<u64, Vec<(u64, u64)>> = Map.new()
     for bi in 0..blinds.len() {
         let b = blinds[bi]
+        if !event_selected(b.tick, has_intervals, intervals) { continue }
         if b.victim_steamid is .Some(vsid)
             && std.f32.is_finite(b.duration)
             && b.duration > 0.0
@@ -332,6 +480,7 @@ pub fn player_stats(
     let victim_hp: Map<(u64, u64), i32> = Map.new()
     for di in 0..damages.len() {
         let d = damages[di]
+        if !event_selected(d.tick, has_intervals, intervals) { continue }
         let .Some(r) = round_of(d.tick, sview, wview) else { continue }
         if is_knife[r] { continue }
         let before: i32 = match d.victim_steamid {
@@ -354,6 +503,7 @@ pub fn player_stats(
     // 3. Flashes thrown & enemies flashed
     for si in 0..shots.len() {
         let s = shots[si]
+        if !event_selected(s.tick, has_intervals, intervals) { continue }
         if s.weapon.contains("flashbang") {
             if round_of(s.tick, sview, wview) is .Some(r) && !is_knife[r] {
                 if s.steamid is .Some(th) {
@@ -366,6 +516,7 @@ pub fn player_stats(
     }
     for bi in 0..blinds.len() {
         let b = blinds[bi]
+        if !event_selected(b.tick, has_intervals, intervals) { continue }
         if round_of(b.tick, sview, wview) is .Some(r) && !is_knife[r] {
             if is_confirmed_enemy(b.attacker_side, b.victim_side) {
                 if b.attacker_steamid is .Some(att) {
@@ -382,11 +533,13 @@ pub fn player_stats(
     compute_clutches(
         kills, damages, blinds, shots, rounds,
         sview, wview, is_knife.view_of(), order.view_of(),
+        has_intervals, intervals,
         mut accs, mut idx_map,
     )
 
     // 5. Collapse accumulators into PlayerStats
-    collapse_player_stats(accs, total_rounds - knife_count)
+    let players = collapse_player_stats(accs, total_rounds - knife_count)
+    SelectedPlayerStats { players, trade_pairs: tpairs }
 }
 
 priv struct RoundClutchData {
@@ -420,6 +573,8 @@ priv fn compute_clutches(
     wview: [(i32, i32)],
     is_knife: [bool],
     order: [u64],
+    has_intervals: bool,
+    intervals: [(i32, i32)],
     mut accs: Vec<Acc>,
     mut idx_map: Map<u64, u64>,
 ) {
@@ -433,6 +588,7 @@ priv fn compute_clutches(
 
     for i in 0..kills.len() {
         let k = kills[i]
+        if !event_selected(k.tick, has_intervals, intervals) { continue }
         if round_of(k.tick, sview, wview) is .Some(r) {
             record_obs(mut rdata, r, k.attacker_steamid, k.attacker_side)
             record_obs(mut rdata, r, k.victim_steamid, k.victim_side)
@@ -441,6 +597,7 @@ priv fn compute_clutches(
     }
     for i in 0..damages.len() {
         let d = damages[i]
+        if !event_selected(d.tick, has_intervals, intervals) { continue }
         if round_of(d.tick, sview, wview) is .Some(r) {
             record_obs(mut rdata, r, d.attacker_steamid, d.attacker_side)
             record_obs(mut rdata, r, d.victim_steamid, d.victim_side)
@@ -448,6 +605,7 @@ priv fn compute_clutches(
     }
     for i in 0..blinds.len() {
         let b = blinds[i]
+        if !event_selected(b.tick, has_intervals, intervals) { continue }
         if round_of(b.tick, sview, wview) is .Some(r) {
             record_obs(mut rdata, r, b.attacker_steamid, b.attacker_side)
             record_obs(mut rdata, r, b.victim_steamid, b.victim_side)
@@ -455,6 +613,7 @@ priv fn compute_clutches(
     }
     for i in 0..shots.len() {
         let s = shots[i]
+        if !event_selected(s.tick, has_intervals, intervals) { continue }
         if round_of(s.tick, sview, wview) is .Some(r) {
             record_obs(mut rdata, r, s.steamid, s.side)
         }

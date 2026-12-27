@@ -1,0 +1,26 @@
+namespace cli
+
+// The driver installs this entry point only in a temporary source tree.
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let paths = std.os.args()
+        if paths.is_empty() { return 2 }
+        let opt = bloodhound.batch.BatchOptions.default()
+        opt.window_size = 6
+        let cache = bloodhound.batch.SchemaCache.new()
+        let start = std.perf.now_ns()
+        let (items, profile, schema) = bloodhound.batch.parse_batch_profiled(paths.view_of(), opt, mut cache)
+        let wall = std.perf.now_ns() - start
+        let bytes = 0u64
+        let snapshots = 0u64
+        let kills = 0u64
+        for i in 0..items.len() {
+            let .Ok(m) = items[i].result else { return 1 }
+            snapshots += m.snapshots.len()
+            kills += m.kills.len()
+            bytes += items[i].bytes
+        }
+        std.sys.Stdio.write_out("total $wall ${items.len()} $bytes $snapshots $kills ${schema.schema_cache_hits} ${schema.schema_cache_misses} ${profile.prep_ns} ${profile.parse_ns} ${profile.merge_ns}\n")?
+        0
+    }
+}

@@ -198,6 +198,124 @@ python3 -B bench/worker_costs.py "$lab/jobs-1" "$lab/jobs-18" \
   --stats-ms "$(awk '$2 == "stats" { print $4 }' "$lab/cold.tsv")"
 ```
 
+## Contention-aware batch regression gates (macOS)
+
+[waves.py](waves.py) builds two temporary Git archives with the same
+[benchmark client](waves.blood), `--opt 3 --lto thin` and no PGO, leaving
+production sources and your checkout untouched. Both instrumented wave
+diagnostics and uninstrumented release throughput comparisons share the same
+client, pair alternation, warmup exclusion and validation rules.
+
+**Platform support:** `waves.py` requires macOS (Darwin) because per-wave
+counters read `proc_pid_rusage` (`rusage_info_v4`) and whole-process summaries
+read `getrusage(RUSAGE_CHILDREN)`. On Linux, use `compare.py` with
+`/usr/bin/time -v` and `perf stat` instead. Keep logs and reports free of file
+paths, hostnames, usernames and player identifiers; `waves.py` and
+`wave_report.py` omit all of them by design.
+
+**CPU stress is strictly opt-in:** `--load 0` is the default. Only pass
+`--load N` on a machine where controlled CPU contention is acceptable.
+
+### Short local check (no CPU stress)
+
+Run an uninstrumented throughput comparison first (no `lib/batch.blood`
+patching, no handshake overhead) and an instrumented wave check with zero
+competing processes.
+
+```sh
+lab=$(mktemp -d)
+# 1. Uninstrumented release throughput comparison (resident subset)
+python3 -B bench/waves.py "$BASE" "$CAND" "$FIX" "$lab/throughput.jsonl" \
+  --uninstrumented --pairs 5 --workers 18 --subset 12 --count 188
+python3 -B bench/wave_report.py "$lab/throughput.jsonl"
+
+# 2. Instrumented per-wave check (no competing load)
+python3 -B bench/waves.py "$BASE" "$CAND" "$FIX" "$lab/waves-quiet.jsonl" \
+  --pairs 5 --workers 18 --subset 12 --count 188
+python3 -B bench/wave_report.py "$lab/waves-quiet.jsonl"
+```
+
+### Extended controlled-load experiment
+
+Start with a same-binary control (`$CAND` against `$CAND`) to calibrate noise
+bounds for your machine, then run alternating baseline/candidate pairs under
+opt-in CPU load. Run a resident cycled subset and the full (partly resident)
+corpus as separate series and pass both logs to `wave_report.py` so they are
+grouped separately.
+
+```sh
+lab=$(mktemp -d)
+# 1. Same-binary control and threshold calibration (opt-in load)
+python3 -B bench/waves.py "$CAND" "$CAND" "$FIX" "$lab/control.jsonl" \
+  --pairs 5 --workers 18 --subset 12 --count 188 --load 8
+python3 -B bench/wave_report.py --calibrate "$lab/control.jsonl"
+
+# 2. Resident cycled subset under steady and toggled opt-in load
+python3 -B bench/waves.py "$BASE" "$CAND" "$FIX" "$lab/resident-step.jsonl" \
+  --pairs 5 --workers 18 --subset 12 --count 188 --load 12 --period 4
+
+# 3. Full corpus (typically partly resident; preparation dominates page-ins)
+python3 -B bench/waves.py "$BASE" "$CAND" "$FIX" "$lab/full-fixed.jsonl" \
+  --pairs 5 --workers 18 --load 8
+
+# 4. Combined report (separates resident and partly-resident series; --json for CI)
+python3 -B bench/wave_report.py \
+  "$lab/resident-step.jsonl" "$lab/full-fixed.jsonl"
+```
+
+`--uninstrumented` skips `lib/batch.blood` instrumentation entirely and measures
+only the whole-batch `total` line plus process CPU/page-ins; it does not allow
+`--period` because toggling load requires wave boundaries. Without
+`--uninstrumented`, the driver inserts temporary boundaries in
+`parse_batch_profiled` only inside the temporary archive. Pair zero is warmup
+and is excluded by the report. Later pairs alternate revision order. Every run
+must match the input byte and file counts, snapshot and kill totals, schema hit
+and miss counts, workers and load schedule. Competitors (`--load`) are killed on
+exit and have a 1,400-second time limit.
+
+Each JSON line records `mode` (`instrumented` or `uninstrumented`),
+`load_schedule`, `window_size`, `platform` (`system`, `release`, `machine`
+only), revision SHA, side (0 baseline, 1 candidate), outer process counters,
+timed batch call counters and (when instrumented) per-wave phase deltas for
+map, prepare, decode, merge, deliver and unmap. Batch wall time minus phase
+times is stored as `unmeasured_ns`. All times are nanoseconds.
+
+### Validation, buckets and decision outcomes
+
+`wave_report.py` validates complete wave series (rejecting zero-wave,
+truncated, extra, out-of-order, mixed-mode and missing-phase records), checks
+both slowdown directions (`candidate_slower` and `baseline_slower`), separates
+resident and partly-resident series, and classifies every decode wave pair into
+one of three visible buckets:
+
+- **Low-page-in core-matched** (`max(pageins) <= --max-resident-pageins`,
+  effective cores within `--core-tolerance`).
+- **Low-page-in core-shifted** (low page-ins, effective cores outside
+  tolerance). Because internal waits also reduce `CPU / wall`, slowdowns here
+  are **never discarded** solely on the effective-core ratio.
+- **High-page-in residency bucket** (`max(pageins) > --max-resident-pageins`).
+  Residency stalls stay visible in their own bucket and are never silently
+  dropped.
+
+Default thresholds are exploratory starting points from #76/#79 (`--gap-threshold
+0.25`, `--cpu-gap-threshold 0.10`, `--core-tolerance 0.05`,
+`--max-resident-pageins 2`, `--min-comparable-pairs 5`, `--batch-gap-threshold
+0.10`). Recalibrate them against same-binary control runs with `--calibrate`.
+Every report emits one of three outcomes (text or `--json`, `schema_version: 1`,
+shared with `wcygan/deadeye#13` and `wcygan/deadeye#14`):
+
+- **`PASS`**: no wall or CPU gaps exceed thresholds, no unresolved high-page-in
+  residency gaps occurred, and at least `--min-comparable-pairs` comparable
+  observations were collected.
+- **`INVESTIGATE`**: a low-page-in wall gap occurred in either direction (even
+  if effective cores dropped, to avoid hiding internal waits), a low-page-in
+  CPU-work increase exceeded threshold, or a resident uninstrumented batch gap
+  exceeded `--batch-gap-threshold`.
+- **`INCONCLUSIVE`**: no qualifying low-page-in regression fired, but comparable
+  sample count fell below `--min-comparable-pairs`, high-page-in residency gaps
+  occurred, or a partly-resident series showed batch-level gaps requiring a
+  resident rerun.
+
 ## Test the harness
 
 ```sh

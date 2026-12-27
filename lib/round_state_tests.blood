@@ -681,3 +681,15 @@ test "post-result switches cannot change the live roster or discard exit events"
         assert m.kills[2].victim_side == .Some(T) && m.damages[0].victim_side == .Some(T)
     }
 }
+
+test "terminal freeze surrender never emits RoundPhase.Live" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(surrender_round(17, CT))
+    push_snap(mut m.snapshots, 1100, 20, 2, 100, 0, 800, 0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    assert !tl.intervals.is_empty()
+    assert tl.intervals[0].phase == bloodhound.round_state.RoundPhase.Freeze
+    for iv in tl.intervals.view_of() {
+        assert iv.phase != bloodhound.round_state.RoundPhase.Live
+    }
+}
