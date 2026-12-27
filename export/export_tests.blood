@@ -722,3 +722,169 @@ test "extended dispatch helpers cover every ExtDataset without changing all_data
         let _ = try std.r#test.TempDir.close(move tmp)
     }
 }
+
+priv fn assert_ipc_roundtrip(raw: Vec<u8>, expected_schema: arrow.Schema, expected_rows: u64) {
+    let .Ok((got_schema, batches)) = try arrow.read_file(raw.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(got_schema == expected_schema)
+    assert(batches.len() == 1u64)
+    assert(batches[0u64].num_rows() == expected_rows)
+}
+
+test "Tier 1 telemetry streams round-trip through Arrow IPC without changing all_datasets" {
+    assert(all_datasets().len() == 15u64)
+    let t1 = all_tier1_datasets()
+    assert(t1.len() == 10u64)
+    for i in 0u64..10u64 {
+        assert(Tier1Dataset.from_name(t1[i].name()) == .Some(t1[i]))
+        assert(t1[i].to_mask_bits() != 0u32)
+        assert((t1[i].to_mask_bits() & bloodhound.datasets.DS_ALL) == 0u32)
+    }
+    assert(Tier1Dataset.from_name("rounds").is_none())
+
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+
+    let occs: Vec<bloodhound.datasets.DynamicOccluderEvent> = [bloodhound.datasets.DynamicOccluderEvent {
+        tick: 100, entity_id: 10, entity_serial: 2u32, class_kind: bloodhound.datasets.OCCLUDER_DOOR,
+        pos: [1.0, 2.0, 3.0], angles: [0.0, 90.0, 0.0], state_bits: 1u32, health: 100,
+        c4_blow_time: 0.0, c4_defuse_countdown: 0.0, c4_being_defused: false,
+    }]
+    let .Ok(b_occ) = try encode_dynamic_occluders_ipc(occs.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_occ, dynamic_occluders_schema(), 1u64)
+    assert(!encode_dynamic_occluders_jsonl(occs.view_of()).is_empty())
+
+    let vox: Vec<bloodhound.datasets.SmokeVoxelFrame> = [bloodhound.datasets.SmokeVoxelFrame {
+        tick: 200, entity_id: 20, entity_serial: 3u32, voxel_update: 1, random_seed: 7,
+        detonation_pos: [10.0, 20.0, 30.0], rle_voxels: [10u8, 0u8, 5u8, 1u8],
+    }]
+    let .Ok(b_vox) = try encode_smoke_voxels_ipc(vox.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_vox, smoke_voxels_schema(), 1u64)
+
+    let gphys: Vec<bloodhound.datasets.GrenadePhysicsSample> = [bloodhound.datasets.GrenadePhysicsSample {
+        tick: 250, entity_id: 30, entity_serial: 4u32, grenade_type: 1u8,
+        pos: [1.0, 2.0, 3.0], vel: [10.0, 20.0, 30.0],
+        last_hit_normal: [0.0, 0.0, 1.0], spin: [0.5, 0.5, 0.0],
+        ticks_at_zero_vel: 0, time_to_detonate: 1.5, opponents_hit: 2,
+    }]
+    let .Ok(b_gp) = try encode_grenade_physics_ipc(gphys.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_gp, grenade_physics_schema(), 1u64)
+
+    let infs: Vec<bloodhound.datasets.InfernoDetailFrame> = [bloodhound.datasets.InfernoDetailFrame {
+        tick: 300, entity_id: 40, entity_serial: 5u32,
+        burn_normals: [0.0, 0.0, 1.0], extent_min: [-50.0, -50.0, 0.0], extent_max: [50.0, 50.0, 16.0],
+        fire_lifetime: 7.0, spread_count: 10, created_in_smoke: false,
+    }]
+    let .Ok(b_inf) = try encode_inferno_details_ipc(infs.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_inf, inferno_details_schema(), 1u64)
+
+    let voice = bloodhound.voice.VoiceIndex.empty()
+    voice.codec = "steam"; voice.has_init = true; voice.has_voice = true
+    voice.blob.push(0xAAu8); voice.blob.push(0xBBu8)
+    voice.packets.push(bloodhound.voice.VoicePacket {
+        tick: 350, xuid: 76561198000000001u64, client: 1,
+        steamid: .Some(76561198000000001u64), player_name: .Some("alice"), side: .Some("ct"),
+        format: 2u8, sample_rate: 48000u32, sample_offset: 0u32, section_number: 1u32,
+        sequence_bytes: 2, blob_offset: 0u64, blob_len: 2u32, packet_offsets: [0u32],
+        proximity: false, audible_mask: 1,
+    })
+    let .Ok(b_vp) = try encode_voice_packets_ipc(voice, opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_vp, voice_packets_schema(), 1u64)
+
+    let fbs: Vec<bloodhound.datasets.FireBulletEvent> = [bloodhound.datasets.FireBulletEvent {
+        tick: 400, player_slot: 1, weapon_id: 7, seed: 9u32,
+        origin: [0.0, 0.0, 64.0], angles: [0.0, 45.0, 0.0], aim_punch: [0.0, 0.0, 0.0],
+        attack_tick_frac: 0.25, render_tick_frac: 0.5,
+    }]
+    let .Ok(b_fb) = try encode_fire_bullets_ipc(fbs.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_fb, fire_bullets_schema(), 1u64)
+
+    let bhs: Vec<bloodhound.datasets.BulletHitEvent> = [bloodhound.datasets.BulletHitEvent {
+        tick: 400, attacker: 1, victim: 2, pos: [100.0, 100.0, 64.0],
+        penetrated: 0, thrusmoke: false, hitgroup: 1,
+    }]
+    let .Ok(b_bh) = try encode_bullet_hits_ipc(bhs.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_bh, bullet_hits_schema(), 1u64)
+
+    let pings: Vec<bloodhound.datasets.PingEvent> = [bloodhound.datasets.PingEvent {
+        tick: 410, entity_id: .Some(1), steamid: .Some(76561198000000001u64),
+        name: .Some("alice"), ping: 22, loss: 0,
+    }]
+    let .Ok(b_pg) = try encode_player_pings_ipc(pings.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_pg, player_pings_schema(), 1u64)
+
+    let radios: Vec<bloodhound.datasets.RadioEvent> = [bloodhound.datasets.RadioEvent {
+        tick: 420, entity_id: .Some(1), steamid: .Some(76561198000000001u64),
+        name: .Some("alice"), msg: "Go A", slot: 1,
+    }]
+    let .Ok(b_rd) = try encode_player_radios_ipc(radios.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_rd, player_radios_schema(), 1u64)
+
+    let cp = bloodhound.datasets.CustomPropTable.empty()
+    cp.prop_names.push("hp"); cp.prop_kinds.push(bloodhound.datasets.PROP_KIND_INT)
+    cp.prop_names.push("tag"); cp.prop_kinds.push(bloodhound.datasets.PROP_KIND_STR)
+    cp.prop_names.push("pos"); cp.prop_kinds.push(bloodhound.datasets.PROP_KIND_VEC3)
+    cp.push_value(100, 1, 10u32, 0u16, .Int(85i64))
+    cp.push_value(100, 1, 10u32, 1u16, .Str("ok"))
+    cp.push_value(100, 1, 10u32, 2u16, .Vec3([1.0, 2.0, 3.0]))
+    let .Ok(b_cp) = try encode_custom_props_ipc(cp, opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_cp, custom_props_schema(), 3u64)
+}
+
+test "Tier 2-4 analytics tables round-trip through Arrow IPC" {
+    let (m, _, _) = sample_match()
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Ok(b_rsi) = try encode_round_state_intervals_ipc(tl.intervals.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_rsi, round_state_intervals_schema(), tl.intervals.len())
+    let .Ok(b_cl) = try encode_clutches_ipc(tl.clutches.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_cl, clutches_schema(), tl.clutches.len())
+
+    let cg = bloodhound.credit_graph.build_credit_graph(m, tl, bloodhound.credit_graph.KillCreditOptions.default())
+    let .Ok(b_kc) = try encode_kill_credits_ipc(cg.kills.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_kc, kill_credits_schema(), cg.kills.len())
+    let .Ok(b_dr) = try encode_death_responses_ipc(cg.death_responses.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_dr, death_responses_schema(), cg.death_responses.len())
+
+    let econ = bloodhound.economy.build_round_buy_states(m)
+    let .Ok(b_rb) = try encode_round_buys_ipc(econ.players.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_rb, round_buys_schema(), econ.players.len())
+    let .Ok(b_tb) = try encode_team_round_buys_ipc(econ.teams.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_tb, team_round_buys_schema(), econ.teams.len())
+    let .Ok(b_de) = try encode_drop_edges_ipc(econ.drop_edges.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_de, drop_edges_schema(), econ.drop_edges.len())
+
+    let sl = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    let .Ok(b_so) = try encode_shot_outcomes_ipc(sl.shots.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_so, shot_outcomes_schema(), sl.shots.len())
+    let .Ok(b_sb) = try encode_shot_bursts_ipc(sl.bursts.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_sb, shot_bursts_schema(), sl.bursts.len())
+
+    let spots: Vec<bloodhound.spotted.SpottedInterval> = [bloodhound.spotted.SpottedInterval {
+        round_num: 1, observer_steamid: 1u64, target_steamid: 2u64,
+        enter_tick: 480, exit_tick: 500, duration_ticks: 21,
+        enter_reason: .LosOpened, exit_reason: .TargetDied,
+        min_dist: 350.0, initial_angle_error_deg: 5.0, min_angle_error_deg: 0.5,
+        observer_flashed_at_enter: false, smoke_occluded_at_exit: false,
+    }]
+    let .Ok(b_sp) = try encode_spotted_intervals_ipc(spots.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_sp, spotted_intervals_schema(), 1u64)
+
+    let ue = bloodhound.utility_ledger.build_utility_effect_ledger(m, bloodhound.utility_ledger.UtilityLedgerOptions.default())
+    let .Ok(b_ue) = try encode_utility_effects_ipc(ue.throws.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_ue, utility_effects_schema(), ue.throws.len())
+    let pm = bloodhound.utility_ledger.build_pairwise_matrix(m)
+    let .Ok(b_pm) = try encode_pairwise_matrix_ipc(pm, opts) else { assert(false); return }
+    let pm_n = std.num.min(pm.players.len(), 10u64)
+    assert_ipc_roundtrip(b_pm, pairwise_matrix_schema(), pm_n * pm_n)
+
+    let q = bloodhound.moments.MomentQuery.new(
+        .EventMatch(bloodhound.moments.EventFilter.of(.Kill).with_headshot(true)),
+        "hs_kill",
+    )
+    let moms = bloodhound.moments.evaluate_moment_query(m, q)
+    let .Ok(b_mm) = try encode_moments_ipc(moms.view_of(), opts) else { assert(false); return }
+    assert_ipc_roundtrip(b_mm, moments_schema(), moms.len())
+}

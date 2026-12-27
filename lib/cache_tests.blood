@@ -472,3 +472,181 @@ test "the directory validates the minimum size of every BHND v3 row" {
     std.bytes.store_u64_le(mut bytes.items, 16, V3_HEADER_BYTES - 1)
     assert (try parse_dir(bytes)).is_err()
 }
+
+priv fn sample_tier1_v3_match() -> bloodhound.datasets.MatchData {
+    let m = sample_v3_match()
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 1200, entity_id: 42, entity_serial: 99u32,
+        class_kind: bloodhound.datasets.OCCLUDER_C4,
+        pos: [100.5, -200.25, 64.0], angles: [0.0, 90.0, -1.5],
+        state_bits: 0x05u32, health: 100,
+        c4_blow_time: 125.5, c4_defuse_countdown: 4.25, c4_being_defused: true,
+    })
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 1201, entity_id: 43, entity_serial: 100u32,
+        class_kind: bloodhound.datasets.OCCLUDER_DOOR,
+        pos: [0.0, 0.0, std.f32.from_bits(0x7FC01234)], angles: [0.0, 0.0, 0.0],
+        state_bits: 1u32, health: 0,
+        c4_blow_time: 0.0, c4_defuse_countdown: 0.0, c4_being_defused: false,
+    })
+
+    let raw_grid: Vec<u8> = Vec.with_capacity(64)
+    for k in 0..64 { raw_grid.push(if k >= 10 && k < 20 { 1u8 } else { 0u8 }) }
+    let rle = bloodhound.datasets.rle_encode_voxels(raw_grid.view_of())
+    m.smoke_voxels.push(bloodhound.datasets.SmokeVoxelFrame {
+        tick: 1300, entity_id: 77, entity_serial: 5u32,
+        voxel_update: 3, random_seed: 12345,
+        detonation_pos: [10.0, 20.0, 30.0],
+        rle_voxels: move rle,
+    })
+
+    m.grenade_physics.push(bloodhound.datasets.GrenadePhysicsSample {
+        tick: 1350, entity_id: 88, entity_serial: 7u32, grenade_type: 3u8,
+        pos: [1.0, 2.0, 3.0], vel: [100.0, -50.0, 250.0],
+        last_hit_normal: [0.0, 0.0, 1.0], spin: [1.5, -2.5, 0.5],
+        ticks_at_zero_vel: 2, time_to_detonate: 1.25, opponents_hit: 1,
+    })
+
+    m.inferno_detail.push(bloodhound.datasets.InfernoDetailFrame {
+        tick: 1400, entity_id: 99, entity_serial: 8u32,
+        burn_normals: [0.0, 0.0, 1.0],
+        extent_min: [-100.0, -50.0, 0.0], extent_max: [100.0, 50.0, 32.0],
+        fire_lifetime: 7.0, spread_count: 14, created_in_smoke: true,
+    })
+
+    m.voice.codec = "steam"
+    m.voice.quality = 5
+    m.voice.version = 3
+    m.voice.has_init = true
+    m.voice.has_voice = true
+    let blob_bytes: [u8; 6] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]
+    for b in blob_bytes { m.voice.blob.push(b) }
+    let poffs: Vec<u32> = [0u32, 2u32, 4u32]
+    m.voice.packets.push(bloodhound.voice.VoicePacket {
+        tick: 1450, xuid: 76561198000000001u64, client: 1,
+        steamid: .Some(76561198000000001u64),
+        player_name: .Some("alice λ"), side: .Some("terrorist"),
+        format: 2u8, sample_rate: 48000u32, sample_offset: 960u32,
+        section_number: 1u32, sequence_bytes: 6,
+        blob_offset: 0u64, blob_len: 6u32,
+        packet_offsets: move poffs,
+        proximity: false, audible_mask: 0x03,
+    })
+
+    m.fire_bullets.push(bloodhound.datasets.FireBulletEvent {
+        tick: 1500, player_slot: 1, weapon_id: 7, seed: 42u32,
+        origin: [10.0, 20.0, 64.0], angles: [-1.0, 45.0, 0.0],
+        aim_punch: [0.25, -0.5, 0.0],
+        attack_tick_frac: 0.375, render_tick_frac: 0.5,
+    })
+    m.bullet_hits.push(bloodhound.datasets.BulletHitEvent {
+        tick: 1500, attacker: 1, victim: 2,
+        pos: [210.0, 220.0, 64.0], penetrated: 1, thrusmoke: true, hitgroup: 1,
+    })
+    m.player_pings.push(bloodhound.datasets.PingEvent {
+        tick: 1510, entity_id: .Some(1), steamid: .Some(76561198000000001u64),
+        name: .Some("alice"), ping: 24, loss: 0,
+    })
+    m.player_pings.push(bloodhound.datasets.PingEvent {
+        tick: 1511, entity_id: .None, steamid: .None, name: .None, ping: 0, loss: 1,
+    })
+    m.player_radio.push(bloodhound.datasets.RadioEvent {
+        tick: 1520, entity_id: .Some(2), steamid: .Some(76561198000000002u64),
+        name: .Some("bob"), msg: "Roger that", slot: 3,
+    })
+    m
+}
+
+test "BHND v3 round-trips Tier 1 TLV tags 6..11 and preserves +16B DS_ALL overhead" {
+    // 1. DS_ALL-only match still has strictly +16B overhead vs BHND v2.
+    let ds_all = bloodhound.datasets.MatchData.empty()
+    ds_all.map_name = "de_mirage"
+    ds_all.tickrate = 64.0
+    ds_all.snapshots.push(sample_snapshot(0))
+    let v3_base = encode_match(ds_all)
+    let dir_base = parse_dir(v3_base)?
+    assert dir_base.ext_count == 0 && dir_base.ext_dir_off == 0
+    let v2_base = v3_no_ext_to_v2(v3_base)
+    assert v3_base.len() == v2_base.len() + 16
+
+    // 2. Full Tier 1 match encodes all 11 tags in order and round-trips byte-identically.
+    let m = sample_tier1_v3_match()
+    let bytes = encode_match(m)
+    let dir = parse_dir(bytes)?
+    assert dir.version == CACHE_VERSION
+    assert dir.ext_count == 11
+    for e in 0..11u64 {
+        let ent = dir.ext_dir_off + e * EXT_ENTRY_BYTES
+        assert std.bytes.load_u32_le(bytes, ent) == e.to_u32() + 1
+    }
+
+    let restored = decode_match(bytes)?
+    assert restored.dynamic_occluders.len() == 2
+    assert restored.dynamic_occluders[0].class_kind == bloodhound.datasets.OCCLUDER_C4
+    assert restored.dynamic_occluders[0].c4_being_defused
+    assert std.f32.to_bits(restored.dynamic_occluders[1].pos[2]) == 0x7FC01234
+
+    assert restored.smoke_voxels.len() == 1
+    assert restored.smoke_voxels[0].voxel_update == 3
+    assert restored.smoke_voxels[0].random_seed == 12345
+    assert restored.smoke_voxels[0].rle_voxels == m.smoke_voxels[0].rle_voxels
+
+    assert restored.grenade_physics.len() == 1
+    assert restored.grenade_physics[0].grenade_type == 3u8
+    assert restored.grenade_physics[0].opponents_hit == 1
+
+    assert restored.inferno_detail.len() == 1
+    assert restored.inferno_detail[0].spread_count == 14
+    assert restored.inferno_detail[0].created_in_smoke
+
+    assert restored.voice.has_init && restored.voice.has_voice
+    assert restored.voice.codec == "steam" && restored.voice.quality == 5
+    assert restored.voice.blob.len() == 6 && restored.voice.blob[0] == 0xDE && restored.voice.blob[5] == 0xFE
+    assert restored.voice.packets.len() == 1
+    assert restored.voice.packets[0].player_name == .Some("alice λ")
+    assert restored.voice.packets[0].packet_offsets.len() == 3
+    assert restored.voice.payload_of(0).len() == 6
+
+    assert restored.fire_bullets.len() == 1 && restored.fire_bullets[0].seed == 42u32
+    assert restored.bullet_hits.len() == 1 && restored.bullet_hits[0].thrusmoke
+    assert restored.player_pings.len() == 2 && restored.player_pings[0].ping == 24 && restored.player_pings[1].steamid.is_none()
+    assert restored.player_radio.len() == 1 && restored.player_radio[0].msg == "Roger that"
+
+    assert encode_match(restored) == bytes
+
+    // 3. CacheView reports all new tags 6..11.
+    provide { std.sys.MemFs } {
+        save_file("/tier1_v3.bhc", m)?
+        let view = CacheView.open("/tier1_v3.bhc")?
+        defer CacheView.close(move view)?
+        assert view.has_extension(EXT_TAG_DYNAMIC_OCCLUDERS)
+        assert view.has_extension(EXT_TAG_SMOKE_VOXELS)
+        assert view.has_extension(EXT_TAG_GRENADE_PHYSICS)
+        assert view.has_extension(EXT_TAG_INFERNO_DETAILS)
+        assert view.has_extension(EXT_TAG_VOICE)
+        assert view.has_extension(EXT_TAG_BULLET_EVENTS)
+    }
+
+    // 4. Corrupt counts & 1-byte-short truncation rejected for tags 6..11.
+    let new_tags: [u32; 6] = [
+        EXT_TAG_DYNAMIC_OCCLUDERS, EXT_TAG_SMOKE_VOXELS, EXT_TAG_GRENADE_PHYSICS,
+        EXT_TAG_INFERNO_DETAILS, EXT_TAG_VOICE, EXT_TAG_BULLET_EVENTS,
+    ]
+    for tag in new_tags {
+        let b = encode_match(m)
+        let .Some((off, len)) = find_ext(b.view_of(), dir, tag) else {
+            assert false
+            return
+        }
+        let ent: u64 = 0
+        for e in 0..dir.ext_count.to_u64() {
+            let cand = dir.ext_dir_off + e * EXT_ENTRY_BYTES
+            if std.bytes.load_u32_le(bytes, cand) == tag { ent = cand }
+        }
+        std.bytes.store_u32_le(mut b.items, off, 0xFFFFFFFF)
+        assert (try decode_match(b)).is_err()
+        let b_trunc = encode_match(m)
+        std.bytes.store_u64_le(mut b_trunc.items, ent + 16, len - 1)
+        assert (try decode_match(b_trunc)).is_err()
+    }
+}

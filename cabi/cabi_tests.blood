@@ -324,3 +324,124 @@ test "cache view helpers, clip/filter parsers, and arrow stream builder" {
         assert !reject_spatial_flags(BH_DS_SHOT_CONTEXT | BH_DS_MECHANICS)
     }
 }
+
+test "Tier 1 flags, IPC extras, Arrow C streams, and Tier 2-4 C ABI helpers" {
+    assert BH_DS_DYNAMIC_OCCLUDERS == bloodhound.datasets.DS_DYNAMIC_OCCLUDERS
+    assert BH_DS_SMOKE_VOXELS == bloodhound.datasets.DS_SMOKE_VOXELS
+    assert BH_DS_GRENADE_PHYSICS == bloodhound.datasets.DS_GRENADE_PHYSICS
+    assert BH_DS_INFERNO_DETAIL == bloodhound.datasets.DS_INFERNO_DETAIL
+    assert BH_DS_VOICE == bloodhound.datasets.DS_VOICE
+    assert BH_DS_BULLET_EVENTS == bloodhound.datasets.DS_BULLET_EVENTS
+    assert BH_DS_CUSTOM_PROPS == bloodhound.datasets.DS_CUSTOM_PROPS
+
+    let t1_flags = BH_DS_DYNAMIC_OCCLUDERS | BH_DS_SMOKE_VOXELS | BH_DS_GRENADE_PHYSICS
+        | BH_DS_INFERNO_DETAIL | BH_DS_VOICE | BH_DS_BULLET_EVENTS | BH_DS_CUSTOM_PROPS
+    let extras = extras_from_flags(t1_flags)
+    assert extras.len() == 10
+    let empty_ds: [bloodhound.export.Dataset] = []
+    let names = table_names(empty_ds, extras.view_of())
+    assert names.len() == 10
+    assert names[0] == "dynamic_occluders"
+    assert names[1] == "smoke_voxels"
+    assert names[2] == "grenade_physics"
+    assert names[3] == "inferno_details"
+    assert names[4] == "voice_packets"
+    assert names[5] == "fire_bullets"
+    assert names[6] == "bullet_hits"
+    assert names[7] == "player_pings"
+    assert names[8] == "player_radios"
+    assert names[9] == "custom_props"
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_mirage"
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 1200, official_end_tick: .Some(1264),
+        winner: 3, winner_side: "counter-terrorist", reason: 7, reason_name: "ct_win",
+        is_knife_round: false,
+    })
+    m.players.push(bloodhound.datasets.Player {
+        steamid: .Some(76561198000000001u64), name: .Some("alpha"),
+        side: .Some("counter-terrorist"), team_clan_name: .None,
+    })
+    m.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+        tick: 300, entity_id: 10, entity_serial: 1u32, class_kind: 1u8,
+        pos: [1.0, 2.0, 3.0], angles: [0.0, 90.0, 0.0], state_bits: 1u32, health: 100,
+        c4_blow_time: 0.0, c4_defuse_countdown: 0.0, c4_being_defused: false,
+    })
+    m.smoke_voxels.push(bloodhound.datasets.SmokeVoxelFrame {
+        tick: 310, entity_id: 11, entity_serial: 2u32, voxel_update: 1, random_seed: 9,
+        detonation_pos: [10.0, 20.0, 30.0], rle_voxels: [16u8, 0u8, 4u8, 1u8],
+    })
+    m.voice.codec = "steam"; m.voice.has_init = true; m.voice.has_voice = true
+    m.voice.blob.push(0xAAu8); m.voice.blob.push(0xBBu8)
+    m.voice.packets.push(bloodhound.voice.VoicePacket {
+        tick: 320, xuid: 76561198000000001u64, client: 1,
+        steamid: .Some(76561198000000001u64), player_name: .Some("alpha"), side: .Some("counter-terrorist"),
+        format: 2u8, sample_rate: 48000u32, sample_offset: 0u32, section_number: 1u32,
+        sequence_bytes: 2, blob_offset: 0u64, blob_len: 2u32, packet_offsets: [0u32],
+        proximity: false, audible_mask: 1,
+    })
+
+    let arrow_opts = default_arrow_opts()
+    provide { std.sys.Host, std.tasks.PoolTasks, BhArrow, BhErr } {
+        for i in 0..names.len() {
+            let nm = names[i]
+            assert parse_mask_for_table_name(nm, false).is_some()
+            let ipc_res = encode_one_extra(extras[i], m, arrow_opts)
+            assert ipc_res.is_ok()
+            match batch_for_dataset_name(nm, m, false) {
+                .Ok(rb) => {
+                    let ptr = match batch_to_arrow_stream(rb) {
+                        .Ok(p) => p
+                        .Err(_) => 0u64
+                    }
+                    assert ptr != 0u64
+                    BhArrow.destroy(ptr)
+                }
+                .Err(_) => assert false
+            }
+        }
+
+        // Verify load_match_for_analytics reads BHND v3 .bhc files cleanly.
+        let tmp = std.r#test.TempDir.with_prefix("bh-cabi-v3")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bhc_path = tmp.join("tier1.bhc")?
+        bloodhound.cache.save_file(bhc_path, m)?
+        let pbytes = std.bytes.of_str(bhc_path)
+        let loaded = load_match_for_analytics(pbytes.view_of(), bloodhound.datasets.DS_ALL, 64, 1u32)
+        match move loaded {
+            .Ok(md) => {
+                assert md.dynamic_occluders.len() == 1
+                assert md.smoke_voxels.len() == 1
+                assert md.voice.packets.len() == 1
+            }
+            .Err(_) => assert false
+        }
+
+        // Director plan JSON helper
+        let plan = bloodhound.moments.build_director_plan(m, bloodhound.moments.DirectorOptions.causal())
+        let dj = director_plan_to_json(plan).to_str()?
+        assert dj.contains("\"map_name\":\"de_mirage\"")
+        assert dj.contains("\"cs2_console\":")
+        assert dj.contains("\"hlae_script\":")
+
+        // MapSpace JSON helper
+        let .Some(ms) = bloodhound.map_space.MapSpace.for_map("de_mirage") else {
+            assert false
+            return
+        }
+        let mj = map_space_to_json(ms, true, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], 500.0, 100).to_str()?
+        assert mj.contains("\"map_name\":\"de_mirage\"")
+        assert mj.contains("\"c4_damage\":")
+        assert mj.contains("\"radar\":")
+
+        // Raycast field helper against synthetic wall at x = 75.0
+        let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall(75.0))
+        let rf = raycast_field_bytes(vis, [25.0, 0.0, 0.0], 0.0, 0.0, 4u64, 2u64, 40.0, 20.0, 500.0)
+        assert rf.len() == 32
+        let d0 = std.f32.from_bits(std.bytes.load_u32_le(rf.view_of(), 0))
+        assert d0 > 45.0 && d0 < 65.0
+    }
+}

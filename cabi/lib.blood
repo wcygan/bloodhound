@@ -11,6 +11,13 @@ pub const BH_DS_SHOT_CONTEXT: u32 = 1 << 16
 pub const BH_DS_SUBTICK: u32 = 1 << 17
 pub const BH_DS_GRENADE_THROWS: u32 = 1 << 18
 pub const BH_DS_ROUND_TRIGGERS: u32 = 1 << 19
+pub const BH_DS_DYNAMIC_OCCLUDERS: u32 = 1 << 20
+pub const BH_DS_SMOKE_VOXELS: u32 = 1 << 21
+pub const BH_DS_GRENADE_PHYSICS: u32 = 1 << 22
+pub const BH_DS_INFERNO_DETAIL: u32 = 1 << 23
+pub const BH_DS_VOICE: u32 = 1 << 24
+pub const BH_DS_BULLET_EVENTS: u32 = 1 << 25
+pub const BH_DS_CUSTOM_PROPS: u32 = 1 << 26
 pub const BH_DS_MECHANICS: u32 = 1 << 28
 pub const BH_DS_ENGAGEMENTS: u32 = 1 << 29
 pub const BH_DS_SPATIAL_EVAL: u32 = 1 << 30
@@ -249,6 +256,16 @@ priv const EXTRA_SHOT_CONTEXT: i32 = 1
 priv const EXTRA_GRENADE_THROWS: i32 = 2
 priv const EXTRA_ROUND_TRIGGERS: i32 = 3
 priv const EXTRA_MECHANICS: i32 = 4
+priv const EXTRA_DYNAMIC_OCCLUDERS: i32 = 5
+priv const EXTRA_SMOKE_VOXELS: i32 = 6
+priv const EXTRA_GRENADE_PHYSICS: i32 = 7
+priv const EXTRA_INFERNO_DETAILS: i32 = 8
+priv const EXTRA_VOICE_PACKETS: i32 = 9
+priv const EXTRA_FIRE_BULLETS: i32 = 10
+priv const EXTRA_BULLET_HITS: i32 = 11
+priv const EXTRA_PLAYER_PINGS: i32 = 12
+priv const EXTRA_PLAYER_RADIOS: i32 = 13
+priv const EXTRA_CUSTOM_PROPS: i32 = 14
 
 priv fn datasets_from_flags(lib_bits: u32, want_stats: bool) -> Vec<bloodhound.export.Dataset> {
     let out: Vec<bloodhound.export.Dataset> = []
@@ -276,6 +293,18 @@ priv fn extras_from_flags(ds_flags: u32) -> Vec<i32> {
     if (ds_flags & BH_DS_GRENADE_THROWS) != 0 { out.push(EXTRA_GRENADE_THROWS) }
     if (ds_flags & BH_DS_ROUND_TRIGGERS) != 0 { out.push(EXTRA_ROUND_TRIGGERS) }
     if (ds_flags & BH_DS_MECHANICS) != 0 { out.push(EXTRA_MECHANICS) }
+    if (ds_flags & BH_DS_DYNAMIC_OCCLUDERS) != 0 { out.push(EXTRA_DYNAMIC_OCCLUDERS) }
+    if (ds_flags & BH_DS_SMOKE_VOXELS) != 0 { out.push(EXTRA_SMOKE_VOXELS) }
+    if (ds_flags & BH_DS_GRENADE_PHYSICS) != 0 { out.push(EXTRA_GRENADE_PHYSICS) }
+    if (ds_flags & BH_DS_INFERNO_DETAIL) != 0 { out.push(EXTRA_INFERNO_DETAILS) }
+    if (ds_flags & BH_DS_VOICE) != 0 { out.push(EXTRA_VOICE_PACKETS) }
+    if (ds_flags & BH_DS_BULLET_EVENTS) != 0 {
+        out.push(EXTRA_FIRE_BULLETS)
+        out.push(EXTRA_BULLET_HITS)
+        out.push(EXTRA_PLAYER_PINGS)
+        out.push(EXTRA_PLAYER_RADIOS)
+    }
+    if (ds_flags & BH_DS_CUSTOM_PROPS) != 0 { out.push(EXTRA_CUSTOM_PROPS) }
     out
 }
 
@@ -285,6 +314,16 @@ priv fn extra_name(kind: i32) -> str {
         EXTRA_GRENADE_THROWS => "grenade_throws"
         EXTRA_ROUND_TRIGGERS => "round_triggers"
         EXTRA_MECHANICS => "mechanics"
+        EXTRA_DYNAMIC_OCCLUDERS => "dynamic_occluders"
+        EXTRA_SMOKE_VOXELS => "smoke_voxels"
+        EXTRA_GRENADE_PHYSICS => "grenade_physics"
+        EXTRA_INFERNO_DETAILS => "inferno_details"
+        EXTRA_VOICE_PACKETS => "voice_packets"
+        EXTRA_FIRE_BULLETS => "fire_bullets"
+        EXTRA_BULLET_HITS => "bullet_hits"
+        EXTRA_PLAYER_PINGS => "player_pings"
+        EXTRA_PLAYER_RADIOS => "player_radios"
+        EXTRA_CUSTOM_PROPS => "custom_props"
         _ => ""
     }
 }
@@ -327,10 +366,9 @@ priv fn ds_priority(d: bloodhound.export.Dataset) -> u64 {
 
 priv fn extra_priority(kind: i32) -> u64 {
     match kind {
-        EXTRA_SHOT_CONTEXT => 1
-        EXTRA_GRENADE_THROWS => 1
-        EXTRA_ROUND_TRIGGERS => 3
-        EXTRA_MECHANICS => 2
+        EXTRA_SHOT_CONTEXT | EXTRA_GRENADE_THROWS | EXTRA_GRENADE_PHYSICS | EXTRA_SMOKE_VOXELS => 1
+        EXTRA_MECHANICS | EXTRA_VOICE_PACKETS | EXTRA_FIRE_BULLETS => 2
+        EXTRA_ROUND_TRIGGERS | EXTRA_DYNAMIC_OCCLUDERS | EXTRA_INFERNO_DETAILS | EXTRA_BULLET_HITS => 3
         _ => 6
     }
 }
@@ -386,10 +424,20 @@ priv fn encode_one_dataset(
 
 priv fn extra_est_rows(kind: i32, m: bloodhound.datasets.MatchData) -> u64 {
     match kind {
-        EXTRA_SHOT_CONTEXT => m.shot_contexts.len(),
-        EXTRA_GRENADE_THROWS => m.grenade_throws.len(),
-        EXTRA_ROUND_TRIGGERS => m.round_triggers.len(),
-        EXTRA_MECHANICS => m.shot_contexts.len(),
+        EXTRA_SHOT_CONTEXT => m.shot_contexts.len()
+        EXTRA_GRENADE_THROWS => m.grenade_throws.len()
+        EXTRA_ROUND_TRIGGERS => m.round_triggers.len()
+        EXTRA_MECHANICS => m.shot_contexts.len()
+        EXTRA_DYNAMIC_OCCLUDERS => m.dynamic_occluders.len()
+        EXTRA_SMOKE_VOXELS => m.smoke_voxels.len()
+        EXTRA_GRENADE_PHYSICS => m.grenade_physics.len()
+        EXTRA_INFERNO_DETAILS => m.inferno_detail.len()
+        EXTRA_VOICE_PACKETS => m.voice.packets.len()
+        EXTRA_FIRE_BULLETS => m.fire_bullets.len()
+        EXTRA_BULLET_HITS => m.bullet_hits.len()
+        EXTRA_PLAYER_PINGS => m.player_pings.len()
+        EXTRA_PLAYER_RADIOS => m.player_radio.len()
+        EXTRA_CUSTOM_PROPS => 0
         _ => 0
     }
 }
@@ -417,6 +465,49 @@ priv fn encode_one_extra(
             match (try bloodhound.export.encode_mechanics_ipc(mech.view_of(), arrow_opts)) {
                 .Ok(buf) => .Ok(move buf)
                 .Err(e) => .Err("mechanics arrow IPC encode failed: ${e}")
+            }
+        }
+        EXTRA_DYNAMIC_OCCLUDERS => match (try bloodhound.export.encode_dynamic_occluders_ipc(m.dynamic_occluders.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("dynamic_occluders arrow IPC encode failed: ${e}")
+        }
+        EXTRA_SMOKE_VOXELS => match (try bloodhound.export.encode_smoke_voxels_ipc(m.smoke_voxels.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("smoke_voxels arrow IPC encode failed: ${e}")
+        }
+        EXTRA_GRENADE_PHYSICS => match (try bloodhound.export.encode_grenade_physics_ipc(m.grenade_physics.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("grenade_physics arrow IPC encode failed: ${e}")
+        }
+        EXTRA_INFERNO_DETAILS => match (try bloodhound.export.encode_inferno_details_ipc(m.inferno_detail.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("inferno_details arrow IPC encode failed: ${e}")
+        }
+        EXTRA_VOICE_PACKETS => match (try bloodhound.export.encode_voice_packets_ipc(m.voice, arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("voice_packets arrow IPC encode failed: ${e}")
+        }
+        EXTRA_FIRE_BULLETS => match (try bloodhound.export.encode_fire_bullets_ipc(m.fire_bullets.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("fire_bullets arrow IPC encode failed: ${e}")
+        }
+        EXTRA_BULLET_HITS => match (try bloodhound.export.encode_bullet_hits_ipc(m.bullet_hits.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("bullet_hits arrow IPC encode failed: ${e}")
+        }
+        EXTRA_PLAYER_PINGS => match (try bloodhound.export.encode_player_pings_ipc(m.player_pings.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("player_pings arrow IPC encode failed: ${e}")
+        }
+        EXTRA_PLAYER_RADIOS => match (try bloodhound.export.encode_player_radios_ipc(m.player_radio.view_of(), arrow_opts)) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => .Err("player_radios arrow IPC encode failed: ${e}")
+        }
+        EXTRA_CUSTOM_PROPS => {
+            let empty_cp = bloodhound.datasets.CustomPropTable.empty()
+            match (try bloodhound.export.encode_custom_props_ipc(empty_cp, arrow_opts)) {
+                .Ok(buf) => .Ok(move buf)
+                .Err(e) => .Err("custom_props arrow IPC encode failed: ${e}")
             }
         }
         _ => .Err("unknown extra table")
@@ -1443,6 +1534,49 @@ priv fn batch_for_dataset_name(
                     .Err(e) => .Err("mechanics batch build failed: ${e}")
                 }
             }
+            "dynamic_occluders" => match (try bloodhound.export.dynamic_occluders_batch(m.dynamic_occluders.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("dynamic_occluders batch build failed: ${e}")
+            }
+            "smoke_voxels" => match (try bloodhound.export.smoke_voxels_batch(m.smoke_voxels.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("smoke_voxels batch build failed: ${e}")
+            }
+            "grenade_physics" => match (try bloodhound.export.grenade_physics_batch(m.grenade_physics.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("grenade_physics batch build failed: ${e}")
+            }
+            "inferno_details" => match (try bloodhound.export.inferno_details_batch(m.inferno_detail.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("inferno_details batch build failed: ${e}")
+            }
+            "voice_packets" => match (try bloodhound.export.voice_packets_batch(m.voice)) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("voice_packets batch build failed: ${e}")
+            }
+            "fire_bullets" => match (try bloodhound.export.fire_bullets_batch(m.fire_bullets.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("fire_bullets batch build failed: ${e}")
+            }
+            "bullet_hits" => match (try bloodhound.export.bullet_hits_batch(m.bullet_hits.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("bullet_hits batch build failed: ${e}")
+            }
+            "player_pings" => match (try bloodhound.export.player_pings_batch(m.player_pings.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("player_pings batch build failed: ${e}")
+            }
+            "player_radios" => match (try bloodhound.export.player_radios_batch(m.player_radio.view_of())) {
+                .Ok(b) => .Ok(move b)
+                .Err(e) => .Err("player_radios batch build failed: ${e}")
+            }
+            "custom_props" => {
+                let empty_cp = bloodhound.datasets.CustomPropTable.empty()
+                match (try bloodhound.export.custom_props_batch(empty_cp)) {
+                    .Ok(b) => .Ok(move b)
+                    .Err(e) => .Err("custom_props batch build failed: ${e}")
+                }
+            }
             _ => .Err("unknown dataset '${name}'")
         }
     }
@@ -1460,6 +1594,13 @@ priv fn parse_mask_for_table_name(name: str, with_inv: bool) -> Option<u32> {
             "grenade_throws" => .Some(bloodhound.datasets.DS_GRENADE_THROWS)
             "round_triggers" => .Some(bloodhound.datasets.DS_ROUND_TRIGGERS)
             "mechanics" => .Some(bloodhound.datasets.DS_SHOT_CONTEXT | bloodhound.datasets.DS_SUBTICK)
+            "dynamic_occluders" => .Some(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS)
+            "smoke_voxels" => .Some(bloodhound.datasets.DS_SMOKE_VOXELS)
+            "grenade_physics" => .Some(bloodhound.datasets.DS_GRENADE_PHYSICS)
+            "inferno_details" => .Some(bloodhound.datasets.DS_INFERNO_DETAIL)
+            "voice_packets" => .Some(bloodhound.datasets.DS_VOICE)
+            "fire_bullets" | "bullet_hits" | "player_pings" | "player_radios" => .Some(bloodhound.datasets.DS_BULLET_EVENTS)
+            "custom_props" => .Some(bloodhound.datasets.DS_CUSTOM_PROPS)
             _ => .None
         }
     }
@@ -1663,5 +1804,309 @@ pub fn bh_arrow_stream_free(ptr: u64) -> u8 {
         if ptr == 0 { return 0u8 }
         BhArrow.destroy(ptr)
         1u8
+    }
+}
+
+// ── Shared match loader (supports both .dem and .bhc caches) ─────────────
+
+priv fn push_json_f32_safe(mut b: std.bytes.Bytes, v: f32) {
+    if std.f32.is_finite(v) {
+        b.push_str("${v}")
+    } else {
+        b.push_str("null")
+    }
+}
+
+priv fn default_arrow_opts() -> arrow.IpcWriteOptions {
+    let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
+    opts.arrow_options()
+}
+
+priv fn load_match_for_analytics(
+    path: [u8],
+    mask_bits: u32,
+    tick_step: i32,
+    workers: u32,
+) -> Result<bloodhound.datasets.MatchData, str> needs { std.sys.Fs, std.tasks.Tasks, BhErr } {
+    if path.len() == 0 {
+        return .Err("empty path")
+    }
+    let path_s = match (try std.text.from_utf8_slice(path)) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid UTF-8 path")
+    }
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+    let map = match move map_res {
+        .Ok(m) => move m
+        .Err(e) => return .Err("failed to open file: ${e}")
+    }
+    let data = map.view_of()
+    let is_bhc = data.len() >= 4
+        && data[0] == 'B' && data[1] == 'H' && data[2] == 'N' && data[3] == 'D'
+    let res: Result<bloodhound.datasets.MatchData, str> = if is_bhc {
+        match (try bloodhound.cache.decode_match(data)) {
+            .Ok(m) => .Ok(move m)
+            .Err(e) => .Err("cache decode failed: ${e}")
+        }
+    } else {
+        let mask = bloodhound.demo.normalize_mask(bloodhound.datasets.DatasetMask.of(mask_bits))
+        let step = if tick_step > 0 { tick_step } else { 64 }
+        let snap_every: Option<i32> = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) { .Some(step) } else { .None }
+        let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+        match (try bloodhound.demo.prepare_demo_par(data)) {
+            .Err(e) => .Err("prepare_demo failed: ${e}")
+            .Ok(prep) => match (try bloodhound.demo.parse_match_with_workers(data, prep, mask, snap_every, Set.new(), 0, 2_147_483_647, w)) {
+                .Ok(m) => .Ok(move m)
+                .Err(e) => .Err("parse_match failed: ${e}")
+            }
+        }
+    }
+    let closed_ok = close_map_ok(move map)
+    if !closed_ok && res.is_ok() {
+        return .Err("failed to close file mapping")
+    }
+    res
+}
+
+// ── Tier 2-4 analytics C ABI entrypoints (non-spatial) ───────────────────
+
+@export("bh_round_state_timeline_ipc")
+pub fn bh_round_state_timeline_ipc(
+    path: [u8],
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_PLAYERS
+            | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_DAMAGES
+            | bloodhound.datasets.DS_BOMB
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let tl = bloodhound.round_state.build_round_state_timeline(m)
+        let arrow_opts = default_arrow_opts()
+        let b_iv = match (try bloodhound.export.encode_round_state_intervals_ipc(tl.intervals.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("intervals IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_cl = match (try bloodhound.export.encode_clutches_ipc(tl.clutches.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("clutches IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let names: [str; 2] = ["intervals", "clutches"]
+        let tables: Vec<Vec<u8>> = [move b_iv, move b_cl]
+        pack_bhip_to_malloc(names, tables.view_of(), mut out_len, mut out_status)
+    }
+}
+
+@export("bh_round_buy_states_ipc")
+pub fn bh_round_buy_states_ipc(
+    path: [u8],
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_PLAYERS
+            | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_SHOTS_LITE
+            | bloodhound.datasets.DS_ITEM_EVENTS
+            | bloodhound.datasets.DS_ECONOMY
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let ledger = bloodhound.economy.build_round_buy_states(m)
+        let arrow_opts = default_arrow_opts()
+        let b_pb = match (try bloodhound.export.encode_round_buys_ipc(ledger.players.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("player_buys IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_tb = match (try bloodhound.export.encode_team_round_buys_ipc(ledger.teams.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("team_buys IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_de = match (try bloodhound.export.encode_drop_edges_ipc(ledger.drop_edges.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("drop_edges IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let names: [str; 3] = ["player_buys", "team_buys", "drop_edges"]
+        let tables: Vec<Vec<u8>> = [move b_pb, move b_tb, move b_de]
+        pack_bhip_to_malloc(names, tables.view_of(), mut out_len, mut out_status)
+    }
+}
+
+@export("bh_shot_outcome_ledger_ipc")
+pub fn bh_shot_outcome_ledger_ipc(
+    path: [u8],
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_SHOTS
+            | bloodhound.datasets.DS_SHOT_CONTEXT
+            | bloodhound.datasets.DS_DAMAGES
+            | bloodhound.datasets.DS_KILLS
+        let m = match load_match_for_analytics(path, mask_bits, 0, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let ledger = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+        let arrow_opts = default_arrow_opts()
+        let b_so = match (try bloodhound.export.encode_shot_outcomes_ipc(ledger.shots.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("outcomes IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_sb = match (try bloodhound.export.encode_shot_bursts_ipc(ledger.bursts.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("bursts IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let names: [str; 2] = ["outcomes", "bursts"]
+        let tables: Vec<Vec<u8>> = [move b_so, move b_sb]
+        pack_bhip_to_malloc(names, tables.view_of(), mut out_len, mut out_status)
+    }
+}
+
+@export("bh_utility_effect_ledger_ipc")
+pub fn bh_utility_effect_ledger_ipc(
+    path: [u8],
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_PLAYERS
+            | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_DAMAGES
+            | bloodhound.datasets.DS_BLINDS
+            | bloodhound.datasets.DS_GRENADES
+            | bloodhound.datasets.DS_GRENADE_THROWS
+            | bloodhound.datasets.DS_FIRES
+            | bloodhound.datasets.DS_SMOKES
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let eff = bloodhound.utility_ledger.build_utility_effect_ledger(m, bloodhound.utility_ledger.UtilityLedgerOptions.default())
+        let pm = bloodhound.utility_ledger.build_pairwise_matrix(m)
+        let arrow_opts = default_arrow_opts()
+        let b_ef = match (try bloodhound.export.encode_utility_effects_ipc(eff.throws.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("effects IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_pm = match (try bloodhound.export.encode_pairwise_matrix_ipc(pm, arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("pairwise_matrix IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let names: [str; 2] = ["effects", "pairwise_matrix"]
+        let tables: Vec<Vec<u8>> = [move b_ef, move b_pm]
+        pack_bhip_to_malloc(names, tables.view_of(), mut out_len, mut out_status)
+    }
+}
+
+priv fn director_plan_to_json(plan: bloodhound.moments.DirectorPlan) -> std.bytes.Bytes {
+    let cs2_script = bloodhound.moments.emit_cs2_console(plan, .None)
+    let hlae_script = bloodhound.moments.emit_hlae_script(plan)
+    let b = std.bytes.Bytes.with_capacity(256 + plan.cuts.len() * 160 + cs2_script.len() + hlae_script.len())
+    b.push_str("{\"map_name\":")
+    push_json_str(mut b, plan.map_name)
+    b.push_str(",\"tickrate\":")
+    push_json_f32_safe(mut b, plan.tickrate)
+    b.push_str(",\"lookahead_ticks\":${plan.lookahead_ticks},\"cuts\":[")
+    for i in 0..plan.cuts.len() {
+        if i > 0 { b.push_byte(',') }
+        let c = plan.cuts[i]
+        b.push_str("{\"tick\":${c.tick},\"target_steamid\":")
+        push_json_opt_u64(mut b, c.target_steamid)
+        b.push_str(",\"target_name\":")
+        push_json_str(mut b, c.target_name)
+        b.push_str(",\"reason\":")
+        push_json_str(mut b, c.reason)
+        b.push_str(",\"mode\":")
+        push_json_str(mut b, c.mode.as_str())
+        b.push_str(",\"cam_pos\":")
+        match c.cam_pos {
+            .Some(p) => {
+                b.push_byte('[')
+                push_json_f32_safe(mut b, p[0]); b.push_byte(',')
+                push_json_f32_safe(mut b, p[1]); b.push_byte(',')
+                push_json_f32_safe(mut b, p[2]); b.push_byte(']')
+            }
+            .None => b.push_str("null")
+        }
+        b.push_str(",\"cam_angles\":")
+        match c.cam_angles {
+            .Some(a) => {
+                b.push_byte('[')
+                push_json_f32_safe(mut b, a[0]); b.push_byte(',')
+                push_json_f32_safe(mut b, a[1]); b.push_byte(']')
+            }
+            .None => b.push_str("null")
+        }
+        b.push_byte('}')
+    }
+    b.push_str("],\"cs2_console\":")
+    push_json_str(mut b, cs2_script)
+    b.push_str(",\"hlae_script\":")
+    push_json_str(mut b, hlae_script)
+    b.push_byte('}')
+    b
+}
+
+@export("bh_director_plan_json")
+pub fn bh_director_plan_json(
+    path: [u8],
+    lookahead_ticks: i32,
+    min_dwell_ticks: i32,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_PLAYERS
+            | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_BOMB
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let opts = bloodhound.moments.DirectorOptions {
+            min_dwell_ticks: if min_dwell_ticks > 0 { min_dwell_ticks } else { 128 },
+            lookahead_ticks: if lookahead_ticks > 0 { lookahead_ticks } else { 0 },
+            prefer_bomb_carrier: true,
+            prefer_clutch: true,
+        }
+        let plan = bloodhound.moments.build_director_plan(m, opts)
+        let out = director_plan_to_json(plan)
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
     }
 }

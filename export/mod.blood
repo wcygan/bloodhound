@@ -114,6 +114,87 @@ pub fn ExtDataset.from_name(s: str) -> Option<ExtDataset> {
     }
 }
 
+/// Opt-in Tier 1 Layer-1 telemetry stream tables (kept strictly separate from
+/// the frozen 15 canonical `awpy 3.7.0` tables in `all_datasets()`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Tier1Dataset {
+    DynamicOccluders
+    SmokeVoxels
+    GrenadePhysics
+    InfernoDetails
+    VoicePackets
+    FireBullets
+    BulletHits
+    PlayerPings
+    PlayerRadios
+    CustomProps
+}
+
+/// All 10 Tier 1 opt-in telemetry tables in canonical order.
+pub fn all_tier1_datasets() -> [Tier1Dataset; 10] {
+    [
+        .DynamicOccluders,
+        .SmokeVoxels,
+        .GrenadePhysics,
+        .InfernoDetails,
+        .VoicePackets,
+        .FireBullets,
+        .BulletHits,
+        .PlayerPings,
+        .PlayerRadios,
+        .CustomProps,
+    ]
+}
+
+/// Canonical filename stem for a Tier 1 opt-in telemetry table.
+pub fn Tier1Dataset.name(d: Tier1Dataset) -> str {
+    match d {
+        .DynamicOccluders => "dynamic_occluders"
+        .SmokeVoxels => "smoke_voxels"
+        .GrenadePhysics => "grenade_physics"
+        .InfernoDetails => "inferno_details"
+        .VoicePackets => "voice_packets"
+        .FireBullets => "fire_bullets"
+        .BulletHits => "bullet_hits"
+        .PlayerPings => "player_pings"
+        .PlayerRadios => "player_radios"
+        .CustomProps => "custom_props"
+    }
+}
+
+/// Parse a Tier 1 table name (case-sensitive).
+pub fn Tier1Dataset.from_name(s: str) -> Option<Tier1Dataset> {
+    match s {
+        "dynamic_occluders" => .Some(.DynamicOccluders)
+        "smoke_voxels" => .Some(.SmokeVoxels)
+        "grenade_physics" => .Some(.GrenadePhysics)
+        "inferno_details" => .Some(.InfernoDetails)
+        "voice_packets" => .Some(.VoicePackets)
+        "fire_bullets" => .Some(.FireBullets)
+        "bullet_hits" => .Some(.BulletHits)
+        "player_pings" => .Some(.PlayerPings)
+        "player_radios" => .Some(.PlayerRadios)
+        "custom_props" => .Some(.CustomProps)
+        _ => .None
+    }
+}
+
+/// Corresponding `bloodhound.datasets.DS_*` bitmask flag for a Tier 1 table.
+pub fn Tier1Dataset.to_mask_bits(d: Tier1Dataset) -> u32 {
+    match d {
+        .DynamicOccluders => bloodhound.datasets.DS_DYNAMIC_OCCLUDERS
+        .SmokeVoxels => bloodhound.datasets.DS_SMOKE_VOXELS
+        .GrenadePhysics => bloodhound.datasets.DS_GRENADE_PHYSICS
+        .InfernoDetails => bloodhound.datasets.DS_INFERNO_DETAIL
+        .VoicePackets => bloodhound.datasets.DS_VOICE
+        .FireBullets => bloodhound.datasets.DS_BULLET_EVENTS
+        .BulletHits => bloodhound.datasets.DS_BULLET_EVENTS
+        .PlayerPings => bloodhound.datasets.DS_BULLET_EVENTS
+        .PlayerRadios => bloodhound.datasets.DS_BULLET_EVENTS
+        .CustomProps => bloodhound.datasets.DS_CUSTOM_PROPS
+    }
+}
+
 /// Canonical dataset name matching awpy 3.7.0 table names and output filenames.
 pub fn Dataset.name(d: Dataset) -> str {
     match d {

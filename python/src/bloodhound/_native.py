@@ -34,6 +34,13 @@ DS_SHOT_CONTEXT = 1 << 16
 DS_SUBTICK = 1 << 17
 DS_GRENADE_THROWS = 1 << 18
 DS_ROUND_TRIGGERS = 1 << 19
+DS_DYNAMIC_OCCLUDERS = 1 << 20
+DS_SMOKE_VOXELS = 1 << 21
+DS_GRENADE_PHYSICS = 1 << 22
+DS_INFERNO_DETAIL = 1 << 23
+DS_VOICE = 1 << 24
+DS_BULLET_EVENTS = 1 << 25
+DS_CUSTOM_PROPS = 1 << 26
 DS_MECHANICS = 1 << 28
 DS_ENGAGEMENTS = 1 << 29
 DS_SPATIAL_EVAL = 1 << 30
@@ -62,6 +69,16 @@ EXTENDED_DATASETS: tuple[str, ...] = (
     "grenade_throws",
     "round_triggers",
     "mechanics",
+    "dynamic_occluders",
+    "smoke_voxels",
+    "grenade_physics",
+    "inferno_details",
+    "voice_packets",
+    "fire_bullets",
+    "bullet_hits",
+    "player_pings",
+    "player_radios",
+    "custom_props",
 )
 
 CORE_DATASET_FLAGS: dict[str, int] = {
@@ -89,6 +106,18 @@ DATASET_FLAGS: dict[str, int] = {
     "grenade_throws": DS_GRENADE_THROWS,
     "round_triggers": DS_ROUND_TRIGGERS,
     "mechanics": DS_MECHANICS | DS_SUBTICK,
+    "dynamic_occluders": DS_DYNAMIC_OCCLUDERS,
+    "smoke_voxels": DS_SMOKE_VOXELS,
+    "grenade_physics": DS_GRENADE_PHYSICS,
+    "inferno_details": DS_INFERNO_DETAIL,
+    "voice_packets": DS_VOICE,
+    "voice": DS_VOICE,
+    "fire_bullets": DS_BULLET_EVENTS,
+    "bullet_hits": DS_BULLET_EVENTS,
+    "player_pings": DS_BULLET_EVENTS,
+    "player_radios": DS_BULLET_EVENTS,
+    "bullet_events": DS_BULLET_EVENTS,
+    "custom_props": DS_CUSTOM_PROPS,
 }
 
 DS_ALL = sum(CORE_DATASET_FLAGS.values())
@@ -358,6 +387,63 @@ class _NativeLib:
             ctypes.c_char_p, c_size, c_u64, c_u64, c_u64, c_u64, c_i32, c_u32, c_u64_p, c_i32_p
         ]
         lib.bh_spatial_eval_ipc.restype = u8_p
+
+        # Tier 2-4 analytics & geometry entrypoints
+        c_f32 = ctypes.c_float
+
+        lib.bh_round_state_timeline_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_round_state_timeline_ipc.restype = u8_p
+
+        lib.bh_credit_graph_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_u64, c_u64, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_credit_graph_ipc.restype = u8_p
+
+        lib.bh_round_buy_states_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_round_buy_states_ipc.restype = u8_p
+
+        lib.bh_shot_outcome_ledger_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_shot_outcome_ledger_ipc.restype = u8_p
+
+        lib.bh_spotted_intervals_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_u64, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_spotted_intervals_ipc.restype = u8_p
+
+        lib.bh_utility_effect_ledger_ipc.argtypes = [
+            ctypes.c_char_p, c_size, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_utility_effect_ledger_ipc.restype = u8_p
+
+        lib.bh_map_space_info_json.argtypes = [
+            ctypes.c_char_p, c_size, c_u8,
+            c_f32, c_f32, c_f32,
+            c_f32, c_f32, c_f32,
+            c_f32, c_i32,
+            c_u64_p, c_i32_p,
+        ]
+        lib.bh_map_space_info_json.restype = u8_p
+
+        lib.bh_director_plan_json.argtypes = [
+            ctypes.c_char_p, c_size, c_i32, c_i32, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_director_plan_json.restype = u8_p
+
+        lib.bh_raycast_field.argtypes = [
+            c_u64,
+            c_f32, c_f32, c_f32,
+            c_f32, c_f32,
+            c_u32, c_u32,
+            c_f32, c_f32, c_f32,
+            c_u64_p, c_i32_p,
+        ]
+        lib.bh_raycast_field.restype = u8_p
 
         # SchemaCache & CacheView handles
         lib.bh_schema_cache_new.argtypes = []
@@ -1102,6 +1188,43 @@ class VisibilityMesh(_BaseHandle):
         raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_mesh_handle_occluded_batch")
         return [b != 0 for b in raw]
 
+    def raycast_field(
+        self,
+        eye: tuple[float, float, float],
+        yaw: float,
+        pitch: float,
+        *,
+        n_az: int = 16,
+        n_el: int = 8,
+        fov_h: float = 90.0,
+        fov_v: float = 60.0,
+        max_dist: float = 4096.0,
+        raw: bool = False,
+    ) -> list[float] | bytes:
+        """Cast an egocentric BVH4 lidar grid; returns row-major float depths (or raw f32 bytes)."""
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_raycast_field(
+            h,
+            float(eye[0]),
+            float(eye[1]),
+            float(eye[2]),
+            float(yaw),
+            float(pitch),
+            int(n_az),
+            int(n_el),
+            float(fov_h),
+            float(fov_v),
+            float(max_dist),
+            ctypes.byref(out_len),
+            ctypes.byref(out_status),
+        )
+        buf = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_raycast_field")
+        if raw:
+            return buf
+        return list(struct.unpack(f"<{len(buf) // 4}f", buf)) if buf else []
+
 
 class MapControlPvs(_BaseHandle):
     """Persistent exact volumetric Potentially Visible Set handle (supports `.blpvs`)."""
@@ -1817,3 +1940,264 @@ def map_control(
     )
     raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_map_control_json")
     return json.loads(raw.decode("utf-8"))
+
+
+# ── Tier 2-4 analytics & geometry wrappers ───────────────────────────────
+
+
+def round_state_timeline(
+    path: str | os.PathLike[str],
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Compute exact per-round phase/man-count intervals and 1vX clutches (``intervals``, ``clutches``)."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_round_state_timeline_ipc(
+        pbytes,
+        len(pbytes),
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_round_state_timeline_ipc")
+    return _decode_owned_ipc_bundle(owner, backend)
+
+
+def credit_graph(
+    path: str | os.PathLike[str],
+    *,
+    nav: Nav | None = None,
+    mesh: VisibilityMesh | None = None,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Compute causal kill credits and death responses (optional persistent ``Nav`` + ``VisibilityMesh``)."""
+    if (nav is None) != (mesh is None):
+        raise ValueError("Pass both nav and mesh handles, or neither")
+    if nav is not None and mesh is not None:
+        lib = nav._lib
+        nav_h = nav._require_handle()
+        mesh_h = mesh._require_handle()
+    else:
+        lib = _load(lib_path)
+        nav_h = 0
+        mesh_h = 0
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_credit_graph_ipc(
+        pbytes,
+        len(pbytes),
+        nav_h,
+        mesh_h,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_credit_graph_ipc")
+    return _decode_owned_ipc_bundle(owner, backend)
+
+
+def round_buy_states(
+    path: str | os.PathLike[str],
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Compute per-player/team round buy states and teammate weapon drops (``player_buys``, ``team_buys``, ``drop_edges``)."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_round_buy_states_ipc(
+        pbytes,
+        len(pbytes),
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_round_buy_states_ipc")
+    return _decode_owned_ipc_bundle(owner, backend)
+
+
+def shot_outcome_ledger(
+    path: str | os.PathLike[str],
+    *,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Compute per-shot outcomes and weapon-cadence bursts (``outcomes``, ``bursts``)."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_shot_outcome_ledger_ipc(
+        pbytes,
+        len(pbytes),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_shot_outcome_ledger_ipc")
+    return _decode_owned_ipc_bundle(owner, backend)
+
+
+def spotted_intervals(
+    path: str | os.PathLike[str],
+    mesh: VisibilityMesh,
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+) -> Any:
+    """Compute sparse observer -> target visibility intervals using a persistent ``VisibilityMesh``."""
+    lib = mesh._lib
+    mesh_h = mesh._require_handle()
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_spotted_intervals_ipc(
+        pbytes,
+        len(pbytes),
+        mesh_h,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_spotted_intervals_ipc")
+    return _decode_owned_ipc_single(owner, backend)
+
+
+def utility_effect_ledger(
+    path: str | os.PathLike[str],
+    *,
+    tick_step: int = 64,
+    workers: int = 0,
+    backend: Backend = "pyarrow",
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Compute utility throw effects and 10x10 player pairwise matrix (``effects``, ``pairwise_matrix``)."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_utility_effect_ledger_ipc(
+        pbytes,
+        len(pbytes),
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_utility_effect_ledger_ipc")
+    return _decode_owned_ipc_bundle(owner, backend)
+
+
+def map_space_info(
+    map_name: str = "",
+    *,
+    pos: tuple[float, float, float] | None = None,
+    blast_origin: tuple[float, float, float] | None = None,
+    c4_radius: float = 500.0,
+    armor: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Return built-in map overview transform, vertical sections, callouts, and optional point/C4 query."""
+    lib = _load(lib_path)
+    name_b = map_name.encode("utf-8")
+    has_query = 1 if pos is not None else 0
+    px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2])) if pos is not None else (0.0, 0.0, 0.0)
+    bx, by, bz = (
+        (float(blast_origin[0]), float(blast_origin[1]), float(blast_origin[2]))
+        if blast_origin is not None
+        else (0.0, 0.0, 0.0)
+    )
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_map_space_info_json(
+        name_b,
+        len(name_b),
+        has_query,
+        px,
+        py,
+        pz,
+        bx,
+        by,
+        bz,
+        float(c4_radius),
+        int(armor),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_map_space_info_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def director_plan(
+    path: str | os.PathLike[str],
+    *,
+    lookahead_ticks: int = 0,
+    min_dwell_ticks: int = 128,
+    tick_step: int = 64,
+    workers: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Build causal/lookahead auto-observer camera cuts plus CS2 console and HLAE scripts."""
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_director_plan_json(
+        pbytes,
+        len(pbytes),
+        int(lookahead_ticks),
+        int(min_dwell_ticks),
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_director_plan_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def raycast_field(
+    mesh: VisibilityMesh,
+    eye: tuple[float, float, float],
+    yaw: float,
+    pitch: float,
+    *,
+    n_az: int = 16,
+    n_el: int = 8,
+    fov_h: float = 90.0,
+    fov_v: float = 60.0,
+    max_dist: float = 4096.0,
+    raw: bool = False,
+) -> list[float] | bytes:
+    """Cast an egocentric BVH4 lidar grid against a persistent ``VisibilityMesh`` handle."""
+    return mesh.raycast_field(
+        eye,
+        yaw,
+        pitch,
+        n_az=n_az,
+        n_el=n_el,
+        fov_h=fov_h,
+        fov_v=fov_v,
+        max_dist=max_dist,
+        raw=raw,
+    )

@@ -198,6 +198,13 @@ class TestPurePythonHelpers(unittest.TestCase):
         self.assertEqual(bloodhound.DS_SUBTICK, 1 << 17)
         self.assertEqual(bloodhound.DS_GRENADE_THROWS, 1 << 18)
         self.assertEqual(bloodhound.DS_ROUND_TRIGGERS, 1 << 19)
+        self.assertEqual(bloodhound.DS_DYNAMIC_OCCLUDERS, 1 << 20)
+        self.assertEqual(bloodhound.DS_SMOKE_VOXELS, 1 << 21)
+        self.assertEqual(bloodhound.DS_GRENADE_PHYSICS, 1 << 22)
+        self.assertEqual(bloodhound.DS_INFERNO_DETAIL, 1 << 23)
+        self.assertEqual(bloodhound.DS_VOICE, 1 << 24)
+        self.assertEqual(bloodhound.DS_BULLET_EVENTS, 1 << 25)
+        self.assertEqual(bloodhound.DS_CUSTOM_PROPS, 1 << 26)
         self.assertEqual(bloodhound.DS_MECHANICS, 1 << 28)
         self.assertEqual(bloodhound.DS_ENGAGEMENTS, 1 << 29)
         self.assertEqual(bloodhound.DS_SPATIAL_EVAL, 1 << 30)
@@ -205,6 +212,33 @@ class TestPurePythonHelpers(unittest.TestCase):
         self.assertEqual(bloodhound.DS_PLAYER_STATS & bloodhound.DS_SHOT_CONTEXT, 0)
         self.assertEqual(bloodhound.DS_ALL & bloodhound.DS_SHOT_CONTEXT, 0)
         self.assertEqual(bloodhound.DS_ALL & bloodhound.DS_MECHANICS, 0)
+        tier1_all = (
+            bloodhound.DS_DYNAMIC_OCCLUDERS
+            | bloodhound.DS_SMOKE_VOXELS
+            | bloodhound.DS_GRENADE_PHYSICS
+            | bloodhound.DS_INFERNO_DETAIL
+            | bloodhound.DS_VOICE
+            | bloodhound.DS_BULLET_EVENTS
+            | bloodhound.DS_CUSTOM_PROPS
+        )
+        self.assertEqual(bloodhound.DS_ALL & tier1_all, 0)
+        self.assertEqual(
+            bloodhound.datasets_to_flags(
+                [
+                    "dynamic_occluders",
+                    "smoke_voxels",
+                    "grenade_physics",
+                    "inferno_details",
+                    "voice_packets",
+                    "fire_bullets",
+                    "bullet_hits",
+                    "player_pings",
+                    "player_radios",
+                    "custom_props",
+                ]
+            ),
+            tier1_all,
+        )
 
     def test_datasets_to_flags_and_presets(self) -> None:
         self.assertEqual(bloodhound.datasets_to_flags(None), bloodhound.DS_ALL)
@@ -541,6 +575,354 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertTrue(view.closed)
             with self.assertRaises(bloodhound.BloodhoundError):
                 view.info()
+
+    def test_tier1_v3_and_tier2_to_4_analytics_end_to_end(self) -> None:
+        if self.lib_path is None:
+            self.skipTest("libbloodhound shared library not built")
+
+        def put_str(out: bytearray, s: str) -> None:
+            raw = s.encode("utf-8")
+            out += struct.pack("<I", len(raw)) + raw
+
+        def put_opt_str(out: bytearray, s: str | None) -> None:
+            if s is None:
+                out.append(0)
+            else:
+                out.append(1)
+                put_str(out, s)
+
+        def put_opt_i32(out: bytearray, v: int | None) -> None:
+            if v is None:
+                out.append(0)
+            else:
+                out.append(1)
+                out += struct.pack("<i", v)
+
+        def put_opt_u32(out: bytearray, v: int | None) -> None:
+            if v is None:
+                out.append(0)
+            else:
+                out.append(1)
+                out += struct.pack("<I", v)
+
+        def put_opt_u64(out: bytearray, v: int | None) -> None:
+            if v is None:
+                out.append(0)
+            else:
+                out.append(1)
+                out += struct.pack("<Q", v)
+
+        def put_opt_f32(out: bytearray, v: float | None) -> None:
+            if v is None:
+                out.append(0)
+            else:
+                out.append(1)
+                out += struct.pack("<f", v)
+
+        def put_opt_bool(out: bytearray, v: bool | None) -> None:
+            if v is None:
+                out.append(0)
+            else:
+                out.append(1)
+                out.append(1 if v else 0)
+
+        def make_synthetic_bhc_v3_rich() -> bytes:
+            header_bytes = 280  # v3 header (264 + 16)
+            snap_record_bytes = 112
+            buf = bytearray(header_bytes)
+            map_off = len(buf)
+            map_bs = b"de_mirage"
+            buf += map_bs
+
+            sec_off = [0] * 15
+            sec_cnt = [0] * 15
+
+            # 0. Rounds
+            sec_off[0] = len(buf)
+            sec_cnt[0] = 1
+            buf += struct.pack("<i", 1)
+            put_opt_i32(buf, 100)
+            put_opt_i32(buf, 200)
+            buf += struct.pack("<i", 1200)
+            put_opt_i32(buf, 1264)
+            buf += struct.pack("<i", 3)
+            put_str(buf, "counter-terrorist")
+            buf += struct.pack("<i", 7)
+            put_str(buf, "ct_win")
+            buf.append(0)
+
+            # 1. Players
+            sec_off[1] = len(buf)
+            sec_cnt[1] = 2
+            for sid, nm, side in (
+                (76561198000000001, "alpha", "counter-terrorist"),
+                (76561198000000002, "bravo", "terrorist"),
+            ):
+                put_opt_u64(buf, sid)
+                put_opt_str(buf, nm)
+                put_opt_str(buf, side)
+                put_opt_str(buf, None)
+
+            # 2. Kills (1 headshot kill at tick 500)
+            sec_off[2] = len(buf)
+            sec_cnt[2] = 1
+            buf += struct.pack("<i", 500)
+            put_opt_i32(buf, 1); put_opt_u32(buf, 1); put_opt_u64(buf, 76561198000000001)
+            put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            put_opt_f32(buf, 125.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_i32(buf, 2); put_opt_u32(buf, 2); put_opt_u64(buf, 76561198000000002)
+            put_opt_str(buf, "bravo"); put_opt_str(buf, "terrorist")
+            put_opt_f32(buf, 225.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_i32(buf, None); put_opt_u32(buf, None); put_opt_u64(buf, None)
+            put_opt_str(buf, None); put_opt_str(buf, None)
+            put_opt_f32(buf, None); put_opt_f32(buf, None); put_opt_f32(buf, None)
+            put_str(buf, "ak47")
+            buf.append(1); buf.append(0)  # headshot, assist_flash
+            buf += struct.pack("<i", 0)
+            buf.append(0)  # noscope
+            buf += struct.pack("<ii", 0, 0)
+            buf.append(0)  # thrusmoke
+            buf += struct.pack("<i", 1)
+            put_str(buf, "head")
+            buf.append(0)  # is_trade
+            put_opt_i32(buf, None); put_opt_u64(buf, None)
+            buf.append(0)  # victim_traded
+
+            # 3. Damages (matching kill at tick 500)
+            sec_off[3] = len(buf)
+            sec_cnt[3] = 1
+            buf += struct.pack("<i", 500)
+            put_opt_i32(buf, 1); put_opt_u32(buf, 1); put_opt_u64(buf, 76561198000000001)
+            put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            put_opt_f32(buf, 125.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_i32(buf, 2); put_opt_u32(buf, 2); put_opt_u64(buf, 76561198000000002)
+            put_opt_str(buf, "bravo"); put_opt_str(buf, "terrorist")
+            put_opt_f32(buf, 225.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_str(buf, "ak47")
+            buf += struct.pack("<iii", 109, 0, 1)
+            put_str(buf, "head")
+            buf += struct.pack("<iiii", 100, 0, 100, 100)
+
+            # 4. Bomb (empty)
+            sec_off[4] = len(buf); sec_cnt[4] = 0
+
+            # 5. Blinds (1 blind at tick 450)
+            sec_off[5] = len(buf); sec_cnt[5] = 1
+            buf += struct.pack("<i", 450)
+            put_opt_i32(buf, 1); put_opt_u32(buf, 1); put_opt_u64(buf, 76561198000000001)
+            put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            put_opt_f32(buf, 125.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_i32(buf, 2); put_opt_u32(buf, 2); put_opt_u64(buf, 76561198000000002)
+            put_opt_str(buf, "bravo"); put_opt_str(buf, "terrorist")
+            put_opt_f32(buf, 225.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            buf += struct.pack("<f", 2.0)
+
+            # 6. Shots (1 shot at tick 500)
+            sec_off[6] = len(buf); sec_cnt[6] = 1
+            buf += struct.pack("<i", 500)
+            put_opt_i32(buf, 1); put_opt_u32(buf, 1); put_opt_u64(buf, 76561198000000001)
+            put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            put_opt_f32(buf, 125.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_f32(buf, 0.0); put_opt_f32(buf, 0.0)
+            put_str(buf, "ak47")
+            put_opt_bool(buf, False); put_opt_f32(buf, 0.01); put_opt_i32(buf, 29)
+
+            # 7..9: grenades, fires, smokes empty
+            for s in (7, 8, 9):
+                sec_off[s] = len(buf); sec_cnt[s] = 0
+
+            # 10. Item events (1 purchase)
+            sec_off[10] = len(buf); sec_cnt[10] = 1
+            buf += struct.pack("<i", 150)
+            put_opt_i32(buf, 1); put_opt_u32(buf, 1)
+            put_str(buf, "purchase")
+            put_opt_u64(buf, 76561198000000001); put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            put_str(buf, "ak47")
+            put_opt_f32(buf, 125.0); put_opt_f32(buf, 25.0); put_opt_f32(buf, 0.0)
+            put_opt_u64(buf, 76561198000000001); put_opt_i32(buf, 2700); put_opt_bool(buf, True)
+
+            # 11. Chat (empty)
+            sec_off[11] = len(buf); sec_cnt[11] = 0
+
+            # 12. Round economy
+            sec_off[12] = len(buf); sec_cnt[12] = 1
+            buf += struct.pack("<i", 1)
+            put_str(buf, "counter-terrorist")
+            buf += struct.pack("<i", 4700)
+            put_str(buf, "full")
+            buf += struct.pack("<i", 1)
+
+            # 13. Player names
+            sec_off[13] = len(buf); sec_cnt[13] = 2
+            put_str(buf, "alpha"); put_str(buf, "bravo")
+
+            # 14. Snapshots (two ticks: 320 and 448; alpha at x=125 yaw=0 looking at bravo at x=225 yaw=180)
+            pad = (8 - (len(buf) & 7)) & 7
+            buf += b"\x00" * pad
+            sec_off[14] = len(buf); sec_cnt[14] = 4
+
+            def pack_snap(tick: int, sid: int, side: int, x: float, yaw: float, hp: int, nidx: int) -> bytes:
+                rec = bytearray(snap_record_bytes)
+                tags = 1 | 2 | 4 | (side << 8)
+                struct.pack_into("<iQIfff", rec, 0, tick, sid, tags, x, 25.0, 0.0)
+                struct.pack_into("<ffffff", rec, 28, 0.0, 0.0, 0.0, 0.0, 0.0, yaw)
+                struct.pack_into("<iiiiiI", rec, 52, hp, 100, 4700, 4700, 1200, 1 | (1 << 8) | (2 << 16))
+                struct.pack_into("<iiiiifIQ", rec, 76, 0, 1, 0, 0, 0, 0.0, nidx, 0)
+                return bytes(rec)
+
+            buf += pack_snap(320, 76561198000000001, 3, 125.0, 0.0, 100, 0)
+            buf += pack_snap(320, 76561198000000002, 2, 225.0, 180.0, 100, 1)
+            buf += pack_snap(448, 76561198000000001, 3, 125.0, 0.0, 100, 0)
+            buf += pack_snap(448, 76561198000000002, 2, 225.0, 180.0, 100, 1)
+
+            # Append BHND v3 TLV tags 6 (dynamic_occluders), 7 (smoke_voxels), 10 (voice)
+            ext_entries: list[tuple[int, int, int]] = []
+
+            off6 = len(buf)
+            buf += struct.pack("<I", 1)
+            buf += struct.pack("<iiIBffffffIiffB", 320, 42, 7, 1, 10.0, 20.0, 30.0, 0.0, 90.0, 0.0, 1, 100, 0.0, 0.0, 0)
+            ext_entries.append((6, off6, len(buf) - off6))
+
+            off7 = len(buf)
+            buf += struct.pack("<I", 1)
+            rle = bytes([16, 0, 4, 1])
+            buf += struct.pack("<iiIii3fI", 330, 50, 9, 2, 777, 100.0, 200.0, 0.0, len(rle)) + rle
+            ext_entries.append((7, off7, len(buf) - off7))
+
+            off10 = len(buf)
+            voice_blob = b"\xde\xad\xbe\xef"
+            buf += struct.pack("<IBB", 1, 1, 1)
+            put_str(buf, "steam")
+            buf += struct.pack("<iiQ", 5, 3, len(voice_blob)) + voice_blob
+            buf += struct.pack("<iQi", 340, 76561198000000001, 1)
+            put_opt_u64(buf, 76561198000000001); put_opt_str(buf, "alpha"); put_opt_str(buf, "counter-terrorist")
+            buf += struct.pack("<BIIIiQIIIBi", 2, 48000, 0, 1, 4, 0, 4, 1, 0, 0, 1)
+            ext_entries.append((10, off10, len(buf) - off10))
+
+            ext_dir_off = len(buf)
+            for tag, eoff, elen in ext_entries:
+                buf += struct.pack("<IIQQ", tag, 0, eoff, elen)
+
+            # Patch 280-byte v3 header
+            buf[0:4] = b"BHND"
+            struct.pack_into("<IfIQ", buf, 4, 3, 64.0, len(map_bs), map_off)
+            for s in range(15):
+                h = 24 + s * 16
+                stride = snap_record_bytes if s == 14 else 0
+                struct.pack_into("<QII", buf, h, sec_off[s], sec_cnt[s], stride)
+            struct.pack_into("<QII", buf, 264, ext_dir_off, len(ext_entries), 0)
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory(prefix="bh-py-t14-") as td:
+            tmp = Path(td)
+            bhc_path = tmp / "rich_v3.bhc"
+            nav_path = tmp / "test.nav"
+            mesh_path = tmp / "test.mesh"
+            bhc_path.write_bytes(make_synthetic_bhc_v3_rich())
+            nav_path.write_bytes(_make_synthetic_nav_v30())
+            mesh_path.write_bytes(_make_synthetic_mesh_wall(75.0))
+
+            # 1. Tier 1 v3 CacheView decode + Arrow C Data Interface streams (including Binary columns!)
+            with bloodhound.CacheView.open(bhc_path) as view:
+                t1_tables = view.decode(
+                    ["dynamic_occluders", "smoke_voxels", "voice_packets", "fire_bullets", "custom_props"],
+                    backend="pyarrow",
+                )
+                self.assertEqual(t1_tables["dynamic_occluders"].num_rows, 1)
+                self.assertEqual(t1_tables["smoke_voxels"].num_rows, 1)
+                self.assertEqual(
+                    t1_tables["smoke_voxels"].column("rle_voxels").to_pylist(),
+                    [b"\x10\x00\x04\x01"],
+                )
+                self.assertEqual(t1_tables["voice_packets"].num_rows, 1)
+                self.assertEqual(
+                    t1_tables["voice_packets"].column("payload").to_pylist(),
+                    [b"\xde\xad\xbe\xef"],
+                )
+                self.assertEqual(t1_tables["fire_bullets"].num_rows, 0)
+                self.assertEqual(t1_tables["custom_props"].num_rows, 0)
+
+                with view.arrow_stream("smoke_voxels") as sv_stream:
+                    sv_tbl = sv_stream.to_pyarrow()
+                self.assertEqual(sv_tbl.num_rows, 1)
+                self.assertEqual(sv_tbl.column("rle_voxels").to_pylist(), [b"\x10\x00\x04\x01"])
+
+                with view.arrow_stream("voice_packets") as vp_stream:
+                    vp_df = vp_stream.to_polars()
+                self.assertEqual(vp_df.height, 1)
+                self.assertEqual(vp_df["payload"].to_list(), [b"\xde\xad\xbe\xef"])
+
+            # 2. round_state_timeline
+            rs = bloodhound.round_state_timeline(bhc_path, backend="pyarrow")
+            self.assertEqual(set(rs.keys()), {"intervals", "clutches"})
+            self.assertGreater(rs["intervals"].num_rows, 0)
+
+            # 3. credit_graph (geometry-free AND spatial with Nav + VisibilityMesh handles)
+            cg_plain = bloodhound.credit_graph(bhc_path, backend="pyarrow")
+            self.assertEqual(set(cg_plain.keys()), {"kill_credits", "death_responses"})
+            self.assertEqual(cg_plain["kill_credits"].num_rows, 1)
+
+            with bloodhound.Nav.open(nav_path) as nav, bloodhound.VisibilityMesh.open(mesh_path) as mesh:
+                cg_spatial = bloodhound.credit_graph(bhc_path, nav=nav, mesh=mesh, backend="polars")
+                self.assertEqual(cg_spatial["kill_credits"].height, 1)
+
+                # 4. spotted_intervals using persistent VisibilityMesh handle
+                # alpha (x=125, yaw=0) and bravo (x=225, yaw=180) have clear LOS (wall is at x=75)
+                spots = bloodhound.spotted_intervals(bhc_path, mesh, backend="pyarrow")
+                self.assertGreater(spots.num_rows, 0)
+
+                # 5. raycast_field using persistent VisibilityMesh handle (looking +X toward wall at x=75 from x=25)
+                depths = mesh.raycast_field((25.0, 0.0, 0.0), yaw=0.0, pitch=0.0, n_az=4, n_el=2, fov_h=40.0, fov_v=20.0, max_dist=500.0)
+                self.assertEqual(len(depths), 8)
+                self.assertTrue(all(45.0 < d < 65.0 for d in depths))
+                raw_depths = bloodhound.raycast_field(mesh, (25.0, 0.0, 0.0), yaw=0.0, pitch=0.0, n_az=4, n_el=2, fov_h=40.0, fov_v=20.0, max_dist=500.0, raw=True)
+                self.assertIsInstance(raw_depths, bytes)
+                self.assertEqual(len(raw_depths), 32)
+
+            # 6. round_buy_states
+            buys = bloodhound.round_buy_states(bhc_path, backend="pyarrow")
+            self.assertEqual(set(buys.keys()), {"player_buys", "team_buys", "drop_edges"})
+            self.assertGreater(buys["player_buys"].num_rows, 0)
+
+            # 7. shot_outcome_ledger
+            shots = bloodhound.shot_outcome_ledger(bhc_path, backend="pyarrow")
+            self.assertEqual(set(shots.keys()), {"outcomes", "bursts"})
+            self.assertEqual(shots["outcomes"].num_rows, 1)
+            self.assertEqual(shots["outcomes"].column("kill").to_pylist(), [True])
+            self.assertEqual(shots["bursts"].num_rows, 1)
+
+            # 8. utility_effect_ledger
+            util = bloodhound.utility_effect_ledger(bhc_path, backend="pyarrow")
+            self.assertEqual(set(util.keys()), {"effects", "pairwise_matrix"})
+            self.assertGreaterEqual(util["effects"].num_rows, 1)
+            self.assertGreater(util["pairwise_matrix"].num_rows, 0)
+
+            # 9. map_space_info
+            builtins = bloodhound.map_space_info("")
+            self.assertIn("de_mirage", builtins["builtin_maps"])
+            ms = bloodhound.map_space_info(
+                "de_mirage",
+                pos=(0.0, 0.0, 0.0),
+                blast_origin=(100.0, 0.0, 0.0),
+                c4_radius=500.0,
+                armor=100,
+            )
+            self.assertEqual(ms["map_name"], "de_mirage")
+            self.assertIn("query", ms)
+            self.assertEqual(len(ms["query"]["radar"]), 2)
+            self.assertAlmostEqual(ms["query"]["c4_damage"], 200.0, places=3)
+            with self.assertRaises(bloodhound.BloodhoundError):
+                bloodhound.map_space_info("de_nonexistent_map")
+
+            # 10. director_plan (causal and lookahead)
+            plan_causal = bloodhound.director_plan(bhc_path, lookahead_ticks=0)
+            self.assertEqual(plan_causal["map_name"], "de_mirage")
+            self.assertEqual(plan_causal["lookahead_ticks"], 0)
+            self.assertGreater(len(plan_causal["cuts"]), 0)
+            self.assertIn("demo_gototick", plan_causal["cs2_console"])
+            self.assertIn("mirv_cmd clear", plan_causal["hlae_script"])
+            plan_la = bloodhound.director_plan(bhc_path, lookahead_ticks=128)
+            self.assertEqual(plan_la["lookahead_ticks"], 128)
 
     def test_live_demo_if_configured(self) -> None:
         demo = os.environ.get("BLOODHOUND_TEST_DEMO")

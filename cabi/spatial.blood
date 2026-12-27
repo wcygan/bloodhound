@@ -1775,3 +1775,325 @@ pub fn bh_spatial_eval_ipc(
         }
     }
 }
+
+// ── Tier 2-4 spatial/geometry C ABI entrypoints ──────────────────────────
+
+@export("bh_credit_graph_ipc")
+pub fn bh_credit_graph_ipc(
+    path: [u8],
+    nav_h: u64,
+    mesh_h: u64,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (nav_h == 0) != (mesh_h == 0) {
+            set_err("credit_graph requires both nav and mesh handles (or neither)")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_PLAYERS
+            | bloodhound.datasets.DS_KILLS
+            | bloodhound.datasets.DS_DAMAGES
+            | bloodhound.datasets.DS_BLINDS
+            | bloodhound.datasets.DS_BOMB
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let tl = bloodhound.round_state.build_round_state_timeline(m)
+        let cg_opts = bloodhound.credit_graph.KillCreditOptions.default()
+        let cg_opt: Option<bloodhound.credit_graph.CreditGraph> = if nav_h != 0 && mesh_h != 0 {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    bloodhound.credit_graph.build_credit_graph_spatial(m, tl, nav, mesh, cg_opts)
+                })
+            }) {
+                .Some(.Some(g)) => .Some(move g)
+                _ => .None
+            }
+        } else {
+            .Some(bloodhound.credit_graph.build_credit_graph(m, tl, cg_opts))
+        }
+        let cg = match move cg_opt {
+            .Some(g) => move g
+            .None => {
+                set_err("invalid or busy nav/mesh handle")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let arrow_opts = default_arrow_opts()
+        let b_kc = match (try bloodhound.export.encode_kill_credits_ipc(cg.kills.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("kill_credits IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let b_dr = match (try bloodhound.export.encode_death_responses_ipc(cg.death_responses.view_of(), arrow_opts)) {
+            .Ok(b) => move b
+            .Err(e) => { set_err("death_responses IPC encode failed: ${e}"); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let names: [str; 2] = ["kill_credits", "death_responses"]
+        let tables: Vec<Vec<u8>> = [move b_kc, move b_dr]
+        pack_bhip_to_malloc(names, tables.view_of(), mut out_len, mut out_status)
+    }
+}
+
+@export("bh_spotted_intervals_ipc")
+pub fn bh_spotted_intervals_ipc(
+    path: [u8],
+    mesh_h: u64,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if mesh_h == 0 {
+            set_err("invalid mesh handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let mask_bits = bloodhound.datasets.DS_ROUNDS
+            | bloodhound.datasets.DS_DAMAGES
+            | bloodhound.datasets.DS_SMOKES
+            | bloodhound.datasets.DS_SNAPSHOTS
+        let m = match load_match_for_analytics(path, mask_bits, tick_step, workers) {
+            .Ok(v) => move v
+            .Err(msg) => { set_err(msg); out_status = -1; return std.ffi.MutPtr.null() }
+        }
+        let spot_opt = std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+            bloodhound.spotted.build_spotted_intervals(m, mesh, bloodhound.spotted.SpotOptions.default())
+        })
+        let ledger = match move spot_opt {
+            .Some(l) => move l
+            .None => {
+                set_err("invalid or busy mesh handle")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let arrow_opts = default_arrow_opts()
+        let buf_res = try bloodhound.export.encode_spotted_intervals_ipc(ledger.intervals.view_of(), arrow_opts)
+        match move buf_res {
+            .Ok(buf) => {
+                let p = alloc_copy(buf.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .Err(e) => {
+                set_err("spotted_intervals IPC encode failed: ${e}")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn map_space_to_json(
+    ms: bloodhound.map_space.MapSpace,
+    has_query: bool,
+    pos: [f32; 3],
+    blast_origin: [f32; 3],
+    c4_radius: f32,
+    armor: i32,
+) -> std.bytes.Bytes {
+    let mf = ms.manifest
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"map_name\":"); push_json_str(mut b, mf.map_name)
+    b.push_str(",\"build_num\":${mf.build_num},\"nav_sha256_hex\":"); push_json_str(mut b, mf.nav_sha256_hex)
+    b.push_str(",\"mesh_sha256_hex\":"); push_json_str(mut b, mf.mesh_sha256_hex)
+    b.push_str(",\"pos_x\":"); push_json_f32_safe(mut b, mf.pos_x)
+    b.push_str(",\"pos_y\":"); push_json_f32_safe(mut b, mf.pos_y)
+    b.push_str(",\"scale\":"); push_json_f32_safe(mut b, mf.scale)
+    b.push_str(",\"radar_size_px\":${mf.radar_size_px},\"vertical_sections\":[")
+    for i in 0..mf.vertical_sections.len() {
+        if i > 0 { b.push_byte(',') }
+        let vs = mf.vertical_sections[i]
+        b.push_str("{\"name\":"); push_json_str(mut b, vs.name)
+        b.push_str(",\"altitude_min\":"); push_json_f32_safe(mut b, vs.altitude_min)
+        b.push_str(",\"altitude_max\":"); push_json_f32_safe(mut b, vs.altitude_max)
+        b.push_str(",\"radar_suffix\":"); push_json_str(mut b, vs.radar_suffix)
+        b.push_byte('}')
+    }
+    b.push_str("],\"callouts\":[")
+    for i in 0..mf.callouts.len() {
+        if i > 0 { b.push_byte(',') }
+        let h = mf.callouts[i]
+        b.push_str("{\"name\":"); push_json_str(mut b, h.name)
+        b.push_str(",\"min\":[")
+        push_json_f32_safe(mut b, h.min[0]); b.push_byte(',')
+        push_json_f32_safe(mut b, h.min[1]); b.push_byte(',')
+        push_json_f32_safe(mut b, h.min[2])
+        b.push_str("],\"max\":[")
+        push_json_f32_safe(mut b, h.max[0]); b.push_byte(',')
+        push_json_f32_safe(mut b, h.max[1]); b.push_byte(',')
+        push_json_f32_safe(mut b, h.max[2])
+        b.push_str("],\"priority\":${h.priority}}")
+    }
+    b.push_byte(']')
+    if has_query {
+        let r = bloodhound.map_space.world_to_radar(ms, pos[0], pos[1])
+        let rpx = bloodhound.map_space.world_to_radar_px(ms, pos[0], pos[1])
+        let secs = bloodhound.map_space.active_sections(ms, pos[2])
+        let callout = bloodhound.map_space.resolve_callout(ms, pos)
+        let rad = if c4_radius > 0.0 { c4_radius } else { bloodhound.map_space.C4_RADIUS_DEFAULT }
+        let c4_dmg = bloodhound.map_space.C4ShockwaveGrid.empty().damage_at(blast_origin, pos, rad, armor)
+        b.push_str(",\"query\":{\"pos\":[")
+        push_json_f32_safe(mut b, pos[0]); b.push_byte(',')
+        push_json_f32_safe(mut b, pos[1]); b.push_byte(',')
+        push_json_f32_safe(mut b, pos[2])
+        b.push_str("],\"radar\":[")
+        push_json_f32_safe(mut b, r[0]); b.push_byte(',')
+        push_json_f32_safe(mut b, r[1])
+        b.push_str("],\"radar_px\":[")
+        push_json_f32_safe(mut b, rpx[0]); b.push_byte(',')
+        push_json_f32_safe(mut b, rpx[1])
+        b.push_str("],\"active_sections\":[")
+        for i in 0..secs.len() {
+            if i > 0 { b.push_byte(',') }
+            push_json_str(mut b, secs[i])
+        }
+        b.push_str("],\"callout\":"); push_json_opt_str(mut b, callout)
+        b.push_str(",\"c4_damage\":"); push_json_f32_safe(mut b, c4_dmg)
+        b.push_byte('}')
+    }
+    b.push_byte('}')
+    b
+}
+
+@export("bh_map_space_info_json")
+pub fn bh_map_space_info_json(
+    map_name: [u8],
+    has_query: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    blast_x: f32,
+    blast_y: f32,
+    blast_z: f32,
+    c4_radius: f32,
+    armor: i32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let map_s = match str_from_utf8(map_name) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 map_name")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        if map_s.is_empty() {
+            let names = bloodhound.map_space.builtin_map_names()
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"builtin_maps\":[")
+            for i in 0..names.len() {
+                if i > 0 { b.push_byte(',') }
+                push_json_str(mut b, names[i])
+            }
+            b.push_str("]}")
+            let p = alloc_copy(b.view_of(), mut out_len)
+            if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+            return p
+        }
+        let .Some(ms) = bloodhound.map_space.MapSpace.for_map(map_s) else {
+            set_err("unknown built-in map '${map_s}'")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let out = map_space_to_json(ms, has_query != 0, [x, y, z], [blast_x, blast_y, blast_z], c4_radius, armor)
+        let p = alloc_copy(out.view_of(), mut out_len)
+        if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+        p
+    }
+}
+
+priv fn raycast_field_bytes(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: [f32; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    n_az: u64,
+    n_el: u64,
+    fov_h_deg: f32,
+    fov_v_deg: f32,
+    max_dist: f32,
+) -> Vec<u8> {
+    let total = n_az * n_el
+    let depths: Vec<f32> = Vec.filled(total, max_dist)
+    let written = bloodhound.ml_features.raycast_field_into(
+        mesh, eye, yaw_deg, pitch_deg, n_az, n_el, fov_h_deg, fov_v_deg, max_dist,
+        mut depths.items.slice_mut(0, total),
+    )
+    let out = std.bytes.Bytes.with_capacity(written * 4)
+    for i in 0..written {
+        out.push_u32_le(std.f32.to_bits(depths[i]))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("bh_raycast_field")
+pub fn bh_raycast_field(
+    mesh_h: u64,
+    eye_x: f32,
+    eye_y: f32,
+    eye_z: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    n_az: u32,
+    n_el: u32,
+    fov_h_deg: f32,
+    fov_v_deg: f32,
+    max_dist: f32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if mesh_h == 0 {
+            set_err("invalid mesh handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let naz = n_az.to_u64()
+        let nel = n_el.to_u64()
+        if naz == 0 || nel == 0 || max_dist <= 0.0 || !std.f32.is_finite(max_dist) {
+            set_err("invalid raycast_field dimensions or max_dist")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        if naz > (16_777_216u64 / nel) {
+            set_err("raycast_field grid too large")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+            raycast_field_bytes(mesh, [eye_x, eye_y, eye_z], yaw_deg, pitch_deg, naz, nel, fov_h_deg, fov_v_deg, max_dist)
+        })
+        match move res {
+            .Some(buf) => {
+                let p = alloc_copy(buf.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy mesh handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}

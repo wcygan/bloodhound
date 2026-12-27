@@ -1633,3 +1633,1438 @@ pub fn write_ext_dataset(
     }
     ext_write_text_file(out_dir, d.name(), fmt, data)?
 }
+
+// ===========================================================================
+// 9. Tier 1 opt-in telemetry streams (bits 20..26)
+// ===========================================================================
+
+@inline(always)
+priv fn f_u8(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.UInt8, nullable)
+}
+
+@inline(always)
+priv fn f_i64(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Int64, nullable)
+}
+
+@inline(always)
+priv fn f_bin(name: str, nullable: bool) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Binary, nullable)
+}
+
+priv fn ext_push_opt_bool(mut b: arrow.BooleanBuilder, v: Option<bool>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+priv fn join_u64_csv(xs: [u64]) -> str {
+    if xs.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 18u64)
+    for i in 0..xs.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_u64(xs[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn join_i32_csv(xs: [i32]) -> str {
+    if xs.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 8u64)
+    for i in 0..xs.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_i64(xs[i].to_i64())
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn join_str_csv(xs: [str]) -> str {
+    if xs.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64)
+    for i in 0..xs.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(xs[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn round_phase_str(p: bloodhound.round_state.RoundPhase) -> str {
+    match p {
+        .Freeze => "freeze"
+        .Live => "live"
+        .Planted => "planted"
+        .Defusing => "defusing"
+        .Ended => "ended"
+        .Knife => "knife"
+    }
+}
+
+// --- 9a. dynamic_occluders ---
+
+pub fn dynamic_occluders_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_u8("class_kind", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+        f_f32("pitch", false),
+        f_f32("yaw", false),
+        f_f32("roll", false),
+        f_u32("state_bits", false),
+        f_i32("health", false),
+        f_f32("c4_blow_time", false),
+        f_f32("c4_defuse_countdown", false),
+        f_bool("c4_being_defused", false),
+    ])
+}
+
+pub fn dynamic_occluders_batch(rows: [bloodhound.datasets.DynamicOccluderEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_ck = arrow.UInt8Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_p = arrow.Float32Builder.with_capacity(n)
+    let c_yw = arrow.Float32Builder.with_capacity(n)
+    let c_rl = arrow.Float32Builder.with_capacity(n)
+    let c_sb = arrow.UInt32Builder.with_capacity(n)
+    let c_hp = arrow.Int32Builder.with_capacity(n)
+    let c_bt = arrow.Float32Builder.with_capacity(n)
+    let c_dc = arrow.Float32Builder.with_capacity(n)
+    let c_bd = arrow.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_eid.append(r.entity_id); c_es.append(r.entity_serial)
+        c_ck.append(r.class_kind)
+        c_x.append(r.pos[0]); c_y.append(r.pos[1]); c_z.append(r.pos[2])
+        c_p.append(r.angles[0]); c_yw.append(r.angles[1]); c_rl.append(r.angles[2])
+        c_sb.append(r.state_bits); c_hp.append(r.health)
+        c_bt.append(r.c4_blow_time); c_dc.append(r.c4_defuse_countdown); c_bd.append(r.c4_being_defused)
+    }
+    arrow.RecordBatch.new(dynamic_occluders_schema(), [
+        c_tick.finish(), c_eid.finish(), c_es.finish(), c_ck.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
+        c_p.finish(), c_yw.finish(), c_rl.finish(),
+        c_sb.finish(), c_hp.finish(), c_bt.finish(), c_dc.finish(), c_bd.finish(),
+    ])?
+}
+
+pub fn encode_dynamic_occluders_ipc(rows: [bloodhound.datasets.DynamicOccluderEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(dynamic_occluders_batch(rows)?, opts)?
+}
+
+pub fn encode_dynamic_occluders_jsonl(rows: [bloodhound.datasets.DynamicOccluderEvent]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 200u64)
+    for r in rows {
+        b.push_str("{\"tick\":"); b.push_i64(r.tick.to_i64())
+        b.push_str(",\"entity_id\":"); b.push_i64(r.entity_id.to_i64())
+        b.push_str(",\"entity_serial\":"); b.push_u64(r.entity_serial.to_u64())
+        b.push_str(",\"class_kind\":"); b.push_u64(r.class_kind.to_u64())
+        b.push_str(",\"x\":"); push_f32_json(mut b, r.pos[0])
+        b.push_str(",\"y\":"); push_f32_json(mut b, r.pos[1])
+        b.push_str(",\"z\":"); push_f32_json(mut b, r.pos[2])
+        b.push_str(",\"pitch\":"); push_f32_json(mut b, r.angles[0])
+        b.push_str(",\"yaw\":"); push_f32_json(mut b, r.angles[1])
+        b.push_str(",\"roll\":"); push_f32_json(mut b, r.angles[2])
+        b.push_str(",\"state_bits\":"); b.push_u64(r.state_bits.to_u64())
+        b.push_str(",\"health\":"); b.push_i64(r.health.to_i64())
+        b.push_str(",\"c4_blow_time\":"); push_f32_json(mut b, r.c4_blow_time)
+        b.push_str(",\"c4_defuse_countdown\":"); push_f32_json(mut b, r.c4_defuse_countdown)
+        b.push_str(",\"c4_being_defused\":"); push_bool(mut b, r.c4_being_defused)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- 9b. smoke_voxels ---
+
+pub fn smoke_voxels_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_i32("voxel_update", false),
+        f_i32("random_seed", false),
+        f_f32("detonation_x", false),
+        f_f32("detonation_y", false),
+        f_f32("detonation_z", false),
+        f_bin("rle_voxels", false),
+    ])
+}
+
+pub fn smoke_voxels_batch(rows: [bloodhound.datasets.SmokeVoxelFrame]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let data_cap: u64 = 0
+    for r in rows { data_cap += r.rle_voxels.len() }
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_vu = arrow.Int32Builder.with_capacity(n)
+    let c_rs = arrow.Int32Builder.with_capacity(n)
+    let c_dx = arrow.Float32Builder.with_capacity(n)
+    let c_dy = arrow.Float32Builder.with_capacity(n)
+    let c_dz = arrow.Float32Builder.with_capacity(n)
+    let c_rle = arrow.BinaryBuilder.with_capacity(n, data_cap)
+    for r in rows {
+        c_tick.append(r.tick); c_eid.append(r.entity_id); c_es.append(r.entity_serial)
+        c_vu.append(r.voxel_update); c_rs.append(r.random_seed)
+        c_dx.append(r.detonation_pos[0]); c_dy.append(r.detonation_pos[1]); c_dz.append(r.detonation_pos[2])
+        c_rle.append(r.rle_voxels.view_of())?
+    }
+    arrow.RecordBatch.new(smoke_voxels_schema(), [
+        c_tick.finish(), c_eid.finish(), c_es.finish(), c_vu.finish(), c_rs.finish(),
+        c_dx.finish(), c_dy.finish(), c_dz.finish(), c_rle.finish(),
+    ])?
+}
+
+pub fn encode_smoke_voxels_ipc(rows: [bloodhound.datasets.SmokeVoxelFrame], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(smoke_voxels_batch(rows)?, opts)?
+}
+
+// --- 9c. grenade_physics ---
+
+pub fn grenade_physics_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_u8("grenade_type", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+        f_f32("vx", false),
+        f_f32("vy", false),
+        f_f32("vz", false),
+        f_f32("hit_nx", false),
+        f_f32("hit_ny", false),
+        f_f32("hit_nz", false),
+        f_f32("spin_x", false),
+        f_f32("spin_y", false),
+        f_f32("spin_z", false),
+        f_i32("ticks_at_zero_vel", false),
+        f_f32("time_to_detonate", false),
+        f_i32("opponents_hit", false),
+    ])
+}
+
+pub fn grenade_physics_batch(rows: [bloodhound.datasets.GrenadePhysicsSample]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_gt = arrow.UInt8Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_vx = arrow.Float32Builder.with_capacity(n)
+    let c_vy = arrow.Float32Builder.with_capacity(n)
+    let c_vz = arrow.Float32Builder.with_capacity(n)
+    let c_nx = arrow.Float32Builder.with_capacity(n)
+    let c_ny = arrow.Float32Builder.with_capacity(n)
+    let c_nz = arrow.Float32Builder.with_capacity(n)
+    let c_sx = arrow.Float32Builder.with_capacity(n)
+    let c_sy = arrow.Float32Builder.with_capacity(n)
+    let c_sz = arrow.Float32Builder.with_capacity(n)
+    let c_tz = arrow.Int32Builder.with_capacity(n)
+    let c_td = arrow.Float32Builder.with_capacity(n)
+    let c_oh = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_eid.append(r.entity_id); c_es.append(r.entity_serial); c_gt.append(r.grenade_type)
+        c_x.append(r.pos[0]); c_y.append(r.pos[1]); c_z.append(r.pos[2])
+        c_vx.append(r.vel[0]); c_vy.append(r.vel[1]); c_vz.append(r.vel[2])
+        c_nx.append(r.last_hit_normal[0]); c_ny.append(r.last_hit_normal[1]); c_nz.append(r.last_hit_normal[2])
+        c_sx.append(r.spin[0]); c_sy.append(r.spin[1]); c_sz.append(r.spin[2])
+        c_tz.append(r.ticks_at_zero_vel); c_td.append(r.time_to_detonate); c_oh.append(r.opponents_hit)
+    }
+    arrow.RecordBatch.new(grenade_physics_schema(), [
+        c_tick.finish(), c_eid.finish(), c_es.finish(), c_gt.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
+        c_vx.finish(), c_vy.finish(), c_vz.finish(),
+        c_nx.finish(), c_ny.finish(), c_nz.finish(),
+        c_sx.finish(), c_sy.finish(), c_sz.finish(),
+        c_tz.finish(), c_td.finish(), c_oh.finish(),
+    ])?
+}
+
+pub fn encode_grenade_physics_ipc(rows: [bloodhound.datasets.GrenadePhysicsSample], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(grenade_physics_batch(rows)?, opts)?
+}
+
+// --- 9d. inferno_details ---
+
+pub fn inferno_details_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_f32("burn_nx", false),
+        f_f32("burn_ny", false),
+        f_f32("burn_nz", false),
+        f_f32("extent_min_x", false),
+        f_f32("extent_min_y", false),
+        f_f32("extent_min_z", false),
+        f_f32("extent_max_x", false),
+        f_f32("extent_max_y", false),
+        f_f32("extent_max_z", false),
+        f_f32("fire_lifetime", false),
+        f_i32("spread_count", false),
+        f_bool("created_in_smoke", false),
+    ])
+}
+
+pub fn inferno_details_batch(rows: [bloodhound.datasets.InfernoDetailFrame]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_bnx = arrow.Float32Builder.with_capacity(n)
+    let c_bny = arrow.Float32Builder.with_capacity(n)
+    let c_bnz = arrow.Float32Builder.with_capacity(n)
+    let c_mnx = arrow.Float32Builder.with_capacity(n)
+    let c_mny = arrow.Float32Builder.with_capacity(n)
+    let c_mnz = arrow.Float32Builder.with_capacity(n)
+    let c_mxx = arrow.Float32Builder.with_capacity(n)
+    let c_mxy = arrow.Float32Builder.with_capacity(n)
+    let c_mxz = arrow.Float32Builder.with_capacity(n)
+    let c_lt = arrow.Float32Builder.with_capacity(n)
+    let c_sc = arrow.Int32Builder.with_capacity(n)
+    let c_cis = arrow.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_eid.append(r.entity_id); c_es.append(r.entity_serial)
+        c_bnx.append(r.burn_normals[0]); c_bny.append(r.burn_normals[1]); c_bnz.append(r.burn_normals[2])
+        c_mnx.append(r.extent_min[0]); c_mny.append(r.extent_min[1]); c_mnz.append(r.extent_min[2])
+        c_mxx.append(r.extent_max[0]); c_mxy.append(r.extent_max[1]); c_mxz.append(r.extent_max[2])
+        c_lt.append(r.fire_lifetime); c_sc.append(r.spread_count); c_cis.append(r.created_in_smoke)
+    }
+    arrow.RecordBatch.new(inferno_details_schema(), [
+        c_tick.finish(), c_eid.finish(), c_es.finish(),
+        c_bnx.finish(), c_bny.finish(), c_bnz.finish(),
+        c_mnx.finish(), c_mny.finish(), c_mnz.finish(),
+        c_mxx.finish(), c_mxy.finish(), c_mxz.finish(),
+        c_lt.finish(), c_sc.finish(), c_cis.finish(),
+    ])?
+}
+
+pub fn encode_inferno_details_ipc(rows: [bloodhound.datasets.InfernoDetailFrame], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(inferno_details_batch(rows)?, opts)?
+}
+
+// --- 9e. voice_packets ---
+
+pub fn voice_packets_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_u64("xuid", false),
+        f_i32("client", false),
+        f_u64("steamid", true),
+        f_utf8("player_name", true),
+        f_utf8("side", true),
+        f_u8("format", false),
+        f_utf8("format_name", false),
+        f_u32("sample_rate", false),
+        f_u32("sample_offset", false),
+        f_u32("section_number", false),
+        f_i32("sequence_bytes", false),
+        f_u64("blob_offset", false),
+        f_u32("blob_len", false),
+        f_u32("frame_count", false),
+        f_bool("proximity", false),
+        f_i32("audible_mask", false),
+        f_bin("payload", false),
+    ])
+}
+
+pub fn voice_packets_batch(v: bloodhound.voice.VoiceIndex) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = v.packets.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_xuid = arrow.UInt64Builder.with_capacity(n)
+    let c_cli = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_nm = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_fmt = arrow.UInt8Builder.with_capacity(n)
+    let c_fnm = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_sr = arrow.UInt32Builder.with_capacity(n)
+    let c_so = arrow.UInt32Builder.with_capacity(n)
+    let c_sn = arrow.UInt32Builder.with_capacity(n)
+    let c_sb = arrow.Int32Builder.with_capacity(n)
+    let c_bo = arrow.UInt64Builder.with_capacity(n)
+    let c_bl = arrow.UInt32Builder.with_capacity(n)
+    let c_fc = arrow.UInt32Builder.with_capacity(n)
+    let c_prox = arrow.BooleanBuilder.with_capacity(n)
+    let c_am = arrow.Int32Builder.with_capacity(n)
+    let c_pay = arrow.BinaryBuilder.with_capacity(n, v.blob.len())
+    for i in 0..n {
+        let p = v.packets[i]
+        c_tick.append(p.tick); c_xuid.append(p.xuid); c_cli.append(p.client)
+        ext_push_opt_u64(mut c_sid, p.steamid)
+        ext_push_opt_str(mut c_nm, p.player_name)?
+        ext_push_opt_str(mut c_side, p.side)?
+        c_fmt.append(p.format)
+        c_fnm.append(bloodhound.voice.format_name(p.format))?
+        c_sr.append(p.sample_rate); c_so.append(p.sample_offset)
+        c_sn.append(p.section_number); c_sb.append(p.sequence_bytes)
+        c_bo.append(p.blob_offset); c_bl.append(p.blob_len)
+        c_fc.append(p.packet_offsets.len().to_u32())
+        c_prox.append(p.proximity); c_am.append(p.audible_mask)
+        c_pay.append(v.payload_of(i))?
+    }
+    arrow.RecordBatch.new(voice_packets_schema(), [
+        c_tick.finish(), c_xuid.finish(), c_cli.finish(), c_sid.finish(),
+        c_nm.finish(), c_side.finish(), c_fmt.finish(), c_fnm.finish(),
+        c_sr.finish(), c_so.finish(), c_sn.finish(), c_sb.finish(),
+        c_bo.finish(), c_bl.finish(), c_fc.finish(), c_prox.finish(),
+        c_am.finish(), c_pay.finish(),
+    ])?
+}
+
+pub fn encode_voice_packets_ipc(v: bloodhound.voice.VoiceIndex, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(voice_packets_batch(v)?, opts)?
+}
+
+// --- 9f. fire_bullets ---
+
+pub fn fire_bullets_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("player_slot", false),
+        f_i32("weapon_id", false),
+        f_u32("seed", false),
+        f_f32("origin_x", false),
+        f_f32("origin_y", false),
+        f_f32("origin_z", false),
+        f_f32("angle_pitch", false),
+        f_f32("angle_yaw", false),
+        f_f32("angle_roll", false),
+        f_f32("aim_punch_x", false),
+        f_f32("aim_punch_y", false),
+        f_f32("aim_punch_z", false),
+        f_f32("attack_tick_frac", false),
+        f_f32("render_tick_frac", false),
+    ])
+}
+
+pub fn fire_bullets_batch(rows: [bloodhound.datasets.FireBulletEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_ps = arrow.Int32Builder.with_capacity(n)
+    let c_wid = arrow.Int32Builder.with_capacity(n)
+    let c_seed = arrow.UInt32Builder.with_capacity(n)
+    let c_ox = arrow.Float32Builder.with_capacity(n)
+    let c_oy = arrow.Float32Builder.with_capacity(n)
+    let c_oz = arrow.Float32Builder.with_capacity(n)
+    let c_ap = arrow.Float32Builder.with_capacity(n)
+    let c_ay = arrow.Float32Builder.with_capacity(n)
+    let c_ar = arrow.Float32Builder.with_capacity(n)
+    let c_px = arrow.Float32Builder.with_capacity(n)
+    let c_py = arrow.Float32Builder.with_capacity(n)
+    let c_pz = arrow.Float32Builder.with_capacity(n)
+    let c_af = arrow.Float32Builder.with_capacity(n)
+    let c_rf = arrow.Float32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_ps.append(r.player_slot); c_wid.append(r.weapon_id); c_seed.append(r.seed)
+        c_ox.append(r.origin[0]); c_oy.append(r.origin[1]); c_oz.append(r.origin[2])
+        c_ap.append(r.angles[0]); c_ay.append(r.angles[1]); c_ar.append(r.angles[2])
+        c_px.append(r.aim_punch[0]); c_py.append(r.aim_punch[1]); c_pz.append(r.aim_punch[2])
+        c_af.append(r.attack_tick_frac); c_rf.append(r.render_tick_frac)
+    }
+    arrow.RecordBatch.new(fire_bullets_schema(), [
+        c_tick.finish(), c_ps.finish(), c_wid.finish(), c_seed.finish(),
+        c_ox.finish(), c_oy.finish(), c_oz.finish(),
+        c_ap.finish(), c_ay.finish(), c_ar.finish(),
+        c_px.finish(), c_py.finish(), c_pz.finish(),
+        c_af.finish(), c_rf.finish(),
+    ])?
+}
+
+pub fn encode_fire_bullets_ipc(rows: [bloodhound.datasets.FireBulletEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(fire_bullets_batch(rows)?, opts)?
+}
+
+// --- 9g. bullet_hits ---
+
+pub fn bullet_hits_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("attacker", false),
+        f_i32("victim", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+        f_i32("penetrated", false),
+        f_bool("thrusmoke", false),
+        f_i32("hitgroup", false),
+    ])
+}
+
+pub fn bullet_hits_batch(rows: [bloodhound.datasets.BulletHitEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_att = arrow.Int32Builder.with_capacity(n)
+    let c_vic = arrow.Int32Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_pen = arrow.Int32Builder.with_capacity(n)
+    let c_ts = arrow.BooleanBuilder.with_capacity(n)
+    let c_hg = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_att.append(r.attacker); c_vic.append(r.victim)
+        c_x.append(r.pos[0]); c_y.append(r.pos[1]); c_z.append(r.pos[2])
+        c_pen.append(r.penetrated); c_ts.append(r.thrusmoke); c_hg.append(r.hitgroup)
+    }
+    arrow.RecordBatch.new(bullet_hits_schema(), [
+        c_tick.finish(), c_att.finish(), c_vic.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
+        c_pen.finish(), c_ts.finish(), c_hg.finish(),
+    ])?
+}
+
+pub fn encode_bullet_hits_ipc(rows: [bloodhound.datasets.BulletHitEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(bullet_hits_batch(rows)?, opts)?
+}
+
+// --- 9h. player_pings ---
+
+pub fn player_pings_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", true),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_i32("ping", false),
+        f_i32("loss", false),
+    ])
+}
+
+pub fn player_pings_batch(rows: [bloodhound.datasets.PingEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_nm = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_ping = arrow.Int32Builder.with_capacity(n)
+    let c_loss = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick)
+        ext_push_opt_i32(mut c_eid, r.entity_id)
+        ext_push_opt_u64(mut c_sid, r.steamid)
+        ext_push_opt_str(mut c_nm, r.name)?
+        c_ping.append(r.ping); c_loss.append(r.loss)
+    }
+    arrow.RecordBatch.new(player_pings_schema(), [
+        c_tick.finish(), c_eid.finish(), c_sid.finish(), c_nm.finish(), c_ping.finish(), c_loss.finish(),
+    ])?
+}
+
+pub fn encode_player_pings_ipc(rows: [bloodhound.datasets.PingEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(player_pings_batch(rows)?, opts)?
+}
+
+// --- 9i. player_radios ---
+
+pub fn player_radios_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", true),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("msg", false),
+        f_i32("slot", false),
+    ])
+}
+
+pub fn player_radios_batch(rows: [bloodhound.datasets.RadioEvent]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_nm = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_msg = arrow.StringBuilder.with_capacity(n, n * 24u64)
+    let c_slot = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick)
+        ext_push_opt_i32(mut c_eid, r.entity_id)
+        ext_push_opt_u64(mut c_sid, r.steamid)
+        ext_push_opt_str(mut c_nm, r.name)?
+        c_msg.append(r.msg)?
+        c_slot.append(r.slot)
+    }
+    arrow.RecordBatch.new(player_radios_schema(), [
+        c_tick.finish(), c_eid.finish(), c_sid.finish(), c_nm.finish(), c_msg.finish(), c_slot.finish(),
+    ])?
+}
+
+pub fn encode_player_radios_ipc(rows: [bloodhound.datasets.RadioEvent], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(player_radios_batch(rows)?, opts)?
+}
+
+// --- 9j. custom_props ---
+
+pub fn custom_props_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_utf8("prop_name", false),
+        f_u8("prop_kind", false),
+        f_i64("int_val", true),
+        f_u64("uint_val", true),
+        f_f32("float_val", true),
+        f_bool("bool_val", true),
+        f_utf8("str_val", true),
+        f_f32("vec_x", true),
+        f_f32("vec_y", true),
+        f_f32("vec_z", true),
+        f_bin("bytes_val", true),
+    ])
+}
+
+pub fn custom_props_batch(t: bloodhound.datasets.CustomPropTable) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = t.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_pn = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_pk = arrow.UInt8Builder.with_capacity(n)
+    let c_iv = arrow.Int64Builder.with_capacity(n)
+    let c_uv = arrow.UInt64Builder.with_capacity(n)
+    let c_fv = arrow.Float32Builder.with_capacity(n)
+    let c_bv = arrow.BooleanBuilder.with_capacity(n)
+    let c_sv = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_vx = arrow.Float32Builder.with_capacity(n)
+    let c_vy = arrow.Float32Builder.with_capacity(n)
+    let c_vz = arrow.Float32Builder.with_capacity(n)
+    let c_by = arrow.BinaryBuilder.with_capacity(n, 0u64)
+    for i in 0..n {
+        c_tick.append(t.ticks[i])
+        c_eid.append(t.entity_ids[i])
+        c_es.append(t.entity_serials[i])
+        c_pn.append(t.prop_name_at(i))?
+        let val = t.value_at(i)
+        c_pk.append(val.kind())
+        match move val {
+            .None => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append_null(); c_bv.append_null()
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Int(x) => {
+                c_iv.append(x); c_uv.append_null(); c_fv.append_null(); c_bv.append_null()
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Uint(x) => {
+                c_iv.append_null(); c_uv.append(x); c_fv.append_null(); c_bv.append_null()
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Float(x) => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append(x); c_bv.append_null()
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Bool(x) => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append_null(); c_bv.append(x)
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Str(x) => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append_null(); c_bv.append_null()
+                c_sv.append(x)?; c_vx.append_null(); c_vy.append_null(); c_vz.append_null(); c_by.append_null()
+            }
+            .Vec3(x) => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append_null(); c_bv.append_null()
+                c_sv.append_null(); c_vx.append(x[0]); c_vy.append(x[1]); c_vz.append(x[2]); c_by.append_null()
+            }
+            .Bytes(x) => {
+                c_iv.append_null(); c_uv.append_null(); c_fv.append_null(); c_bv.append_null()
+                c_sv.append_null(); c_vx.append_null(); c_vy.append_null(); c_vz.append_null()
+                c_by.append(x.view_of())?
+            }
+        }
+    }
+    arrow.RecordBatch.new(custom_props_schema(), [
+        c_tick.finish(), c_eid.finish(), c_es.finish(), c_pn.finish(), c_pk.finish(),
+        c_iv.finish(), c_uv.finish(), c_fv.finish(), c_bv.finish(), c_sv.finish(),
+        c_vx.finish(), c_vy.finish(), c_vz.finish(), c_by.finish(),
+    ])?
+}
+
+pub fn encode_custom_props_ipc(t: bloodhound.datasets.CustomPropTable, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(custom_props_batch(t)?, opts)?
+}
+
+// ===========================================================================
+// 10. Tier 2-4 analytics tables
+// ===========================================================================
+
+// --- 10a. round_state_intervals ---
+
+pub fn round_state_intervals_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_u64("state_id", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_utf8("phase", false),
+        f_i32("ct_alive", false),
+        f_i32("t_alive", false),
+        f_utf8("ct_alive_ids", false),
+        f_utf8("t_alive_ids", false),
+        f_i32("ct_hp_sum", false),
+        f_i32("t_hp_sum", false),
+        f_i32("ct_equip_sum", false),
+        f_i32("t_equip_sum", false),
+        f_utf8("bomb_site", true),
+        f_i32("bomb_plant_tick", true),
+        f_i32("bomb_ticks_remaining", true),
+    ])
+}
+
+pub fn round_state_intervals_batch(rows: [bloodhound.round_state.RoundStateInterval]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_ph = arrow.StringBuilder.with_capacity(n, n * 10u64)
+    let c_cta = arrow.Int32Builder.with_capacity(n)
+    let c_ta = arrow.Int32Builder.with_capacity(n)
+    let c_ctids = arrow.StringBuilder.with_capacity(n, n * 48u64)
+    let c_tids = arrow.StringBuilder.with_capacity(n, n * 48u64)
+    let c_cthp = arrow.Int32Builder.with_capacity(n)
+    let c_thp = arrow.Int32Builder.with_capacity(n)
+    let c_cteq = arrow.Int32Builder.with_capacity(n)
+    let c_teq = arrow.Int32Builder.with_capacity(n)
+    let c_bs = arrow.StringBuilder.with_capacity(n, n * 4u64)
+    let c_bpt = arrow.Int32Builder.with_capacity(n)
+    let c_btr = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_rn.append(r.round_num); c_sid.append(r.state_id)
+        c_st.append(r.start_tick); c_et.append(r.end_tick)
+        c_ph.append(round_phase_str(r.phase))?
+        c_cta.append(r.ct_alive); c_ta.append(r.t_alive)
+        c_ctids.append(join_u64_csv(r.ct_alive_ids.view_of()))?
+        c_tids.append(join_u64_csv(r.t_alive_ids.view_of()))?
+        c_cthp.append(r.ct_hp_sum); c_thp.append(r.t_hp_sum)
+        c_cteq.append(r.ct_equip_sum); c_teq.append(r.t_equip_sum)
+        ext_push_opt_str(mut c_bs, r.bomb_site)?
+        ext_push_opt_i32(mut c_bpt, r.bomb_plant_tick)
+        ext_push_opt_i32(mut c_btr, r.bomb_ticks_remaining)
+    }
+    arrow.RecordBatch.new(round_state_intervals_schema(), [
+        c_rn.finish(), c_sid.finish(), c_st.finish(), c_et.finish(), c_ph.finish(),
+        c_cta.finish(), c_ta.finish(), c_ctids.finish(), c_tids.finish(),
+        c_cthp.finish(), c_thp.finish(), c_cteq.finish(), c_teq.finish(),
+        c_bs.finish(), c_bpt.finish(), c_btr.finish(),
+    ])?
+}
+
+pub fn encode_round_state_intervals_ipc(rows: [bloodhound.round_state.RoundStateInterval], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(round_state_intervals_batch(rows)?, opts)?
+}
+
+// --- 10b. clutches ---
+
+pub fn clutches_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_u64("clutch_steamid", false),
+        f_utf8("side", false),
+        f_i32("opponents_start", false),
+        f_i32("opponents_end", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_i32("start_hp", false),
+        f_i32("start_armor", false),
+        f_bool("has_kit", false),
+        f_bool("bomb_planted_at_start", false),
+        f_i32("kills_during", false),
+        f_i32("damage_during", false),
+        f_bool("won_round", false),
+        f_bool("survived", false),
+        f_utf8("round_end_reason", false),
+    ])
+}
+
+pub fn clutches_batch(rows: [bloodhound.round_state.ClutchEpisode]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_os = arrow.Int32Builder.with_capacity(n)
+    let c_oe = arrow.Int32Builder.with_capacity(n)
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_hp = arrow.Int32Builder.with_capacity(n)
+    let c_ar = arrow.Int32Builder.with_capacity(n)
+    let c_kit = arrow.BooleanBuilder.with_capacity(n)
+    let c_bp = arrow.BooleanBuilder.with_capacity(n)
+    let c_kd = arrow.Int32Builder.with_capacity(n)
+    let c_dd = arrow.Int32Builder.with_capacity(n)
+    let c_won = arrow.BooleanBuilder.with_capacity(n)
+    let c_sur = arrow.BooleanBuilder.with_capacity(n)
+    let c_rer = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    for r in rows {
+        c_rn.append(r.round_num); c_sid.append(r.clutch_steamid); c_side.append(r.side)?
+        c_os.append(r.opponents_start); c_oe.append(r.opponents_end)
+        c_st.append(r.start_tick); c_et.append(r.end_tick)
+        c_hp.append(r.start_hp); c_ar.append(r.start_armor)
+        c_kit.append(r.has_kit); c_bp.append(r.bomb_planted_at_start)
+        c_kd.append(r.kills_during); c_dd.append(r.damage_during)
+        c_won.append(r.won_round); c_sur.append(r.survived); c_rer.append(r.round_end_reason)?
+    }
+    arrow.RecordBatch.new(clutches_schema(), [
+        c_rn.finish(), c_sid.finish(), c_side.finish(), c_os.finish(), c_oe.finish(),
+        c_st.finish(), c_et.finish(), c_hp.finish(), c_ar.finish(), c_kit.finish(),
+        c_bp.finish(), c_kd.finish(), c_dd.finish(), c_won.finish(), c_sur.finish(), c_rer.finish(),
+    ])?
+}
+
+pub fn encode_clutches_ipc(rows: [bloodhound.round_state.ClutchEpisode], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(clutches_batch(rows)?, opts)?
+}
+
+// --- 10c. kill_credits ---
+
+pub fn kill_credits_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("kill_idx", false),
+        f_i32("round_num", false),
+        f_i32("tick", false),
+        f_u64("killer_steamid", true),
+        f_u64("victim_steamid", true),
+        f_u64("state_before_id", true),
+        f_u64("state_after_id", true),
+        f_bool("opening_kill_in_round", false),
+        f_i32("multikill_index", false),
+        f_u32("contributor_count", false),
+        f_utf8("damage_assisters", false),
+        f_utf8("flash_assisters", false),
+        f_u64("is_trade_of_kill_idx", true),
+        f_u64("traded_by_kill_idx", true),
+        f_i32("trade_delay_ticks", true),
+    ])
+}
+
+pub fn kill_credits_batch(rows: [bloodhound.credit_graph.KillCreditNode]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_ki = arrow.UInt64Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_tk = arrow.Int32Builder.with_capacity(n)
+    let c_ks = arrow.UInt64Builder.with_capacity(n)
+    let c_vs = arrow.UInt64Builder.with_capacity(n)
+    let c_sb = arrow.UInt64Builder.with_capacity(n)
+    let c_sa = arrow.UInt64Builder.with_capacity(n)
+    let c_ok = arrow.BooleanBuilder.with_capacity(n)
+    let c_mk = arrow.Int32Builder.with_capacity(n)
+    let c_cc = arrow.UInt32Builder.with_capacity(n)
+    let c_da = arrow.StringBuilder.with_capacity(n, n * 24u64)
+    let c_fa = arrow.StringBuilder.with_capacity(n, n * 24u64)
+    let c_to = arrow.UInt64Builder.with_capacity(n)
+    let c_tb = arrow.UInt64Builder.with_capacity(n)
+    let c_td = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_ki.append(r.kill_idx); c_rn.append(r.round_num); c_tk.append(r.tick)
+        ext_push_opt_u64(mut c_ks, r.killer_steamid)
+        ext_push_opt_u64(mut c_vs, r.victim_steamid)
+        ext_push_opt_u64(mut c_sb, r.state_before_id)
+        ext_push_opt_u64(mut c_sa, r.state_after_id)
+        c_ok.append(r.opening_kill_in_round); c_mk.append(r.multikill_index)
+        c_cc.append(r.contributors.len().to_u32())
+        c_da.append(join_u64_csv(r.damage_assisters.view_of()))?
+        c_fa.append(join_u64_csv(r.flash_assisters.view_of()))?
+        ext_push_opt_u64(mut c_to, r.is_trade_of_kill_idx)
+        ext_push_opt_u64(mut c_tb, r.traded_by_kill_idx)
+        ext_push_opt_i32(mut c_td, r.trade_delay_ticks)
+    }
+    arrow.RecordBatch.new(kill_credits_schema(), [
+        c_ki.finish(), c_rn.finish(), c_tk.finish(), c_ks.finish(), c_vs.finish(),
+        c_sb.finish(), c_sa.finish(), c_ok.finish(), c_mk.finish(), c_cc.finish(),
+        c_da.finish(), c_fa.finish(), c_to.finish(), c_tb.finish(), c_td.finish(),
+    ])?
+}
+
+pub fn encode_kill_credits_ipc(rows: [bloodhound.credit_graph.KillCreditNode], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(kill_credits_batch(rows)?, opts)?
+}
+
+// --- 10d. death_responses ---
+
+pub fn death_responses_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("death_kill_idx", false),
+        f_i32("round_num", false),
+        f_i32("death_tick", false),
+        f_u64("victim_steamid", false),
+        f_u64("killer_steamid", true),
+        f_u64("teammate_steamid", false),
+        f_f32("dist_to_victim", true),
+        f_f32("dist_to_killer", true),
+        f_f32("nav_time_to_victim_s", true),
+        f_f32("nav_time_to_killer_s", true),
+        f_f32("nav_time_to_los_killer_s", true),
+        f_bool("had_los_to_killer_at_death", true),
+        f_bool("had_los_during_window", true),
+        f_i32("teammate_hp", false),
+        f_bool("teammate_flashed", false),
+        f_utf8("teammate_weapon", false),
+        f_i32("dealt_damage_in_window", false),
+        f_bool("got_revenge_kill", false),
+        f_i32("revenge_delay_ticks", true),
+    ])
+}
+
+pub fn death_responses_batch(rows: [bloodhound.credit_graph.DeathResponseEdge]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_dk = arrow.UInt64Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_dt = arrow.Int32Builder.with_capacity(n)
+    let c_vs = arrow.UInt64Builder.with_capacity(n)
+    let c_ks = arrow.UInt64Builder.with_capacity(n)
+    let c_ts = arrow.UInt64Builder.with_capacity(n)
+    let c_dv = arrow.Float32Builder.with_capacity(n)
+    let c_dkl = arrow.Float32Builder.with_capacity(n)
+    let c_nv = arrow.Float32Builder.with_capacity(n)
+    let c_nk = arrow.Float32Builder.with_capacity(n)
+    let c_nl = arrow.Float32Builder.with_capacity(n)
+    let c_ld = arrow.BooleanBuilder.with_capacity(n)
+    let c_lw = arrow.BooleanBuilder.with_capacity(n)
+    let c_hp = arrow.Int32Builder.with_capacity(n)
+    let c_fl = arrow.BooleanBuilder.with_capacity(n)
+    let c_wp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_dd = arrow.Int32Builder.with_capacity(n)
+    let c_rk = arrow.BooleanBuilder.with_capacity(n)
+    let c_rd = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_dk.append(r.death_kill_idx); c_rn.append(r.round_num); c_dt.append(r.death_tick)
+        c_vs.append(r.victim_steamid); ext_push_opt_u64(mut c_ks, r.killer_steamid); c_ts.append(r.teammate_steamid)
+        ext_push_opt_f32(mut c_dv, r.dist_to_victim); ext_push_opt_f32(mut c_dkl, r.dist_to_killer)
+        ext_push_opt_f32(mut c_nv, r.nav_time_to_victim_s); ext_push_opt_f32(mut c_nk, r.nav_time_to_killer_s)
+        ext_push_opt_f32(mut c_nl, r.nav_time_to_los_killer_s)
+        ext_push_opt_bool(mut c_ld, r.had_los_to_killer_at_death)
+        ext_push_opt_bool(mut c_lw, r.had_los_during_window)
+        c_hp.append(r.teammate_hp); c_fl.append(r.teammate_flashed); c_wp.append(r.teammate_weapon)?
+        c_dd.append(r.dealt_damage_in_window); c_rk.append(r.got_revenge_kill)
+        ext_push_opt_i32(mut c_rd, r.revenge_delay_ticks)
+    }
+    arrow.RecordBatch.new(death_responses_schema(), [
+        c_dk.finish(), c_rn.finish(), c_dt.finish(), c_vs.finish(), c_ks.finish(), c_ts.finish(),
+        c_dv.finish(), c_dkl.finish(), c_nv.finish(), c_nk.finish(), c_nl.finish(),
+        c_ld.finish(), c_lw.finish(), c_hp.finish(), c_fl.finish(), c_wp.finish(),
+        c_dd.finish(), c_rk.finish(), c_rd.finish(),
+    ])?
+}
+
+pub fn encode_death_responses_ipc(rows: [bloodhound.credit_graph.DeathResponseEdge], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(death_responses_batch(rows)?, opts)?
+}
+
+// --- 10e. round_buys / team_round_buys / drop_edges ---
+
+pub fn round_buys_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_u64("steamid", false),
+        f_utf8("side", false),
+        f_i32("start_money", false),
+        f_i32("freeze_end_money", false),
+        f_i32("round_end_money", false),
+        f_i32("gross_spent", false),
+        f_i32("refunded_amount", false),
+        f_i32("net_spent", false),
+        f_utf8("items_bought", false),
+        f_utf8("items_refunded", false),
+        f_u32("drops_given", false),
+        f_u32("drops_received", false),
+        f_i32("saved_equip_value", false),
+        f_u32("unused_nades_on_death", false),
+        f_i32("unused_nade_value_on_death", false),
+        f_bool("survived", false),
+    ])
+}
+
+pub fn round_buys_batch(rows: [bloodhound.economy.PlayerRoundBuy]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_sm = arrow.Int32Builder.with_capacity(n)
+    let c_fm = arrow.Int32Builder.with_capacity(n)
+    let c_em = arrow.Int32Builder.with_capacity(n)
+    let c_gs = arrow.Int32Builder.with_capacity(n)
+    let c_ra = arrow.Int32Builder.with_capacity(n)
+    let c_ns = arrow.Int32Builder.with_capacity(n)
+    let c_ib = arrow.StringBuilder.with_capacity(n, n * 32u64)
+    let c_ir = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_dg = arrow.UInt32Builder.with_capacity(n)
+    let c_dr = arrow.UInt32Builder.with_capacity(n)
+    let c_se = arrow.Int32Builder.with_capacity(n)
+    let c_un = arrow.UInt32Builder.with_capacity(n)
+    let c_uv = arrow.Int32Builder.with_capacity(n)
+    let c_su = arrow.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        c_rn.append(r.round_num); c_sid.append(r.steamid); c_side.append(r.side)?
+        c_sm.append(r.start_money); c_fm.append(r.freeze_end_money); c_em.append(r.round_end_money)
+        c_gs.append(r.gross_spent); c_ra.append(r.refunded_amount); c_ns.append(r.net_spent)
+        c_ib.append(join_str_csv(r.items_bought.view_of()))?
+        c_ir.append(join_str_csv(r.items_refunded.view_of()))?
+        c_dg.append(r.drops_given); c_dr.append(r.drops_received); c_se.append(r.saved_equip_value)
+        c_un.append(r.unused_nades_on_death); c_uv.append(r.unused_nade_value_on_death); c_su.append(r.survived)
+    }
+    arrow.RecordBatch.new(round_buys_schema(), [
+        c_rn.finish(), c_sid.finish(), c_side.finish(), c_sm.finish(), c_fm.finish(), c_em.finish(),
+        c_gs.finish(), c_ra.finish(), c_ns.finish(), c_ib.finish(), c_ir.finish(),
+        c_dg.finish(), c_dr.finish(), c_se.finish(), c_un.finish(), c_uv.finish(), c_su.finish(),
+    ])?
+}
+
+pub fn encode_round_buys_ipc(rows: [bloodhound.economy.PlayerRoundBuy], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(round_buys_batch(rows)?, opts)?
+}
+
+pub fn team_round_buys_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_utf8("side", false),
+        f_i32("n_players", false),
+        f_utf8("buy_type", false),
+        f_i32("start_money_sum", false),
+        f_i32("freeze_end_money_sum", false),
+        f_i32("round_end_money_sum", false),
+        f_i32("gross_spent_sum", false),
+        f_i32("refunded_sum", false),
+        f_i32("net_spent_sum", false),
+        f_i32("team_equip_value", false),
+        f_i32("opponent_equip_value", false),
+        f_i32("equip_value_delta", false),
+        f_i32("saved_equip_sum", false),
+        f_u32("drops_given_sum", false),
+        f_u32("drops_received_sum", false),
+        f_u32("unused_nades_on_death_sum", false),
+        f_i32("unused_nade_value_on_death_sum", false),
+        f_i32("survivors", false),
+        f_u32("drop_edge_count", false),
+    ])
+}
+
+pub fn team_round_buys_batch(rows: [bloodhound.economy.TeamRoundBuy]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_np = arrow.Int32Builder.with_capacity(n)
+    let c_bt = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_sm = arrow.Int32Builder.with_capacity(n)
+    let c_fm = arrow.Int32Builder.with_capacity(n)
+    let c_em = arrow.Int32Builder.with_capacity(n)
+    let c_gs = arrow.Int32Builder.with_capacity(n)
+    let c_rf = arrow.Int32Builder.with_capacity(n)
+    let c_ns = arrow.Int32Builder.with_capacity(n)
+    let c_te = arrow.Int32Builder.with_capacity(n)
+    let c_oe = arrow.Int32Builder.with_capacity(n)
+    let c_ed = arrow.Int32Builder.with_capacity(n)
+    let c_se = arrow.Int32Builder.with_capacity(n)
+    let c_dg = arrow.UInt32Builder.with_capacity(n)
+    let c_dr = arrow.UInt32Builder.with_capacity(n)
+    let c_un = arrow.UInt32Builder.with_capacity(n)
+    let c_uv = arrow.Int32Builder.with_capacity(n)
+    let c_sv = arrow.Int32Builder.with_capacity(n)
+    let c_de = arrow.UInt32Builder.with_capacity(n)
+    for r in rows {
+        c_rn.append(r.round_num); c_side.append(r.side)?; c_np.append(r.n_players); c_bt.append(r.buy_type)?
+        c_sm.append(r.start_money_sum); c_fm.append(r.freeze_end_money_sum); c_em.append(r.round_end_money_sum)
+        c_gs.append(r.gross_spent_sum); c_rf.append(r.refunded_sum); c_ns.append(r.net_spent_sum)
+        c_te.append(r.team_equip_value); c_oe.append(r.opponent_equip_value); c_ed.append(r.equip_value_delta)
+        c_se.append(r.saved_equip_sum); c_dg.append(r.drops_given_sum); c_dr.append(r.drops_received_sum)
+        c_un.append(r.unused_nades_on_death_sum); c_uv.append(r.unused_nade_value_on_death_sum)
+        c_sv.append(r.survivors); c_de.append(r.drop_edges.len().to_u32())
+    }
+    arrow.RecordBatch.new(team_round_buys_schema(), [
+        c_rn.finish(), c_side.finish(), c_np.finish(), c_bt.finish(),
+        c_sm.finish(), c_fm.finish(), c_em.finish(), c_gs.finish(), c_rf.finish(), c_ns.finish(),
+        c_te.finish(), c_oe.finish(), c_ed.finish(), c_se.finish(),
+        c_dg.finish(), c_dr.finish(), c_un.finish(), c_uv.finish(), c_sv.finish(), c_de.finish(),
+    ])?
+}
+
+pub fn encode_team_round_buys_ipc(rows: [bloodhound.economy.TeamRoundBuy], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(team_round_buys_batch(rows)?, opts)?
+}
+
+pub fn drop_edges_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_i32("tick", false),
+        f_u64("from_steamid", false),
+        f_u64("to_steamid", false),
+        f_utf8("item_name", false),
+        f_i32("item_cost_est", false),
+    ])
+}
+
+pub fn drop_edges_batch(rows: [bloodhound.economy.WeaponDropEdge]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_tk = arrow.Int32Builder.with_capacity(n)
+    let c_fr = arrow.UInt64Builder.with_capacity(n)
+    let c_to = arrow.UInt64Builder.with_capacity(n)
+    let c_it = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_co = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_rn.append(r.round_num); c_tk.append(r.tick)
+        c_fr.append(r.from_steamid); c_to.append(r.to_steamid)
+        c_it.append(r.item_name)?; c_co.append(r.item_cost_est)
+    }
+    arrow.RecordBatch.new(drop_edges_schema(), [
+        c_rn.finish(), c_tk.finish(), c_fr.finish(), c_to.finish(), c_it.finish(), c_co.finish(),
+    ])?
+}
+
+pub fn encode_drop_edges_ipc(rows: [bloodhound.economy.WeaponDropEdge], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(drop_edges_batch(rows)?, opts)?
+}
+
+// --- 10f. shot_outcomes / shot_bursts ---
+
+pub fn shot_outcomes_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("shot_idx", false),
+        f_u64("context_idx", true),
+        f_i32("round_num", false),
+        f_i32("tick", false),
+        f_u64("shooter_steamid", true),
+        f_utf8("weapon", false),
+        f_u32("burst_id", false),
+        f_u32("shot_in_burst", false),
+        f_bool("hit", false),
+        f_bool("kill", false),
+        f_bool("headshot", false),
+        f_i32("total_dmg_health", false),
+        f_i32("total_dmg_armor", false),
+        f_i32("hit_count", false),
+        f_bool("ambiguous_multi_pellet", false),
+        f_bool("same_tick_ambiguous", false),
+        f_u64("victim_steamid", true),
+        f_i32("hitgroup", true),
+    ])
+}
+
+pub fn shot_outcomes_batch(rows: [bloodhound.shot_ledger.ShotOutcome]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_si = arrow.UInt64Builder.with_capacity(n)
+    let c_ci = arrow.UInt64Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_tk = arrow.Int32Builder.with_capacity(n)
+    let c_ss = arrow.UInt64Builder.with_capacity(n)
+    let c_wp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_bi = arrow.UInt32Builder.with_capacity(n)
+    let c_sb = arrow.UInt32Builder.with_capacity(n)
+    let c_ht = arrow.BooleanBuilder.with_capacity(n)
+    let c_kl = arrow.BooleanBuilder.with_capacity(n)
+    let c_hs = arrow.BooleanBuilder.with_capacity(n)
+    let c_dh = arrow.Int32Builder.with_capacity(n)
+    let c_da = arrow.Int32Builder.with_capacity(n)
+    let c_hc = arrow.Int32Builder.with_capacity(n)
+    let c_mp = arrow.BooleanBuilder.with_capacity(n)
+    let c_st = arrow.BooleanBuilder.with_capacity(n)
+    let c_vs = arrow.UInt64Builder.with_capacity(n)
+    let c_hg = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_si.append(r.shot_idx); ext_push_opt_u64(mut c_ci, r.context_idx)
+        c_rn.append(r.round_num); c_tk.append(r.tick)
+        ext_push_opt_u64(mut c_ss, r.shooter_steamid); c_wp.append(r.weapon)?
+        c_bi.append(r.burst_id); c_sb.append(r.shot_in_burst)
+        c_ht.append(r.hit); c_kl.append(r.kill); c_hs.append(r.headshot)
+        c_dh.append(r.total_dmg_health); c_da.append(r.total_dmg_armor); c_hc.append(r.hit_count)
+        c_mp.append(r.ambiguous_multi_pellet); c_st.append(r.same_tick_ambiguous)
+        ext_push_opt_u64(mut c_vs, r.victim_steamid); ext_push_opt_i32(mut c_hg, r.hitgroup)
+    }
+    arrow.RecordBatch.new(shot_outcomes_schema(), [
+        c_si.finish(), c_ci.finish(), c_rn.finish(), c_tk.finish(), c_ss.finish(), c_wp.finish(),
+        c_bi.finish(), c_sb.finish(), c_ht.finish(), c_kl.finish(), c_hs.finish(),
+        c_dh.finish(), c_da.finish(), c_hc.finish(), c_mp.finish(), c_st.finish(),
+        c_vs.finish(), c_hg.finish(),
+    ])?
+}
+
+pub fn encode_shot_outcomes_ipc(rows: [bloodhound.shot_ledger.ShotOutcome], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(shot_outcomes_batch(rows)?, opts)?
+}
+
+pub fn shot_bursts_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u32("burst_id", false),
+        f_u64("shooter_steamid", true),
+        f_utf8("weapon", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_u32("shots_fired", false),
+        f_u32("shots_hit", false),
+        f_u32("headshots", false),
+        f_u32("kills", false),
+        f_i32("total_dmg", false),
+        f_f32("mean_recoil_residual_deg", false),
+    ])
+}
+
+pub fn shot_bursts_batch(rows: [bloodhound.shot_ledger.BurstSummary]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_bi = arrow.UInt32Builder.with_capacity(n)
+    let c_ss = arrow.UInt64Builder.with_capacity(n)
+    let c_wp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_sf = arrow.UInt32Builder.with_capacity(n)
+    let c_sh = arrow.UInt32Builder.with_capacity(n)
+    let c_hs = arrow.UInt32Builder.with_capacity(n)
+    let c_kl = arrow.UInt32Builder.with_capacity(n)
+    let c_td = arrow.Int32Builder.with_capacity(n)
+    let c_mr = arrow.Float32Builder.with_capacity(n)
+    for r in rows {
+        c_bi.append(r.burst_id); ext_push_opt_u64(mut c_ss, r.shooter_steamid); c_wp.append(r.weapon)?
+        c_st.append(r.start_tick); c_et.append(r.end_tick)
+        c_sf.append(r.shots_fired); c_sh.append(r.shots_hit)
+        c_hs.append(r.headshots); c_kl.append(r.kills); c_td.append(r.total_dmg)
+        c_mr.append(r.mean_recoil_residual_deg)
+    }
+    arrow.RecordBatch.new(shot_bursts_schema(), [
+        c_bi.finish(), c_ss.finish(), c_wp.finish(), c_st.finish(), c_et.finish(),
+        c_sf.finish(), c_sh.finish(), c_hs.finish(), c_kl.finish(), c_td.finish(), c_mr.finish(),
+    ])?
+}
+
+pub fn encode_shot_bursts_ipc(rows: [bloodhound.shot_ledger.BurstSummary], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(shot_bursts_batch(rows)?, opts)?
+}
+
+// --- 10g. spotted_intervals ---
+
+pub fn spotted_intervals_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_u64("observer_steamid", false),
+        f_u64("target_steamid", false),
+        f_i32("enter_tick", false),
+        f_i32("exit_tick", false),
+        f_i32("duration_ticks", false),
+        f_utf8("enter_reason", false),
+        f_utf8("exit_reason", false),
+        f_f32("min_dist", false),
+        f_f32("initial_angle_error_deg", false),
+        f_f32("min_angle_error_deg", false),
+        f_bool("observer_flashed_at_enter", false),
+        f_bool("smoke_occluded_at_exit", false),
+    ])
+}
+
+pub fn spotted_intervals_batch(rows: [bloodhound.spotted.SpottedInterval]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_ob = arrow.UInt64Builder.with_capacity(n)
+    let c_tg = arrow.UInt64Builder.with_capacity(n)
+    let c_en = arrow.Int32Builder.with_capacity(n)
+    let c_ex = arrow.Int32Builder.with_capacity(n)
+    let c_du = arrow.Int32Builder.with_capacity(n)
+    let c_er = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_xr = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_md = arrow.Float32Builder.with_capacity(n)
+    let c_ia = arrow.Float32Builder.with_capacity(n)
+    let c_ma = arrow.Float32Builder.with_capacity(n)
+    let c_fl = arrow.BooleanBuilder.with_capacity(n)
+    let c_sm = arrow.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        c_rn.append(r.round_num); c_ob.append(r.observer_steamid); c_tg.append(r.target_steamid)
+        c_en.append(r.enter_tick); c_ex.append(r.exit_tick); c_du.append(r.duration_ticks)
+        c_er.append(r.enter_reason.as_str())?; c_xr.append(r.exit_reason.as_str())?
+        c_md.append(r.min_dist); c_ia.append(r.initial_angle_error_deg); c_ma.append(r.min_angle_error_deg)
+        c_fl.append(r.observer_flashed_at_enter); c_sm.append(r.smoke_occluded_at_exit)
+    }
+    arrow.RecordBatch.new(spotted_intervals_schema(), [
+        c_rn.finish(), c_ob.finish(), c_tg.finish(), c_en.finish(), c_ex.finish(), c_du.finish(),
+        c_er.finish(), c_xr.finish(), c_md.finish(), c_ia.finish(), c_ma.finish(),
+        c_fl.finish(), c_sm.finish(),
+    ])?
+}
+
+pub fn encode_spotted_intervals_ipc(rows: [bloodhound.spotted.SpottedInterval], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(spotted_intervals_batch(rows)?, opts)?
+}
+
+// --- 10h. utility_effects & pairwise_matrix ---
+
+pub fn utility_effects_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("throw_idx", false),
+        f_utf8("source", false),
+        f_u64("source_index", false),
+        f_i32("round_num", false),
+        f_u64("thrower_steamid", true),
+        f_utf8("thrower_side", true),
+        f_utf8("grenade_type", false),
+        f_i32("throw_tick", false),
+        f_i32("detonate_tick", true),
+        f_i32("expire_tick", true),
+        f_f32("landing_x", false),
+        f_f32("landing_y", false),
+        f_f32("landing_z", false),
+        f_u32("self_blinds", false),
+        f_u32("team_blinds", false),
+        f_u32("enemy_blinds", false),
+        f_f32("enemy_blind_duration_s", false),
+        f_f32("team_blind_duration_s", false),
+        f_f32("self_blind_duration_s", false),
+        f_i32("he_enemy_dmg", false),
+        f_i32("he_team_dmg", false),
+        f_i32("he_self_dmg", false),
+        f_i32("fire_enemy_dmg", false),
+        f_i32("fire_team_dmg", false),
+        f_i32("fire_self_dmg", false),
+        f_u32("followup_kills_within_window", false),
+        f_u32("flash_detail_count", false),
+    ])
+}
+
+pub fn utility_effects_batch(rows: [bloodhound.utility_ledger.UtilityThrowEffect]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_ti = arrow.UInt64Builder.with_capacity(n)
+    let c_src = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_si = arrow.UInt64Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_ts = arrow.UInt64Builder.with_capacity(n)
+    let c_sd = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_gt = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_tt = arrow.Int32Builder.with_capacity(n)
+    let c_dt = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_lx = arrow.Float32Builder.with_capacity(n)
+    let c_ly = arrow.Float32Builder.with_capacity(n)
+    let c_lz = arrow.Float32Builder.with_capacity(n)
+    let c_sb = arrow.UInt32Builder.with_capacity(n)
+    let c_tb = arrow.UInt32Builder.with_capacity(n)
+    let c_eb = arrow.UInt32Builder.with_capacity(n)
+    let c_ebd = arrow.Float32Builder.with_capacity(n)
+    let c_tbd = arrow.Float32Builder.with_capacity(n)
+    let c_sbd = arrow.Float32Builder.with_capacity(n)
+    let c_hed = arrow.Int32Builder.with_capacity(n)
+    let c_htd = arrow.Int32Builder.with_capacity(n)
+    let c_hsd = arrow.Int32Builder.with_capacity(n)
+    let c_fed = arrow.Int32Builder.with_capacity(n)
+    let c_ftd = arrow.Int32Builder.with_capacity(n)
+    let c_fsd = arrow.Int32Builder.with_capacity(n)
+    let c_fk = arrow.UInt32Builder.with_capacity(n)
+    let c_fc = arrow.UInt32Builder.with_capacity(n)
+    for r in rows {
+        c_ti.append(r.throw_idx); c_src.append(r.source.as_str())?; c_si.append(r.source_index)
+        c_rn.append(r.round_num); ext_push_opt_u64(mut c_ts, r.thrower_steamid)
+        ext_push_opt_str(mut c_sd, r.thrower_side)?; c_gt.append(r.grenade_type)?
+        c_tt.append(r.throw_tick); ext_push_opt_i32(mut c_dt, r.detonate_tick); ext_push_opt_i32(mut c_et, r.expire_tick)
+        c_lx.append(r.landing_x); c_ly.append(r.landing_y); c_lz.append(r.landing_z)
+        c_sb.append(r.self_blinds); c_tb.append(r.team_blinds); c_eb.append(r.enemy_blinds)
+        c_ebd.append(r.enemy_blind_duration_s); c_tbd.append(r.team_blind_duration_s); c_sbd.append(r.self_blind_duration_s)
+        c_hed.append(r.he_enemy_dmg); c_htd.append(r.he_team_dmg); c_hsd.append(r.he_self_dmg)
+        c_fed.append(r.fire_enemy_dmg); c_ftd.append(r.fire_team_dmg); c_fsd.append(r.fire_self_dmg)
+        c_fk.append(r.followup_kills_within_window); c_fc.append(r.flash_details.len().to_u32())
+    }
+    arrow.RecordBatch.new(utility_effects_schema(), [
+        c_ti.finish(), c_src.finish(), c_si.finish(), c_rn.finish(), c_ts.finish(), c_sd.finish(),
+        c_gt.finish(), c_tt.finish(), c_dt.finish(), c_et.finish(),
+        c_lx.finish(), c_ly.finish(), c_lz.finish(),
+        c_sb.finish(), c_tb.finish(), c_eb.finish(),
+        c_ebd.finish(), c_tbd.finish(), c_sbd.finish(),
+        c_hed.finish(), c_htd.finish(), c_hsd.finish(),
+        c_fed.finish(), c_ftd.finish(), c_fsd.finish(),
+        c_fk.finish(), c_fc.finish(),
+    ])?
+}
+
+pub fn encode_utility_effects_ipc(rows: [bloodhound.utility_ledger.UtilityThrowEffect], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(utility_effects_batch(rows)?, opts)?
+}
+
+pub fn pairwise_matrix_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("attacker_steamid", false),
+        f_u64("victim_steamid", false),
+        f_f32("flash_blind_seconds", false),
+        f_u32("flash_assists", false),
+        f_u32("duel_kills", false),
+        f_i32("damage_dealt", false),
+    ])
+}
+
+pub fn pairwise_matrix_batch(pm: bloodhound.utility_ledger.PairwiseMatrix) -> arrow.RecordBatch fails { arrow.Error } {
+    let np = std.num.min(pm.players.len(), 10u64)
+    let total = np * np
+    let c_att = arrow.UInt64Builder.with_capacity(total)
+    let c_vic = arrow.UInt64Builder.with_capacity(total)
+    let c_fbs = arrow.Float32Builder.with_capacity(total)
+    let c_fa = arrow.UInt32Builder.with_capacity(total)
+    let c_dk = arrow.UInt32Builder.with_capacity(total)
+    let c_dd = arrow.Int32Builder.with_capacity(total)
+    for i in 0..np {
+        let att = pm.players[i]
+        for j in 0..np {
+            let cell = i * 10u64 + j
+            c_att.append(att)
+            c_vic.append(pm.players[j])
+            c_fbs.append(pm.flash_blind_seconds[cell])
+            c_fa.append(pm.flash_assists[cell])
+            c_dk.append(pm.duel_kills[cell])
+            c_dd.append(pm.damage_dealt[cell])
+        }
+    }
+    arrow.RecordBatch.new(pairwise_matrix_schema(), [
+        c_att.finish(), c_vic.finish(), c_fbs.finish(), c_fa.finish(), c_dk.finish(), c_dd.finish(),
+    ])?
+}
+
+pub fn encode_pairwise_matrix_ipc(pm: bloodhound.utility_ledger.PairwiseMatrix, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(pairwise_matrix_batch(pm)?, opts)?
+}
+
+// --- 10i. moments ---
+
+pub fn moments_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("round_num", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_u64("focus_steamid", true),
+        f_u32("trigger_count", false),
+        f_i32("first_trigger_tick", true),
+        f_utf8("trigger_ticks", false),
+        f_utf8("label", false),
+    ])
+}
+
+pub fn moments_batch(rows: [bloodhound.moments.MomentMatch]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_fs = arrow.UInt64Builder.with_capacity(n)
+    let c_tc = arrow.UInt32Builder.with_capacity(n)
+    let c_ft = arrow.Int32Builder.with_capacity(n)
+    let c_tt = arrow.StringBuilder.with_capacity(n, n * 24u64)
+    let c_lb = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    for r in rows {
+        c_rn.append(r.round_num); c_st.append(r.start_tick); c_et.append(r.end_tick)
+        ext_push_opt_u64(mut c_fs, r.focus_steamid)
+        c_tc.append(r.trigger_ticks.len().to_u32())
+        let first_t: Option<i32> = if !r.trigger_ticks.is_empty() { .Some(r.trigger_ticks[0]) } else { .None }
+        ext_push_opt_i32(mut c_ft, first_t)
+        c_tt.append(join_i32_csv(r.trigger_ticks.view_of()))?
+        c_lb.append(r.label)?
+    }
+    arrow.RecordBatch.new(moments_schema(), [
+        c_rn.finish(), c_st.finish(), c_et.finish(), c_fs.finish(),
+        c_tc.finish(), c_ft.finish(), c_tt.finish(), c_lb.finish(),
+    ])?
+}
+
+pub fn encode_moments_ipc(rows: [bloodhound.moments.MomentMatch], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(moments_batch(rows)?, opts)?
+}

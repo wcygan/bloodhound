@@ -20,7 +20,13 @@ pub const EXT_TAG_SNAPSHOT_INVENTORY: u32 = 2
 pub const EXT_TAG_SHOT_CONTEXTS: u32 = 3
 pub const EXT_TAG_GRENADE_THROWS: u32 = 4
 pub const EXT_TAG_ROUND_TRIGGERS: u32 = 5
-const MAX_EXT_SECTIONS: u64 = 5
+pub const EXT_TAG_DYNAMIC_OCCLUDERS: u32 = 6
+pub const EXT_TAG_SMOKE_VOXELS: u32 = 7
+pub const EXT_TAG_GRENADE_PHYSICS: u32 = 8
+pub const EXT_TAG_INFERNO_DETAILS: u32 = 9
+pub const EXT_TAG_VOICE: u32 = 10
+pub const EXT_TAG_BULLET_EVENTS: u32 = 11
+const MAX_EXT_SECTIONS: u64 = 11
 
 // A block of 128 packed records occupies 14 KiB.
 const SNAP_BLOCK_ROWS: u64 = 128
@@ -33,6 +39,15 @@ const GRENADE_MIN_BYTES: u64 = 4 + 3 + 4 + GRENADE_TAIL_BYTES
 const SHOT_CONTEXT_MIN_BYTES: u64 = 81
 const GRENADE_THROW_MIN_BYTES: u64 = 111
 const ROUND_TRIGGER_MIN_BYTES: u64 = 43
+const DYNAMIC_OCCLUDER_BYTES: u64 = 54
+const SMOKE_VOXEL_MIN_BYTES: u64 = 36
+const GRENADE_PHYSICS_BYTES: u64 = 73
+const INFERNO_DETAIL_BYTES: u64 = 57
+const VOICE_PACKET_MIN_BYTES: u64 = 57
+const FIRE_BULLET_BYTES: u64 = 60
+const BULLET_HIT_BYTES: u64 = 33
+const PING_EVENT_MIN_BYTES: u64 = 15
+const RADIO_EVENT_MIN_BYTES: u64 = 15
 
 const SEC_ROUNDS: u64 = 0
 const SEC_PLAYERS: u64 = 1
@@ -64,6 +79,9 @@ priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
 priv fn put_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.to_u32()) }
 priv fn put_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
 priv fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+priv fn put_vec3(mut b: std.bytes.Bytes, v: [f32; 3]) {
+    put_f32(mut b, v[0]); put_f32(mut b, v[1]); put_f32(mut b, v[2])
+}
 
 priv fn put_str(mut b: std.bytes.Bytes, s: str) {
     b.push_u32_le(s.len().to_u32())
@@ -167,6 +185,22 @@ priv fn CacheReader.u64(mut r: CacheReader) -> u64 fails { bloodhound.error.Erro
 @inline(always)
 priv fn CacheReader.f32(mut r: CacheReader) -> f32 fails { bloodhound.error.Error } {
     std.f32.from_bits(r.u32()?)
+}
+
+@inline(always)
+priv fn CacheReader.vec3(mut r: CacheReader) -> [f32; 3] fails { bloodhound.error.Error } {
+    let x = r.f32()?
+    let y = r.f32()?
+    let z = r.f32()?
+    [x, y, z]
+}
+
+priv fn CacheReader.bytes(mut r: CacheReader, n: u64) -> Vec<u8> fails { bloodhound.error.Error } {
+    r.need(n)?
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(r.data[r.pos..r.pos + n])
+    r.pos += n
+    std.bytes.Bytes.into_vec(move b)
 }
 
 @inline(always)
@@ -895,6 +929,402 @@ priv fn read_round_triggers(data: [u8], off: u64, len: u64) -> Vec<bloodhound.da
     out
 }
 
+priv fn write_dynamic_occluders(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.DynamicOccluderEvent]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let e = rows[i]
+        put_i32(mut b, e.tick)
+        put_i32(mut b, e.entity_id)
+        put_u32(mut b, e.entity_serial)
+        b.push_byte(e.class_kind)
+        put_vec3(mut b, e.pos)
+        put_vec3(mut b, e.angles)
+        put_u32(mut b, e.state_bits)
+        put_i32(mut b, e.health)
+        put_f32(mut b, e.c4_blow_time)
+        put_f32(mut b, e.c4_defuse_countdown)
+        put_bool(mut b, e.c4_being_defused)
+    }
+}
+
+priv fn read_dynamic_occluders(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.DynamicOccluderEvent> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > (r.data.len() - r.pos) / DYNAMIC_OCCLUDER_BYTES {
+        fail bloodhound.error.parse_err("cache: dynamic occluders truncated")
+    }
+    let out: Vec<bloodhound.datasets.DynamicOccluderEvent> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let class_kind = r.u8()?
+        let pos = r.vec3()?
+        let angles = r.vec3()?
+        let state_bits = r.u32()?
+        let health = r.i32()?
+        let c4_blow_time = r.f32()?
+        let c4_defuse_countdown = r.f32()?
+        let c4_being_defused = r.bool()?
+        out.push(bloodhound.datasets.DynamicOccluderEvent {
+            tick, entity_id, entity_serial, class_kind, pos, angles,
+            state_bits, health, c4_blow_time, c4_defuse_countdown, c4_being_defused,
+        })
+    }
+    out
+}
+
+priv fn write_smoke_voxels(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.SmokeVoxelFrame]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let f = rows[i]
+        put_i32(mut b, f.tick)
+        put_i32(mut b, f.entity_id)
+        put_u32(mut b, f.entity_serial)
+        put_i32(mut b, f.voxel_update)
+        put_i32(mut b, f.random_seed)
+        put_vec3(mut b, f.detonation_pos)
+        put_u32(mut b, f.rle_voxels.len().to_u32())
+        b.push_bytes(f.rle_voxels.view_of())
+    }
+}
+
+priv fn read_smoke_voxels(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.SmokeVoxelFrame> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > (r.data.len() - r.pos) / SMOKE_VOXEL_MIN_BYTES {
+        fail bloodhound.error.parse_err("cache: smoke voxels truncated")
+    }
+    let out: Vec<bloodhound.datasets.SmokeVoxelFrame> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let voxel_update = r.i32()?
+        let random_seed = r.i32()?
+        let detonation_pos = r.vec3()?
+        let rle_len = r.u32()?.to_u64()
+        let rle_voxels = r.bytes(rle_len)?
+        out.push(bloodhound.datasets.SmokeVoxelFrame {
+            tick, entity_id, entity_serial, voxel_update, random_seed,
+            detonation_pos, rle_voxels: move rle_voxels,
+        })
+    }
+    out
+}
+
+priv fn write_grenade_physics(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.GrenadePhysicsSample]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let g = rows[i]
+        put_i32(mut b, g.tick)
+        put_i32(mut b, g.entity_id)
+        put_u32(mut b, g.entity_serial)
+        b.push_byte(g.grenade_type)
+        put_vec3(mut b, g.pos)
+        put_vec3(mut b, g.vel)
+        put_vec3(mut b, g.last_hit_normal)
+        put_vec3(mut b, g.spin)
+        put_i32(mut b, g.ticks_at_zero_vel)
+        put_f32(mut b, g.time_to_detonate)
+        put_i32(mut b, g.opponents_hit)
+    }
+}
+
+priv fn read_grenade_physics(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.GrenadePhysicsSample> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > (r.data.len() - r.pos) / GRENADE_PHYSICS_BYTES {
+        fail bloodhound.error.parse_err("cache: grenade physics truncated")
+    }
+    let out: Vec<bloodhound.datasets.GrenadePhysicsSample> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let grenade_type = r.u8()?
+        let pos = r.vec3()?
+        let vel = r.vec3()?
+        let last_hit_normal = r.vec3()?
+        let spin = r.vec3()?
+        let ticks_at_zero_vel = r.i32()?
+        let time_to_detonate = r.f32()?
+        let opponents_hit = r.i32()?
+        out.push(bloodhound.datasets.GrenadePhysicsSample {
+            tick, entity_id, entity_serial, grenade_type, pos, vel,
+            last_hit_normal, spin, ticks_at_zero_vel, time_to_detonate, opponents_hit,
+        })
+    }
+    out
+}
+
+priv fn write_inferno_details(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.InfernoDetailFrame]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let f = rows[i]
+        put_i32(mut b, f.tick)
+        put_i32(mut b, f.entity_id)
+        put_u32(mut b, f.entity_serial)
+        put_vec3(mut b, f.burn_normals)
+        put_vec3(mut b, f.extent_min)
+        put_vec3(mut b, f.extent_max)
+        put_f32(mut b, f.fire_lifetime)
+        put_i32(mut b, f.spread_count)
+        put_bool(mut b, f.created_in_smoke)
+    }
+}
+
+priv fn read_inferno_details(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.InfernoDetailFrame> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > (r.data.len() - r.pos) / INFERNO_DETAIL_BYTES {
+        fail bloodhound.error.parse_err("cache: inferno details truncated")
+    }
+    let out: Vec<bloodhound.datasets.InfernoDetailFrame> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let burn_normals = r.vec3()?
+        let extent_min = r.vec3()?
+        let extent_max = r.vec3()?
+        let fire_lifetime = r.f32()?
+        let spread_count = r.i32()?
+        let created_in_smoke = r.bool()?
+        out.push(bloodhound.datasets.InfernoDetailFrame {
+            tick, entity_id, entity_serial, burn_normals, extent_min, extent_max,
+            fire_lifetime, spread_count, created_in_smoke,
+        })
+    }
+    out
+}
+
+priv fn voice_is_nonempty(v: bloodhound.voice.VoiceIndex) -> bool {
+    v.has_init || v.has_voice || !v.packets.is_empty() || !v.blob.is_empty()
+}
+
+priv fn write_voice_index(mut b: std.bytes.Bytes, v: bloodhound.voice.VoiceIndex) {
+    put_u32(mut b, v.packets.len().to_u32())
+    put_bool(mut b, v.has_init)
+    put_bool(mut b, v.has_voice)
+    put_str(mut b, v.codec)
+    put_i32(mut b, v.quality)
+    put_i32(mut b, v.version)
+    put_u64(mut b, v.blob.len())
+    b.push_bytes(v.blob.view_of())
+    for i in 0..v.packets.len() {
+        let p = v.packets[i]
+        put_i32(mut b, p.tick)
+        put_u64(mut b, p.xuid)
+        put_i32(mut b, p.client)
+        put_opt_u64(mut b, p.steamid)
+        put_opt_str(mut b, p.player_name)
+        put_opt_str(mut b, p.side)
+        b.push_byte(p.format)
+        put_u32(mut b, p.sample_rate)
+        put_u32(mut b, p.sample_offset)
+        put_u32(mut b, p.section_number)
+        put_i32(mut b, p.sequence_bytes)
+        put_u64(mut b, p.blob_offset)
+        put_u32(mut b, p.blob_len)
+        put_u32(mut b, p.packet_offsets.len().to_u32())
+        for k in 0..p.packet_offsets.len() { put_u32(mut b, p.packet_offsets[k]) }
+        put_bool(mut b, p.proximity)
+        put_i32(mut b, p.audible_mask)
+    }
+}
+
+priv fn read_voice_index(data: [u8], off: u64, len: u64) -> bloodhound.voice.VoiceIndex fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > (r.data.len() - r.pos) / VOICE_PACKET_MIN_BYTES {
+        fail bloodhound.error.parse_err("cache: voice packets truncated")
+    }
+    let has_init = r.bool()?
+    let has_voice = r.bool()?
+    let codec = r.str()?
+    let quality = r.i32()?
+    let version = r.i32()?
+    let blob_len = r.u64()?
+    let blob = r.bytes(blob_len)?
+    if n > (r.data.len() - r.pos) / VOICE_PACKET_MIN_BYTES {
+        fail bloodhound.error.parse_err("cache: voice packets truncated")
+    }
+    let packets: Vec<bloodhound.voice.VoicePacket> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let xuid = r.u64()?
+        let client = r.i32()?
+        let steamid = r.opt_u64()?
+        let player_name = r.opt_str()?
+        let side = r.opt_str()?
+        let format = r.u8()?
+        let sample_rate = r.u32()?
+        let sample_offset = r.u32()?
+        let section_number = r.u32()?
+        let sequence_bytes = r.i32()?
+        let blob_offset = r.u64()?
+        let p_blob_len = r.u32()?
+        let npo = r.u32()?.to_u64()
+        if npo > (r.data.len() - r.pos) / 4 {
+            fail bloodhound.error.parse_err("cache: voice packet offsets truncated")
+        }
+        let packet_offsets: Vec<u32> = Vec.with_capacity(npo)
+        for _ in 0..npo { packet_offsets.push(r.u32()?) }
+        let proximity = r.bool()?
+        let audible_mask = r.i32()?
+        packets.push(bloodhound.voice.VoicePacket {
+            tick, xuid, client, steamid, player_name, side, format,
+            sample_rate, sample_offset, section_number, sequence_bytes,
+            blob_offset, blob_len: p_blob_len, packet_offsets: move packet_offsets,
+            proximity, audible_mask,
+        })
+    }
+    bloodhound.voice.VoiceIndex {
+        codec, quality, version, has_init, has_voice,
+        blob: move blob, packets: move packets,
+    }
+}
+
+priv struct BulletEventsSection {
+    fire_bullets: Vec<bloodhound.datasets.FireBulletEvent>
+    bullet_hits: Vec<bloodhound.datasets.BulletHitEvent>
+    player_pings: Vec<bloodhound.datasets.PingEvent>
+    player_radio: Vec<bloodhound.datasets.RadioEvent>
+}
+
+priv fn write_bullet_events(
+    mut b: std.bytes.Bytes,
+    fires: [bloodhound.datasets.FireBulletEvent],
+    hits: [bloodhound.datasets.BulletHitEvent],
+    pings: [bloodhound.datasets.PingEvent],
+    radios: [bloodhound.datasets.RadioEvent],
+) {
+    put_u32(mut b, fires.len().to_u32())
+    for i in 0..fires.len() {
+        let e = fires[i]
+        put_i32(mut b, e.tick)
+        put_i32(mut b, e.player_slot)
+        put_i32(mut b, e.weapon_id)
+        put_u32(mut b, e.seed)
+        put_vec3(mut b, e.origin)
+        put_vec3(mut b, e.angles)
+        put_vec3(mut b, e.aim_punch)
+        put_f32(mut b, e.attack_tick_frac)
+        put_f32(mut b, e.render_tick_frac)
+    }
+    put_u32(mut b, hits.len().to_u32())
+    for i in 0..hits.len() {
+        let h = hits[i]
+        put_i32(mut b, h.tick)
+        put_i32(mut b, h.attacker)
+        put_i32(mut b, h.victim)
+        put_vec3(mut b, h.pos)
+        put_i32(mut b, h.penetrated)
+        put_bool(mut b, h.thrusmoke)
+        put_i32(mut b, h.hitgroup)
+    }
+    put_u32(mut b, pings.len().to_u32())
+    for i in 0..pings.len() {
+        let p = pings[i]
+        put_i32(mut b, p.tick)
+        put_opt_i32(mut b, p.entity_id)
+        put_opt_u64(mut b, p.steamid)
+        put_opt_str(mut b, p.name)
+        put_i32(mut b, p.ping)
+        put_i32(mut b, p.loss)
+    }
+    put_u32(mut b, radios.len().to_u32())
+    for i in 0..radios.len() {
+        let rd = radios[i]
+        put_i32(mut b, rd.tick)
+        put_opt_i32(mut b, rd.entity_id)
+        put_opt_u64(mut b, rd.steamid)
+        put_opt_str(mut b, rd.name)
+        put_str(mut b, rd.msg)
+        put_i32(mut b, rd.slot)
+    }
+}
+
+priv fn read_bullet_events(data: [u8], off: u64, len: u64) -> BulletEventsSection fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let nf = r.u32()?.to_u64()
+    if nf > (r.data.len() - r.pos) / FIRE_BULLET_BYTES {
+        fail bloodhound.error.parse_err("cache: fire bullets truncated")
+    }
+    let fire_bullets: Vec<bloodhound.datasets.FireBulletEvent> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        let tick = r.i32()?
+        let player_slot = r.i32()?
+        let weapon_id = r.i32()?
+        let seed = r.u32()?
+        let origin = r.vec3()?
+        let angles = r.vec3()?
+        let aim_punch = r.vec3()?
+        let attack_tick_frac = r.f32()?
+        let render_tick_frac = r.f32()?
+        fire_bullets.push(bloodhound.datasets.FireBulletEvent {
+            tick, player_slot, weapon_id, seed, origin, angles, aim_punch,
+            attack_tick_frac, render_tick_frac,
+        })
+    }
+    let nh = r.u32()?.to_u64()
+    if nh > (r.data.len() - r.pos) / BULLET_HIT_BYTES {
+        fail bloodhound.error.parse_err("cache: bullet hits truncated")
+    }
+    let bullet_hits: Vec<bloodhound.datasets.BulletHitEvent> = Vec.with_capacity(nh)
+    for _ in 0..nh {
+        let tick = r.i32()?
+        let attacker = r.i32()?
+        let victim = r.i32()?
+        let pos = r.vec3()?
+        let penetrated = r.i32()?
+        let thrusmoke = r.bool()?
+        let hitgroup = r.i32()?
+        bullet_hits.push(bloodhound.datasets.BulletHitEvent {
+            tick, attacker, victim, pos, penetrated, thrusmoke, hitgroup,
+        })
+    }
+    let np = r.u32()?.to_u64()
+    if np > (r.data.len() - r.pos) / PING_EVENT_MIN_BYTES {
+        fail bloodhound.error.parse_err("cache: player pings truncated")
+    }
+    let player_pings: Vec<bloodhound.datasets.PingEvent> = Vec.with_capacity(np)
+    for _ in 0..np {
+        let tick = r.i32()?
+        let entity_id = r.opt_i32()?
+        let steamid = r.opt_u64()?
+        let name = r.opt_str()?
+        let ping = r.i32()?
+        let loss = r.i32()?
+        player_pings.push(bloodhound.datasets.PingEvent {
+            tick, entity_id, steamid, name, ping, loss,
+        })
+    }
+    let nr = r.u32()?.to_u64()
+    if nr > (r.data.len() - r.pos) / RADIO_EVENT_MIN_BYTES {
+        fail bloodhound.error.parse_err("cache: player radios truncated")
+    }
+    let player_radio: Vec<bloodhound.datasets.RadioEvent> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        let tick = r.i32()?
+        let entity_id = r.opt_i32()?
+        let steamid = r.opt_u64()?
+        let name = r.opt_str()?
+        let msg = r.str()?
+        let slot = r.i32()?
+        player_radio.push(bloodhound.datasets.RadioEvent {
+            tick, entity_id, steamid, name, msg, slot,
+        })
+    }
+    BulletEventsSection {
+        fire_bullets: move fire_bullets,
+        bullet_hits: move bullet_hits,
+        player_pings: move player_pings,
+        player_radio: move player_radio,
+    }
+}
+
 priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
     let n: u64 = 0
     for i in 0..m.place_names.len() { n += 8 + m.place_names[i].len() }
@@ -904,6 +1334,17 @@ priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
     n += m.grenade_throws.len() * 192
     for i in 0..m.grenade_throws.len() { n += m.grenade_throws[i].fire_cells.len() * 12 }
     n += m.round_triggers.len() * 96
+    n += m.dynamic_occluders.len() * DYNAMIC_OCCLUDER_BYTES
+    for i in 0..m.smoke_voxels.len() { n += SMOKE_VOXEL_MIN_BYTES + m.smoke_voxels[i].rle_voxels.len() }
+    n += m.grenade_physics.len() * GRENADE_PHYSICS_BYTES
+    n += m.inferno_detail.len() * INFERNO_DETAIL_BYTES
+    if voice_is_nonempty(m.voice) {
+        n += 32 + m.voice.codec.len() + m.voice.blob.len() + m.voice.packets.len() * 96
+    }
+    n += m.fire_bullets.len() * FIRE_BULLET_BYTES
+    n += m.bullet_hits.len() * BULLET_HIT_BYTES
+    n += m.player_pings.len() * 32
+    n += m.player_radio.len() * 48
     n
 }
 
@@ -1101,9 +1542,9 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
 
     // Optional v3 tagged extension sections, appended in tag order.
-    let ext_tags: [u32; 5] = [0; 5]
-    let ext_offs: [u64; 5] = [0; 5]
-    let ext_lens: [u64; 5] = [0; 5]
+    let ext_tags: [u32; 11] = [0; 11]
+    let ext_offs: [u64; 11] = [0; 11]
+    let ext_lens: [u64; 11] = [0; 11]
     let ext_n: u64 = 0
     if !m.place_names.is_empty() {
         let off = b.len()
@@ -1141,6 +1582,60 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
         let off = b.len()
         write_round_triggers(mut b, m.round_triggers.view_of())
         ext_tags[ext_n] = EXT_TAG_ROUND_TRIGGERS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.dynamic_occluders.is_empty() {
+        let off = b.len()
+        write_dynamic_occluders(mut b, m.dynamic_occluders.view_of())
+        ext_tags[ext_n] = EXT_TAG_DYNAMIC_OCCLUDERS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.smoke_voxels.is_empty() {
+        let off = b.len()
+        write_smoke_voxels(mut b, m.smoke_voxels.view_of())
+        ext_tags[ext_n] = EXT_TAG_SMOKE_VOXELS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.grenade_physics.is_empty() {
+        let off = b.len()
+        write_grenade_physics(mut b, m.grenade_physics.view_of())
+        ext_tags[ext_n] = EXT_TAG_GRENADE_PHYSICS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.inferno_detail.is_empty() {
+        let off = b.len()
+        write_inferno_details(mut b, m.inferno_detail.view_of())
+        ext_tags[ext_n] = EXT_TAG_INFERNO_DETAILS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if voice_is_nonempty(m.voice) {
+        let off = b.len()
+        write_voice_index(mut b, m.voice)
+        ext_tags[ext_n] = EXT_TAG_VOICE
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.fire_bullets.is_empty() || !m.bullet_hits.is_empty() || !m.player_pings.is_empty() || !m.player_radio.is_empty() {
+        let off = b.len()
+        write_bullet_events(
+            mut b,
+            m.fire_bullets.view_of(),
+            m.bullet_hits.view_of(),
+            m.player_pings.view_of(),
+            m.player_radio.view_of(),
+        )
+        ext_tags[ext_n] = EXT_TAG_BULLET_EVENTS
         ext_offs[ext_n] = off
         ext_lens[ext_n] = b.len() - off
         ext_n += 1
@@ -1388,6 +1883,28 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         }
         if find_ext(data, dir, EXT_TAG_ROUND_TRIGGERS) is .Some((off, len)) {
             out.round_triggers = read_round_triggers(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_DYNAMIC_OCCLUDERS) is .Some((off, len)) {
+            out.dynamic_occluders = read_dynamic_occluders(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_SMOKE_VOXELS) is .Some((off, len)) {
+            out.smoke_voxels = read_smoke_voxels(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_GRENADE_PHYSICS) is .Some((off, len)) {
+            out.grenade_physics = read_grenade_physics(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_INFERNO_DETAILS) is .Some((off, len)) {
+            out.inferno_detail = read_inferno_details(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_VOICE) is .Some((off, len)) {
+            out.voice = read_voice_index(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_BULLET_EVENTS) is .Some((off, len)) {
+            let be = read_bullet_events(data, off, len)?
+            out.fire_bullets = move be.fire_bullets
+            out.bullet_hits = move be.bullet_hits
+            out.player_pings = move be.player_pings
+            out.player_radio = move be.player_radio
         }
     }
 
