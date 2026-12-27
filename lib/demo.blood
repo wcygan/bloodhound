@@ -4608,6 +4608,17 @@ priv fn apply_segment_table_message(
     }
 }
 
+// Command bodies with a string table are usually larger. Choose a
+// starting size from the existing index. Both buffers still grow for
+// larger commands and unaligned packet messages.
+priv fn command_capacity(prep: PreparedDemo, seg: SegmentPlan, tables: SegmentTables) -> u64 {
+    let next = tables.next
+    if next < prep.kf_string_tables.len() && prep.kf_string_tables[next].0 == seg.kf_offset {
+        return 224 * 1024
+    }
+    112 * 1024
+}
+
 // Signon can end exactly at the first keyframe. Keep the empty segment
 // in merge and trace order, without building a decoder or entity world.
 @budget(max_heap_allocs: 0)
@@ -4649,7 +4660,7 @@ pub fn decode_segment_worker(
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
-    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let cmd_scratch = std.bytes.Bytes.with_capacity(command_capacity(prep, seg, tables))
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
     let empty_slice = data[0..0]
 
@@ -7325,7 +7336,7 @@ pub fn decode_segment_worker_profiled(
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
-    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let cmd_scratch = std.bytes.Bytes.with_capacity(command_capacity(prep, seg, tables))
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
     let empty_slice = data[0..0]
 

@@ -580,6 +580,52 @@ test "empty segment keeps its trace position without decoder allocations" {
     }
 }
 
+test "both decoder buffers grow for a large unaligned compressed message" {
+    provide { std.tasks.PoolTasks } {
+        let header = test_demo_header()
+        header.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(header.view_of())?
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_CHAT)
+        let plan = bloodhound.entity.CompiledPlan.build(prep.schema, 0)
+        let index = bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+
+        // UM_SayText with a 128 KiB unknown field before the text. Only
+        // materialize the first and last bytes of this unaligned message.
+        let padding = 131_072u64
+        let payload = padding + 8
+        let packet = Vec.filled(payload + 5, 0u8)
+        put_bits(mut packet.view_of_mut(), 0, 469, 10) // message type 117
+        put_bits(mut packet.view_of_mut(), 10, 0x088088, 24) // varint 131080
+        put_bits(mut packet.view_of_mut(), 34, 0x0880801a, 32) // field 3, length 131072
+        put_bits(mut packet.view_of_mut(), 66 + padding * 8, 0x6b6f0212, 32) // field 2, "ok"
+        let body = std.bytes.Bytes.new()
+        pb_bytes_dt(mut body, 3, packet.view_of())
+        let raw = std.bytes.Bytes.new()
+        pb_varint_dt(mut raw, body.len())
+        raw.push_byte(62 << 2) // Snappy literal with a three-byte length
+        for i in 0..3 { raw.push_byte(((body.len() - 1) >> (i * 8)).to_u8()) }
+        raw.push_bytes(body.view_of())
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b"\x47\x2a") // compressed DEM_Packet at tick 42
+        pb_varint_dt(mut data, raw.len())
+        data.push_bytes(raw.view_of())
+        let seg = SegmentPlan {
+            seg_idx: 0, is_first: true, pre_tick_offset: 0,
+            kf_offset: 0, kf_tick: -1, end_offset: data.len(),
+        }
+        let regular = decode_segment_worker(
+            data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 0, 900,
+        )?
+        let (part, span, _, peak) = decode_segment_worker_profiled(
+            data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 0, 900,
+        )?
+        assert regular.chat.len() == 1 && part.chat.len() == 1
+        assert regular.chat[0].message == "ok" && part.chat[0].message == "ok"
+        assert regular.chat[0].tick == 42 && part.chat[0].tick == 42
+        assert span.decompressed_bytes == body.len() && peak >= body.len() + payload
+    }
+}
+
 priv fn test_segments() -> Vec<SegmentPlan> {
     let plan: Vec<SegmentPlan> = []
     for i in 0..4 {
