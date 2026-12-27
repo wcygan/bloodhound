@@ -791,3 +791,84 @@ test "CS2 console, HLAE script, and JSON clip manifest emitters produce valid ou
     assert json.contains("\"cam_pos\":null")
     assert json.contains("\"cam_pos\":[100")
 }
+
+test "Sequence same-tick identity allows Shot -> Kill but blocks single-event self-pairing" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(make_round(1, 100, 500))
+    m.players.push(make_player(101, "Alpha", "terrorist"))
+    // One shot and one kill by the same actor on the exact same tick.
+    m.shots.push(make_shot(200, .Some(101), .Some("T"), "ak47", .Some(false)))
+    m.kills.push(make_kill(200, .Some(101), .Some("T"), .Some(201), "ak47", .Some([10.0, 10.0, 0.0]), true, false, false, 0))
+
+    // Distinct same-tick events by one actor must pair: Shot -> Kill on tick 200.
+    let r_shot_kill = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Shot)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                max_gap_ticks: 0,
+                same_actor: true,
+            },
+            "same_tick_shot_kill",
+        ),
+    )
+    assert r_shot_kill.len() == 1
+    assert r_shot_kill[0].start_tick == 200 && r_shot_kill[0].end_tick == 200
+    assert r_shot_kill[0].focus_steamid == .Some(101)
+    assert r_shot_kill[0].trigger_ticks.view_of() == [200]
+
+    // A single kill must never pair with itself in Sequence(Kill, Kill).
+    let r_kill_kill = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                max_gap_ticks: 0,
+                same_actor: true,
+            },
+            "single_kill_no_self_pair",
+        ),
+    )
+    assert r_kill_kill.is_empty()
+
+    // A single shot must also not self-pair.
+    let r_shot_shot = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Shot)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Shot)),
+                max_gap_ticks: 8,
+                same_actor: true,
+            },
+            "single_shot_no_self_pair",
+        ),
+    )
+    assert r_shot_shot.is_empty()
+
+    // Two distinct kills on the same tick by one actor DO pair (distinct source events).
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.tickrate = 64.0
+    m2.rounds.push(make_round(1, 100, 500))
+    m2.players.push(make_player(101, "Alpha", "terrorist"))
+    m2.kills.push(make_kill(220, .Some(101), .Some("T"), .Some(201), "ak47", .Some([10.0, 10.0, 0.0]), true, false, false, 0))
+    m2.kills.push(make_kill(220, .Some(101), .Some("T"), .Some(202), "ak47", .Some([10.0, 10.0, 0.0]), false, false, false, 0))
+    let r_two_kills = bloodhound.moments.evaluate_moment_query(
+        m2,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                max_gap_ticks: 0,
+                same_actor: true,
+            },
+            "same_tick_double_kill",
+        ),
+    )
+    assert r_two_kills.len() == 1
+    assert r_two_kills[0].start_tick == 220 && r_two_kills[0].end_tick == 220
+    assert r_two_kills[0].focus_steamid == .Some(101)
+}

@@ -16,6 +16,21 @@ pub const C4_RADIUS_DEFAULT: f32 = 500.0
 pub const C4_MAX_DAMAGE: f32 = 500.0
 pub const DEFAULT_ASSET_BUILD: i32 = 27045800
 
+// CS2 C4 blast base damage constants (Source SDK `CPlantedC4::Explode` Gaussian):
+//   d     = (dist * (500 / radius) - 75.68) / 789.2
+//   base  = 450.7 * exp(-d * d)
+// with zero damage outside `radius * 3.5`.
+const C4_GAUSSIAN_SCALE: f32 = 500.0
+const C4_GAUSSIAN_OFFSET: f32 = 75.68
+const C4_GAUSSIAN_WIDTH: f32 = 789.2
+const C4_GAUSSIAN_PEAK: f32 = 450.7
+const C4_CUTOFF_MULT: f32 = 3.5
+const C4_MAX_GRID_CELLS: u64 = 16_000_000
+
+const NAV_CALLOUT_PRIORITY_BASE: i32 = 1000
+const NAV_CALLOUT_PRIORITY_SPAN: i32 = 1_000_000
+const NAV_CALLOUT_Z_MARGIN: f32 = 2.0
+
 /// Vertical radar layer (handles multi-floor maps such as Nuke, Train, and Vertigo).
 pub struct VerticalSection {
     pub name: str
@@ -104,13 +119,22 @@ pub fn apply_armor_mitigation(base: f32, armor: i32) -> f32 {
     if armor > 0 { base * 0.5 } else { base }
 }
 
-/// Analytical C4 blast falloff fallback: linear from `C4_MAX_DAMAGE` at distance 0
-/// to 0 at `radius`, then armor mitigation. This is an approximation only when no
-/// baked shockwave grid is present.
-pub fn estimate_c4_damage(dist: f32, radius: f32, armor: i32) -> f32 {
+/// Analytical CS2 C4 blast falloff fallback (no armor mitigation):
+/// Source SDK `CPlantedC4::Explode` Gaussian curve,
+/// `d = (dist * (500 / radius) - 75.68) / 789.2`,
+/// `base = 450.7 * exp(-(d * d))`, and `0.0` at or beyond `radius * 3.5`.
+pub fn c4_blast_base_damage(dist: f32, radius: f32) -> f32 {
     if !std.f32.is_finite(dist) || !std.f32.is_finite(radius) { return 0.0 }
-    if radius <= 0.0 || dist < 0.0 || dist >= radius { return 0.0 }
-    let base = C4_MAX_DAMAGE * (1.0 - dist / radius)
+    if radius <= 0.0 || dist < 0.0 || dist >= radius * C4_CUTOFF_MULT { return 0.0 }
+    let scaled = dist * (C4_GAUSSIAN_SCALE / radius)
+    let d = (scaled - C4_GAUSSIAN_OFFSET) / C4_GAUSSIAN_WIDTH
+    C4_GAUSSIAN_PEAK * std.f32.exp(-(d * d))
+}
+
+/// Analytical C4 blast falloff fallback using the CS2 Gaussian curve
+/// (`c4_blast_base_damage`) followed by armor mitigation.
+pub fn estimate_c4_damage(dist: f32, radius: f32, armor: i32) -> f32 {
+    let base = c4_blast_base_damage(dist, radius)
     apply_armor_mitigation(base, armor)
 }
 
@@ -142,6 +166,90 @@ pub fn c4_damage_at(
     armor: i32,
 ) -> f32 {
     g.damage_at(blast_origin, pos, radius, armor)
+}
+
+/// Bake a 3D `C4ShockwaveGrid` (`BLC4` v1) over a cube centered on `bomb_pos`
+/// with half-width `grid_half_extent` and isotropic `cell_size`.
+///
+/// Each cell center is sampled with the analytical CS2 Gaussian base damage
+/// (`c4_blast_base_damage`), then attenuated by `wall_attenuation` when the
+/// segment from `bomb_pos` to the cell center is occluded by `mesh`
+/// (`VisibilityMesh.is_occluded`). The number of cells per axis is
+/// `floor(2 * grid_half_extent / cell_size)`; invalid inputs or empty volumes
+/// produce the empty grid.
+pub fn bake_c4_shockwave_grid(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    bomb_pos: [f32; 3],
+    c4_radius: f32,
+    grid_half_extent: f32,
+    cell_size: f32,
+    wall_attenuation: f32,
+) -> C4ShockwaveGrid {
+    if !std.f32.is_finite(c4_radius) || !std.f32.is_finite(grid_half_extent)
+        || !std.f32.is_finite(cell_size) || !std.f32.is_finite(wall_attenuation) {
+        return C4ShockwaveGrid.empty()
+    }
+    if !std.f32.is_finite(bomb_pos[0]) || !std.f32.is_finite(bomb_pos[1])
+        || !std.f32.is_finite(bomb_pos[2]) {
+        return C4ShockwaveGrid.empty()
+    }
+    if c4_radius <= 0.0 || grid_half_extent <= 0.0 || cell_size <= 0.0 {
+        return C4ShockwaveGrid.empty()
+    }
+    let nf = std.f32.floor((grid_half_extent * 2.0) / cell_size)
+    if !std.f32.is_finite(nf) || nf < 1.0 { return C4ShockwaveGrid.empty() }
+    let n = nf.to_u64()
+    if n > std.u64.MAX / n { return C4ShockwaveGrid.empty() }
+    let nn = n * n
+    if n != 0 && nn > std.u64.MAX / n { return C4ShockwaveGrid.empty() }
+    let count = nn * n
+    if count > C4_MAX_GRID_CELLS || count > 0xFFFF_FFFFu64 { return C4ShockwaveGrid.empty() }
+
+    let actual_half = n.to_f32() * cell_size * 0.5
+    let origin: [f32; 3] = [
+        bomb_pos[0] - actual_half,
+        bomb_pos[1] - actual_half,
+        bomb_pos[2] - actual_half,
+    ]
+    let att = if wall_attenuation < 0.0 {
+        0.0
+    } else if wall_attenuation > 1.0 {
+        1.0
+    } else {
+        wall_attenuation
+    }
+
+    let damage: Vec<f32> = Vec.with_capacity(count)
+    let nu = n.to_u32()
+    for iz in 0..n {
+        let cz = origin[2] + (iz.to_f32() + 0.5) * cell_size
+        let dz = cz - bomb_pos[2]
+        for iy in 0..n {
+            let cy = origin[1] + (iy.to_f32() + 0.5) * cell_size
+            let dy = cy - bomb_pos[1]
+            for ix in 0..n {
+                let cx = origin[0] + (ix.to_f32() + 0.5) * cell_size
+                let dx = cx - bomb_pos[0]
+                let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                let base = c4_blast_base_damage(dist, c4_radius)
+                let cell_pos: [f32; 3] = [cx, cy, cz]
+                let value = if base > 0.0 && mesh.is_occluded(bomb_pos, cell_pos) {
+                    base * att
+                } else {
+                    base
+                }
+                damage.push(value)
+            }
+        }
+    }
+    C4ShockwaveGrid {
+        origin,
+        cell_size,
+        nx: nu,
+        ny: nu,
+        nz: nu,
+        base_damage: move damage,
+    }
 }
 
 priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
@@ -248,6 +356,8 @@ pub struct MapManifest {
     pub radar_size_px: u32
     pub vertical_sections: Vec<VerticalSection>
     pub callouts: Vec<CalloutHull>
+    /// Map-specific CS2 `c4_radius` convar used by the Gaussian blast model.
+    pub c4_radius: f32
 }
 
 pub fn MapManifest.empty() -> MapManifest {
@@ -262,6 +372,7 @@ pub fn MapManifest.empty() -> MapManifest {
         radar_size_px: 1024,
         vertical_sections: [],
         callouts: [],
+        c4_radius: C4_RADIUS_DEFAULT,
     }
 }
 
@@ -335,6 +446,133 @@ pub fn resolve_callout(ms: MapSpace, pos: [f32; 3]) -> Option<str> {
     } else {
         .Some(ms.manifest.callouts[best_idx.to_u64()].name.clone())
     }
+}
+
+// ── Nav-derived callout hulls ──
+
+/// Stable callout label for a nav area derived from `NavArea.area_id`.
+pub fn nav_area_callout_name(area_id: u32) -> str {
+    "area_${area_id}"
+}
+
+priv fn nav_area_footprint(area: bloodhound.nav.NavArea) -> f32 {
+    let dx = area.max_x - area.min_x
+    let dy = area.max_y - area.min_y
+    let fp = std.f32.abs(dx * dy)
+    if std.f32.is_finite(fp) && fp > 0.0 { fp } else { 0.0 }
+}
+
+priv fn nav_area_size_bucket(fp: f32) -> i32 {
+    // Smaller nav areas get tighter (higher) priority over broad neighbors.
+    let b = (fp * 0.01).to_i32()
+    if b < 0 { 0 } else if b > NAV_CALLOUT_PRIORITY_SPAN { NAV_CALLOUT_PRIORITY_SPAN } else { b }
+}
+
+priv fn nav_area_hull(area: bloodhound.nav.NavArea, base_priority: i32) -> CalloutHull {
+    let bucket = nav_area_size_bucket(nav_area_footprint(area))
+    CalloutHull {
+        name: nav_area_callout_name(area.area_id),
+        min: [area.min_x, area.min_y, area.min_z - NAV_CALLOUT_Z_MARGIN],
+        max: [area.max_x, area.max_y, area.max_z + NAV_CALLOUT_Z_MARGIN],
+        priority: base_priority + (NAV_CALLOUT_PRIORITY_SPAN - bucket),
+    }
+}
+
+/// Build tight 3D callout AABBs from a compiled `Nav` mesh, one per nav area.
+/// Areas are labeled `area_<area_id>`; smaller footprints receive higher
+/// priority so overlapping hulls prefer the tighter area.
+pub fn callouts_from_nav(nav: bloodhound.nav.Nav) -> Vec<CalloutHull> {
+    let out: Vec<CalloutHull> = Vec.with_capacity(nav.areas.len())
+    for i in 0..nav.areas.len() {
+        out.push(nav_area_hull(nav.areas[i], NAV_CALLOUT_PRIORITY_BASE))
+    }
+    out
+}
+
+/// Return a copy of `ms` with nav-derived area callout hulls appended. The new
+/// hulls receive priority above every existing manifest hull so they override
+/// the coarse fallback boxes for points inside nav geometry.
+pub fn MapSpace.with_nav_callouts(ms: MapSpace, nav: bloodhound.nav.Nav) -> MapSpace {
+    let max_prio: i32 = 0
+    for i in 0..ms.manifest.callouts.len() {
+        let p = ms.manifest.callouts[i].priority
+        if i == 0 || p > max_prio { max_prio = p }
+    }
+    let nav_base = max_prio + 1
+    let base = if nav_base > NAV_CALLOUT_PRIORITY_BASE { nav_base } else { NAV_CALLOUT_PRIORITY_BASE }
+
+    let callouts: Vec<CalloutHull> = Vec.with_capacity(ms.manifest.callouts.len() + nav.areas.len())
+    for i in 0..ms.manifest.callouts.len() {
+        let h = ms.manifest.callouts[i]
+        callouts.push(CalloutHull {
+            name: h.name.clone(),
+            min: h.min,
+            max: h.max,
+            priority: h.priority,
+        })
+    }
+    for i in 0..nav.areas.len() {
+        callouts.push(nav_area_hull(nav.areas[i], base))
+    }
+
+    let sections: Vec<VerticalSection> = Vec.with_capacity(ms.manifest.vertical_sections.len())
+    for i in 0..ms.manifest.vertical_sections.len() {
+        let s = ms.manifest.vertical_sections[i]
+        sections.push(VerticalSection {
+            name: s.name.clone(),
+            altitude_min: s.altitude_min,
+            altitude_max: s.altitude_max,
+            radar_suffix: s.radar_suffix.clone(),
+        })
+    }
+
+    let manifest = MapManifest {
+        map_name: ms.manifest.map_name.clone(),
+        build_num: ms.manifest.build_num,
+        nav_sha256_hex: ms.manifest.nav_sha256_hex.clone(),
+        mesh_sha256_hex: ms.manifest.mesh_sha256_hex.clone(),
+        pos_x: ms.manifest.pos_x,
+        pos_y: ms.manifest.pos_y,
+        scale: ms.manifest.scale,
+        radar_size_px: ms.manifest.radar_size_px,
+        vertical_sections: move sections,
+        callouts: move callouts,
+        c4_radius: ms.manifest.c4_radius,
+    }
+    MapSpace { manifest: move manifest }
+}
+
+/// Resolve `pos` to a callout using exact `Nav.find_area` membership. Returns
+/// the manifest hull label for the matched nav area (when installed via
+/// `with_nav_callouts`) or its `area_<id>` name, falling back to the manifest
+/// hull resolver only when `pos` is not over any nav area.
+pub fn resolve_callout_with_nav(
+    ms: MapSpace,
+    nav: bloodhound.nav.Nav,
+    pos: [f32; 3],
+) -> Option<str> {
+    let .Some(area_id) = nav.find_area(pos) else {
+        return resolve_callout(ms, pos)
+    }
+    let .Some(idx) = nav.area_idx(area_id) else {
+        return .Some(nav_area_callout_name(area_id))
+    }
+    let area = nav.areas[idx.to_u64()]
+    for i in 0..ms.manifest.callouts.len() {
+        let h = ms.manifest.callouts[i]
+        if h.name == nav_area_callout_name(area_id)
+            || (approx_f32(h.min[0], area.min_x) && approx_f32(h.max[0], area.max_x)
+                && approx_f32(h.min[1], area.min_y) && approx_f32(h.max[1], area.max_y)
+                && approx_f32(h.min[2], area.min_z - NAV_CALLOUT_Z_MARGIN)
+                && approx_f32(h.max[2], area.max_z + NAV_CALLOUT_Z_MARGIN)) {
+            return .Some(h.name.clone())
+        }
+    }
+    .Some(nav_area_callout_name(area_id))
+}
+
+priv fn approx_f32(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1e-3
 }
 
 // ── SHA-256 (for build-pinned nav / mesh digests) ──
@@ -516,6 +754,7 @@ priv fn manifest_with(
     scale: f32,
     move sections: Vec<VerticalSection>,
     move callouts: Vec<CalloutHull>,
+    c4_radius: f32,
 ) -> MapManifest {
     MapManifest {
         map_name: map_name.clone(),
@@ -528,6 +767,7 @@ priv fn manifest_with(
         radar_size_px: 1024,
         vertical_sections: move sections,
         callouts: move callouts,
+        c4_radius,
     }
 }
 
@@ -543,7 +783,7 @@ priv fn mirage_manifest() -> MapManifest {
         "2ba8608994c178dc5ff2553fefdd2a8473aadd0e0b09b8004201e1fa578bb0bd",
         "d5e3aabe17583f07ca899236d015ecc46f7e542fa093ada4782944941b41e679",
         -3230.0, 1713.0, 5.0,
-        single_section(), move callouts,
+        single_section(), move callouts, 650.0,
     )
 }
 
@@ -559,7 +799,7 @@ priv fn inferno_manifest() -> MapManifest {
         "c2e539bf49810cfd6c478676374d7d3c980b9108afcca70a246e0bd5fce3adc7",
         "978ce610b90c7e97b54a36c4eb92434302ba43ab6b8319c3b53dd61bc3f2b0b5",
         -2087.0, 3870.0, 4.9,
-        single_section(), move callouts,
+        single_section(), move callouts, 620.0,
     )
 }
 
@@ -575,7 +815,7 @@ priv fn nuke_manifest() -> MapManifest {
         "f331ebc7830b910bd8405e6c5ff4512937c8c7917ffc6b37fb6fc3a078a49b57",
         "e9d78f26aa0aa705e4cdd16e98fae453ba99f6e8cfcc3a09aa3e549925b54984",
         -3453.0, 2887.0, 7.0,
-        two_sections(-495.0, 10000.0, "_lower"), move callouts,
+        two_sections(-495.0, 10000.0, "_lower"), move callouts, 650.0,
     )
 }
 
@@ -591,7 +831,7 @@ priv fn ancient_manifest() -> MapManifest {
         "09cbb2a4568998b72ce504b19352456c20f046fa5b3f165c43bfc38fb7602c8d",
         "991bd47e39c47ab07c74bd64fd76103c90cc569acce2ecda6b6adfe3064e3d02",
         -2953.0, 2164.0, 5.0,
-        single_section(), move callouts,
+        single_section(), move callouts, 650.0,
     )
 }
 
@@ -607,7 +847,7 @@ priv fn anubis_manifest() -> MapManifest {
         "5d492f867497cc47a6072fc803fb7b0fcf8f1b99030590e3fbff627c9cba7eeb",
         "685fae82a5d01cc9faf312d91670e18ea0ded07f9e171fe9449e6f7a15992b49",
         -2796.0, 3328.0, 5.22,
-        single_section(), move callouts,
+        single_section(), move callouts, 650.0,
     )
 }
 
@@ -623,7 +863,7 @@ priv fn dust2_manifest() -> MapManifest {
         "64bbc202edae8a92d432368e86948bbee3af9c56555e190dda251d28c64e1ea7",
         "a21f26cb5df390dd03e10a8b43da8c89781b5f5c7cf1216a31748fd23a341766",
         -2476.0, 3239.0, 4.4,
-        single_section(), move callouts,
+        single_section(), move callouts, 500.0,
     )
 }
 
@@ -639,7 +879,7 @@ priv fn vertigo_manifest() -> MapManifest {
         "efca544d49be608d6017908ef083be1e11ec8a5e819da40808210268da9d6890",
         "a752897b9f0d903f52eeabca4e79b2295f7b8243924aef6f91e0b1b32c2a1c31",
         -3168.0, 1762.0, 4.0,
-        two_sections(11700.0, 20000.0, "_lower"), move callouts,
+        two_sections(11700.0, 20000.0, "_lower"), move callouts, 500.0,
     )
 }
 
@@ -655,7 +895,7 @@ priv fn train_manifest() -> MapManifest {
         "a3bcc607b918ed00b6f9d83bb65e6c74e1ba8fd39c0201ab2d0078565d9476e1",
         "b8c4f153f7bcc3a37216ff3c6721eb37562ad9d7aa514e315ccc443bc1576021",
         -2308.0, 2078.0, 4.082077,
-        two_sections(-50.0, 20000.0, "_lower"), move callouts,
+        two_sections(-50.0, 20000.0, "_lower"), move callouts, 650.0,
     )
 }
 
@@ -671,6 +911,6 @@ priv fn overpass_manifest() -> MapManifest {
         "1b25515cb10277b908c8e1894aca59be2b19d5bab1b6beba2b40f7ca7be8fb63",
         "8f5bb1458539bd5d3868006e8f1d766b26344b5ddfbb3a9ed0363bc419558b1b",
         -4831.0, 1781.0, 5.2,
-        single_section(), move callouts,
+        single_section(), move callouts, 650.0,
     )
 }

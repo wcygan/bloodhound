@@ -26,8 +26,9 @@ pub const FEATURE_FRAME_VALID_BYTES: u64 = 10
 /// (`ammo_clip`) or when a caller supplies no bomb position (`dist_to_bomb`).
 pub const MISSING_FEATURE: f32 = -1.0
 
-// PlayerTickSoA does not carry clip ammo; the field is kept at a fixed stride
-// and written as `MISSING_FEATURE` rather than fabricating a value.
+// `PlayerTickSoA` does not store clip ammo. `extract_feature_frame_into` writes
+// `MISSING_FEATURE`; callers with closed bolt/clip counters can use
+// `extract_feature_frame_with_ammo_into` to populate the slot per row.
 pub const FEAT_POS_X: u64 = 0
 pub const FEAT_POS_Y: u64 = 1
 pub const FEAT_POS_Z: u64 = 2
@@ -58,22 +59,12 @@ priv fn bool_f32(v: bool) -> f32 {
     if v { 1.0 } else { 0.0 }
 }
 
-/// Extract one tick's fixed-stride player feature frame into caller-owned
-/// buffers, with zero heap allocations.
-///
-/// Rows in `[row_start, row_end)` are scanned in snapshot order. A row is
-/// emitted when it has `has_steamid && has_pos` and `side` is terrorist (2) or
-/// counter-terrorist (3). Up to `MAX_PLAYERS` valid slots are written; each slot
-/// occupies `FEATURE_PLAYER_STRIDE` floats in `out_features` (24 floats) and one
-/// byte in `out_valid` (`1` valid, `0` otherwise). Slots beyond the written
-/// count are zeroed. Returns the number of valid player slots written.
-///
-/// Half-precision / binary indicator features are written raw (0.0/1.0) without
-/// normalization; `side_id` is the raw snapshot side byte (2/3); `ammo_clip` is
-/// `MISSING_FEATURE`; `dist_to_bomb` is `MISSING_FEATURE` when `bomb_pos` is
-/// `.None`.
-pub fn extract_feature_frame_into(
+/// Shared zero-allocation feature-frame writer behind
+/// `extract_feature_frame_into` and `extract_feature_frame_with_ammo_into`.
+priv fn extract_feature_frame_core(
     snaps: bloodhound.datasets.PlayerTickSoAView,
+    clip_ammo: [i16],
+    use_ammo: bool,
     row_start: u64,
     row_end: u64,
     bomb_pos: Option<[f32; 3]>,
@@ -127,7 +118,12 @@ pub fn extract_feature_frame_into(
                 out_features[base + FEAT_SIDE_ID] = side.to_f32()
                 out_features[base + FEAT_MONEY] = snaps.money[row].to_f32()
                 out_features[base + FEAT_ACTIVE_WEAPON_ID] = snaps.active_weapon[row].to_f32()
-                out_features[base + FEAT_AMMO_CLIP] = MISSING_FEATURE
+                let ammo = if use_ammo && row < clip_ammo.len() && clip_ammo[row] >= 0 {
+                    clip_ammo[row].to_f32()
+                } else {
+                    MISSING_FEATURE
+                }
+                out_features[base + FEAT_AMMO_CLIP] = ammo
                 let dist = match bomb_pos {
                     .Some(bp) => {
                         let dx = x - bp[0]
@@ -148,6 +144,59 @@ pub fn extract_feature_frame_into(
         row += 1
     }
     written
+}
+
+/// Extract one tick's fixed-stride player feature frame into caller-owned
+/// buffers, with zero heap allocations.
+///
+/// Rows in `[row_start, row_end)` are scanned in snapshot order. A row is
+/// emitted when it has `has_steamid && has_pos` and `side` is terrorist (2) or
+/// counter-terrorist (3). Up to `MAX_PLAYERS` valid slots are written; each slot
+/// occupies `FEATURE_PLAYER_STRIDE` floats in `out_features` (24 floats) and one
+/// byte in `out_valid` (`1` valid, `0` otherwise). Slots beyond the written
+/// count are zeroed. Returns the number of valid player slots written.
+///
+/// Half-precision / binary indicator features are written raw (0.0/1.0) without
+/// normalization; `side_id` is the raw snapshot side byte (2/3); `ammo_clip` is
+/// `MISSING_FEATURE`; `dist_to_bomb` is `MISSING_FEATURE` when `bomb_pos` is
+/// `.None`.
+pub fn extract_feature_frame_into(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    row_start: u64,
+    row_end: u64,
+    bomb_pos: Option<[f32; 3]>,
+    round_time_s: f32,
+    mut out_features: [f32],
+    mut out_valid: [u8],
+) -> u64 {
+    let no_ammo: [i16] = []
+    extract_feature_frame_core(
+        snaps, no_ammo, false, row_start, row_end, bomb_pos, round_time_s,
+        mut out_features, mut out_valid,
+    )
+}
+
+/// Extract one tick's fixed-stride player feature frame with per-snapshot-row
+/// clip ammo, with zero heap allocations.
+///
+/// Behaves exactly like `extract_feature_frame_into`, except `FEAT_AMMO_CLIP`
+/// is populated from `clip_ammo[row]` when `clip_ammo.len() == snaps.tick.len()`
+/// and `clip_ammo[row] >= 0`; otherwise it is `MISSING_FEATURE`.
+pub fn extract_feature_frame_with_ammo_into(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    clip_ammo: [i16],
+    row_start: u64,
+    row_end: u64,
+    bomb_pos: Option<[f32; 3]>,
+    round_time_s: f32,
+    mut out_features: [f32],
+    mut out_valid: [u8],
+) -> u64 {
+    let aligned = clip_ammo.len() == snaps.tick.len()
+    extract_feature_frame_core(
+        snaps, clip_ammo, aligned, row_start, row_end, bomb_pos, round_time_s,
+        mut out_features, mut out_valid,
+    )
 }
 
 // ── Deterministic egocentric BVH4 lidar ──
