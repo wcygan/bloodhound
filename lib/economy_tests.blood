@@ -307,3 +307,100 @@ test "economy: ground drop without refund is not falsely refunded, and halftime 
     let empty_ledger = bloodhound.economy.build_round_buy_states(bloodhound.datasets.MatchData.empty())
     assert empty_ledger.players.is_empty() && empty_ledger.teams.is_empty() && empty_ledger.drop_edges.is_empty()
 }
+
+priv fn make_item_event_pos(
+    tick: i32,
+    action: str,
+    steamid: u64,
+    side: str,
+    item: str,
+    x: f32, y: f32, z: f32,
+) -> bloodhound.datasets.ItemEvent {
+    bloodhound.datasets.ItemEvent {
+        tick,
+        entity_id: .None, entity_serial: .None,
+        action: action.clone(),
+        steamid: .Some(steamid), name: .None, side: .Some(side.clone()),
+        item: item.clone(),
+        x: .Some(x), y: .Some(y), z: .Some(z),
+        original_owner_steamid: .None,
+        cost: .None,
+        near_buy_zone: .Some(true),
+    }
+}
+
+test "economy: disambiguates simultaneous same-weapon drops by spatial proximity and closest time" {
+    // 1. Simultaneous same-tick AK-47 drops at two spawn spots: spatial proximity pairs 11->13 and 12->14.
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 400))
+    m.item_events.push(make_item_event_pos(20, "drop", 11, T, "ak47", 0.0, 0.0, 0.0))
+    m.item_events.push(make_item_event_pos(20, "drop", 12, T, "ak47", 800.0, 0.0, 0.0))
+    // Player 13 stands next to Player 11 (dist 25); Player 14 stands next to Player 12 (dist 10).
+    m.item_events.push(make_item_event_pos(25, "pickup", 13, T, "ak47", 25.0, 0.0, 0.0))
+    m.item_events.push(make_item_event_pos(26, "pickup", 14, T, "ak47", 790.0, 0.0, 0.0))
+
+    let led = bloodhound.economy.build_round_buy_states(m)
+    assert led.drop_edges.len() == 2
+    assert led.drop_edges[0].from_steamid == 11 && led.drop_edges[0].to_steamid == 13
+    assert led.drop_edges[1].from_steamid == 12 && led.drop_edges[1].to_steamid == 14
+
+    // 2. Near-simultaneous drops (2 ticks apart): close drop at (0,0,0) beats slightly newer distant drop at (900,0,0).
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 0, 64, 400))
+    m2.item_events.push(make_item_event_pos(20, "drop", 11, T, "ak47", 0.0, 0.0, 0.0))
+    m2.item_events.push(make_item_event_pos(22, "drop", 12, T, "ak47", 900.0, 0.0, 0.0))
+    m2.item_events.push(make_item_event_pos(25, "pickup", 13, T, "ak47", 15.0, 0.0, 0.0))
+    let led2 = bloodhound.economy.build_round_buy_states(m2)
+    assert led2.drop_edges.len() == 1
+    assert led2.drop_edges[0].from_steamid == 11 && led2.drop_edges[0].to_steamid == 13
+
+    // 3. Equidistant drops at the same location: closest-in-time drop (tick 40 vs tick 10) wins.
+    let m3 = bloodhound.datasets.MatchData.empty()
+    m3.rounds.push(make_round(1, 0, 64, 400))
+    m3.item_events.push(make_item_event_pos(10, "drop", 11, T, "ak47", 100.0, 100.0, 0.0))
+    m3.item_events.push(make_item_event_pos(40, "drop", 12, T, "ak47", 100.0, 100.0, 0.0))
+    m3.item_events.push(make_item_event_pos(45, "pickup", 13, T, "ak47", 100.0, 100.0, 0.0))
+    let led3 = bloodhound.economy.build_round_buy_states(m3)
+    assert led3.drop_edges.len() == 1
+    assert led3.drop_edges[0].from_steamid == 12 && led3.drop_edges[0].to_steamid == 13
+
+    // 4. Snapshot position fallback when ItemEvent.x/y/z are None.
+    let m4 = bloodhound.datasets.MatchData.empty()
+    m4.rounds.push(make_round(1, 0, 64, 400))
+    m4.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 20, steamid: 11, has_steamid: true, side: 2,
+        has_pos: true, x: 0.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0, health: 100, armor: 100,
+        equipment_value: 2700, equipment_value_round_start: 2700, money: 1000,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 29,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: 0.0, name_idx: 0xFFFF, inventory_mask: 0,
+    })
+    m4.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 20, steamid: 12, has_steamid: true, side: 2,
+        has_pos: true, x: 700.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0, health: 100, armor: 100,
+        equipment_value: 2700, equipment_value_round_start: 2700, money: 1000,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 29,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: 0.0, name_idx: 0xFFFF, inventory_mask: 0,
+    })
+    m4.snapshots.push(bloodhound.datasets.PlayerTick {
+        tick: 25, steamid: 13, has_steamid: true, side: 2,
+        has_pos: true, x: 20.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0, health: 100, armor: 100,
+        equipment_value: 2700, equipment_value_round_start: 2700, money: 1000,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 29,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: 0.0, name_idx: 0xFFFF, inventory_mask: 0,
+    })
+    m4.item_events.push(make_item_event(20, "drop", 11, T, "ak47", .None, .None, .Some(true)))
+    m4.item_events.push(make_item_event(20, "drop", 12, T, "ak47", .None, .None, .Some(true)))
+    m4.item_events.push(make_item_event(25, "pickup", 13, T, "ak47", .None, .None, .None))
+    let led4 = bloodhound.economy.build_round_buy_states(m4)
+    assert led4.drop_edges.len() == 1
+    assert led4.drop_edges[0].from_steamid == 11 && led4.drop_edges[0].to_steamid == 13
+}

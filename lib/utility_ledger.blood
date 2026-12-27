@@ -5,9 +5,7 @@ namespace bloodhound.utility_ledger
 // facing/flash geometry, nav path-detour costs, and side-specific distributions
 // with zero hard-coded role labels.
 
-const MATRIX_DIM: u64 = 10
-const MATRIX_CELLS: u64 = 100
-const VIEW_SAMPLE_MAX_LAG_TICKS: i32 = 64
+const DEFAULT_VIEW_SAMPLE_MAX_LAG_TICKS: i32 = 16
 const SITE_Z_TOL: f32 = 256.0
 
 /// Provenance of a utility throw record when Layer-1 `GrenadeThrow` data is absent.
@@ -41,7 +39,11 @@ pub struct UtilityLedgerOptions {
     pub crouch_eye_height: f32
     pub smoke_radius: f32
     pub fire_radius: f32
+    pub fire_cell_radius: f32
     pub site_radius: f32
+    pub followup_max_dist: f32
+    pub require_affected_victim: bool
+    pub view_sample_max_lag_ticks: i32
 }
 
 pub fn UtilityLedgerOptions.default() -> UtilityLedgerOptions {
@@ -56,7 +58,11 @@ pub fn UtilityLedgerOptions.default() -> UtilityLedgerOptions {
         crouch_eye_height: 46.0,
         smoke_radius: 144.0,
         fire_radius: 150.0,
+        fire_cell_radius: 45.0,
         site_radius: 350.0,
+        followup_max_dist: 600.0,
+        require_affected_victim: true,
+        view_sample_max_lag_ticks: DEFAULT_VIEW_SAMPLE_MAX_LAG_TICKS,
     }
 }
 
@@ -111,13 +117,14 @@ pub struct UtilityEffectLedger {
     pub unmatched_blinds: u32
 }
 
-/// Compact 10x10 player-pair matrix (row-major `attacker * 10 + victim`).
+/// Dynamically sized `n x n` player-pair matrix (row-major `attacker * dim + victim`).
 pub struct PairwiseMatrix {
+    pub dim: u64
     pub players: Vec<u64>
-    pub flash_blind_seconds: [f32; 100]
-    pub flash_assists: [u32; 100]
-    pub duel_kills: [u32; 100]
-    pub damage_dealt: [i32; 100]
+    pub flash_blind_seconds: Vec<f32>
+    pub flash_assists: Vec<u32>
+    pub duel_kills: Vec<u32>
+    pub damage_dealt: Vec<i32>
 }
 
 pub fn PairwiseMatrix.player_slot(matrix: PairwiseMatrix, steamid: u64) -> Option<u64> {
@@ -372,6 +379,7 @@ priv fn latest_row_at_or_before(
     rows: Map<u64, Vec<u64>>,
     steamid: u64,
     tick: i32,
+    max_lag_ticks: i32,
 ) -> Option<u64> {
     if rows.get_view(steamid) is .Some(v) {
         let n = v.len()
@@ -384,7 +392,8 @@ priv fn latest_row_at_or_before(
         }
         if lo > 0 {
             let r = v[lo - 1]
-            if tick - snap_v.tick[r] <= VIEW_SAMPLE_MAX_LAG_TICKS {
+            let lag = if max_lag_ticks > 0 { max_lag_ticks } else { DEFAULT_VIEW_SAMPLE_MAX_LAG_TICKS }
+            if tick - snap_v.tick[r] <= lag {
                 return .Some(r)
             }
         }
@@ -576,11 +585,39 @@ priv fn collect_throws(
 
 // ── UtilityEffectLedger ──
 
+priv fn kill_position(k: bloodhound.datasets.Kill) -> Option<[f32; 3]> {
+    if k.victim_x is .Some(x) && k.victim_y is .Some(y) && k.victim_z is .Some(z) {
+        return .Some([x, y, z])
+    }
+    if k.attacker_x is .Some(x) && k.attacker_y is .Some(y) && k.attacker_z is .Some(z) {
+        return .Some([x, y, z])
+    }
+    .None
+}
+
 /// Stable join from `GrenadeThrow` (or `Grenade`/`Blind`/`Damage`) to every
 /// affected player's flash, HE, fire, and follow-up-kill outcomes.
 pub fn build_utility_effect_ledger(
     m: bloodhound.datasets.MatchData,
     opts: UtilityLedgerOptions,
+) -> UtilityEffectLedger {
+    build_utility_effect_ledger_impl(m, opts, .None)
+}
+
+/// Spatial variant of `build_utility_effect_ledger` that rejects flash facing
+/// when the static `VisibilityMesh` occludes the victim eye -> flash segment.
+pub fn build_utility_effect_ledger_spatial(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: UtilityLedgerOptions,
+) -> UtilityEffectLedger {
+    build_utility_effect_ledger_impl(m, opts, .Some(mesh))
+}
+
+priv fn build_utility_effect_ledger_impl(
+    m: bloodhound.datasets.MatchData,
+    opts: UtilityLedgerOptions,
+    mesh_opt: Option<view bloodhound.geometry.VisibilityMesh>,
 ) -> UtilityEffectLedger {
     let throws = collect_throws(m, opts)
     let rounds_v = m.rounds.view_of()
@@ -589,6 +626,7 @@ pub fn build_utility_effect_ledger(
     let rows_by_player = build_player_rows(snap_v)
 
     let effects: Vec<UtilityThrowEffect> = Vec.with_capacity(throws.len())
+    let affected: Vec<Vec<u64>> = Vec.with_capacity(throws.len())
     for i in 0..throws.len() {
         let t = throws[i]
         let rn = if t.round_num > 0 { t.round_num } else { round_num_at(rounds_v, t.throw_tick) }
@@ -621,6 +659,7 @@ pub fn build_utility_effect_ledger(
             followup_kills_within_window: 0,
             flash_details: [],
         })
+        affected.push([])
     }
 
     // 1. Attribute blinds to the closest flashbang throw by the same attacker.
@@ -648,6 +687,7 @@ pub fn build_utility_effect_ledger(
             continue
         }
         let t = throws[ti]
+        if !affected[ti].contains(vic) { affected[ti].push(vic) }
 
         let thrower_side_code = resolve_side_code(t.thrower_side, timeline, att, t.throw_tick)
         let victim_side_code = resolve_side_code(b.victim_side, timeline, vic, b.tick)
@@ -674,9 +714,10 @@ pub fn build_utility_effect_ledger(
         let flash_pos: [f32; 3] = [fx, fy, fz]
 
         let has_view = false
+        let occluded = false
         let facing_angle: f32 = 0.0
         let distance: f32 = 0.0
-        if latest_row_at_or_before(snap_v, rows_by_player, vic, b.tick) is .Some(row) {
+        if latest_row_at_or_before(snap_v, rows_by_player, vic, b.tick, opts.view_sample_max_lag_ticks) is .Some(row) {
             has_view = true
             let crouched = (snap_v.status_bits[row] & (1 << 3)) != 0
             let eh = if crouched { opts.crouch_eye_height } else { opts.eye_height }
@@ -684,12 +725,15 @@ pub fn build_utility_effect_ledger(
             facing_angle = bloodhound.engagements.aim_error_deg(
                 eye, snap_v.yaw[row], snap_v.pitch[row], flash_pos,
             )
+            if mesh_opt is .Some(mesh) {
+                occluded = mesh.is_occluded(eye, flash_pos)
+            }
             let dx = flash_pos[0] - eye[0]
             let dy = flash_pos[1] - eye[1]
             let dz = flash_pos[2] - eye[2]
             distance = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
         }
-        let facing = has_view && facing_angle <= opts.facing_tol_deg
+        let facing = has_view && facing_angle <= opts.facing_tol_deg && !occluded
 
         effects[ti].flash_details.push(FlashEffectDetail {
             victim_steamid: vic,
@@ -744,6 +788,7 @@ pub fn build_utility_effect_ledger(
         }
         let .Some(ti) = best_ti else { continue }
         let t = throws[ti]
+        if !affected[ti].contains(vic) { affected[ti].push(vic) }
 
         let thrower_side_code = resolve_side_code(t.thrower_side, timeline, att, t.throw_tick)
         let victim_side_code = resolve_side_code(d.victim_side, timeline, vic, d.tick)
@@ -779,9 +824,19 @@ pub fn build_utility_effect_ledger(
             if killer == victim { continue }
             let ka = resolve_side_code(k.attacker_side, timeline, killer, k.tick)
             let kv = resolve_side_code(k.victim_side, timeline, victim, k.tick)
-            if ka == thrower_side && kv != 0 && kv != thrower_side {
-                kills += 1
+            if ka != thrower_side || kv == 0 || kv == thrower_side { continue }
+            if opts.require_affected_victim && !affected[ti].contains(victim) { continue }
+            if opts.followup_max_dist > 0.0 && t.has_landing {
+                if kill_position(k) is .Some(kp) {
+                    let dx = kp[0] - t.landing_x
+                    let dy = kp[1] - t.landing_y
+                    let dz = kp[2] - t.landing_z
+                    if dx * dx + dy * dy + dz * dz > opts.followup_max_dist * opts.followup_max_dist {
+                        continue
+                    }
+                }
             }
+            kills += 1
         }
         effects[ti].followup_kills_within_window = kills
     }
@@ -795,12 +850,11 @@ pub fn build_utility_effect_ledger(
 // ── PairwiseMatrix ──
 
 priv fn roster_add(mut roster: Vec<u64>, sid: u64) {
-    if roster.len() >= MATRIX_DIM { return }
     if roster.contains(sid) { return }
     roster.push(sid)
 }
 
-/// Build compact 10x10 player-pair matrices from blinds, kills, and damages.
+/// Build dynamically sized `n x n` player-pair matrices from blinds, kills, and damages.
 pub fn build_pairwise_matrix(m: bloodhound.datasets.MatchData) -> PairwiseMatrix {
     let roster: Vec<u64> = []
     for i in 0..m.players.len() {
@@ -830,16 +884,17 @@ pub fn build_pairwise_matrix(m: bloodhound.datasets.MatchData) -> PairwiseMatrix
     let slot: Map<u64, u64> = Map.new()
     for i in 0..max_n { slot.insert(roster[i], i) }
 
-    let blind_seconds: [f32; 100] = [0.0; 100]
-    let flash_assists: [u32; 100] = [0; 100]
-    let duel_kills: [u32; 100] = [0; 100]
-    let damage_dealt: [i32; 100] = [0; 100]
+    let cells = max_n * max_n
+    let blind_seconds: Vec<f32> = Vec.filled(cells, 0.0)
+    let flash_assists: Vec<u32> = Vec.filled(cells, 0u32)
+    let duel_kills: Vec<u32> = Vec.filled(cells, 0u32)
+    let damage_dealt: Vec<i32> = Vec.filled(cells, 0i32)
 
     for i in 0..m.blinds.len() {
         let b = m.blinds[i]
         if b.attacker_steamid is .Some(att) && b.victim_steamid is .Some(vic) {
             if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
-                let idx = a * MATRIX_DIM + v
+                let idx = a * max_n + v
                 blind_seconds[idx] += b.duration
             }
         }
@@ -848,13 +903,13 @@ pub fn build_pairwise_matrix(m: bloodhound.datasets.MatchData) -> PairwiseMatrix
         let k = m.kills[i]
         if k.assist_flash && k.assister_steamid is .Some(asid) && k.victim_steamid is .Some(vic) {
             if slot.lookup(asid) is .Some(a) && slot.lookup(vic) is .Some(v) {
-                let idx = a * MATRIX_DIM + v
+                let idx = a * max_n + v
                 flash_assists[idx] += 1
             }
         }
         if k.attacker_steamid is .Some(att) && k.victim_steamid is .Some(vic) && att != vic {
             if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
-                let idx = a * MATRIX_DIM + v
+                let idx = a * max_n + v
                 duel_kills[idx] += 1
             }
         }
@@ -863,18 +918,19 @@ pub fn build_pairwise_matrix(m: bloodhound.datasets.MatchData) -> PairwiseMatrix
         let d = m.damages[i]
         if d.attacker_steamid is .Some(att) && d.victim_steamid is .Some(vic) && att != vic {
             if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
-                let idx = a * MATRIX_DIM + v
+                let idx = a * max_n + v
                 if d.dmg_health > 0 { damage_dealt[idx] += d.dmg_health }
             }
         }
     }
 
     PairwiseMatrix {
+        dim: max_n,
         players: move roster,
-        flash_blind_seconds: blind_seconds,
-        flash_assists,
-        duel_kills,
-        damage_dealt,
+        flash_blind_seconds: move blind_seconds,
+        flash_assists: move flash_assists,
+        duel_kills: move duel_kills,
+        damage_dealt: move damage_dealt,
     }
 }
 
@@ -889,6 +945,7 @@ priv struct DenialRec {
     end_tick: i32
     center: [f32; 3]
     radius: f32
+    cell_radius: f32
     fire_cells: Vec<[f32; 3]>
 }
 
@@ -903,9 +960,9 @@ priv fn sphere_hits_area(center: [f32; 3], radius: f32, area: bloodhound.nav.Nav
 }
 
 priv fn region_hits_area(rec: DenialRec, area: bloodhound.nav.NavArea) -> bool {
-    if sphere_hits_area(rec.center, rec.radius, area) { return true }
+    if rec.radius > 0.0 && sphere_hits_area(rec.center, rec.radius, area) { return true }
     for i in 0..rec.fire_cells.len() {
-        if sphere_hits_area(rec.fire_cells[i], rec.radius, area) { return true }
+        if sphere_hits_area(rec.fire_cells[i], rec.cell_radius, area) { return true }
     }
     false
 }
@@ -920,16 +977,18 @@ priv fn pos_in_denial(
         let aid = nav.areas[ai.to_u64()].area_id
         if contains_u32(covered, aid) { return true }
     }
-    let dx = pos[0] - rec.center[0]
-    let dy = pos[1] - rec.center[1]
-    let dz = pos[2] - rec.center[2]
-    if dx * dx + dy * dy + dz * dz <= rec.radius * rec.radius { return true }
+    if rec.radius > 0.0 {
+        let dx = pos[0] - rec.center[0]
+        let dy = pos[1] - rec.center[1]
+        let dz = pos[2] - rec.center[2]
+        if dx * dx + dy * dy + dz * dz <= rec.radius * rec.radius { return true }
+    }
     for i in 0..rec.fire_cells.len() {
         let c = rec.fire_cells[i]
         let fx = pos[0] - c[0]
         let fy = pos[1] - c[1]
         let fz = pos[2] - c[2]
-        if fx * fx + fy * fy + fz * fz <= rec.radius * rec.radius { return true }
+        if fx * fx + fy * fy + fz * fz <= rec.cell_radius * rec.cell_radius { return true }
     }
     false
 }
@@ -956,11 +1015,19 @@ priv fn collect_denial_recs(
                 .Some(e) => e,
                 .None => if kind == "smoke" { det + opts.smoke_duration_ticks } else { det + opts.fire_duration_ticks },
             }
-            let rad = if kind == "smoke" { opts.smoke_radius } else { opts.fire_radius }
             let cells: Vec<[f32; 3]> = []
             if kind == "fire" {
                 for c in 0..gt.fire_cells.len() { cells.push(gt.fire_cells[c]) }
             }
+            let has_cells = !cells.is_empty()
+            let rad: f32 = if kind == "smoke" {
+                opts.smoke_radius
+            } else if has_cells {
+                0.0
+            } else {
+                opts.fire_radius
+            }
+            let cell_rad: f32 = if kind == "fire" && has_cells { opts.fire_cell_radius } else { rad }
             let rn = if gt.round_num > 0 { gt.round_num } else { round_num_at(rounds_v, gt.throw_tick) }
             out.push(DenialRec {
                 round_num: rn,
@@ -971,6 +1038,7 @@ priv fn collect_denial_recs(
                 end_tick,
                 center: [gt.landing_x, gt.landing_y, gt.landing_z],
                 radius: rad,
+                cell_radius: cell_rad,
                 fire_cells: move cells,
             })
         }
@@ -986,6 +1054,7 @@ priv fn collect_denial_recs(
                 end_tick: s.end_tick,
                 center: [s.x, s.y, s.z],
                 radius: opts.smoke_radius,
+                cell_radius: opts.smoke_radius,
                 fire_cells: [],
             })
         }
@@ -1000,6 +1069,7 @@ priv fn collect_denial_recs(
                 end_tick: f.end_tick,
                 center: [f.x, f.y, f.z],
                 radius: opts.fire_radius,
+                cell_radius: opts.fire_cell_radius,
                 fire_cells: [],
             })
         }
@@ -1109,6 +1179,34 @@ pub fn build_area_denial_episodes(
     let tr = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
     let out: Vec<AreaDenialEpisode> = Vec.with_capacity(recs.len())
 
+    // Group snapshot rows by distinct tick frame and estimate each frame's
+    // represented tick span from adjacent snapshot cadence.
+    let n_snaps = snap_v.tick.len()
+    let frame_tick: Vec<i32> = []
+    let frame_row: Vec<u64> = []
+    let frame_weight: Vec<i32> = []
+    let fp: u64 = 0
+    while fp < n_snaps {
+        let t = snap_v.tick[fp]
+        frame_tick.push(t)
+        frame_row.push(fp)
+        let j = fp + 1
+        while j < n_snaps && snap_v.tick[j] == t { j += 1 }
+        fp = j
+    }
+    let n_frames = frame_tick.len()
+    for fi in 0..n_frames {
+        let t = frame_tick[fi]
+        let prev_dt: i32 = if fi > 0 { t - frame_tick[fi - 1] } else { std.i32.MAX }
+        let next_dt: i32 = if fi + 1 < n_frames { frame_tick[fi + 1] - t } else { std.i32.MAX }
+        let cad = if prev_dt < next_dt { prev_dt } else { next_dt }
+        if cad <= 0 || cad == std.i32.MAX { cad = 1 }
+        frame_weight.push(cad)
+    }
+    let frame_tick_v = frame_tick.view_of()
+    let frame_row_v = frame_row.view_of()
+    let frame_weight_v = frame_weight.view_of()
+
     for ri in 0..recs.len() {
         let rec = recs[ri]
         let covered: Vec<u32> = []
@@ -1128,28 +1226,35 @@ pub fn build_area_denial_episodes(
         let enemy_cross: u32 = 0
         let ally_cross: u32 = 0
         let prev_inside: Map<u64, bool> = Map.new()
-        let start_i = lower_bound_snap(snap_v.tick, rec.start_tick)
-        let pos_i = start_i
-        while pos_i < snap_v.tick.len() {
-            let row = pos_i
-            let tick = snap_v.tick[row]
+        let fi = lower_bound_snap(frame_tick_v, rec.start_tick)
+        let cur_fi = fi
+        while cur_fi < n_frames {
+            let tick = frame_tick_v[cur_fi]
             if tick > rec.end_tick { break }
-            pos_i += 1
-            if !snap_v.has_steamid[row] || !snap_v.has_pos[row] || snap_v.health[row] <= 0 { continue }
-            let sd = snap_v.side[row]
-            if sd != 2 && sd != 3 { continue }
-            let sid = snap_v.steamid[row]
-            let pos: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row]]
-            let inside = pos_in_denial(pos, nav, covered.view_of(), rec)
-            let ally = thrower_side_code != 0 && sd == thrower_side_code
+            let rlo = frame_row_v[cur_fi]
+            let rhi: u64 = if cur_fi + 1 < n_frames { frame_row_v[cur_fi + 1] } else { n_snaps }
+            let w = frame_weight_v[cur_fi]
+            let cap = rec.end_tick - tick + 1
+            if w > cap { w = cap }
+            if w < 1 { w = 1 }
+            for row in rlo..rhi {
+                if !snap_v.has_steamid[row] || !snap_v.has_pos[row] || snap_v.health[row] <= 0 { continue }
+                let sd = snap_v.side[row]
+                if sd != 2 && sd != 3 { continue }
+                let sid = snap_v.steamid[row]
+                let pos: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row]]
+                let inside = pos_in_denial(pos, nav, covered.view_of(), rec)
+                let ally = thrower_side_code != 0 && sd == thrower_side_code
 
-            if inside {
-                if ally { ally_dwell += 1 } else { enemy_dwell += 1 }
+                if inside {
+                    if ally { ally_dwell += w } else { enemy_dwell += w }
+                }
+                if inside && prev_inside.lookup(sid) is .Some(false) {
+                    if ally { ally_cross += 1 } else { enemy_cross += 1 }
+                }
+                prev_inside.insert(sid, inside)
             }
-            if inside && prev_inside.lookup(sid) is .Some(false) {
-                if ally { ally_cross += 1 } else { enemy_cross += 1 }
-            }
-            prev_inside.insert(sid, inside)
+            cur_fi += 1
         }
 
         let (src_area, dst_area, baseline, denied, detour) = compute_detour(
@@ -1165,7 +1270,7 @@ pub fn build_area_denial_episodes(
             start_tick: rec.start_tick,
             end_tick: rec.end_tick,
             center: rec.center,
-            radius: rec.radius,
+            radius: if rec.radius > 0.0 { rec.radius } else { rec.cell_radius },
             covered_areas: move covered,
             enemy_dwell_ticks: enemy_dwell,
             ally_dwell_ticks: ally_dwell,
@@ -1186,47 +1291,137 @@ pub fn build_area_denial_episodes(
 // ── Site timing & spatial roles shared anchors ──
 
 priv fn normalize_site(label: str) -> u8 {
-    if label == "A" || label == "a" || label.ends_with("A") || label.ends_with("a") { 1 }
-    else if label == "B" || label == "b" || label.ends_with("B") || label.ends_with("b") { 2 }
-    else { 0 }
+    if label == "A" || label == "a" || label == "A Site" || label == "A site"
+        || label == "SiteA" || label == "Site A" || label == "site_a" || label == "a_site"
+        || label == "BombsiteA" || label == "Bombsite A" || label == "bombsite_a"
+        || label.starts_with("A Site") || label.starts_with("BombsiteA")
+        || label.starts_with("Bombsite A") || label.ends_with(" A Site")
+        || label.ends_with(" Site A") || label.ends_with(" A")
+        || label.ends_with("_A") || label.ends_with("_a") {
+        1
+    } else if label == "B" || label == "b" || label == "B Site" || label == "B site"
+        || label == "SiteB" || label == "Site B" || label == "site_b" || label == "b_site"
+        || label == "BombsiteB" || label == "Bombsite B" || label == "bombsite_b"
+        || label.starts_with("B Site") || label.starts_with("BombsiteB")
+        || label.starts_with("Bombsite B") || label.ends_with(" B Site")
+        || label.ends_with(" Site B") || label.ends_with(" B")
+        || label.ends_with("_B") || label.ends_with("_b") {
+        2
+    } else {
+        0
+    }
 }
 
-/// Derive bombsite A/B anchors from planted bomb events.
-pub fn site_anchors_from_match(m: bloodhound.datasets.MatchData, nav: bloodhound.nav.Nav) -> Vec<SiteAnchor> {
-    let ax: f32 = 0.0
-    let ay: f32 = 0.0
-    let az: f32 = 0.0
-    let an: u64 = 0
-    let bx: f32 = 0.0
-    let by: f32 = 0.0
-    let bz: f32 = 0.0
-    let bn: u64 = 0
+@derive(Copy)
+priv struct SiteAcc {
+    x: f32
+    y: f32
+    z: f32
+    n: u64
+}
+
+priv fn empty_site_acc() -> SiteAcc {
+    SiteAcc { x: 0.0, y: 0.0, z: 0.0, n: 0 }
+}
+
+priv fn map_space_site_accs(ms: view bloodhound.map_space.MapSpace) -> (SiteAcc, SiteAcc) {
+    let a = empty_site_acc()
+    let b = empty_site_acc()
+    for i in 0..ms.manifest.callouts.len() {
+        let h = ms.manifest.callouts[i]
+        let code = normalize_site(h.name)
+        if code == 0 { continue }
+        let cx = (h.min[0] + h.max[0]) * 0.5
+        let cy = (h.min[1] + h.max[1]) * 0.5
+        let cz = (h.min[2] + h.max[2]) * 0.5
+        if code == 1 {
+            a.x += cx; a.y += cy; a.z += cz; a.n += 1
+        } else {
+            b.x += cx; b.y += cy; b.z += cz; b.n += 1
+        }
+    }
+    (a, b)
+}
+
+priv fn trigger_site_accs(m: bloodhound.datasets.MatchData) -> (SiteAcc, SiteAcc) {
+    let a = empty_site_acc()
+    let b = empty_site_acc()
+    for i in 0..m.round_triggers.len() {
+        let tr = m.round_triggers[i]
+        if tr.kind != "place_change" { continue }
+        if tr.place_idx == 0xFFFF { continue }
+        let .Some(name) = m.place_name_at(tr.place_idx) else { continue }
+        let code = normalize_site(name)
+        if code == 0 { continue }
+        if code == 1 {
+            a.x += tr.x; a.y += tr.y; a.z += tr.z; a.n += 1
+        } else {
+            b.x += tr.x; b.y += tr.y; b.z += tr.z; b.n += 1
+        }
+    }
+    (a, b)
+}
+
+/// Derive bombsite A/B anchors from planted bomb events, with fallback to
+/// `MapSpace` callout centroids (`A Site`/`B Site`) or match place-change cues
+/// mapped onto `.nav` areas.
+pub fn site_anchors_with_fallback(
+    m: bloodhound.datasets.MatchData,
+    nav_opt: Option<view bloodhound.nav.Nav>,
+    map_space_opt: Option<view bloodhound.map_space.MapSpace>,
+) -> Vec<SiteAnchor> {
+    let a = empty_site_acc()
+    let b = empty_site_acc()
     for i in 0..m.bomb.len() {
         let ev = m.bomb[i]
-        if ev.event != "planted" && ev.event != "bomb_planted" { continue }
+        if ev.event != "planted" && ev.event != "bomb_planted" && ev.event != "finish_plant" { continue }
         let .Some(label) = ev.bombsite else { continue }
         let .Some(x) = ev.x else { continue }
         let .Some(y) = ev.y else { continue }
         let .Some(z) = ev.z else { continue }
         let site = normalize_site(label)
         if site == 1 {
-            ax += x; ay += y; az += z; an += 1
+            a.x += x; a.y += y; a.z += z; a.n += 1
         } else if site == 2 {
-            bx += x; by += y; bz += z; bn += 1
+            b.x += x; b.y += y; b.z += z; b.n += 1
+        }
+    }
+    if (a.n == 0 || b.n == 0) && map_space_opt is .Some(ms) {
+        let (fa, fb) = map_space_site_accs(ms)
+        if a.n == 0 && fa.n > 0 { a = fa }
+        if b.n == 0 && fb.n > 0 { b = fb }
+    }
+    if a.n == 0 || b.n == 0 {
+        let (fa, fb) = trigger_site_accs(m)
+        if a.n == 0 && fa.n > 0 { a = fa }
+        if b.n == 0 && fb.n > 0 { b = fb }
+    }
+    if (a.n == 0 || b.n == 0) && map_space_opt.is_none() && !m.map_name.is_empty() {
+        if bloodhound.map_space.MapSpace.for_map(m.map_name) is .Some(ms) {
+            let (fa, fb) = map_space_site_accs(ms)
+            if a.n == 0 && fa.n > 0 { a = fa }
+            if b.n == 0 && fb.n > 0 { b = fb }
         }
     }
     let out: Vec<SiteAnchor> = []
-    if an > 0 {
-        let nf = an.to_f32()
-        let pos: [f32; 3] = [ax / nf, ay / nf, az / nf]
-        out.push(SiteAnchor { site: "A", pos, area_id: nav.find_area(pos) })
+    if a.n > 0 {
+        let nf = a.n.to_f32()
+        let pos: [f32; 3] = [a.x / nf, a.y / nf, a.z / nf]
+        let area_id: Option<u32> = if nav_opt is .Some(nav) { nav.find_area(pos) } else { .None }
+        out.push(SiteAnchor { site: "A", pos, area_id })
     }
-    if bn > 0 {
-        let nf = bn.to_f32()
-        let pos: [f32; 3] = [bx / nf, by / nf, bz / nf]
-        out.push(SiteAnchor { site: "B", pos, area_id: nav.find_area(pos) })
+    if b.n > 0 {
+        let nf = b.n.to_f32()
+        let pos: [f32; 3] = [b.x / nf, b.y / nf, b.z / nf]
+        let area_id: Option<u32> = if nav_opt is .Some(nav) { nav.find_area(pos) } else { .None }
+        out.push(SiteAnchor { site: "B", pos, area_id })
     }
     out
+}
+
+/// Derive bombsite A/B anchors from planted bomb events, with MapSpace/place fallback.
+pub fn site_anchors_from_match(m: bloodhound.datasets.MatchData, nav: bloodhound.nav.Nav) -> Vec<SiteAnchor> {
+    site_anchors_with_fallback(m, .Some(nav), .None)
 }
 
 priv fn site_index_at(

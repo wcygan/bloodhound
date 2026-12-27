@@ -389,10 +389,115 @@ test "shot ledger: empty match and kill-only shot" {
     assert o.hit_count == 0
 }
 
-test "shot ledger: baseline_recoil table lookup bounds" {
+test "shot ledger: baseline_recoil table lookup bounds for all 12 weapons" {
     assert bloodhound.shot_ledger.baseline_recoil("ak47", 0) is .Some((p, y)) && p == 0.0 && y == 0.0
-    assert bloodhound.shot_ledger.baseline_recoil("mp9", 1) is .Some((p, _)) && p < 0.0
+    assert bloodhound.shot_ledger.baseline_recoil("ak47", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("ak47", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("m4a1", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("m4a1", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("m4a1_silencer", 19).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("m4a1_silencer", 20).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("galilar", 34).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("galilar", 35).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("famas", 24).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("famas", 25).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("aug", 1) is .Some((ap, _)) && ap < 0.0
+    assert bloodhound.shot_ledger.baseline_recoil("aug", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("aug", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("sg556", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("sg556", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("mp9", 1) is .Some((mp, _)) && mp < 0.0
+    assert bloodhound.shot_ledger.baseline_recoil("mp9", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("mp9", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("mac10", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("mac10", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("mp7", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("mp7", 30).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("ump45", 24).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("ump45", 25).is_none()
+
+    assert bloodhound.shot_ledger.baseline_recoil("p90", 29).is_some()
+    assert bloodhound.shot_ledger.baseline_recoil("p90", 30).is_none()
+
     assert bloodhound.shot_ledger.baseline_recoil("awp", 1).is_none()
-    assert bloodhound.shot_ledger.baseline_recoil("ak47", 20).is_none()
-    assert bloodhound.shot_ledger.baseline_recoil("mac10", 19).is_some()
+}
+
+test "shot ledger: per-weapon weapon_burst_gap_ticks cadence and tickrate scaling" {
+    let mp9_64 = bloodhound.shot_ledger.weapon_burst_gap_ticks("mp9", 64.0)
+    let ak_64 = bloodhound.shot_ledger.weapon_burst_gap_ticks("ak47", 64.0)
+    let deagle_64 = bloodhound.shot_ledger.weapon_burst_gap_ticks("deagle", 64.0)
+    let awp_64 = bloodhound.shot_ledger.weapon_burst_gap_ticks("awp", 64.0)
+    assert mp9_64 == 8
+    assert ak_64 == 12
+    assert deagle_64 == 28
+    assert awp_64 == 100
+    assert bloodhound.shot_ledger.weapon_burst_gap_ticks("awp", 128.0) == 200
+
+    // Two MP9 shots 10 ticks apart split (>8), while two AK shots 10 ticks apart join (<=12),
+    // and two AWP shots 90 ticks apart stay in one burst (<=100).
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 500))
+    m.shots.push(make_shot(100, 111, "mp9", .None, .None))
+    m.shots.push(make_shot(110, 111, "mp9", .None, .None))
+    m.shots.push(make_shot(200, 112, "ak47", .None, .None))
+    m.shots.push(make_shot(210, 112, "ak47", .None, .None))
+    m.shots.push(make_shot(300, 113, "awp", .None, .None))
+    m.shots.push(make_shot(390, 113, "awp", .None, .None))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert led.shots[0].burst_id != led.shots[1].burst_id
+    assert led.shots[2].burst_id == led.shots[3].burst_id && led.shots[3].shot_in_burst == 1
+    assert led.shots[4].burst_id == led.shots[5].burst_id && led.shots[5].shot_in_burst == 1
+    assert led.bursts.len() == 4
+}
+
+test "shot ledger: collateral multi-kill records kill_count and secondary_victim_steamids" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 300))
+    // Single AWP shot penetrating through two enemies on tick 150.
+    m.shots.push(make_shot(150, 111, "awp", .Some(0.0), .Some(0.0)))
+    m.damages.push(make_damage(150, 111, 222, "awp", 100, 0, 1))
+    m.damages.push(make_damage(150, 111, 333, "awp", 100, 0, 2))
+    m.kills.push(make_kill(150, 111, 222, "awp", true, 1))
+    m.kills.push(make_kill(150, 111, 333, "awp", false, 2))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert led.shots.len() == 1
+    let o = led.shots[0]
+    assert o.hit
+    assert o.kill
+    assert o.kill_count == 2
+    assert o.headshot
+    assert o.victim_steamid == .Some(222)
+    assert o.secondary_victim_steamids.len() == 1
+    assert o.secondary_victim_steamids[0] == 333
+    assert o.same_tick_ambiguous
+    assert o.total_dmg_health == 200
+    assert led.bursts.len() == 1
+    assert led.bursts[0].kills == 2
+
+    // Kill-only triple collateral (no Damage rows).
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 100, 300))
+    m2.shots.push(make_shot(150, 111, "awp", .None, .None))
+    m2.kills.push(make_kill(150, 111, 222, "awp", false, 2))
+    m2.kills.push(make_kill(150, 111, 333, "awp", false, 2))
+    m2.kills.push(make_kill(150, 111, 444, "awp", true, 1))
+    let led2 = bloodhound.shot_ledger.build_shot_outcome_ledger(m2, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert led2.shots[0].kill_count == 3
+    assert led2.shots[0].victim_steamid == .Some(222)
+    assert led2.shots[0].secondary_victim_steamids.len() == 2
+    assert led2.shots[0].secondary_victim_steamids[0] == 333
+    assert led2.shots[0].secondary_victim_steamids[1] == 444
+    assert led2.bursts[0].kills == 3
 }

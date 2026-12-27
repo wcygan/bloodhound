@@ -21,7 +21,7 @@ priv fn make_round(round_num: i32, freeze_end: i32, end_tick: i32) -> bloodhound
     }
 }
 
-priv fn push_snap(
+priv fn push_snap_status(
     mut s: bloodhound.datasets.PlayerTickSoA,
     tick: i32,
     steamid: u64,
@@ -29,6 +29,7 @@ priv fn push_snap(
     x: f32, y: f32, z: f32,
     yaw: f32, pitch: f32,
     flash_dur: f32,
+    status_bits: u16,
 ) {
     s.push(bloodhound.datasets.PlayerTick {
         tick, steamid, has_steamid: true, side,
@@ -39,9 +40,21 @@ priv fn push_snap(
         equipment_value: 4000, equipment_value_round_start: 4000, money: 1000,
         active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
         he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
-        status_bits: 0, flash_duration: flash_dur,
+        status_bits, flash_duration: flash_dur,
         name_idx: 0xFFFF, inventory_mask: 0,
     })
+}
+
+priv fn push_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+    yaw: f32, pitch: f32,
+    flash_dur: f32,
+) {
+    push_snap_status(mut s, tick, steamid, side, x, y, z, yaw, pitch, flash_dur, 0)
 }
 
 priv fn add_wall_x(mut mesh: bloodhound.geometry.Mesh, x: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
@@ -69,12 +82,13 @@ priv fn make_damage(tick: i32, att: u64, vic: u64, dmg: i32) -> bloodhound.datas
     }
 }
 
-priv fn make_interval(
+priv fn make_interval_at(
     round_num: i32,
     obs: u64,
     tgt: u64,
     enter_tick: i32,
     exit_tick: i32,
+    pos: [f32; 3],
 ) -> bloodhound.spotted.SpottedInterval {
     bloodhound.spotted.SpottedInterval {
         round_num,
@@ -90,7 +104,18 @@ priv fn make_interval(
         min_angle_error_deg: 0.0,
         observer_flashed_at_enter: false,
         smoke_occluded_at_exit: false,
+        pos,
     }
+}
+
+priv fn make_interval(
+    round_num: i32,
+    obs: u64,
+    tgt: u64,
+    enter_tick: i32,
+    exit_tick: i32,
+) -> bloodhound.spotted.SpottedInterval {
+    make_interval_at(round_num, obs, tgt, enter_tick, exit_tick, [0.0, 0.0, 0.0])
 }
 
 test "spotted: mutual intervals with round start/end and angle errors" {
@@ -321,6 +346,7 @@ test "spotted: encounter hierarchy multi-scale grouping" {
         exchange_gap_ticks: 0,
         skirmish_gap_ticks: 0,
         episode_gap_ticks: 0,
+        encounter_max_dist: 0.0,
     }
     let h0 = bloodhound.spotted.build_encounter_hierarchy(intervals, zero)
     assert h0.exchanges.len() == 4
@@ -367,4 +393,137 @@ test "spotted: parallel equals serial and same-side pairs are excluded" {
     }
     assert serial.hierarchy.exchanges.len() == par.hierarchy.exchanges.len()
     assert serial.hierarchy.episodes.len() == par.hierarchy.episodes.len()
+}
+
+test "spotted: true 3D camera FOV under steep pitch and is_scoped narrowing" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+
+    // 1. Steep downward pitch (+75 deg from Heaven): target at (50, 120, 0) has Euler
+    //    dyaw = 67.4 deg > 53.13 deg, but true 3D camera projection sees |cam_x/cam_z| = 0.234 (13.2 deg).
+    let m1 = bloodhound.datasets.MatchData.empty()
+    m1.rounds.push(make_round(1, 100, 104))
+    for tick_u in 100..=104 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m1.snapshots, tick, 1001, 3, 0.0, 0.0, 500.0, 0.0, 75.0, 0.0)
+        push_snap(mut m1.snapshots, tick, 2002, 2, 50.0, 120.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let led1 = bloodhound.spotted.build_spotted_intervals_serial(
+        m1, mesh, bloodhound.spotted.SpotOptions.default(),
+    )
+    let ct_spotted = false
+    for i in 0..led1.intervals.len() {
+        if led1.intervals[i].observer_steamid == 1001 {
+            ct_spotted = true
+            assert led1.intervals[i].enter_tick == 100
+            assert led1.intervals[i].exit_tick == 104
+        }
+    }
+    assert ct_spotted
+
+    // 2. Scoped FOV narrows horizontal FOV from 106.26 deg (half 53.13) to 40 deg (half 20).
+    //    Target at (400, 200, 0) sits at 26.57 deg yaw: visible unscoped, lost when is_scoped (bit 7) turns on.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 100, 110))
+    for tick_u in 100..=110 {
+        let tick = tick_u.to_i32()
+        let sb: u16 = if tick >= 105 { 1u16 << 7 } else { 0u16 }
+        push_snap_status(mut m2.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, sb)
+        push_snap_status(mut m2.snapshots, tick, 2002, 2, 400.0, 200.0, 0.0, 180.0, 0.0, 0.0, 0u16)
+    }
+    let led2 = bloodhound.spotted.build_spotted_intervals_serial(
+        m2, mesh, bloodhound.spotted.SpotOptions.default(),
+    )
+    let found_scoped_loss = false
+    for i in 0..led2.intervals.len() {
+        let iv = led2.intervals[i]
+        if iv.observer_steamid == 1001 {
+            found_scoped_loss = true
+            assert iv.enter_tick == 100
+            assert iv.exit_tick == 104
+            assert iv.exit_reason == .FovLost
+        }
+    }
+    assert found_scoped_loss
+}
+
+test "spotted: build_spotted_intervals_scene handles dynamic OBBs and HE-carved 32^3 smoke voxels" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 105))
+    for tick_u in 100..=105 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+    }
+    let opts = bloodhound.spotted.SpotOptions.default()
+
+    // 1. Solid dynamic OBB door at x = 200 blocks LOS completely.
+    let door_scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    door_scene.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(
+        10, [200.0, 0.0, 50.0], [10.0, 80.0, 80.0], bloodhound.dynamic_scene.DynamicKind.Door,
+    ))
+    let blocked_door = bloodhound.spotted.build_spotted_intervals_scene_serial(m, mesh, door_scene, opts)
+    assert blocked_door.intervals.is_empty()
+
+    // 2. Non-solid (broken) dynamic OBB lets LOS pass.
+    let broken_scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    broken_scene.push_obb(bloodhound.dynamic_scene.DynamicObb.from_pos_angles_extents(
+        10, [200.0, 0.0, 50.0], [0.0, 0.0, 0.0], [10.0, 80.0, 80.0], false, bloodhound.dynamic_scene.DynamicKind.Breakable,
+    ))
+    let open_door = bloodhound.spotted.build_spotted_intervals_scene_serial(m, mesh, broken_scene, opts)
+    assert open_door.intervals.len() == 2
+
+    // 3. 32^3 SmokeVoxelVolume blocks sight; HE carve clears a hole so players spot through it
+    //    even when MatchData.smokes also lists the same smoke entity_id.
+    m.smokes.push(bloodhound.datasets.Smoke {
+        start_tick: 100, end_tick: 110,
+        thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        entity_id: 77, entity_serial: 1,
+        x: 200.0, y: 0.0, z: 55.0,
+    })
+    let vol = bloodhound.dynamic_scene.SmokeVoxelVolume.empty_with_cell(77, [-120.0, -320.0, -265.0], 20.0)
+    vol.fill_sphere([200.0, 0.0, 55.0], 140.0)
+    let smoke_scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    smoke_scene.push_smoke(move vol)
+
+    let blocked_smoke = bloodhound.spotted.build_spotted_intervals_scene_serial(m, mesh, smoke_scene, opts)
+    assert blocked_smoke.intervals.is_empty()
+
+    // Carve an HE blast tunnel straight through the smoke center at eye/chest/head height.
+    smoke_scene.carve_smokes([200.0, 0.0, 55.0], 160.0)
+    let carved_serial = bloodhound.spotted.build_spotted_intervals_scene_serial(m, mesh, smoke_scene, opts)
+    let carved_par = provide { std.tasks.PoolTasks } {
+        bloodhound.spotted.build_spotted_intervals_scene(m, mesh, smoke_scene, opts)
+    }
+    assert carved_serial.intervals.len() == 2
+    assert carved_par.intervals.len() == 2
+    assert approx_eq(carved_serial.intervals[0].pos[0], 200.0, 1e-3)
+}
+
+test "spotted: encounter hierarchy separates simultaneous A and B site fights" {
+    // Simultaneous fights on Site A (~[-1000,-1000,0]) and Site B (~[1500,1500,0])
+    // with disjoint participants and distance ~3535 > encounter_max_dist (1500).
+    let intervals: [bloodhound.spotted.SpottedInterval; 5] = [
+        make_interval_at(1, 1, 2, 100, 110, [-1000.0, -1000.0, 0.0]),
+        make_interval_at(1, 3, 4, 102, 112, [1500.0, 1500.0, 0.0]),
+        // Disjoint pair right beside Site A fight (dist 150 <= 1500) merges into Site A!
+        make_interval_at(1, 7, 8, 105, 115, [-850.0, -1000.0, 0.0]),
+        // Follow-up on Site A sharing participant 1.
+        make_interval_at(1, 1, 5, 120, 130, [-950.0, -980.0, 0.0]),
+        // Follow-up on Site B sharing participant 4.
+        make_interval_at(1, 6, 4, 122, 132, [1480.0, 1520.0, 0.0]),
+    ]
+    let opts = bloodhound.spotted.EncounterHierarchyOptions.default()
+    let h = bloodhound.spotted.build_encounter_hierarchy(intervals, opts)
+    assert h.exchanges.len() == 2
+    assert h.skirmishes.len() == 2
+    assert h.episodes.len() == 2
+
+    // Exchange 0 = Site A (3 intervals, participants {1,2,5,7,8}), Exchange 1 = Site B (2 intervals, {3,4,6}).
+    assert h.exchanges[0].interval_count == 3
+    assert h.exchanges[0].participants.len() == 5
+    assert h.exchanges[0].center[0] < 0.0
+    assert h.exchanges[1].interval_count == 2
+    assert h.exchanges[1].participants.len() == 3
+    assert h.exchanges[1].center[0] > 1000.0
 }
