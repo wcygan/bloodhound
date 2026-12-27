@@ -97,6 +97,75 @@ priv fn make_bomb(tick: i32, event: str, site: Option<str>, sid: u64) -> bloodho
     }
 }
 
+priv fn surrender_round(reason: i32, side: str) -> bloodhound.datasets.Round {
+    let r = make_round(7, 1000, 1100, 1355, 1500, side, bloodhound.tables.round_end_reason_name(reason.to_i64()))
+    r.reason = reason
+    r.freeze_end_tick = .None
+    r.official_end_tick = .None
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_surrender_indices(rounds: [bloodhound.datasets.Round]) {
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(rounds[0..0], 0)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(rounds, 0)
+    assert bloodhound.datasets.is_terminal_freeze_surrender(rounds, 1)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(rounds, 2)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(rounds, std.u64.MAX)
+}
+
+test "terminal freeze surrender requires matching numeric result and missing phase boundaries" {
+    let rows: Vec<bloodhound.datasets.Round> = [surrender_round(17, CT), surrender_round(18, T)]
+    check_surrender_indices(rows.view_of())
+    for (reason, side, wrong_winner) in [(17i32, CT, 2i32), (18, T, 3)] {
+        let one: Vec<bloodhound.datasets.Round> = [surrender_round(reason, side)]
+        assert bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+        one[0].winner = wrong_winner
+        assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    }
+    let one: Vec<bloodhound.datasets.Round> = [surrender_round(17, CT)]
+    one[0].freeze_end_tick = .Some(1100)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].freeze_end_tick = .None
+    one[0].official_end_tick = .Some(1355)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].official_end_tick = .None
+    one[0].reason = 8
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].reason = 17
+    one[0].is_knife_round = true
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].is_knife_round = false
+    one[0].round_num = 0
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].round_num = 7
+    one[0].start_tick = .None
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].start_tick = .Some(-1)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].start_tick = .Some(1356)
+    assert !bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+    one[0].start_tick = .Some(1355)
+    assert bloodhound.datasets.is_terminal_freeze_surrender(one.view_of(), 0)
+}
+
+test "terminal freeze surrender preserves recorded self-deaths and player statistics" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(surrender_round(17, CT))
+    push_snap(mut m.snapshots, 1100, 20, 2, 100, 0, 800, 0)
+    m.kills.push(make_kill(1500, 20, T, 20, T))
+    let bytes = bloodhound.cache.encode_match(m)
+    let restored = bloodhound.cache.decode_match(bytes)?
+    assert bloodhound.datasets.is_terminal_freeze_surrender(restored.rounds.view_of(), 0)
+    assert restored.rounds[0].live_start() == 1000
+    assert restored.snapshots.len() == 1 && restored.kills[0].tick == 1500
+    let stats = bloodhound.stats.player_stats(
+        restored.kills, restored.damages, restored.blinds, restored.shots, restored.rounds, 336, true, 64.0,
+    )
+    assert stats.len() == 1 && stats[0].deaths == 1 && stats[0].rounds_played == 1
+    assert bloodhound.cache.encode_match(restored) == bytes
+}
+
 test "round_state: phases Freeze -> Live -> Planted -> Defusing -> Ended and O(log N) state_at" {
     let m = bloodhound.datasets.MatchData.empty()
     m.rounds.push(make_round(1, 100, 200, 1000, 1100, CT, "bomb_defused"))
