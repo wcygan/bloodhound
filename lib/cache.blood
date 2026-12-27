@@ -2165,6 +2165,25 @@ pub fn save_file(path: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs
     std.sys.Fs.write(path, encode_match(m))?
 }
 
+/// Save a rebuildable cache using an exclusive sibling file and an atomic
+/// rename. No file or directory sync is requested, so a crash or power
+/// loss may discard the save. Use `save_file` when durability matters.
+///
+/// The new file is private (mode 0600 before the POSIX umask), including
+/// when replacing an existing entry. The buffer retains only the BHND
+/// bytes and can be reused for the next save.
+pub fn save_rebuildable(
+    path: str, m: bloodhound.datasets.MatchData, mut buffer: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    encode_match_into(m, mut buffer)
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    if (try file.write_all(buffer.view_of())) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
 pub fn load_file(path: str) -> bloodhound.datasets.MatchData needs { std.sys.Fs } fails { bloodhound.error.Error } {
     let view = CacheView.open(path)?
     let res = try view.decode_all()

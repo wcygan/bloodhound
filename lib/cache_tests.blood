@@ -876,3 +876,37 @@ test "CacheView bounds map names, snapshots and extensions by the declared body"
         reject_mapping(ext, ext.len())?
     }
 }
+
+test "rebuildable saves replace whole caches and reuse the caller buffer" {
+    provide { std.sys.MemFs } {
+        let data = sample_v3_match()
+        let expected = encode_match(data)
+        let buffer = std.bytes.Bytes.new()
+        save_rebuildable("/m.bhc", data, mut buffer)?
+        assert std.bytes.eq(buffer.view_of(), expected.view_of())
+        assert std.sys.Fs.read("/m.bhc")? == expected
+        let old = CacheView.open("/m.bhc")?
+        defer CacheView.close(move old)?
+        let cap = buffer.cap()
+        buffer.push_str("discarded trailer")
+        let next = bloodhound.datasets.MatchData.empty()
+        next.map_name = "replacement"
+        save_rebuildable("/m.bhc", next, mut buffer)?
+        assert buffer.cap() == cap
+        assert std.bytes.eq(buffer.view_of(), encode_match(next).view_of())
+        assert load_file("/m.bhc")?.map_name == "replacement"
+        assert encode_match(old.decode_all()?) == expected
+    }
+}
+
+test "rebuildable save preserves the existing directory on rename failure" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/existing")?
+        std.sys.write_text("/existing/keep", "present")?
+        let buffer = std.bytes.Bytes.new()
+        let m = bloodhound.datasets.MatchData.empty()
+        assert (try save_rebuildable("/existing", m, mut buffer)).is_err()
+        assert std.sys.Fs.read("/existing/keep")? == std.bytes.of_str("present")
+        assert (try save_rebuildable("/missing/m.bhc", m, mut buffer)).is_err()
+    }
+}
