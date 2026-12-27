@@ -49,6 +49,15 @@ test "abi version and dataset flag alignment have zero collisions" {
     assert (BH_DS_ENGAGEMENTS & BH_DS_PARSE_BITS) == 0
     assert (BH_DS_SPATIAL_EVAL & BH_DS_PARSE_BITS) == 0
 
+    let l1_ext = bloodhound.datasets.DS_DYNAMIC_OCCLUDERS | bloodhound.datasets.DS_SMOKE_VOXELS | bloodhound.datasets.DS_GRENADE_PHYSICS | bloodhound.datasets.DS_INFERNO_DETAIL | bloodhound.datasets.DS_VOICE | bloodhound.datasets.DS_BULLET_EVENTS | bloodhound.datasets.DS_CUSTOM_PROPS
+    let cabi_derived = BH_DS_MECHANICS | BH_DS_ENGAGEMENTS | BH_DS_SPATIAL_EVAL | BH_DS_PLAYER_STATS
+    assert (l1_ext & cabi_derived) == 0
+    assert (l1_ext & BH_DS_PARSE_BITS) == l1_ext
+    let ext_mask = build_parse_mask(l1_ext)
+    assert ext_mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS)
+    assert ext_mask.has(bloodhound.datasets.DS_SMOKE_VOXELS)
+    assert ext_mask.has(bloodhound.datasets.DS_CUSTOM_PROPS)
+
     let mech_mask = build_parse_mask(BH_DS_MECHANICS)
     assert mech_mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
     let stats_mask = build_parse_mask(BH_DS_PLAYER_STATS)

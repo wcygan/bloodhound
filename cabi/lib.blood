@@ -2,8 +2,8 @@ namespace cabi
 
 pub const BH_ABI_VERSION: u32 = 2
 
-// Dataset flag bits. Bits 0..30 are strictly aligned 1:1 with
-// `bloodhound.datasets.DS_*` (0..19 are real parse bits; 20..27 reserved).
+// Dataset flag bits. Bits 0..27 are strictly aligned 1:1 with
+// `bloodhound.datasets.DS_*` (0..26 are real parse bits; 27 reserved).
 // Derived Layer-2 flags live at 28..30; `BH_DS_PLAYER_STATS` moved to bit 31
 // so it can never collide with `DS_SHOT_CONTEXT` (bit 16).
 pub const BH_DS_SNAP_INVENTORY: u32 = 1 << 15
@@ -16,7 +16,7 @@ pub const BH_DS_ENGAGEMENTS: u32 = 1 << 29
 pub const BH_DS_SPATIAL_EVAL: u32 = 1 << 30
 pub const BH_DS_PLAYER_STATS: u32 = 1 << 31
 
-priv const BH_DS_PARSE_BITS: u32 = 0x000F_FFFFu32
+priv const BH_DS_PARSE_BITS: u32 = 0x0FFF_FFFFu32
 
 extern service CMem {
     fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
