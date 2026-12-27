@@ -598,6 +598,13 @@ pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
     (alive, acc)
 }
 
+/// Read the event tables, player and name dictionaries, economy and all
+/// non-snapshot extensions from the bounded payload. The returned snapshots
+/// are empty. Use snapshot_count() and snapshot_at(i) on this view for rows.
+pub fn CacheView.decode_events(v: CacheView) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
+    bloodhound.cache.decode_events(v.payload())?
+}
+
 /// Full materialization of all sections from an open `CacheView`.
 pub fn CacheView.decode_all(v: CacheView) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     decode_match(v.payload())?
@@ -762,16 +769,32 @@ priv fn write_snapshot_inventory(mut b: std.bytes.Bytes, dict: [str], idx: [u32]
     for i in 0..idx.len() { put_u32(mut b, idx[i]) }
 }
 
-priv fn read_snapshot_inventory(data: [u8], off: u64, len: u64) -> SnapshotInventory fails { bloodhound.error.Error } {
+priv fn read_snapshot_inventory(
+    data: [u8], off: u64, len: u64, materialize: bool,
+) -> SnapshotInventory fails { bloodhound.error.Error } {
     let r = CacheReader.ext(data, off, len)
     let nd = r.u32()?.to_u64()
     if nd > r.data.len() / 4 { fail bloodhound.error.parse_err("cache: inventory dictionary truncated") }
-    let dict: Vec<str> = Vec.with_capacity(nd)
-    for _ in 0..nd { dict.push(r.str()?) }
+    let dict: Vec<str> = []
+    if materialize {
+        dict.reserve(nd)
+        for _ in 0..nd { dict.push(r.str()?) }
+    } else {
+        // Check every length inside the original TLV, without allocating
+        // strings or interpreting the index array as part of a string.
+        for _ in 0..nd {
+            let size = r.u32()?.to_u64()
+            r.need(size)?
+            r.pos += size
+        }
+    }
     let ni = r.u32()?.to_u64()
     if ni > (r.data.len() - r.pos) / 4 { fail bloodhound.error.parse_err("cache: inventory indices truncated") }
-    let idx: Vec<u32> = Vec.with_capacity(ni)
-    for _ in 0..ni { idx.push(r.u32()?) }
+    let idx: Vec<u32> = []
+    if materialize {
+        idx.reserve(ni)
+        for _ in 0..ni { idx.push(r.u32()?) }
+    }
     SnapshotInventory { dict, idx }
 }
 
@@ -2104,6 +2127,18 @@ priv fn read_grenades(data: [u8], dir: CacheDir) -> Vec<bloodhound.datasets.Gren
 
 /// Decode a `.bhc` v2 or v3 binary buffer into full `MatchData`.
 pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
+    decode_sections(data, true)?
+}
+
+/// Decode an exact BHND v2 or v3 payload without materializing snapshots or
+/// their inventory. All other tables and dictionaries match decode_match.
+/// The empty snapshot table denotes an omitted projection. It does not
+/// establish that the original match had no snapshots.
+pub fn decode_events(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
+    decode_sections(data, false)?
+}
+
+priv fn decode_sections(data: [u8], snapshots: bool) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     let dir = parse_dir(data)?
     let out = bloodhound.datasets.MatchData.empty()
     out.map_name = std.text.from_utf8_lossy(data[dir.map_name_off..dir.map_name_off + dir.map_name_len])
@@ -2265,16 +2300,19 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         out.player_names.push(r.str()?)
     }
 
-    let snap_base = dir.sec_off[SEC_SNAPS]
-    let nsnap = dir.sec_cnt[SEC_SNAPS].to_u64()
-    out.snapshots = read_snapshots(data[snap_base..snap_base + nsnap * SNAP_RECORD_BYTES], nsnap)
+    // parse_dir already checked the complete fixed-stride region.
+    if snapshots {
+        let snap_base = dir.sec_off[SEC_SNAPS]
+        let nsnap = dir.sec_cnt[SEC_SNAPS].to_u64()
+        out.snapshots = read_snapshots(data[snap_base..snap_base + nsnap * SNAP_RECORD_BYTES], nsnap)
+    }
 
     if dir.ext_count > 0 {
         if find_ext(data, dir, EXT_TAG_PLACE_NAMES) is .Some((off, len)) {
             out.place_names = read_str_table(data, off, len)?
         }
         if find_ext(data, dir, EXT_TAG_SNAPSHOT_INVENTORY) is .Some((off, len)) {
-            let inv = read_snapshot_inventory(data, off, len)?
+            let inv = read_snapshot_inventory(data, off, len, snapshots)?
             out.snapshots.inv_dict = inv.dict
             out.snapshots.inv_idx = inv.idx
         }
