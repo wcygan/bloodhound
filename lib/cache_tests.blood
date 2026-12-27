@@ -946,3 +946,62 @@ test "C4 arming cache preserves coverage and rejects malformed runs" {
     std.bytes.store_u32_le(mut data.items, off + 1, std.u32.MAX)
     assert (try decode_match(data)).is_err()
 }
+
+test "pawn observations distinguish absent, empty and observed fields in BHND" {
+    let m = bloodhound.datasets.MatchData.empty()
+    assert decode_match(encode_match(m))?.pawn_observations.is_none()
+    let obs = bloodhound.datasets.PawnObservations { place_names: [], runs: [] }
+    m.pawn_observations = .Some(obs.clone())
+    assert decode_match(encode_match(m))?.pawn_observations == m.pawn_observations
+    obs.place_names.push("")
+    obs.place_names.push("Tunnel")
+    let row = bloodhound.datasets.PawnObservation {
+        tick: 9, end_tick: 13, pawn_id: 18, pawn_serial: 4,
+        controller: .Some(bloodhound.datasets.PawnController {
+            entity_id: 1, entity_serial: 12, steamid: .Some(7),
+        }),
+        place_idx: .Some(0), spotted: .Some(false), spotted_by_low: .Some(0), spotted_by_high: .None,
+    }
+    obs.runs.push(row.clone())
+    row.tick = 14; row.end_tick = 14; row.place_idx = .Some(1)
+    row.spotted = .Some(true); row.spotted_by_low = .Some(3); row.spotted_by_high = .Some(0x8000_0000)
+    obs.runs.push(row.clone())
+    row.tick = 16; row.end_tick = 20; row.controller = .None; row.place_idx = .None
+    row.spotted = .None; row.spotted_by_low = .None; row.spotted_by_high = .Some(0)
+    obs.runs.push(move row)
+    m.pawn_observations = .Some(move obs)
+    let (data, p) = encode_match_profiled(m)
+    let dir = parse_dir(data)?
+    let .Some((off, len)) = find_ext(data, dir, EXT_TAG_PAWN_OBSERVATIONS) else { assert false; return }
+    assert len == 22 + 3 * PAWN_OBSERVATION_BYTES && p.ext_bytes_by_tag[14] == len
+    let (decoded, summary) = decode_match_profiled(data)?
+    assert decoded.pawn_observations == m.pawn_observations
+    let .Some(table) = decoded.pawn_observations else { assert false; return }
+    assert table.at_tick(18, 8).is_none() && table.at_tick(17, 12).is_none()
+    let .Some(before) = table.at_tick(18, 13) else { assert false; return }
+    assert before.spotted == .Some(false) && before.spotted_by_high.is_none()
+    let .Some(after) = table.at_tick(18, 14) else { assert false; return }
+    assert after.spotted_by_high == .Some(0x8000_0000)
+    assert table.at_tick(18, 15).is_none() && table.at_tick(18, 21).is_none()
+    assert summary.ext_total_bytes() == len && summary.ext_bytes_by_tag[14] == len
+    let merged = bloodhound.profile.CacheProfile.zero()
+    merged.merge(summary)
+    assert merged.ext_total_bytes() == len
+    // No upper word can stand in for an absent low word or a spot flag.
+    let last = off + len - 1
+    data[last] |= 16
+    assert (try decode_match(data)).is_err()
+    data[last] = 64
+    let first = off + 22
+    data[first + 32] = 2
+    assert (try decode_match(data)).is_err()
+    data[first + 32] = 0
+    std.bytes.store_u32_le(mut data.items, first + 4, 8)
+    assert (try decode_match(data)).is_err()
+    std.bytes.store_u32_le(mut data.items, first + 4, 13)
+    std.bytes.store_u32_le(mut data.items, first - 4, std.u32.MAX)
+    assert (try decode_match(data)).is_err()
+    std.bytes.store_u32_le(mut data.items, first - 4, 3)
+    std.bytes.store_u32_le(mut data.items, off, std.u32.MAX)
+    assert (try decode_match(data)).is_err()
+}

@@ -2106,3 +2106,93 @@ test "C4 arming treats first true serial reuse and lost coverage as boundaries" 
     assert rows[2].tick == 6 && rows[2].end_tick == 6 && rows[2].started_arming
     assert !rows[0].is_transition() && !rows[1].is_transition() && !rows[2].is_transition()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_steady_pawn_observation(
+    w: bloodhound.entity.EntityWorld, signals: [bloodhound.entity.PawnSignals],
+    mut rows: Vec<bloodhound.datasets.PawnObservation>, mut latest: Vec<u64>,
+) {
+    record_pawn_tick(mut rows, mut latest, 10, w, signals)
+    record_pawn_tick(mut rows, mut latest, 11, w, signals)
+    assert rows.len() == 1 && rows[0].tick == 10 && rows[0].end_tick == 11
+    assert rows[0].spotted_by_low == .Some(1) && rows[0].spotted_by_high == .Some(0x8000_0000)
+    let .Some(c) = rows[0].controller else { assert false; return }
+    assert c.entity_id == 3 && c.entity_serial == 2 && c.steamid == .Some(7)
+}
+
+test "pawn observations require reciprocal handles and preserve a single tick in a different place" {
+    let w = bloodhound.entity.EntityWorld.new(DEFAULT_TICK_INTERVAL)
+    let p = bloodhound.entity.PawnState.empty()
+    p.occupied = true; p.active = true; p.entity_idx = 70; p.serial = 4
+    p.has_controller = true; p.controller = 3 | (2 << 14)
+    p.place_idx = 0
+    w.slot_kind[70] = bloodhound.entity.CLS_PAWN
+    w.slot_pool[70] = 0; w.slot_serial[70] = 4
+    w.pawns.push(p)
+    let c = bloodhound.entity.ControllerState.empty()
+    c.occupied = true; c.active = true; c.entity_idx = 3; c.serial = 2
+    c.has_player_pawn = true; c.player_pawn = 70 | (4 << 14)
+    c.has_steamid = true; c.steamid = 7
+    w.slot_kind[3] = bloodhound.entity.CLS_CONTROLLER
+    w.slot_pool[3] = 0; w.slot_serial[3] = 2
+    w.controllers.push(move c)
+    let signal = bloodhound.entity.PawnSignals {
+        has_place: true, spotted: .Some(false), low: .Some(1), high: .Some(0x8000_0000),
+    }
+    let rows: Vec<bloodhound.datasets.PawnObservation> = Vec.with_capacity(8)
+    let latest: Vec<u64> = Vec.with_capacity(1)
+    check_steady_pawn_observation(w, [signal], mut rows, mut latest)
+    w.pawns[0].place_idx = 1
+    record_pawn_tick(mut rows, mut latest, 12, w, [signal])
+    w.pawns[0].place_idx = 0
+    record_pawn_tick(mut rows, mut latest, 13, w, [signal])
+    assert rows[1].tick == 12 && rows[1].end_tick == 12 && rows[1].place_idx == .Some(1)
+    assert rows[2].place_idx == .Some(0)
+
+    // Controller points at a stale pawn serial, then gets replaced.
+    w.controllers[0].player_pawn = 70 | (3 << 14)
+    record_pawn_tick(mut rows, mut latest, 14, w, [signal])
+    assert rows[3].controller.is_none()
+    w.controllers[0].player_pawn = 70 | (4 << 14)
+    w.slot_serial[3] = 5; w.controllers[0].serial = 5
+    w.controllers[0].has_steamid = false
+    record_pawn_tick(mut rows, mut latest, 15, w, [signal])
+    assert rows[3].end_tick == 15 && rows[3].controller.is_none()
+    w.pawns[0].controller = 3 | (5 << 14)
+    record_pawn_tick(mut rows, mut latest, 16, w, [signal])
+    let .Some(next) = rows[4].controller else { assert false; return }
+    assert next.entity_serial == 5 && next.steamid.is_none()
+
+    // Reusing the pawn index splits an otherwise identical observation.
+    w.slot_serial[70] = 6; w.pawns[0].serial = 6
+    w.controllers[0].player_pawn = 70 | (6 << 14)
+    record_pawn_tick(mut rows, mut latest, 17, w, [signal])
+    assert rows.len() == 6 && rows[5].pawn_serial == 6
+    w.pawns[0].active = false
+    record_pawn_tick(mut rows, mut latest, 18, w, [signal])
+    w.pawns[0].active = true
+    record_pawn_tick(mut rows, mut latest, 19, w, [signal])
+    assert rows.len() == 7 && rows[6].tick == 19
+}
+
+test "pawn observations remap first-use places across segments and preserve an observed empty string" {
+    let table = bloodhound.datasets.PawnObservations { place_names: [], runs: [] }
+    let latest: Map<i32, u64> = Map.new()
+    let names: Map<str, u16> = Map.new()
+    let a = bloodhound.datasets.PawnObservation {
+        tick: 10, end_tick: 12, pawn_id: 3, pawn_serial: 2, controller: .None,
+        place_idx: .Some(1), spotted: .None, spotted_by_low: .None, spotted_by_high: .None,
+    }
+    let b = a.clone()
+    b.pawn_id = 1
+    b.place_idx = .Some(0xFFFF)
+    merge_pawn_runs(mut table, mut latest, mut names, [a.clone(), b.clone()], ["Unused", "Middle"])?
+    assert table.place_names.len() == 2 && table.place_names[0] == "" && table.place_names[1] == "Middle"
+    assert table.runs[0].pawn_id == 1 && table.runs[0].place_idx == .Some(0)
+    assert table.runs[1].pawn_id == 3 && table.runs[1].place_idx == .Some(1)
+    a.tick = 13; a.end_tick = 15; a.place_idx = .Some(0)
+    b.tick = 13; b.end_tick = 15; b.place_idx = .None
+    merge_pawn_runs(mut table, mut latest, mut names, [move a, move b], ["Middle"])?
+    assert table.runs.len() == 3 && table.runs[1].end_tick == 15
+    assert table.runs[2].pawn_id == 1 && table.runs[2].place_idx.is_none()
+}

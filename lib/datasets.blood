@@ -52,6 +52,8 @@ pub const DS_CUSTOM_PROPS: u32 = 1 << 26     // opt-in custom schema-prop watche
 pub const DS_FLASH_EVIDENCE: u32 = 1 << 27
 /// Observe CC4.m_bStartedArming at every decoded tick in the requested window.
 pub const DS_C4_ARMING: u32 = 1 << 28
+/// Sample raw pawn place and spotting state on every covered tick.
+pub const DS_PAWN_OBSERVATIONS: u32 = 1 << 29
 
 pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
 pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
@@ -209,6 +211,63 @@ pub struct BombEvent {
     pub x: Option<f32>
     pub y: Option<f32>
     pub z: Option<f32>
+}
+
+/// A live controller whose m_hPlayerPawn points back to this exact pawn.
+@derive(Copy, Eq)
+pub struct PawnController {
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub steamid: Option<u64>
+}
+
+/// One inclusive run of identical observations. A boundary is the first
+/// or last sample, with no assertion about state outside the run.
+@derive(Eq)
+pub struct PawnObservation {
+    pub tick: i32
+    pub end_tick: i32
+    pub pawn_id: i32
+    pub pawn_serial: u32
+    /// Absent without two active, reciprocal handles including both serials.
+    pub controller: Option<PawnController>
+    /// Index in PawnObservations.place_names. An observed empty name is
+    /// interned too. None means the name was not observed.
+    pub place_idx: Option<u16>
+    pub spotted: Option<bool>
+    /// Raw m_bSpottedByMask words. None and a recorded zero are distinct.
+    pub spotted_by_low: Option<u32>
+    pub spotted_by_high: Option<u32>
+}
+
+/// Raw recorded state, independent of geometric visibility, reaction or intent.
+/// Runs are ordered by start tick and pawn index. Snapshot stride does not
+/// subsample the stream. A missing tick or changed identity splits a run.
+@derive(Eq)
+pub struct PawnObservations {
+    pub place_names: Vec<str>
+    pub runs: Vec<PawnObservation>
+}
+
+/// Find the exact pawn occupying this index on a covered tick. The
+/// returned serial identifies its lifetime. Never carry a run over a gap.
+@budget(max_heap_allocs: 0)
+pub fn PawnObservations.at_tick(
+    obs: PawnObservations, pawn_id: i32, tick: i32,
+) -> Option<view PawnObservation> {
+    let lo = 0u64
+    let hi = obs.runs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if obs.runs[mid].tick <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    while lo > 0 {
+        lo -= 1
+        if obs.runs[lo].pawn_id != pawn_id { continue }
+        if obs.runs[lo].end_tick < tick { return .None }
+        return obs.runs.get_view(lo)
+    }
+    .None
 }
 
 /// No decoded segments with the flag (including an empty window), a missing
@@ -1398,6 +1457,8 @@ pub struct MatchData {
     pub bomb: Vec<BombEvent>
     pub c4_arming_status: C4ArmingStatus
     pub c4_arming: Vec<C4ArmingRun>
+    /// None if not requested or absent from an older cache.
+    pub pawn_observations: Option<PawnObservations>
     pub blinds: Vec<Blind>
     pub flash_detonations: Vec<FlashDetonation>
     pub blind_attributions: Vec<BlindAttribution>
@@ -1445,7 +1506,7 @@ pub fn MatchData.empty() -> MatchData {
         damages: [],
         bomb: [],
         c4_arming_status: .NotDecoded,
-        c4_arming: [],
+        c4_arming: [], pawn_observations: .None,
         blinds: [],
         flash_detonations: [],
         blind_attributions: [],

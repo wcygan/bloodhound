@@ -201,3 +201,58 @@ test "C4 arming runs reproduce the dense property watcher across keyframes and g
         assert missing.c4_arming_status == .MissingField && missing.c4_arming.is_empty()
     }
 }
+
+test "pawn observations match event samples across a keyframe, a gap and a missing upper word" {
+    provide { std.tasks.PoolTasks } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b"PBDEMS2\x00")
+        data.resize(16, 0)
+        data.push_bytes(b"\x03\x00\x00")
+        push_entity_tick(mut data, 7, 1, false, 0)
+        push_entity_tick(mut data, 7, 2, true, 3)
+        push_entity_tick(mut data, 13, 3, true, 3)
+        push_entity_tick(mut data, 7, 4, true, 3)
+        push_entity_tick(mut data, 13, 7, true, 3)
+        push_entity_tick(mut data, 7, 8, false, 0)
+
+        let prep = bloodhound.demo.prepare_demo_par(data.view_of())?
+        install_custom_schema(mut prep, "CCSPlayerPawn", "m_bSpotted")
+        prep.schema.serializers[0].fields[0].send_node = "m_entitySpottedState"
+        prep.schema.serializers[0].fields[1].send_node = "m_entitySpottedState.m_bSpottedByMask"
+        prep.schema.serializers[0].fields[1].var_name = "0"
+        let specs = [
+            bloodhound.custom_props.CustomPropSpec.of("CCSPlayerPawn", "m_entitySpottedState.m_bSpotted"),
+            bloodhound.custom_props.CustomPropSpec.of("CCSPlayerPawn", "m_entitySpottedState.m_bSpottedByMask.0"),
+            bloodhound.custom_props.CustomPropSpec.of("CCSPlayerPawn", "m_entitySpottedState.m_bSpottedByMask.1"),
+        ]
+        let samples = bloodhound.custom_props.sample_props_at_events(
+            data.view_of(), prep, specs, [1, 2, 3, 4, 7, 8], Set.new(), 1,
+        )?
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+        let a = bloodhound.demo.parse_match_with_workers(data.view_of(), prep, mask, .Some(64), Set.new(), 0, 99, 1)?
+        let b = bloodhound.demo.parse_match_selective(data.view_of(), prep, mask, .Some(4), Set.new(), 0, 99, 4)?
+        let .Some(obs) = a.pawn_observations else { assert false; return }
+        assert a.pawn_observations == b.pawn_observations && samples.len() == 12
+        assert obs.runs.len() == 4 && a.snapshots.len() == 0
+        assert obs.runs[1].tick == 2 && obs.runs[1].end_tick == 4
+        assert obs.runs[2].tick == 7 && obs.runs[2].end_tick == 7
+        let i = 0u64
+        for r in obs.runs {
+            assert r.controller.is_none() && r.place_idx.is_none() && r.spotted_by_high.is_none()
+            let .Some(v) = r.spotted else { assert false; return }
+            let .Some(low) = r.spotted_by_low else { assert false; return }
+            for tick in r.tick..r.end_tick + 1 {
+                assert samples.ticks[i] == tick && samples.entity_ids[i] == r.pawn_id
+                assert samples.entity_serials[i] == r.pawn_serial
+                assert bloodhound.custom_props.prop_value_eq(samples.value_at(i), .Bool(v))
+                assert bloodhound.custom_props.prop_value_eq(samples.value_at(i+1), .Uint(low.to_u64()))
+                i += 2
+            }
+        }
+        assert i == samples.len()
+        let bounded = bloodhound.demo.parse_match_selective(data.view_of(), prep, mask, .Some(4), Set.new(), 3, 4, 4)?
+        let .Some(window) = bounded.pawn_observations else { assert false; return }
+        assert window.runs.len() == 1 && window.runs[0].tick == 3 && window.runs[0].end_tick == 4
+        assert !bloodhound.datasets.DatasetMask.awpy_v3_7().has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+    }
+}

@@ -114,8 +114,8 @@ pub struct CacheProfile {
     pub encode_ns: u64
     pub decode_ns: u64
     pub total_bytes: u64
-    /// Extension payload sizes indexed by `EXT_TAG_*` (1 through 13, index 0 unused).
-    pub ext_bytes_by_tag: [u64; 14]
+    /// Extension payload sizes indexed by `EXT_TAG_*` (1 through 14, index 0 unused).
+    pub ext_bytes_by_tag: [u64; 15]
     pub schema_cache_hits: u64
     pub schema_cache_misses: u64
     pub schema_compile_ns: u64
@@ -126,7 +126,7 @@ pub fn CacheProfile.zero() -> CacheProfile {
         encode_ns: 0,
         decode_ns: 0,
         total_bytes: 0,
-        ext_bytes_by_tag: [0; 14],
+        ext_bytes_by_tag: [0; 15],
         schema_cache_hits: 0,
         schema_cache_misses: 0,
         schema_compile_ns: 0,
@@ -136,7 +136,7 @@ pub fn CacheProfile.zero() -> CacheProfile {
 /// Sum of all extension section payload bytes across all known tags.
 pub fn CacheProfile.ext_total_bytes(p: CacheProfile) -> u64 {
     let sum: u64 = 0
-    for i in 0..14 {
+    for i in 0..p.ext_bytes_by_tag.len() {
         sum += p.ext_bytes_by_tag[i]
     }
     sum
@@ -147,7 +147,7 @@ pub fn CacheProfile.merge(mut p: CacheProfile, other: CacheProfile) {
     p.encode_ns += other.encode_ns
     p.decode_ns += other.decode_ns
     if other.total_bytes > p.total_bytes { p.total_bytes = other.total_bytes }
-    for i in 0..14 {
+    for i in 0..p.ext_bytes_by_tag.len() {
         if other.ext_bytes_by_tag[i] > 0 {
             p.ext_bytes_by_tag[i] += other.ext_bytes_by_tag[i]
         }
@@ -308,7 +308,7 @@ pub fn ParseProfile.to_json(p: ParseProfile) -> str {
 }
 
 /// Append compact PII-free JSON representation of `CacheProfile` to `b`.
-/// 544 spare bytes cover even maximum-width counters for all 13 tags.
+/// 544 spare bytes cover even maximum-width counters for all 14 tags.
 pub fn CacheProfile.push_json(p: CacheProfile, mut b: std.bytes.Bytes) {
     b.push_str("{\"encode_ns\":"); b.push_u64(p.encode_ns)
     b.push_str(",\"decode_ns\":"); b.push_u64(p.decode_ns)
