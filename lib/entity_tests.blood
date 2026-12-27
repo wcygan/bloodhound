@@ -642,3 +642,34 @@ test "calibrated breakable classes, CInferno m_BurnNormal.0, and same-entity key
     assert world.deleted_occluders.len() == 1
     assert world.deleted_occluders[0].health == 0 && (world.deleted_occluders[0].state_bits & (1u32 << 31)) != 0
 }
+
+test "pawn observations reset a reused pool slot to the current baseline" {
+    let paths = empty_pawn_paths()
+    reset_pawn_signals(mut paths, 7)
+    assert paths.signals.is_empty()
+    paths.signals.push(PawnSignals.empty())
+    paths.signals[0].low = .Some(0)
+    reset_pawn_signals(mut paths, 0)
+    paths.signals[1].high = .Some(0x8000_0000)
+    paths.signals[0].spotted = .Some(false)
+    reset_pawn_signals(mut paths, 1)
+    assert paths.signals[1].spotted.is_none()
+    assert paths.signals[2].high.is_none() && paths.signals[2].spotted == .Some(false)
+    reset_pawn_signals(mut paths, 0)
+    assert paths.signals[1] == paths.signals[0] && paths.signals[1].low == .Some(0)
+}
+
+test "pawn observations distinguish a full dictionary from an empty place" {
+    let paths = empty_pawn_paths()
+    paths.signals.push(PawnSignals.empty())
+    let pawn = PawnState.empty()
+    let places: Vec<str> = Vec.filled(0xFFFF, "")
+    let lookup: Map<str, u16> = Map.new()
+    let scratch = std.bytes.Bytes.new()
+    let ff = FastField { raw: bloodhound.serializer.DEC_STRING.to_u64() << 18 }
+    let br = bloodhound.bits.BitCursor.new(b"\x00New\x00")
+    apply_pawn_signal(mut pawn, mut paths, 0, PW_PLACE_NAME, ff, [], mut br, mut scratch, mut places, mut lookup)?
+    assert paths.signals[0].has_place && pawn.place_idx == 0xFFFF
+    let .Err(_) = try apply_pawn_signal(mut pawn, mut paths, 0, PW_PLACE_NAME, ff, [], mut br,
+        mut scratch, mut places, mut lookup) else { assert false; return }
+}

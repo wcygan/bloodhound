@@ -28,7 +28,8 @@ pub const EXT_TAG_VOICE: u32 = 10
 pub const EXT_TAG_BULLET_EVENTS: u32 = 11
 pub const EXT_TAG_FLASH_EVIDENCE: u32 = 12
 pub const EXT_TAG_C4_ARMING: u32 = 13
-const MAX_EXT_SECTIONS: u64 = 13
+pub const EXT_TAG_PAWN_OBSERVATIONS: u32 = 14
+const MAX_EXT_SECTIONS: u64 = 14
 
 // A block of 128 packed records occupies 14 KiB.
 const SNAP_BLOCK_ROWS: u64 = 128
@@ -860,6 +861,92 @@ priv fn read_shot_contexts(data: [u8], off: u64, len: u64) -> Vec<bloodhound.dat
 
 // One availability byte, a count, then 21 bytes per inclusive run.
 // Flags hold the current value, previous value and previous-sample presence.
+// The presence bits are independent. A recorded zero mask word and
+// an unobserved word have different encodings.
+const PAWN_OBSERVATION_BYTES: u64 = 43
+
+priv fn write_pawn_observations(mut b: std.bytes.Bytes, obs: bloodhound.datasets.PawnObservations) {
+    write_str_table(mut b, obs.place_names.view_of())
+    put_u32(mut b, obs.runs.len().to_u32())
+    for row in obs.runs {
+        put_i32(mut b, row.tick)
+        put_i32(mut b, row.end_tick)
+        put_i32(mut b, row.pawn_id)
+        put_u32(mut b, row.pawn_serial)
+        let flags = 0u8
+        if row.controller is .Some(c) {
+            flags |= 1
+            if c.steamid.is_some() { flags |= 2 }
+            put_i32(mut b, c.entity_id)
+            put_u32(mut b, c.entity_serial)
+            put_u64(mut b, c.steamid ?? 0)
+        } else {
+            put_u64(mut b, 0)
+            put_u64(mut b, 0)
+        }
+        if row.place_idx.is_some() { flags |= 4 }
+        if row.spotted is .Some(v) { flags |= if v { 24u8 } else { 8u8 } }
+        if row.spotted_by_low.is_some() { flags |= 32 }
+        if row.spotted_by_high.is_some() { flags |= 64 }
+        put_u16(mut b, row.place_idx ?? 0)
+        put_u32(mut b, row.spotted_by_low ?? 0)
+        put_u32(mut b, row.spotted_by_high ?? 0)
+        b.push_byte(flags)
+    }
+}
+
+priv fn read_pawn_observations(
+    data: [u8], off: u64, len: u64,
+) -> bloodhound.datasets.PawnObservations fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n_names = r.u32()?.to_u64()
+    if n_names > 65_536 || n_names > (len - r.pos) / 4 {
+        fail bloodhound.error.parse_err("cache: invalid pawn place dictionary")
+    }
+    let names: Vec<str> = Vec.with_capacity(n_names)
+    for _ in 0..n_names { names.push(r.str()?) }
+    let n = r.u32()?.to_u64()
+    if len - r.pos != n * PAWN_OBSERVATION_BYTES {
+        fail bloodhound.error.parse_err("cache: invalid pawn observation count")
+    }
+    let runs: Vec<bloodhound.datasets.PawnObservation> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let end_tick = r.i32()?
+        let pawn_id = r.i32()?
+        let pawn_serial = r.u32()?
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let sid = r.u64()?
+        let place = r.u16()?
+        let low = r.u32()?
+        let high = r.u32()?
+        let f = r.u8()?
+        if end_tick < tick || pawn_id < 0 || entity_id < 0 || f > 127
+            || (!runs.is_empty() && tick < runs[runs.len() - 1].tick)
+            || ((f & 1) == 0 && (entity_id != 0 || entity_serial != 0 || (f & 2) != 0))
+            || ((f & 2) == 0 && sid != 0)
+            || ((f & 4) == 0 && place != 0) || ((f & 4) != 0 && place.to_u64() >= n_names)
+            || ((f & 8) == 0 && (f & 16) != 0)
+            || ((f & 32) == 0 && low != 0) || ((f & 64) == 0 && high != 0) {
+            fail bloodhound.error.parse_err("cache: invalid pawn observation")
+        }
+        let controller: Option<bloodhound.datasets.PawnController> = if (f & 1) != 0 {
+            .Some(bloodhound.datasets.PawnController {
+                entity_id, entity_serial, steamid: if (f & 2) != 0 { .Some(sid) } else { .None },
+            })
+        } else { .None }
+        runs.push(bloodhound.datasets.PawnObservation {
+            tick, end_tick, pawn_id, pawn_serial, controller,
+            place_idx: if (f & 4) != 0 { .Some(place) } else { .None },
+            spotted: if (f & 8) != 0 { .Some((f & 16) != 0) } else { .None },
+            spotted_by_low: if (f & 32) != 0 { .Some(low) } else { .None },
+            spotted_by_high: if (f & 64) != 0 { .Some(high) } else { .None },
+        })
+    }
+    bloodhound.datasets.PawnObservations { place_names: move names, runs: move runs }
+}
+
 const C4_ARMING_BYTES: u64 = 21
 
 priv fn write_c4_arming(mut b: std.bytes.Bytes, m: bloodhound.datasets.MatchData) {
@@ -1579,6 +1666,10 @@ priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
     if m.c4_arming_status != .NotDecoded {
         n += 5 + m.c4_arming.len() * C4_ARMING_BYTES
     }
+    if m.pawn_observations is .Some(obs) {
+        n += 8 + obs.runs.len() * PAWN_OBSERVATION_BYTES
+        for place in obs.place_names { n += 4 + place.len() }
+    }
     n
 }
 
@@ -1820,9 +1911,9 @@ priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, 
 @inline(never)
 priv fn write_extensions(mut b: std.bytes.Bytes, m: bloodhound.datasets.MatchData) -> (u64, u64) {
     // Optional v3 tagged extension sections, appended in tag order.
-    let ext_tags: [u32; 13] = [0; 13]
-    let ext_offs: [u64; 13] = [0; 13]
-    let ext_lens: [u64; 13] = [0; 13]
+    let ext_tags: [u32; 14] = [0; 14]
+    let ext_offs: [u64; 14] = [0; 14]
+    let ext_lens: [u64; 14] = [0; 14]
     let ext_n: u64 = 0
     if !m.place_names.is_empty() {
         let off = b.len()
@@ -1930,6 +2021,14 @@ priv fn write_extensions(mut b: std.bytes.Bytes, m: bloodhound.datasets.MatchDat
         let off = b.len()
         write_c4_arming(mut b, m)
         ext_tags[ext_n] = EXT_TAG_C4_ARMING
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if m.pawn_observations is .Some(obs) {
+        let off = b.len()
+        write_pawn_observations(mut b, obs)
+        ext_tags[ext_n] = EXT_TAG_PAWN_OBSERVATIONS
         ext_offs[ext_n] = off
         ext_lens[ext_n] = b.len() - off
         ext_n += 1
@@ -2215,6 +2314,9 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
         }
         if find_ext(data, dir, EXT_TAG_C4_ARMING) is .Some((off, len)) {
             read_c4_arming(data, off, len, mut out)?
+        }
+        if find_ext(data, dir, EXT_TAG_PAWN_OBSERVATIONS) is .Some((off, len)) {
+            out.pawn_observations = .Some(read_pawn_observations(data, off, len)?)
         }
     }
 

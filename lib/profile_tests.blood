@@ -258,8 +258,8 @@ priv fn push_widest_cache_profile(mut buf: std.bytes.Bytes) {
     p.push_json(mut buf)
 }
 
-test "C4 arming profile fits full-width tag counters without allocating" {
+test "cache profile fits full-width tag counters without allocating" {
     let buf = std.bytes.Bytes.with_capacity(544)
     push_widest_cache_profile(mut buf)
-    assert buf.len() == 523
+    assert buf.len() == 544
 }

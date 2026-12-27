@@ -2055,6 +2055,7 @@ pub struct SegmentOut {
     refund_events: Vec<bloodhound.datasets.RefundEvent>
     flash: FlashEvidence
     c4_arming: Vec<bloodhound.datasets.C4ArmingRun>
+    pawn_runs: Vec<bloodhound.datasets.PawnObservation>
 }
 
 @inline(always)
@@ -2673,6 +2674,8 @@ priv struct SegState {
     want_bullet_events: bool
     want_dynamic_occluders: bool
     want_c4_arming: bool
+    want_pawn_runs: bool
+    latest_pawn_run: Vec<u64>
     want_smoke_voxels: bool
     want_grenade_physics: bool
     want_inferno_detail: bool
@@ -2771,6 +2774,7 @@ priv struct SegState {
     known_weapons: Map<u32, (i32, u8)>
     flash: FlashEvidence
     c4_arming: Vec<bloodhound.datasets.C4ArmingRun>
+    pawn_runs: Vec<bloodhound.datasets.PawnObservation>
 }
 
 priv fn visit_ctrl_player(mut s: SegState, ci: u64) {
@@ -3591,8 +3595,108 @@ priv fn record_c4_tick(
     }
 }
 
+// Avoid assigning an old controller's state to a replacement at the
+// same slot. The original controller handle can outlive a possession.
+@inline(always)
+priv fn reciprocal_controller(
+    w: bloodhound.entity.EntityWorld, pi: u64,
+) -> Option<bloodhound.datasets.PawnController> {
+    let p = w.pawns[pi]
+    if !p.has_controller { return .None }
+    let ci = w.handle_pool_idx(p.controller, bloodhound.entity.CLS_CONTROLLER)
+    if ci < 0 { return .None }
+    let c = w.controllers[ci.to_u64()]
+    if !c.occupied || !c.active || !c.has_player_pawn
+        || w.handle_pool_idx(c.player_pawn, bloodhound.entity.CLS_PAWN) != pi.to_i16() {
+        return .None
+    }
+    .Some(bloodhound.datasets.PawnController {
+        entity_id: c.entity_idx, entity_serial: c.serial,
+        steamid: if c.has_steamid && c.steamid != 0 { .Some(c.steamid) } else { .None },
+    })
+}
+
+@inline(always)
+priv fn extend_pawn_run(
+    mut rows: Vec<bloodhound.datasets.PawnObservation>, i: u64,
+    next: bloodhound.datasets.PawnObservation,
+) -> bool {
+    if i >= rows.len() { return false }
+    let r = rows[i]
+    if r.end_tick.to_i64() + 1 != next.tick.to_i64()
+        || r.pawn_id != next.pawn_id || r.pawn_serial != next.pawn_serial
+        || r.place_idx != next.place_idx || r.spotted != next.spotted
+        || r.spotted_by_low != next.spotted_by_low || r.spotted_by_high != next.spotted_by_high
+        || r.controller != next.controller { return false }
+    rows[i].end_tick = next.end_tick
+    true
+}
+
+@inline(never)
+priv fn record_pawn_tick(
+    mut rows: Vec<bloodhound.datasets.PawnObservation>, mut latest: Vec<u64>, tick: i32,
+    w: bloodhound.entity.EntityWorld, signals: [bloodhound.entity.PawnSignals],
+) {
+    // Pool indices are stable within a segment. On reuse, compare both
+    // identities and require adjacent observed ticks before extending.
+    while latest.len() < w.pawns.len() { latest.push(std.u64.MAX) }
+    for pi in 0..w.pawns.len() {
+        let p = w.pawns[pi]
+        if !p.occupied || !p.active { continue }
+        let v = signals[pi]
+        let row = bloodhound.datasets.PawnObservation {
+            tick, end_tick: tick, pawn_id: p.entity_idx, pawn_serial: p.serial,
+            controller: reciprocal_controller(w, pi),
+            place_idx: if v.has_place { .Some(p.place_idx) } else { .None },
+            spotted: v.spotted, spotted_by_low: v.low, spotted_by_high: v.high,
+        }
+        if extend_pawn_run(mut rows, latest[pi], row) { continue }
+        latest[pi] = rows.len()
+        rows.push(move row)
+    }
+}
+
+priv fn observation_place(
+    name: str, mut names: Map<str, u16>, mut places: Vec<str>,
+) -> u16 fails { bloodhound.error.Error } {
+    if places.len() > 0xFFFF && !names.contains(name) {
+        fail bloodhound.error.parse_err("too many distinct pawn place names")
+    }
+    intern_player_name(name, mut names, mut places)
+}
+
+priv fn merge_pawn_runs(
+    mut out: bloodhound.datasets.PawnObservations, mut latest: Map<i32, u64>,
+    mut names: Map<str, u16>, move rows: Vec<bloodhound.datasets.PawnObservation>, places: [str],
+) fails { bloodhound.error.Error } {
+    // Pool order can differ at a keyframe. Order simultaneous starts
+    // before assigning dictionary indices by first observed use.
+    for i in 1..rows.len() {
+        let j = i
+        while j > 0 && rows[j-1].tick == rows[j].tick && rows[j-1].pawn_id > rows[j].pawn_id {
+            rows.swap(j-1, j)
+            j -= 1
+        }
+    }
+    for r in move rows {
+        if r.place_idx is .Some(idx) {
+            // The trigger dictionary uses 0xFFFF for empty strings. Here
+            // the presence bit distinguishes an empty value from no data.
+            r.place_idx = if idx == 0xFFFF {
+                .Some(observation_place("", mut names, mut out.place_names)?)
+            } else {
+                .Some(observation_place(places[idx.to_u64()], mut names, mut out.place_names)?)
+            }
+        }
+        if latest.lookup(r.pawn_id) is .Some(i) && extend_pawn_run(mut out.runs, i, r) { continue }
+        latest.insert(r.pawn_id, out.runs.len())
+        out.runs.push(move r)
+    }
+}
+
 priv fn flush_tick(
     mut s: SegState,
+    decoder: bloodhound.entity.SegmentDecoder,
     tick: i32,
     empty_slice: [u8],
     sampled_bits: [u64],
@@ -3609,6 +3713,10 @@ priv fn flush_tick(
 
     if s.want_c4_arming && tick >= snap_start && tick <= snap_end {
         record_c4_tick(mut s.c4_arming, tick, s.world.weapons.view_of())
+    }
+
+    if s.want_pawn_runs && tick >= snap_start && tick <= snap_end {
+        record_pawn_tick(mut s.pawn_runs, mut s.latest_pawn_run, tick, s.world, decoder.pawn_signals())
     }
 
     // 1. Round transitions and economy samples.
@@ -4753,7 +4861,7 @@ priv fn empty_segment(mask: bloodhound.datasets.DatasetMask, compiled: bloodhoun
         fire_bullets: [], bullet_hits: [], player_pings: [], player_radio: [],
         dynamic_occluders: [], smoke_voxels: [], grenade_physics: [], inferno_detail: [],
         c4_timer_seconds: .None, defuse_events: [], item_entity_ids: [],
-        item_refunds: [], refund_events: [], flash: FlashEvidence.new(mask), c4_arming: [],
+        item_refunds: [], refund_events: [], flash: FlashEvidence.new(mask), c4_arming: [], pawn_runs: [],
     }
 }
 
@@ -4774,6 +4882,8 @@ pub fn decode_segment_worker(
     if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() { return empty_segment(mask, compiled) }
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
+    let want_pawn_runs = mask.has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+    if want_pawn_runs { decoder.track_pawn_signals() }
     let events_reg = prep.events.by_id.view_of()
     let cmd_scratch = std.bytes.Bytes.with_capacity(command_capacity(prep, seg, tables))
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
@@ -4825,6 +4935,7 @@ pub fn decode_segment_worker(
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
         flash: FlashEvidence.new(mask), c4_arming: [],
+        want_pawn_runs, pawn_runs: [], latest_pawn_run: [],
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.new(),
         snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
@@ -4909,7 +5020,7 @@ pub fn decode_segment_worker(
         if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.tick > last_tick { break }
 
         if have_tick && hdr.tick != cur_tick {
-            flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+            flush_tick(mut st, decoder, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
         }
         cur_tick = hdr.tick
         have_tick = true
@@ -5050,7 +5161,7 @@ pub fn decode_segment_worker(
     }
 
     if have_tick {
-        flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+        flush_tick(mut st, decoder, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
     }
     if st.want_shot_ctx && !st.pending_shot_ctx.is_empty() {
         flush_pending_shot_ctx(mut st, cur_tick, true)
@@ -5123,7 +5234,7 @@ pub fn decode_segment_worker(
         blinds: move st.blinds,
         flash: move st.flash,
         has_c4_arming: st.want_c4_arming,
-        c4_arming: move st.c4_arming,
+        c4_arming: move st.c4_arming, pawn_runs: move st.pawn_runs,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,
@@ -5404,6 +5515,7 @@ pub fn plan_parse_request(
         || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
         || mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
         || mask.has(bloodhound.datasets.DS_BULLET_EVENTS)
+        || mask.has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
     {
         cls_mask |= bloodhound.entity.MASK_PAWN | bloodhound.entity.MASK_CONTROLLER
     }
@@ -5564,6 +5676,9 @@ pub fn plan_parse_request(
 
     if mask.has(bloodhound.datasets.DS_C4_ARMING) {
         fg |= bloodhound.entity.FG_C4_ARMING
+    }
+    if mask.has(bloodhound.datasets.DS_PAWN_OBSERVATIONS) {
+        fg |= bloodhound.entity.FG_PAWN_PLACE | bloodhound.entity.FG_PAWN_SPOTTING
     }
 
     // Dense queries seldom save any work by checking the whole index
@@ -5899,6 +6014,10 @@ pub fn merge_segment_outs(
     let all_raw_triggers: Vec<bloodhound.datasets.RoundTrigger> = []
     let carry_steam_place: Map<u64, u16> = Map.new()
     let want_throws = mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
+    let want_pawn_runs = mask.has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+    let observations = bloodhound.datasets.PawnObservations { place_names: [], runs: [] }
+    let latest_run: Map<i32, u64> = Map.new()
+    let observed_names: Map<str, u16> = Map.new()
     let want_triggers = mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
     let want_voice = mask.has(bloodhound.datasets.DS_VOICE)
     let want_bullets = mask.has(bloodhound.datasets.DS_BULLET_EVENTS)
@@ -6297,6 +6416,11 @@ pub fn merge_segment_outs(
             }
         }
 
+        if want_pawn_runs {
+            merge_pawn_runs(mut observations, mut latest_run, mut observed_names,
+                move part.pawn_runs, part.place_names.view_of())?
+        }
+
         // Remap place_names & stitch Layer 1 grenade_throws / round_triggers
         if want_throws || want_triggers {
             let place_remap: Vec<u16> = Vec.with_capacity(part.place_names.len())
@@ -6405,6 +6529,21 @@ pub fn merge_segment_outs(
             out.snapshots.append_move_remapped_with_inv(move part.snapshots, remap.view_of(), inv_remap.view_of())
         }
         si += 1
+    }
+    if want_pawn_runs {
+        // A recording can rewind. Keep separate coverage intervals, but
+        // restore the start order used by the point lookup.
+        for i in 1..observations.runs.len() {
+            if observations.runs[i].tick < observations.runs[i-1].tick
+                || (observations.runs[i].tick == observations.runs[i-1].tick
+                    && observations.runs[i].pawn_id < observations.runs[i-1].pawn_id) {
+                observations.runs.sort_by { a, b =>
+                    if a.tick == b.tick { a.pawn_id.cmp(b.pawn_id) } else { a.tick.cmp(b.tick) }
+                }
+                break
+            }
+        }
+        out.pawn_observations = .Some(move observations)
     }
     if parallel_snaps {
         out.snapshots = join_snapshots(snapshot_parts.view_of(), tot_snaps)
@@ -7464,6 +7603,8 @@ pub fn decode_segment_worker_profiled(
     let ent_counters = bloodhound.entity.EntityDecodeCounters.zero()
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
+    let want_pawn_runs = mask.has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+    if want_pawn_runs { decoder.track_pawn_signals() }
     let events_reg = prep.events.by_id.view_of()
     let cmd_scratch = std.bytes.Bytes.with_capacity(command_capacity(prep, seg, tables))
     let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
@@ -7515,6 +7656,7 @@ pub fn decode_segment_worker_profiled(
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
         flash: FlashEvidence.new(mask), c4_arming: [],
+        want_pawn_runs, pawn_runs: [], latest_pawn_run: [],
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.new(),
         snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
@@ -7599,7 +7741,7 @@ pub fn decode_segment_worker_profiled(
         if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.tick > last_tick { break }
 
         if have_tick && hdr.tick != cur_tick {
-            flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+            flush_tick(mut st, decoder, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
         }
         cur_tick = hdr.tick
         have_tick = true
@@ -7741,7 +7883,7 @@ pub fn decode_segment_worker_profiled(
     }
 
     if have_tick {
-        flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+        flush_tick(mut st, decoder, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
     }
     if st.want_shot_ctx && !st.pending_shot_ctx.is_empty() {
         flush_pending_shot_ctx(mut st, cur_tick, true)
@@ -7827,7 +7969,7 @@ pub fn decode_segment_worker_profiled(
         blinds: move st.blinds,
         flash: move st.flash,
         has_c4_arming: st.want_c4_arming,
-        c4_arming: move st.c4_arming,
+        c4_arming: move st.c4_arming, pawn_runs: move st.pawn_runs,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,
