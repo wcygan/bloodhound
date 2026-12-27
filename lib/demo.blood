@@ -2163,6 +2163,61 @@ priv fn append_boundary_economy(
     }
 }
 
+// Estimate the number of sampled ticks in one complete keyframe
+// interval. Fall back to the request hint for a serial scan, a clipped
+// or irregular range or a sparse, unusually long interval.
+@inline(never)
+@budget(max_heap_allocs: 0)
+priv fn segment_snapshot_rows(
+    fallback: u64, prep: PreparedDemo, seg: SegmentPlan, bits: [u64], lo: i32, hi: i32,
+) -> u64 {
+    if fallback == 0 || seg.is_first || bits.is_empty() || seg.kf_tick < 0 || seg.kf_tick < lo { return fallback }
+    let next = seg.seg_idx
+    let kfs = prep.keyframes.view_of()
+    let end = if next < kfs.len() && kfs[next].pre_tick_offset == seg.end_offset {
+        kfs[next].tick.to_i64()
+    } else if seg.end_offset == prep.stop_offset && !prep.distinct_ticks.is_empty() {
+        prep.distinct_ticks[prep.distinct_ticks.len() - 1].to_i64() + 1
+    } else { return fallback }
+    if end <= seg.kf_tick.to_i64() || end - 1 > hi.to_i64() { return fallback }
+    let start = seg.kf_tick.to_u64()
+    let past = end.to_u64()
+    let first = start >> 6
+    let last = (past - 1) >> 6
+    if last >= bits.len() || past - start > 8192 { return fallback }
+    let count = 0u64
+    for i in first..last + 1 {
+        let word = bits[i]
+        if i == first { word &= std.u64.MAX << (start & 63) }
+        if i == last { word &= std.u64.MAX >> (63 - ((past - 1) & 63)) }
+        count += std.u64.popcount(word)
+    }
+    if count == 0 || count > 4096 { fallback } else { count * 10 }
+}
+
+// The first live roster can include more than ten actors. Keep the
+// planner's normal ten-player minimum and its parallel reservation cap.
+// Later joins and tick rollbacks can always grow the output columns.
+@budget(max_heap_allocs: 0)
+priv fn roster_capacity(hint: u64, pawns: [bloodhound.entity.PawnState]) -> u64 {
+    if hint >= 40_960 { return hint }
+    let active = 0u64
+    for p in pawns {
+        if p.occupied && p.active && p.team > 0 { active += 1 }
+    }
+    if active <= 10 { return hint }
+    std.num.min(40_960u64, hint + (hint / 10) * (std.num.min(active, 64u64) - 10))
+}
+
+@cold
+priv fn reserve_snapshots(mut s: SegState) {
+    let cap = roster_capacity(s.snapshot_hint, s.world.pawns.view_of())
+    s.snapshot_hint = 0
+    s.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(cap)
+    if s.want_snap_inv { s.snapshots.inv_idx = Vec.with_capacity(cap) }
+    if s.want_snap_clip_ammo { s.snapshots.snap_clip_ammo = Vec.with_capacity(cap) }
+}
+
 // Transpose a small block of rows in cache. Pushing to 32 separate
 // columns for every actor creates too many concurrent write streams.
 const SNAPSHOT_BLOCK: u64 = 256
@@ -2642,6 +2697,7 @@ priv struct SegState {
     snapshots: bloodhound.datasets.PlayerTickSoA
     econ_samples: Vec<BoundaryEconomy>
     name_map: Map<str, u16>
+    snapshot_hint: u64  // consumed before the first sampled tick
     snapshot_rows: Vec<bloodhound.datasets.PlayerTick>
     player_names: Vec<str>
     inv_map: Map<str, u32>
@@ -4389,6 +4445,7 @@ priv fn flush_tick(
 
     // 7. Player snapshots
     if take_snapshot {
+        if s.snapshot_hint != 0 { reserve_snapshots(mut s) }
         emit_player_tick(
             s.world, tick, mut s.snapshot_rows, mut s.name_map, mut s.player_names,
             s.want_snap_inv, mut s.snapshots.inv_idx, mut s.snapshots.inv_dict,
@@ -4710,7 +4767,8 @@ pub fn decode_segment_worker(
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
         flash: FlashEvidence.new(mask),
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
-        snapshots: bloodhound.datasets.PlayerTickSoA.with_capacity(if seg.end_offset > seg.pre_tick_offset { snap_reserve } else { 0 }),
+        snapshots: bloodhound.datasets.PlayerTickSoA.new(),
+        snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
         econ_samples: [],
         name_map: Map.new(),
         // A tick contributes up to 64 actors before the next flush.
@@ -4779,12 +4837,6 @@ pub fn decode_segment_worker(
         item_refunds: [],
         refund_events: [],
         known_weapons: Map.new(),
-    }
-    if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
-        st.snapshots.inv_idx = Vec.with_capacity(snap_reserve)
-    }
-    if st.want_snaps && st.want_snap_clip_ammo && seg.end_offset > seg.pre_tick_offset {
-        st.snapshots.snap_clip_ammo = Vec.with_capacity(snap_reserve)
     }
 
     let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
@@ -5496,8 +5548,8 @@ pub fn plan_parse_request(
     // An empty limits vector with a nonempty plan signals a tick rollback.
     if (seek || range_seek) && limits.is_empty() && max_workers <= 1 { plan = segment_plan(prep, false) }
     let n_plan = plan.len()
-    // Reserve all 32 snapshot columns once per worker segment. An estimate
-    // based on a ten-player game keeps this bounded even on sparse windows.
+    // Estimate rows for a ten-player game. A segment can refine this
+    // fallback with its own sampled ticks and initial roster.
     if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && snap_all && snap_end >= snap_start {
         sample_count = (snap_end.to_i64() - snap_start.to_i64() + 1).to_u64()
     }
@@ -7386,7 +7438,8 @@ pub fn decode_segment_worker_profiled(
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
         flash: FlashEvidence.new(mask),
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
-        snapshots: bloodhound.datasets.PlayerTickSoA.with_capacity(if seg.end_offset > seg.pre_tick_offset { snap_reserve } else { 0 }),
+        snapshots: bloodhound.datasets.PlayerTickSoA.new(),
+        snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
         econ_samples: [],
         name_map: Map.new(),
         // A tick contributes up to 64 actors before the next flush.
@@ -7455,12 +7508,6 @@ pub fn decode_segment_worker_profiled(
         item_refunds: [],
         refund_events: [],
         known_weapons: Map.new(),
-    }
-    if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
-        st.snapshots.inv_idx = Vec.with_capacity(snap_reserve)
-    }
-    if st.want_snaps && st.want_snap_clip_ammo && seg.end_offset > seg.pre_tick_offset {
-        st.snapshots.snap_clip_ammo = Vec.with_capacity(snap_reserve)
     }
 
     let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
