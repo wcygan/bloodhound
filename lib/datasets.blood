@@ -47,6 +47,10 @@ pub const DS_VOICE: u32 = 1 << 24            // opt-in svc_VoiceInit/svc_VoiceDa
 pub const DS_BULLET_EVENTS: u32 = 1 << 25    // opt-in net_FireBullets/net_PlayerBulletHit/ping/radio (NOT in DS_ALL)
 pub const DS_CUSTOM_PROPS: u32 = 1 << 26     // opt-in custom schema-prop watcher gate (NOT in DS_ALL)
 
+/// Adds flash_detonations and blind_attributions. Also requests rounds
+/// and blinds so every event and selected blind has a stable key.
+pub const DS_FLASH_EVIDENCE: u32 = 1 << 27
+
 pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
 pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
 pub const DS_ALL: u32 = DS_ROUNDS | DS_PLAYERS | DS_EVENT_DATASETS | DS_PROJECTILES | DS_ITEM_EVENTS | DS_CHAT | DS_SNAPSHOTS | DS_ECONOMY
@@ -228,6 +232,51 @@ pub struct Blind {
     pub victim_z: Option<f32>
 
     pub duration: f32
+}
+
+/// A recorded flashbang_detonate event, including those with no observed
+/// victim. Ordinals start at zero in wire order on each tick. A round
+/// number of zero means the tick is outside any known round.
+@derive(Eq)
+pub struct FlashDetonation {
+    pub round_num: i32
+    pub tick: i32
+    pub ordinal: u64
+    pub entity_id: Option<i32>
+    /// Serial of the flash active immediately before this event, if resolved.
+    pub entity_serial: Option<u32>
+    pub thrower_entity_id: Option<i32>
+    pub thrower_entity_serial: Option<u32>
+    pub thrower_steamid: Option<u64>
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+}
+
+@derive(Copy, Eq)
+pub enum FlashMatchMethod {
+    Absent       // No detonation on this tick.
+    Unique       // Exactly one event, regardless of position availability.
+    Nearest      // Multiple events and a unique nearest position, a heuristic.
+    Ambiguous    // Tied distances or incomplete positions.
+}
+
+/// One duration increase passing the same minimum and margin as Blinds.
+/// The selected ordinal records the existing Blind choice even on an
+/// ambiguous match. Join on (round_num, tick, ordinal). An absent match
+/// has neither an ordinal nor an index into MatchData.blinds.
+@derive(Eq)
+pub struct BlindAttribution {
+    pub round_num: i32
+    pub tick: i32
+    pub victim_entity_id: i32
+    pub victim_entity_serial: u32
+    pub victim_steamid: Option<u64>
+    pub duration: f32
+    pub blind_idx: Option<u64>
+    pub candidate_count: u64
+    pub selected_ordinal: Option<u64>
+    pub method: FlashMatchMethod
 }
 
 pub const STANCE_CROUCHED: u8 = 1 << 0
@@ -1234,6 +1283,8 @@ pub struct MatchData {
     pub damages: Vec<Damage>
     pub bomb: Vec<BombEvent>
     pub blinds: Vec<Blind>
+    pub flash_detonations: Vec<FlashDetonation>
+    pub blind_attributions: Vec<BlindAttribution>
     pub shots: Vec<Shot>
     pub grenades: Vec<Grenade>
     pub fires: Vec<Fire>
@@ -1278,6 +1329,8 @@ pub fn MatchData.empty() -> MatchData {
         damages: [],
         bomb: [],
         blinds: [],
+        flash_detonations: [],
+        blind_attributions: [],
         shots: [],
         grenades: [],
         fires: [],
