@@ -134,3 +134,54 @@ test "decompress_cmd_body_into fast paths agree with Snappy for 1-byte lengths a
     let bad3: [u8; 6] = [0x80, 0x80, 0x10, 0, 0, 0]
     assert (try decompress_cmd_body_into(bad3, mut scratch)) is .Err(_)
 }
+
+test "decompress_full_packet_string_tables_into matches full decode and falls back safely" {
+    // Valid CDemoFullPacket: field 1 (string_tables, 32 bytes) followed by field 2 (packet, 64 bytes).
+    let raw_pb = std.bytes.Bytes.new()
+    raw_pb.push_byte(0x0A)
+    raw_pb.push_byte(32)
+    for i in 0..32 { raw_pb.push_byte((i * 3 + 7).to_u8()) }
+    raw_pb.push_byte(0x12)
+    raw_pb.push_byte(64)
+    raw_pb.push_byte(0x1A)
+    raw_pb.push_byte(62)
+    for i in 0..62 { raw_pb.push_byte((i + 100).to_u8()) }
+    let comp = snappy.compress(raw_pb.view_of())?
+    let scratch = std.bytes.Bytes.with_capacity(256)
+    let .Some((sa, sb)) = decompress_full_packet_string_tables_into(comp.view_of(), mut scratch) else {
+        assert false; return
+    }
+    let full_scratch = std.bytes.Bytes.with_capacity(256)
+    let ulen = decompress_cmd_body_into(comp.view_of(), mut full_scratch)?
+    let fp = decode_full_packet(full_scratch.view_of()[0..ulen])?
+    assert std.bytes.eq(scratch.view_of()[sa..sb], fp.string_tables)
+
+    // Field 1 alone (no field 2) also hits the fast path.
+    let only_st = std.bytes.Bytes.new()
+    only_st.push_byte(0x0A)
+    only_st.push_byte(10)
+    for i in 0..10 { only_st.push_byte((i + 1).to_u8()) }
+    let comp_st = snappy.compress(only_st.view_of())?
+    let .Some((sa2, sb2)) = decompress_full_packet_string_tables_into(comp_st.view_of(), mut scratch) else {
+        assert false; return
+    }
+    assert std.bytes.eq(scratch.view_of()[sa2..sb2], only_st.view_of()[2..12])
+
+    // Repeated field 1 must return None so caller falls back to full protobuf decode.
+    let dup_st = std.bytes.Bytes.new()
+    dup_st.push_byte(0x0A); dup_st.push_byte(4); dup_st.push_bytes(b"aaaa")
+    dup_st.push_byte(0x0A); dup_st.push_byte(4); dup_st.push_bytes(b"bbbb")
+    let comp_dup = snappy.compress(dup_st.view_of())?
+    assert decompress_full_packet_string_tables_into(comp_dup.view_of(), mut scratch).is_none()
+
+    // Field 2 before field 1 must return None to fall back.
+    let rev_pb = std.bytes.Bytes.new()
+    rev_pb.push_byte(0x12); rev_pb.push_byte(4); rev_pb.push_bytes(b"pppp")
+    rev_pb.push_byte(0x0A); rev_pb.push_byte(4); rev_pb.push_bytes(b"ssss")
+    let comp_rev = snappy.compress(rev_pb.view_of())?
+    assert decompress_full_packet_string_tables_into(comp_rev.view_of(), mut scratch).is_none()
+
+    // Unterminated 5-byte Snappy length varint must return None to fall back to Decompress error.
+    let bad_ulen: [u8; 8] = [0x82, 0x80, 0x80, 0x80, 0x80, 0x04, 0x0A, 0x00]
+    assert decompress_full_packet_string_tables_into(bad_ulen, mut scratch).is_none()
+}

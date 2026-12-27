@@ -198,6 +198,171 @@ pub fn decompress_cmd_body_into(
     }
 }
 
+/// Decode at least `stop_at` uncompressed bytes of a Snappy block into `dst`.
+/// `dst.len()` must be at least `ulen + 64`. Returns `true` when `op >= stop_at`
+/// without errors; returns `false` on any unsupported tag or bounds violation so
+/// the caller falls back to full decompression.
+@inline(never)
+@overflow(wrap)
+priv fn decode_snappy_prefix_loop(src: [u8], ip_start: u64, mut dst: [u8], stop_at: u64) -> bool {
+    let ip: u64 = ip_start
+    let op: u64 = 0
+    let n = src.len()
+    let m = dst.len()
+    while ip < n && op < stop_at {
+        let tag = src[ip].to_u64()
+        ip += 1
+        if (tag & 3) == 0 {
+            let size = (tag >> 2) + 1
+            if tag < 128 && n - ip >= 32 && m - op >= 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, ip), mut dst, op)
+            } else if tag < 240 && n - ip >= 64 && m - op >= 64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, ip), mut dst, op)
+                std.simd.u8x32.store(std.simd.u8x32.load(src, ip + 32), mut dst, op + 32)
+            } else if size <= 16 && n - ip >= 16 && m - op >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, ip), mut dst, op)
+            } else {
+                if tag == 240 {
+                    if ip >= n { return false }
+                    size = src[ip].to_u64() + 1
+                    ip += 1
+                } else if tag == 244 {
+                    if ip + 2 > n { return false }
+                    size = std.bytes.load_u16_le(src, ip).to_u64() + 1
+                    ip += 2
+                } else if tag == 248 {
+                    if ip + 3 > n { return false }
+                    size = (src[ip].to_u64() | (src[ip + 1].to_u64() << 8) | (src[ip + 2].to_u64() << 16)) + 1
+                    ip += 3
+                } else if tag > 248 { return false }
+                if ip + size > n || op + size > m { return false }
+                let _ = std.slice.copy_bytes(mut dst[op..op + size], src[ip..ip + size])
+            }
+            ip += size
+            op += size
+            if ip >= n || op >= stop_at { break }
+            tag = src[ip].to_u64()
+            if (tag & 3) == 0 { continue }
+            ip += 1
+        }
+        let off: u64 = 0
+        let size: u64 = 0
+        if (tag & 1) != 0 {
+            if (tag & 2) != 0 || ip >= n { return false }
+            off = ((tag & 0xE0) << 3) | src[ip].to_u64()
+            size = ((tag >> 2) & 7) + 4
+            ip += 1
+            if op <= m && m - op >= 16 && off <= op && off >= size {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
+                op += size
+                continue
+            }
+        } else {
+            if ip + 2 > n { return false }
+            off = std.bytes.load_u16_le(src, ip).to_u64()
+            size = (tag >> 2) + 1
+            ip += 2
+            if size <= 16 && off <= op && off >= size && op <= m && m - op >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
+                op += size
+                continue
+            }
+        }
+        if off == 0 || off > op || op + size > m { return false }
+        let end = op + size
+        while off >= 16 && op < end && m - op >= 16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
+            op += 16
+        }
+        while op < end {
+            dst[op] = dst[op - off]
+            op += 1
+        }
+        op = end
+    }
+    op >= stop_at
+}
+
+/// Decode just the leading protobuf field 1 (`CDemoStringTables`, tag 0x0A) of a
+/// Snappy-compressed `DEM_FullPacket` into `out`, stopping right after confirming
+/// that field 2 (`packet`, tag 0x12) consumes the remainder of the uncompressed
+/// length (so field 1 cannot repeat). Returns `.Some((start, end))` into `out`,
+/// or `.None` to fall back to full `decompress_cmd_body_into` + `decode_full_packet`.
+@overflow(wrap)
+pub fn decompress_full_packet_string_tables_into(
+    src: [u8],
+    mut out: std.bytes.Bytes,
+) -> Option<(u64, u64)> {
+    let n = src.len()
+    if n < 4 { return .None }
+    let ulen: u64 = 0
+    let shift: u64 = 0
+    let ip: u64 = 0
+    let ok_ulen = false
+    while ip < n && ip < 5 {
+        let b = src[ip].to_u64()
+        ip += 1
+        ulen |= (b & 0x7F) << shift
+        if b < 128 { ok_ulen = true; break }
+        shift += 7
+    }
+    if !ok_ulen || ip >= n || ulen < 2 || ulen > 32_000_000 { return .None }
+    // Peek the opening Snappy literal to obtain field 1's tag (0x0A) and varint length.
+    let tag0 = src[ip].to_u64()
+    if (tag0 & 3) != 0 { return .None }
+    let lit_len: u64 = (tag0 >> 2) + 1
+    let lit_off: u64 = ip + 1
+    if tag0 == 240 {
+        if ip + 1 >= n { return .None }
+        lit_len = src[ip + 1].to_u64() + 1
+        lit_off = ip + 2
+    } else if tag0 == 244 {
+        if ip + 2 >= n { return .None }
+        lit_len = std.bytes.load_u16_le(src, ip + 1).to_u64() + 1
+        lit_off = ip + 3
+    } else if tag0 > 244 { return .None }
+    if lit_len < 2 || lit_off + lit_len > n { return .None }
+    if src[lit_off] != 0x0A { return .None }
+    let flen: u64 = 0
+    let fshift: u64 = 0
+    let fi: u64 = 1
+    let ok_len = false
+    while fi < lit_len && fi < 6 {
+        let fb = src[lit_off + fi].to_u64()
+        fi += 1
+        flen |= (fb & 0x7F) << fshift
+        if fb < 128 { ok_len = true; break }
+        fshift += 7
+    }
+    if !ok_len { return .None }
+    let target = fi + flen
+    if target > ulen { return .None }
+    // Decode up to 6 bytes past field 1 to verify field 2 spans the exact remainder.
+    let stop_at = std.num.min(ulen, target + 6)
+    let need = ulen + 64
+    if out.len() < need { out.resize(need, 0) }
+    if !decode_snappy_prefix_loop(src, ip, mut out.slice_mut(0, need), stop_at) {
+        return .None
+    }
+    if target < ulen {
+        let v = out.view_of()
+        if v[target] != 0x12 { return .None }
+        let f2len: u64 = 0
+        let f2shift: u64 = 0
+        let f2i: u64 = target + 1
+        let ok2 = false
+        while f2i < stop_at && f2i < target + 6 {
+            let fb = v[f2i].to_u64()
+            f2i += 1
+            f2len |= (fb & 0x7F) << f2shift
+            if fb < 128 { ok2 = true; break }
+            f2shift += 7
+        }
+        if !ok2 || f2i + f2len != ulen { return .None }
+    }
+    .Some((fi, target))
+}
+
 /// Outer command header in the `PBDEMS2` stream.
 @derive(Copy)
 pub struct CmdHeader {

@@ -703,60 +703,87 @@ priv fn write_grenades(mut dst: [u8], rows: [bloodhound.datasets.Grenade]) {
     }
 }
 
-// Reverse the transpose in the same block order. The two packed u32
-// stores at 72 and 100 also zero the format's reserved bytes.
-priv fn write_snapshots(mut bytes: [u8], snaps: bloodhound.datasets.PlayerTickSoA) {
-    let sv = snaps.view_of()
-    let ns = snaps.len()
+@inline(always)
+@overflow(wrap)
+priv fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+// Reverse the transpose in the same four-pass block order (<= 8 input streams per
+// pass for L1 hardware prefetcher efficiency), packing adjacent 32-bit fields into
+// 64-bit stores and hoisting per-block column sub-slices. The packed stores at
+// offsets 72 and 100 also zero the format's reserved bytes.
+@overflow(wrap)
+priv fn write_snapshots_range(
+    mut bytes: [u8], sv: bloodhound.datasets.PlayerTickSoAView, start: u64, count: u64,
+) {
     let lo: u64 = 0
-    while lo < ns {
-        let hi = std.num.min(lo + SNAP_BLOCK_ROWS, ns)
-        for i in lo..hi {
-            let off = i * SNAP_RECORD_BYTES
-            let tags: u32 = (if sv.has_steamid[i] { 1 } else { 0 })
-                | (if sv.has_pos[i] { 2 } else { 0 })
-                | (if sv.has_vel[i] { 4 } else { 0 })
-                | (sv.side[i].to_u32() << 8) | (sv.status_bits[i].to_u32() << 16)
-            std.bytes.store_u32_le_slice(mut bytes, off, sv.tick[i].to_u32())
-            std.bytes.store_u64_le_slice(mut bytes, off + 4, sv.steamid[i])
+    while lo < count {
+        let hi = std.num.min(lo + SNAP_BLOCK_ROWS, count)
+        let n = hi - lo
+        let s0 = start + lo
+        let s1 = start + hi
+        let base_off = lo * SNAP_RECORD_BYTES
+
+        let tick = sv.tick[s0..s1]
+        let steamid = sv.steamid[s0..s1]
+        let has_steamid = sv.has_steamid[s0..s1]
+        let has_pos = sv.has_pos[s0..s1]
+        let has_vel = sv.has_vel[s0..s1]
+        let side = sv.side[s0..s1]
+        let status_bits = sv.status_bits[s0..s1]
+        let x = sv.x[s0..s1]; let y = sv.y[s0..s1]; let z = sv.z[s0..s1]
+        for k in 0..n {
+            let off = base_off + k * SNAP_RECORD_BYTES
+            let tags: u32 = (if has_steamid[k] { 1 } else { 0 })
+                | (if has_pos[k] { 2 } else { 0 })
+                | (if has_vel[k] { 4 } else { 0 })
+                | (side[k].to_u32() << 8) | (status_bits[k].to_u32() << 16)
+            std.bytes.store_u32_le_slice(mut bytes, off, tick[k].to_u32())
+            std.bytes.store_u64_le_slice(mut bytes, off + 4, steamid[k])
             std.bytes.store_u32_le_slice(mut bytes, off + 12, tags)
-            std.bytes.store_u32_le_slice(mut bytes, off + 16, std.f32.to_bits(sv.x[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 20, std.f32.to_bits(sv.y[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 24, std.f32.to_bits(sv.z[i]))
+            std.bytes.store_u64_le_slice(mut bytes, off + 16, pack_u32_pair(std.f32.to_bits(x[k]), std.f32.to_bits(y[k])))
+            std.bytes.store_u32_le_slice(mut bytes, off + 24, std.f32.to_bits(z[k]))
         }
-        for i in lo..hi {
-            let off = i * SNAP_RECORD_BYTES
-            std.bytes.store_u32_le_slice(mut bytes, off + 28, std.f32.to_bits(sv.vx[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 32, std.f32.to_bits(sv.vy[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 36, std.f32.to_bits(sv.vz[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 40, std.f32.to_bits(sv.velocity[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 44, std.f32.to_bits(sv.pitch[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 48, std.f32.to_bits(sv.yaw[i]))
+
+        let vx = sv.vx[s0..s1]; let vy = sv.vy[s0..s1]; let vz = sv.vz[s0..s1]
+        let velocity = sv.velocity[s0..s1]; let pitch = sv.pitch[s0..s1]; let yaw = sv.yaw[s0..s1]
+        for k in 0..n {
+            let off = base_off + k * SNAP_RECORD_BYTES
+            std.bytes.store_u64_le_slice(mut bytes, off + 28, pack_u32_pair(std.f32.to_bits(vx[k]), std.f32.to_bits(vy[k])))
+            std.bytes.store_u64_le_slice(mut bytes, off + 36, pack_u32_pair(std.f32.to_bits(vz[k]), std.f32.to_bits(velocity[k])))
+            std.bytes.store_u64_le_slice(mut bytes, off + 44, pack_u32_pair(std.f32.to_bits(pitch[k]), std.f32.to_bits(yaw[k])))
         }
-        for i in lo..hi {
-            let off = i * SNAP_RECORD_BYTES
-            let weapons = sv.active_weapon[i].to_u32()
-                | (sv.primary_weapon[i].to_u32() << 8) | (sv.secondary_weapon[i].to_u32() << 16)
-            std.bytes.store_u32_le_slice(mut bytes, off + 52, sv.health[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 56, sv.armor[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 60, sv.equipment_value[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 64, sv.equipment_value_round_start[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 68, sv.money[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 72, weapons)
+
+        let health = sv.health[s0..s1]; let armor = sv.armor[s0..s1]
+        let equip = sv.equipment_value[s0..s1]; let equip_rs = sv.equipment_value_round_start[s0..s1]
+        let money = sv.money[s0..s1]
+        let active_w = sv.active_weapon[s0..s1]; let primary_w = sv.primary_weapon[s0..s1]; let secondary_w = sv.secondary_weapon[s0..s1]
+        for k in 0..n {
+            let off = base_off + k * SNAP_RECORD_BYTES
+            let weapons = active_w[k].to_u32() | (primary_w[k].to_u32() << 8) | (secondary_w[k].to_u32() << 16)
+            std.bytes.store_u64_le_slice(mut bytes, off + 52, pack_u32_pair(health[k].to_u32(), armor[k].to_u32()))
+            std.bytes.store_u64_le_slice(mut bytes, off + 60, pack_u32_pair(equip[k].to_u32(), equip_rs[k].to_u32()))
+            std.bytes.store_u64_le_slice(mut bytes, off + 68, pack_u32_pair(money[k].to_u32(), weapons))
         }
-        for i in lo..hi {
-            let off = i * SNAP_RECORD_BYTES
-            std.bytes.store_u32_le_slice(mut bytes, off + 76, sv.he_grenades[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 80, sv.flashbangs[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 84, sv.smoke_grenades[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 88, sv.fire_grenades[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 92, sv.decoy_grenades[i].to_u32())
-            std.bytes.store_u32_le_slice(mut bytes, off + 96, std.f32.to_bits(sv.flash_duration[i]))
-            std.bytes.store_u32_le_slice(mut bytes, off + 100, sv.name_idx[i].to_u32())
-            std.bytes.store_u64_le_slice(mut bytes, off + 104, sv.inventory_mask[i])
+
+        let he_g = sv.he_grenades[s0..s1]; let fl_g = sv.flashbangs[s0..s1]; let sm_g = sv.smoke_grenades[s0..s1]
+        let fi_g = sv.fire_grenades[s0..s1]; let dc_g = sv.decoy_grenades[s0..s1]
+        let flash_dur = sv.flash_duration[s0..s1]; let name_idx = sv.name_idx[s0..s1]; let inv_mask = sv.inventory_mask[s0..s1]
+        for k in 0..n {
+            let off = base_off + k * SNAP_RECORD_BYTES
+            std.bytes.store_u64_le_slice(mut bytes, off + 76, pack_u32_pair(he_g[k].to_u32(), fl_g[k].to_u32()))
+            std.bytes.store_u64_le_slice(mut bytes, off + 84, pack_u32_pair(sm_g[k].to_u32(), fi_g[k].to_u32()))
+            std.bytes.store_u64_le_slice(mut bytes, off + 92, pack_u32_pair(dc_g[k].to_u32(), std.f32.to_bits(flash_dur[k])))
+            std.bytes.store_u32_le_slice(mut bytes, off + 100, name_idx[k].to_u32())
+            std.bytes.store_u64_le_slice(mut bytes, off + 104, inv_mask[k])
         }
         lo = hi
     }
+}
+
+priv fn write_snapshots(mut bytes: [u8], snaps: bloodhound.datasets.PlayerTickSoA) {
+    write_snapshots_range(mut bytes, snaps.view_of(), 0, snaps.len())
 }
 
 // --- BHND v3 tagged extension sections ---
@@ -1729,7 +1756,17 @@ pub fn encode_match_into(m: bloodhound.datasets.MatchData, mut b: std.bytes.Byte
     encode_buffer(m, mut b, 256)
 }
 
-priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, spare: u64) {
+/// Parallel variant of `encode_match_into` that stripes the fixed-stride
+/// snapshot section across the host task pool when large enough to benefit.
+/// Produces byte-identical BHND v3 output and retains buffer allocation and
+/// 256 bytes of trailing headroom just like `encode_match_into`.
+pub fn encode_match_into_par(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    encode_buffer_par(m, mut b, 256)
+}
+
+priv fn prepare_encode_buffer(
+    m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, spare: u64,
+) -> (u64, u64, u32, u64) {
     // Size the two largest sections exactly. Use a capacity hint for
     // the other rows and let the buffer grow for longer strings.
     let grenade_size = grenade_bytes(m.grenades.view_of())
@@ -1748,15 +1785,20 @@ priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, 
         b = std.bytes.Bytes.with_capacity(capacity + spare)
     }
     b.resize(V3_HEADER_BYTES, 0)
-
-    let sec_off: [u64; 15] = [0; 15]
-    let sec_cnt: [u32; 15] = [0; 15]
-
     let map_name_off = b.len()
     let map_bs: [u8] = m.map_name
     let map_name_len = map_bs.len().to_u32()
     b.push_bytes(map_bs)
+    (grenade_size, snap_size, map_name_len, map_name_off)
+}
 
+priv fn write_canonical_prefix(
+    mut b: std.bytes.Bytes,
+    m: bloodhound.datasets.MatchData,
+    grenade_size: u64,
+    mut sec_off: [u64; 15],
+    mut sec_cnt: [u32; 15],
+) {
     // 0. Rounds
     sec_off[SEC_ROUNDS] = b.len()
     sec_cnt[SEC_ROUNDS] = m.rounds.len().to_u32()
@@ -1917,21 +1959,22 @@ priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, 
     for i in 0..m.player_names.len() {
         put_str(mut b, m.player_names[i])
     }
+}
 
-    // 14. Fixed-stride snapshots, aligned to eight bytes.
-    let pad = (8 - (b.len() & 7)) & 7
-    sec_off[SEC_SNAPS] = b.len() + pad
-    sec_cnt[SEC_SNAPS] = m.snapshots.len().to_u32()
-    b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
-    write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
-
-    let (ext_dir_off, ext_n) = write_extensions(mut b, m)
-
-    // Patch the directory after all sections have been written.
+priv fn patch_v3_header(
+    mut b: std.bytes.Bytes,
+    tickrate: f32,
+    map_name_len: u32,
+    map_name_off: u64,
+    sec_off: [u64; 15],
+    sec_cnt: [u32; 15],
+    ext_dir_off: u64,
+    ext_n: u64,
+) {
     let hdr = b.slice_mut(0, V3_HEADER_BYTES)
     for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
     std.bytes.store_u32_le_slice(mut hdr, 4, CACHE_VERSION)
-    std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(m.tickrate))
+    std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(tickrate))
     std.bytes.store_u32_le_slice(mut hdr, 12, map_name_len)
     std.bytes.store_u64_le_slice(mut hdr, 16, map_name_off)
     for s in 0..NUM_SECTIONS {
@@ -1943,6 +1986,58 @@ priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, 
     std.bytes.store_u64_le_slice(mut hdr, HEADER_BYTES, ext_dir_off)
     std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 8, ext_n.to_u32())
     std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 12, 0)
+}
+
+priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, spare: u64) {
+    let (grenade_size, snap_size, map_name_len, map_name_off) = prepare_encode_buffer(m, mut b, spare)
+    let sec_off: [u64; 15] = [0; 15]
+    let sec_cnt: [u32; 15] = [0; 15]
+    write_canonical_prefix(mut b, m, grenade_size, mut sec_off, mut sec_cnt)
+
+    // 14. Fixed-stride snapshots, aligned to eight bytes.
+    let pad = (8 - (b.len() & 7)) & 7
+    sec_off[SEC_SNAPS] = b.len() + pad
+    sec_cnt[SEC_SNAPS] = m.snapshots.len().to_u32()
+    b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
+    write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
+
+    let (ext_dir_off, ext_n) = write_extensions(mut b, m)
+    patch_v3_header(mut b, m.tickrate, map_name_len, map_name_off, sec_off, sec_cnt, ext_dir_off, ext_n)
+
+    // Long strings can exceed the estimate above.
+    b.reserve(spare)
+}
+
+priv fn encode_buffer_par(
+    m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, spare: u64,
+) needs { std.tasks.Tasks } {
+    let ns = m.snapshots.len()
+    let workers = std.tasks.Tasks.width()
+    if ns < 16_384 || workers <= 1 {
+        encode_buffer(m, mut b, spare)
+        return
+    }
+    let (grenade_size, snap_size, map_name_len, map_name_off) = prepare_encode_buffer(m, mut b, spare)
+    let sec_off: [u64; 15] = [0; 15]
+    let sec_cnt: [u32; 15] = [0; 15]
+    write_canonical_prefix(mut b, m, grenade_size, mut sec_off, mut sec_cnt)
+
+    // 14. Fixed-stride snapshots, aligned to eight bytes, striped across workers.
+    let pad = (8 - (b.len() & 7)) & 7
+    sec_off[SEC_SNAPS] = b.len() + pad
+    sec_cnt[SEC_SNAPS] = ns.to_u32()
+    b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
+    let sv = m.snapshots.view_of()
+    let chunk_rows = std.num.max(4096u64, ((ns + workers - 1) / workers + 127) & ~127u64)
+    let snap_slice = b.slice_mut(sec_off[SEC_SNAPS], b.len())
+    std.tasks.par_for_chunks_mut(mut snap_slice, chunk_rows * SNAP_RECORD_BYTES, { ci, mut chunk =>
+        let r0 = ci * chunk_rows
+        let rcnt = chunk.len() / SNAP_RECORD_BYTES
+        write_snapshots_range(mut chunk, sv, r0, rcnt)
+    })
+
+    let (ext_dir_off, ext_n) = write_extensions(mut b, m)
+    patch_v3_header(mut b, m.tickrate, map_name_len, map_name_off, sec_off, sec_cnt, ext_dir_off, ext_n)
 
     // Long strings can exceed the estimate above.
     b.reserve(spare)
@@ -2101,6 +2196,15 @@ pub fn encode_match_profiled(m: bloodhound.datasets.MatchData) -> (Vec<u8>, bloo
 pub fn encode_match_into_profiled(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes) -> bloodhound.profile.CacheProfile {
     let t0 = std.perf.now_ns()
     encode_match_into(m, mut b)
+    encoding_profile(b.view_of(), std.perf.now_ns() - t0)
+}
+
+/// Parallel variant of `encode_match_into_profiled`.
+pub fn encode_match_into_par_profiled(
+    m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes,
+) -> bloodhound.profile.CacheProfile needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    encode_match_into_par(m, mut b)
     encoding_profile(b.view_of(), std.perf.now_ns() - t0)
 }
 

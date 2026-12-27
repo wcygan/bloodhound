@@ -2283,3 +2283,40 @@ test "weapon_fire reaches shot mechanics with the original weapon string" {
         assert rows[0].accurate_speed_threshold == 76.5
     }
 }
+
+test "scan_chunk_group matches scan_frame when a chunk begins at i32::MIN tick" {
+    // Frame 0: DEM_PACKET (7), tick = i32::MIN (0x80000000 varint), size = 4, 4-byte body.
+    // Frame 1: DEM_PACKET (7), tick = 5, size = 12, 12-byte body (padding keeps off + 11 <= dlen).
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(7)
+    buf.push_bytes(b"\x80\x80\x80\x80\x08")
+    buf.push_byte(4)
+    buf.push_bytes(b"\x00\x00\x00\x00")
+    let frame1_off = buf.len()
+    buf.push_byte(7)
+    buf.push_byte(5)
+    buf.push_byte(12)
+    for _ in 0..12 { buf.push_byte(0) }
+    let end_off = buf.len()
+
+    // Case A: chunk starts on i32::MIN and transitions to tick 5.
+    let anchors_a: [u64; 2] = [0, end_off]
+    let out_a = scan_chunk_group(buf.view_of(), anchors_a)
+    assert out_a.len() == 1
+    assert out_a[0].has_any_cmd
+    assert out_a[0].first_tick == std.i32.MIN
+    assert out_a[0].last_tick == 5
+    assert out_a[0].last_tick_start_off == frame1_off
+    assert !out_a[0].all_same_tick
+    assert out_a[0].distinct_ticks.len() == 1 && out_a[0].distinct_ticks[0] == 5
+
+    // Case B: single-frame chunk holding only tick == i32::MIN.
+    let anchors_b: [u64; 2] = [0, frame1_off]
+    let out_b = scan_chunk_group(buf.view_of(), anchors_b)
+    assert out_b.len() == 1
+    assert out_b[0].has_any_cmd
+    assert out_b[0].first_tick == std.i32.MIN
+    assert out_b[0].last_tick == std.i32.MIN
+    assert out_b[0].all_same_tick
+    assert out_b[0].distinct_ticks.is_empty()
+}

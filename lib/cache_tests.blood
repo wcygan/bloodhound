@@ -1096,3 +1096,35 @@ test "event decode validates omitted snapshots and inventory before returning" {
     std.bytes.store_u32_le(mut ext.items, off + 4, size.to_u32())
     assert (try decode_events(ext)).is_err() && (try decode_match(ext)).is_err()
 }
+
+test "encode_match_into_par and encode_match_into_par_profiled match serial BHND byte-for-byte" {
+    provide { std.tasks.PoolTasks } {
+        // Small match (< parallel threshold): exercises fallback path.
+        let small = sample_tier1_v3_match()
+        let ser_small = std.bytes.Bytes.new()
+        let par_small = std.bytes.Bytes.new()
+        let ps = encode_match_into_profiled(small, mut ser_small)
+        let pp = encode_match_into_par_profiled(small, mut par_small)
+        assert std.bytes.eq(ser_small.view_of(), par_small.view_of())
+        assert pp.total_bytes == ps.total_bytes && pp.ext_bytes_by_tag == ps.ext_bytes_by_tag
+        assert par_small.cap() >= par_small.len() + 256
+
+        // Large match (>= 16,384 snapshots): exercises parallel snapshot striping and buffer reuse.
+        let large = sample_v3_match()
+        large.snapshots = bloodhound.datasets.PlayerTickSoA.with_capacity(20_000)
+        for i in 0u64..20_000 {
+            large.snapshots.push(sample_snapshot(i))
+        }
+        let ser_large = std.bytes.Bytes.new()
+        let psl = encode_match_into_profiled(large, mut ser_large)
+        let ppl = encode_match_into_par_profiled(large, mut par_small)
+        assert std.bytes.eq(ser_large.view_of(), par_small.view_of())
+        assert ppl.total_bytes == psl.total_bytes && ppl.ext_bytes_by_tag == psl.ext_bytes_by_tag
+        assert par_small.cap() >= par_small.len() + 256
+
+        // Reusing the same buffer for a smaller match preserves byte-identical output and headroom.
+        encode_match_into_par(small, mut par_small)
+        assert std.bytes.eq(ser_small.view_of(), par_small.view_of())
+        assert par_small.cap() >= par_small.len() + 256
+    }
+}

@@ -578,13 +578,23 @@ priv fn decompress_kf_tables_par(
     let workers = if nw < nkfs { nw } else { nkfs }
     let worker_parts = std.tasks.run_workers(workers, { wi =>
         try {
-            let scratch = std.bytes.Bytes.with_capacity(512_000)
+            let scratch = std.bytes.Bytes.with_capacity(131_072)
             let local: Vec<(u64, Vec<u8>)> = []
             let lo = (nkfs * wi) / workers
             let hi = (nkfs * (wi + 1)) / workers
             for k in lo..hi {
                 let sp = raw_kfs[k]
                 let raw = data[sp.raw_a..sp.raw_b]
+                if sp.compressed {
+                    if bloodhound.wire.decompress_full_packet_string_tables_into(raw, mut scratch) is .Some((sa, sb_end)) {
+                        if sb_end > sa {
+                            let sb = std.bytes.Bytes.with_capacity(sb_end - sa)
+                            sb.push_bytes(scratch.view_of()[sa..sb_end])
+                            local.push((sp.abs_off, std.bytes.Bytes.into_vec(move sb)))
+                        }
+                        continue
+                    }
+                }
                 let body: [u8] = if sp.compressed {
                     let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut scratch)?
                     scratch.view_of()[0..ulen]
@@ -778,28 +788,93 @@ priv fn scan_frame(data: [u8], mut chunk: ChunkScanOut) {
 @overflow(wrap)
 priv fn scan_chunk_group(data: [u8], anchors: [u64]) -> Vec<ChunkScanOut> {
     let n = anchors.len() - 1
+    let dlen = data.len()
     let chunks: Vec<ChunkScanOut> = Vec.with_capacity(n)
+    let pos: [u64; 8] = [0; 8]
+    let lim: [u64; 8] = [0; 8]
+    let ltick: [i32; 8] = [std.i32.MIN; 8]
+    let ltick_off: [u64; 8] = [0; 8]
+    let active_mask: u32 = 0
+    let seen_mask: u32 = 0
     for i in 0..n {
         let lo = anchors[i]
-        let estimate = (anchors[i + 1] - lo) / 1_280
+        let hi = anchors[i + 1]
+        let estimate = (hi - lo) / 1_280
         chunks.push(ChunkScanOut {
             start: lo,
             keyframes: Vec.with_capacity(4), raw_kfs: Vec.with_capacity(4),
             distinct_ticks: Vec.with_capacity(if estimate > 8_192 { 8_192 } else { estimate }),
-            has_schema_changes: false, hit_stop: false, stop_offset: data.len(), end_pos: lo,
+            has_schema_changes: false, hit_stop: false, stop_offset: dlen, end_pos: lo,
             first_tick: std.i32.MIN, last_tick: std.i32.MIN, last_tick_start_off: lo,
             all_same_tick: true, has_any_cmd: false,
         })
+        if i < 8 {
+            pos[i] = lo
+            lim[i] = hi
+            ltick_off[i] = lo
+            if lo < hi { active_mask |= 1u32 << i.to_u32() }
+        }
     }
-    while true {
-        let active = false
-        for i in 0..n {
-            if chunks[i].end_pos < anchors[i + 1] && !chunks[i].hit_stop {
+    if n <= 8 {
+        while active_mask != 0 {
+            for i in 0..n {
+                let bit = 1u32 << i.to_u32()
+                if (active_mask & bit) == 0 { continue }
+                let off = pos[i]
+                let raw = data[off]
+                // Fast path: >98% of outer commands are DEM_PACKET (7 / 71) with normal varints.
+                if (raw == 7 || raw == 71) && off + 11 <= dlen {
+                    let (tk_u, p) = read_uvar32_fast(data, off + 1)
+                    let (sz, q) = read_uvar32_fast(data, p)
+                    if (data[p - 1] | data[q - 1]) < 128 {
+                        let tick = tk_u.to_i32()
+                        let seen = (seen_mask & bit) != 0
+                        if !seen || tick != ltick[i] {
+                            if !seen {
+                                chunks[i].first_tick = tick
+                                chunks[i].has_any_cmd = true
+                                seen_mask |= bit
+                            } else {
+                                chunks[i].all_same_tick = false
+                            }
+                            ltick[i] = tick
+                            ltick_off[i] = off
+                            if tick >= 0 { chunks[i].distinct_ticks.push(tick) }
+                        }
+                        let next = q + sz.to_u64()
+                        pos[i] = next
+                        if next >= lim[i] { active_mask &= ~bit }
+                        continue
+                    }
+                }
+                // Sync lane state into ChunkScanOut for keyframes, stops, or overlong varints.
+                chunks[i].end_pos = off
+                chunks[i].last_tick = ltick[i]
+                chunks[i].last_tick_start_off = ltick_off[i]
                 scan_frame(data, mut chunks[i])
-                active = true
+                pos[i] = chunks[i].end_pos
+                ltick[i] = chunks[i].last_tick
+                ltick_off[i] = chunks[i].last_tick_start_off
+                if chunks[i].has_any_cmd { seen_mask |= bit }
+                if chunks[i].hit_stop || pos[i] >= lim[i] { active_mask &= ~bit }
             }
         }
-        if !active { break }
+        for i in 0..n {
+            chunks[i].end_pos = pos[i]
+            chunks[i].last_tick = ltick[i]
+            chunks[i].last_tick_start_off = ltick_off[i]
+        }
+    } else {
+        while true {
+            let active = false
+            for i in 0..n {
+                if chunks[i].end_pos < anchors[i + 1] && !chunks[i].hit_stop {
+                    scan_frame(data, mut chunks[i])
+                    active = true
+                }
+            }
+            if !active { break }
+        }
     }
     chunks
 }
