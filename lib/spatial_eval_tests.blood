@@ -275,3 +275,37 @@ test "evaluate_lineup_impact smoke and fire" {
     assert fire_imp.sightlines_cut > 0
     assert fire_imp.landing_nav_area == .Some(12)
 }
+
+test "spatial bomb state starts on completion and ends at the defuse even without coordinates" {
+    let nav = make_corridor_nav()
+    let vis = make_empty_vis()
+    let params = bloodhound.map_control.Params.default()
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(1), freeze_end_tick: .Some(20),
+        end_tick: 900, official_end_tick: .Some(940), winner: 3, winner_side: "CT",
+        reason: 7, reason_name: "bomb_defused", is_knife_round: false,
+    })
+    let labels = ["start_plant", "interrupt_plant", "finish_plant", "drop", "defuse"]
+    let times: [i32; 5] = [40, 60, 100, 200, 800]
+    for i in 0..labels.len() {
+        m.bomb.push(bloodhound.datasets.BombEvent {
+            tick: times[i], event: labels[i].clone(), entity_id: .None, entity_serial: .None,
+            steamid: .None, name: .None, bombsite: .Some("A"), x: .None, y: .None, z: .None,
+        })
+    }
+    let keys: Vec<bloodhound.spatial_eval.KeyTick> = []
+    for tick in [99i32, 100, 799, 800] {
+        keys.push(bloodhound.spatial_eval.KeyTick { tick, round_num: 1, trigger: "heartbeat" })
+        push_player_snap(mut m.snapshots, tick, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 0)
+    }
+    provide { std.tasks.PoolTasks } {
+        let out = bloodhound.spatial_eval.evaluate_ticks(nav, vis, .None, .None, m, [], keys.view_of(), params)
+        assert !out[0].bomb_planted && out[0].bomb_remaining_sec.is_none()
+        assert out[1].bomb_planted && out[1].bomb_remaining_sec == .Some(40.0)
+        assert out[1].ct_best_retake_margin_sec.is_none()
+        assert out[2].bomb_planted && !out[3].bomb_planted
+        assert out[3].bomb_remaining_sec.is_none()
+    }
+}

@@ -1374,7 +1374,7 @@ pub fn site_anchors_with_fallback(
     let b = empty_site_acc()
     for i in 0..m.bomb.len() {
         let ev = m.bomb[i]
-        if ev.event != "planted" && ev.event != "bomb_planted" && ev.event != "finish_plant" { continue }
+        if bloodhound.datasets.bomb_action(ev.event) != .Plant { continue }
         let .Some(label) = ev.bombsite else { continue }
         let .Some(x) = ev.x else { continue }
         let .Some(y) = ev.y else { continue }

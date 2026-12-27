@@ -178,10 +178,10 @@ pub fn select_key_ticks(m: bloodhound.datasets.MatchData, heartbeat_ticks: i32) 
     }
     for i in 0..m.bomb.len() {
         let b = m.bomb[i]
-        if b.event == "planted" || b.event == "bomb_planted" {
-            push_trigger(mut raw, rounds, b.tick, 1, "bomb_planted")
-        } else if b.event == "defused" || b.event == "bomb_defused" {
-            push_trigger(mut raw, rounds, b.tick, 2, "bomb_defused")
+        match bloodhound.datasets.bomb_action(b.event) {
+            .Plant => push_trigger(mut raw, rounds, b.tick, 1, "bomb_planted")
+            .Defuse => push_trigger(mut raw, rounds, b.tick, 2, "bomb_defused")
+            _ => {}
         }
     }
 
@@ -299,7 +299,7 @@ priv fn derive_site_anchors(bomb: [bloodhound.datasets.BombEvent]) -> SiteAnchor
     let b: Option<[f32; 3]> = .None
     for i in 0..bomb.len() {
         let ev = bomb[i]
-        if ev.event != "planted" && ev.event != "bomb_planted" { continue }
+        if bloodhound.datasets.bomb_action(ev.event) != .Plant { continue }
         let (.Some(x), .Some(y), .Some(z)) = (ev.x, ev.y, ev.z) else { continue }
         if ev.bombsite is .Some(site) {
             if a.is_none() && (site == "A" || site == "a" || site == "BombsiteA") {
@@ -316,7 +316,7 @@ priv fn derive_site_anchors(bomb: [bloodhound.datasets.BombEvent]) -> SiteAnchor
 priv struct BombState {
     planted: bool
     plant_tick: i32
-    pos: [f32; 3]
+    pos: Option<[f32; 3]>
 }
 
 priv fn bomb_state_at(
@@ -332,18 +332,22 @@ priv fn bomb_state_at(
             break
         }
     }
-    let state = BombState { planted: false, plant_tick: 0, pos: [0.0, 0.0, 0.0] }
+    let state = BombState { planted: false, plant_tick: 0, pos: .None }
     for i in 0..bomb.len() {
         let ev = bomb[i]
         if ev.tick < r_start { continue }
         if ev.tick > tick { break }
-        if ev.event == "planted" || ev.event == "bomb_planted" {
-            let (.Some(x), .Some(y), .Some(z)) = (ev.x, ev.y, ev.z) else { continue }
-            state = BombState { planted: true, plant_tick: ev.tick, pos: [x, y, z] }
-        } else if ev.event == "defused" || ev.event == "bomb_defused"
-            || ev.event == "exploded" || ev.event == "bomb_exploded"
-        {
-            state.planted = false
+        match bloodhound.datasets.bomb_action(ev.event) {
+            .Plant => {
+                // The timer starts even when coordinates are unavailable.
+                let pos: Option<[f32; 3]> = match (ev.x, ev.y, ev.z) {
+                    (.Some(x), .Some(y), .Some(z)) => .Some([x, y, z])
+                    _ => .None
+                }
+                state = BombState { planted: true, plant_tick: ev.tick, pos }
+            }
+            .Defuse | .Explode => { state.planted = false }
+            .Other => {}
         }
     }
     state
@@ -669,7 +673,10 @@ priv fn evaluate_single_tick(
     let (bomb_rem, retake_margin): (Option<f32>, Option<f32>) = if bstate.planted {
         let elapsed = (kt.tick - bstate.plant_tick).to_f32() / tr
         let rem = DEFAULT_C4_TIMER_SEC - elapsed
-        let margin = best_ct_retake_margin(nav, all_pairs_opt, bv, alive_v, bstate.pos, rem, mut sc_ct)
+        let margin: Option<f32> = match bstate.pos {
+            .Some(pos) => best_ct_retake_margin(nav, all_pairs_opt, bv, alive_v, pos, rem, mut sc_ct)
+            .None => .None
+        }
         (.Some(rem), margin)
     } else {
         (.None, .None)

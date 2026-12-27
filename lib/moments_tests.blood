@@ -872,3 +872,36 @@ test "Sequence same-tick identity allows Shot -> Kill but blocks single-event se
     assert r_two_kills[0].start_tick == 220 && r_two_kills[0].end_tick == 220
     assert r_two_kills[0].focus_steamid == .Some(101)
 }
+
+test "bomb action aliases share one completion classifier" {
+    for s in ["finish_plant", "planted", "bomb_planted"] {
+        assert bloodhound.datasets.bomb_action(s) == .Plant
+    }
+    for s in ["defuse", "defused", "bomb_defused"] {
+        assert bloodhound.datasets.bomb_action(s) == .Defuse
+    }
+    for s in ["exploded", "bomb_exploded"] {
+        assert bloodhound.datasets.bomb_action(s) == .Explode
+    }
+    for s in ["start_plant", "interrupt_plant", "pickup", "drop", "begin_defuse", "abort_defuse", ""] {
+        assert bloodhound.datasets.bomb_action(s) == .Other
+    }
+}
+
+test "director follows the native plant and defuse at their recorded ticks" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(make_round(1, 1, 900))
+    for tick in [1i32, 200, 800] {
+        m.snapshots.push(make_snap(tick, 100, 2, 100, 0.0, 0.0, 0.0, 1 << 2, 0.0))
+        m.snapshots.push(make_snap(tick, 101, 2, 100, 0.0, 0.0, 0.0, 0, 0.0))
+        m.snapshots.push(make_snap(tick, 102, 3, 100, 0.0, 0.0, 0.0, 0, 0.0))
+    }
+    m.bomb.push(make_bomb(200, "finish_plant", .Some(101), [10.0, 20.0, 0.0]))
+    m.bomb.push(make_bomb(800, "defuse", .Some(102), [10.0, 20.0, 0.0]))
+    let plan = bloodhound.moments.build_director_plan(m, bloodhound.moments.DirectorOptions.causal())
+    assert plan.cuts[1].reason == "bomb_plant" && plan.cuts[1].tick == 200
+    assert plan.cuts[1].target_steamid == .Some(101)
+    assert plan.cuts[2].reason == "bomb_defuse" && plan.cuts[2].tick == 800
+    assert plan.cuts[2].target_steamid == .Some(102)
+}

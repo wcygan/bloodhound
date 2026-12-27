@@ -851,7 +851,7 @@ pub fn build_round_state_timeline_with(
             let bi = rdata[r].bomb_events[bi_pos]
             let b = m.bomb[bi]
             if b.tick > r_end { continue }
-            if b.event == "finish_plant" || b.event == "bomb_planted" || b.event == "planted" {
+            if bloodhound.datasets.bomb_action(b.event) == .Plant {
                 events.push(TimelineEvent { tick: b.tick, kind: EV_PLANT, seq, payload_idx: bi })
                 seq += 1
                 if plant_tick_seen.is_none() { plant_tick_seen = .Some(b.tick) }
