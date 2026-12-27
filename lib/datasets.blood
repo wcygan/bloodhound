@@ -641,22 +641,77 @@ pub struct SmokeVoxelFrame {
     pub rle_voxels: Vec<u8>
 }
 
-/// Compact pair-coded RLE: `[count, value, count, value, ...]` with counts 1..255.
-/// Zeros (the dominant value in a 16^3 smoke voxel grid) collapse to one pair.
-pub fn rle_encode_voxels(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(std.num.min(data.len(), 1024))
+// A set bit marks the last byte of a run, including transitions across
+// block boundaries. The caller guarantees 17 available bytes.
+@inline(always)
+@overflow(trap)
+priv fn voxel_changes(data: [u8], i: u64) -> u32 {
+    let a = std.simd.u8x16.load(data, i)
+    let b = std.simd.u8x16.load(data, i + 1)
+    std.simd.boolx16.bitmask(a != b)
+}
+
+// Each change starts a pair. Each extra pair inside a run accounts for
+// at least another 255 bytes. This bounds storage with one reservation.
+@overflow(wrap)
+priv fn voxel_pair_bound(data: [u8]) -> u64 {
     let n = data.len()
-    let i: u64 = 0
-    while i < n {
-        let v = data[i]
-        let run: u64 = 1
-        while i + run < n && data[i + run] == v && run < 255 {
-            run += 1
-        }
-        out.push(run.to_u8())
-        out.push(v)
-        i += run
+    let pairs = 1u64 + n / 255
+    let i = 0u64
+    while i + 16 < n {
+        pairs += std.u32.popcount(voxel_changes(data, i)).to_u64()
+        i += 16
     }
+    while i + 1 < n {
+        if data[i] != data[i + 1] { pairs += 1 }
+        i += 1
+    }
+    pairs
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn voxel_run(mut out: Vec<u8>, value: u8, length: u64) {
+    let count = length
+    while count > 255 {
+        out.push(255)
+        out.push(value)
+        count -= 255
+    }
+    out.push(count.to_u8())
+    out.push(value)
+}
+
+/// Compact pair-coded RLE: `[count, value, count, value, ...]` with counts 1..255.
+/// Split long runs at 255, independently of the SIMD block boundaries.
+@overflow(wrap)
+pub fn rle_encode_voxels(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    if n == 0 { return [] }
+    // A filled vector reserves the requested size exactly. The frame retains
+    // this allocation, so avoid rounding thousands of small buffers up.
+    let out = Vec.filled(2 * voxel_pair_bound(data), 0u8)
+    out.clear()
+    let start = 0u64
+    let i = 0u64
+    while i + 16 < n {
+        let changes = voxel_changes(data, i)
+        while changes != 0 {
+            let end = i + std.u32.trailing_zeros(changes).to_u64() + 1
+            voxel_run(mut out, data[end - 1], end - start)
+            start = end
+            changes &= changes - 1
+        }
+        i += 16
+    }
+    while i + 1 < n {
+        if data[i] != data[i + 1] {
+            voxel_run(mut out, data[start], i + 1 - start)
+            start = i + 1
+        }
+        i += 1
+    }
+    voxel_run(mut out, data[start], n - start)
     out
 }
 
