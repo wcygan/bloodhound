@@ -453,3 +453,42 @@ test "death response evidence shares one output allocation across a full team" {
         assert g.death_responses[i].dist_to_killer.is_none()
     }
 }
+
+test "death response samples preserve duplicate order and damage across sparse frames" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400))
+    for (tick, vic) in [(100i32, 1u64), (100, 2), (120, 3), (140, 4)] {
+        m.kills.push(make_kill(tick, 10, T, vic, CT, .None, .None, .None, .Some(0.0), .Some(0.0), .Some(0.0)))
+    }
+    push_snap_pos(mut m.snapshots, 97, 7, 3, 1.0, 0.0, 0.0, 100, 0, 0.0)
+    push_snap_pos(mut m.snapshots, 97, 7, 3, 3.0, 4.0, 0.0, 100, 0, 0.0)
+    m.damages.push(make_dmg(99, 10, T, 7, CT, 30, 100, 70))
+    // Cross a long gap in the teammate's samples. Neither the second
+    // death at 100 nor the gap should undo the damage at 99.
+    for tick in 101..120 {
+        for sid in [10u64, 11, 12] {
+            push_snap_pos(mut m.snapshots, tick.to_i32(), sid, 2, 0.0, 0.0, 0.0, 100, 0, 0.0)
+        }
+    }
+    let i = m.snapshots.tick.len()
+    push_snap_pos(mut m.snapshots, 130, 7, 3, 1.0, 0.0, 0.0, 90, 0, 0.0)
+    m.snapshots.has_pos[i] = false
+    push_snap_pos(mut m.snapshots, 141, 7, 3, 1.0, 0.0, 0.0, 80, 0, 0.0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let (g, src) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+    let count: u64 = 0
+    for j in 0..g.death_responses.len() {
+        let e = g.death_responses[j]
+        if e.teammate_steamid != 7 { continue }
+        count += 1
+        if e.death_tick == 140 {
+            assert e.teammate_hp == 90 && e.dist_to_victim.is_none()
+            assert src[j].teammate_sample_tick.is_none()
+        } else {
+            assert e.teammate_hp == 70 && e.dist_to_victim == .Some(5.0)
+            assert src[j].teammate_sample_tick == .Some(97)
+        }
+    }
+    assert count == 4
+}
