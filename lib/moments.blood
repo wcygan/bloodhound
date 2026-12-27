@@ -479,14 +479,11 @@ priv fn collect_events_into(
     // Bomb events
     for i in 0..m.bomb.len() {
         let b = m.bomb[i]
-        let kind: Option<EventKind> = if b.event == "bomb_planted" {
-            .Some(.BombPlant)
-        } else if b.event == "bomb_defused" {
-            .Some(.BombDefuse)
-        } else {
-            .None
+        let bk: EventKind = match bloodhound.datasets.bomb_action(b.event) {
+            .Plant => .BombPlant
+            .Defuse => .BombDefuse
+            _ => continue
         }
-        let .Some(bk) = kind else { continue }
         let actor = b.steamid
         let (flashed, airborne, snap_side) = snap_flags(snap_v, b.tick, actor)
         let (has_pos, x, y, z) = option_pos(b.x, b.y, b.z)
@@ -1719,9 +1716,11 @@ priv fn build_round_director(
     for i in 0..m.bomb.len() {
         let b = m.bomb[i]
         if b.tick < lo || b.tick > hi { continue }
-        let is_plant = b.event == "bomb_planted"
-        let is_defuse = b.event == "bomb_defused"
-        if !is_plant && !is_defuse { continue }
+        let is_defuse = match bloodhound.datasets.bomb_action(b.event) {
+            .Plant => false
+            .Defuse => true
+            _ => continue
+        }
         let pos: Option<[f32; 3]> = if b.x is .Some(x) && b.y is .Some(y) && b.z is .Some(z) {
             .Some([x, y, z])
         } else {

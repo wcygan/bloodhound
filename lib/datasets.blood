@@ -175,6 +175,27 @@ pub struct Damage {
     pub armor_post: i32
 }
 
+/// Completed bomb actions in parser output and imported event tables.
+/// Starts, interruptions, pickup and drop never mark a completion.
+@derive(Copy, Eq)
+pub enum BombAction {
+    Plant
+    Defuse
+    Explode
+    Other
+}
+
+/// Interpret an event without changing its stored label.
+@budget(max_heap_allocs: 0)
+pub fn bomb_action(event: str) -> BombAction {
+    match event {
+        "finish_plant" | "bomb_planted" | "planted" => .Plant
+        "defuse" | "bomb_defused" | "defused" => .Defuse
+        "bomb_exploded" | "exploded" => .Explode
+        _ => .Other
+    }
+}
+
 pub struct BombEvent {
     pub tick: i32
     pub event: str

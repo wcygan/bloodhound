@@ -2001,3 +2001,50 @@ test "voxel RLE matches scalar pairs across vector boundaries and long runs" {
         }
     }
 }
+
+test "parser bomb labels retain objective ticks actors and director cuts" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(1), freeze_end_tick: .Some(20),
+        end_tick: 900, official_end_tick: .Some(940),
+        winner: 3, winner_side: "CT", reason: 7, reason_name: "bomb_defused", is_knife_round: false,
+    })
+    let names = ["bomb_pickup", "bomb_dropped", "bomb_beginplant", "bomb_abortplant", "bomb_planted", "bomb_defused"]
+    let ticks: [i32; 6] = [30, 40, 50, 60, 100, 800]
+    for i in 0..names.len() {
+        m.bomb.push(bloodhound.datasets.BombEvent {
+            tick: ticks[i], event: bomb_event_label(classify_event_name(names[i])),
+            entity_id: .None, entity_serial: .None, steamid: .Some(100 + i), name: .None,
+            bombsite: .Some("A"), x: .Some(10.0), y: .Some(20.0), z: .Some(30.0),
+        })
+    }
+    assert m.bomb[0].event == "pickup" && m.bomb[1].event == "drop"
+    assert m.bomb[2].event == "start_plant" && m.bomb[3].event == "interrupt_plant"
+    assert m.bomb[4].event == "finish_plant" && m.bomb[5].event == "defuse"
+
+    let plant = bloodhound.moments.evaluate_moment_query(m, bloodhound.moments.MomentQuery.new(
+        .EventMatch(bloodhound.moments.EventFilter.of(.BombPlant)), "plant",
+    ))
+    let defuse = bloodhound.moments.evaluate_moment_query(m, bloodhound.moments.MomentQuery.new(
+        .EventMatch(bloodhound.moments.EventFilter.of(.BombDefuse)), "defuse",
+    ))
+    assert plant.len() == 1 && plant[0].start_tick == 100 && plant[0].focus_steamid == .Some(104)
+    assert defuse.len() == 1 && defuse[0].start_tick == 800 && defuse[0].focus_steamid == .Some(105)
+    let active = bloodhound.moments.evaluate_moment_query(m, bloodhound.moments.MomentQuery.new(
+        .InRoundState { min_alive_diff: .None, max_alive_diff: .None, bomb_planted: .Some(true) }, "planted",
+    ))
+    assert active.len() == 1 && active[0].start_tick == 100 && active[0].end_tick == 799
+
+    let keys = bloodhound.spatial_eval.select_key_ticks(m, 0)
+    assert keys.len() == 3 && keys[0].trigger == "freeze_end"
+    assert keys[1].tick == 100 && keys[1].trigger == "bomb_planted"
+    assert keys[2].tick == 800 && keys[2].trigger == "bomb_defused"
+
+    // With no snapshots the director opens on the first impact actor.
+    let director = bloodhound.moments.build_director_plan(m, bloodhound.moments.DirectorOptions.causal())
+    assert director.cuts[0].target_steamid == .Some(104)
+    assert director.cuts.len() == 3
+    let cut = director.cuts[1]
+    assert cut.tick == 800 && cut.target_steamid == .Some(105) && cut.reason == "bomb_defuse"
+}
