@@ -626,6 +626,48 @@ test "both decoder buffers grow for a large unaligned compressed message" {
     }
 }
 
+test "snapshot capacity counts only sampled ticks inside a complete segment" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        prep.keyframes.push(KeyframePos { offset: 25, pre_tick_offset: 20, tick: 63 })
+        prep.keyframes.push(KeyframePos { offset: 55, pre_tick_offset: 50, tick: 129 })
+        prep.stop_offset = 100
+        prep.distinct_ticks.push(130)
+        let plan = build_segment_plan(prep, 4)
+        // Sample ticks 62, 63, 64, 127, 128, 129, 130 and 131.
+        let bits: [u64; 3] = [3u64 << 62, (1u64 << 63) | 1, 15]
+        assert segment_snapshot_rows(80, prep, plan[0], bits, 0, 500) == 80
+        assert segment_snapshot_rows(80, prep, plan[1], bits, 0, 500) == 40
+        assert segment_snapshot_rows(80, prep, plan[2], bits, 0, 500) == 20
+        assert segment_snapshot_rows(80, prep, plan[1], bits, 64, 500) == 80
+        assert segment_snapshot_rows(80, prep, plan[1], bits, 0, 127) == 80
+        assert segment_snapshot_rows(80, prep, plan[1], [], 0, 500) == 80
+        assert segment_snapshot_rows(0, prep, plan[1], bits, 0, 500) == 0
+        prep.keyframes[1].tick = 50
+        assert segment_snapshot_rows(80, prep, plan[1], bits, 0, 500) == 80
+    }
+}
+
+test "snapshot reservations use active actors with bounded headroom" {
+    let pawns: Vec<bloodhound.entity.PawnState> = []
+    assert roster_capacity(9600, pawns.view_of()) == 9600
+    for _ in 0..12 {
+        let p = bloodhound.entity.PawnState.empty()
+        p.occupied = true
+        p.active = true
+        p.team = 2
+        pawns.push(p)
+    }
+    pawns[1].active = false
+    assert roster_capacity(9600, pawns.view_of()) == 10560
+    assert roster_capacity(40_000, pawns.view_of()) == 40_960
+    assert roster_capacity(90_000, pawns.view_of()) == 90_000
+    pawns[2].team = 0
+    assert roster_capacity(9600, pawns.view_of()) == 9600
+}
+
 priv fn test_segments() -> Vec<SegmentPlan> {
     let plan: Vec<SegmentPlan> = []
     for i in 0..4 {
