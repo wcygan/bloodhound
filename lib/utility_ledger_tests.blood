@@ -1,0 +1,652 @@
+namespace bloodhound.utility_ledger_tests
+
+// Synthetic tests for Layer-2 utility effects, matrices, area denial, site
+// timing, sequences, and spatial-role distributions.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_round(round_num: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(freeze_end),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "elimination",
+        is_knife_round: false,
+    }
+}
+
+priv fn push_snap_pose(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+    yaw: f32, pitch: f32,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x, y, z,
+        has_vel: true, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch, yaw,
+        health: 100, armor: 100,
+        equipment_value: 4000, equipment_value_round_start: 4000, money: 1000,
+        active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: 0.0,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn push_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+) {
+    push_snap_pose(mut s, tick, steamid, side, x, y, z, 0.0, 0.0)
+}
+
+priv fn make_throw(
+    entity_id: i32,
+    round_num: i32,
+    thrower: u64,
+    side: str,
+    gt: str,
+    throw_tick: i32,
+    detonate_tick: Option<i32>,
+    expire_tick: Option<i32>,
+    lx: f32, ly: f32, lz: f32,
+) -> bloodhound.datasets.GrenadeThrow {
+    bloodhound.datasets.GrenadeThrow {
+        entity_id,
+        entity_serial: 1,
+        round_num,
+        throw_tick,
+        detonate_tick,
+        expire_tick,
+        thrower_steamid: .Some(thrower),
+        thrower_name: .None,
+        thrower_side: .Some(side.clone()),
+        grenade_type: gt.clone(),
+        throw_x: lx, throw_y: ly, throw_z: lz,
+        pitch: 0.0, yaw: 0.0,
+        throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 0.0, init_vy: 0.0, init_vz: 0.0,
+        release_button: "left", throw_type: "standing", practice_cmd: "",
+        landing_x: lx, landing_y: ly, landing_z: lz,
+        bounces: 0,
+        release_place_idx: 0xFFFF,
+        landing_place_idx: 0xFFFF,
+        fire_cells: [],
+        subtick_when: .None,
+        jump_to_release_ms: .None,
+        click_buttons: 0,
+    }
+}
+
+priv fn make_blind(
+    tick: i32,
+    att: u64,
+    att_side: str,
+    vic: u64,
+    vic_side: str,
+    duration: f32,
+) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .Some(100.0), attacker_y: .Some(0.0), attacker_z: .Some(55.0),
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        duration,
+    }
+}
+
+priv fn make_dmg(
+    tick: i32,
+    att: u64,
+    att_side: str,
+    vic: u64,
+    vic_side: str,
+    weapon: str,
+    dmg: i32,
+) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: weapon.clone(), dmg_health: dmg, dmg_armor: 0,
+        hitgroup: 2, hitgroup_name: "chest",
+        health_pre: 100, health_post: 100 - dmg, armor_pre: 0, armor_post: 0,
+    }
+}
+
+priv fn make_kill(
+    tick: i32,
+    att: u64,
+    att_side: str,
+    vic: u64,
+    vic_side: str,
+    assist_flash: bool,
+    assister: Option<u64>,
+) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: assister, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash,
+        dominated: 0, noscope: false, penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn rect_area(
+    id: u32,
+    x0: f32, x1: f32,
+    y0: f32, y1: f32,
+    conns: Vec<u32>,
+) -> bloodhound.nav.NavArea {
+    bloodhound.nav.NavArea.new(
+        id, 0, 0,
+        [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]],
+        conns.clone(), [], [],
+    )
+}
+
+// 3x2 grid: row 0 = areas 1,2,3 (y in 0..100); row 1 = areas 4,5,6 (y 100..200).
+priv fn grid_nav() -> bloodhound.nav.Nav {
+    let areas: Vec<bloodhound.nav.NavArea> = [
+        rect_area(1, 0.0, 100.0, 0.0, 100.0, [2, 4]),
+        rect_area(2, 100.0, 200.0, 0.0, 100.0, [1, 3, 5]),
+        rect_area(3, 200.0, 300.0, 0.0, 100.0, [2, 6]),
+        rect_area(4, 0.0, 100.0, 100.0, 200.0, [1, 5]),
+        rect_area(5, 100.0, 200.0, 100.0, 200.0, [2, 4, 6]),
+        rect_area(6, 200.0, 300.0, 100.0, 200.0, [3, 5]),
+    ]
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+// 5-area line along X: areas 1..5 with centroids at x = -150, -50, 50, 150, 250.
+priv fn line5_nav() -> bloodhound.nav.Nav {
+    let areas: Vec<bloodhound.nav.NavArea> = [
+        rect_area(1, -200.0, -100.0, -50.0, 50.0, [2]),
+        rect_area(2, -100.0, 0.0, -50.0, 50.0, [1, 3]),
+        rect_area(3, 0.0, 100.0, -50.0, 50.0, [2, 4]),
+        rect_area(4, 100.0, 200.0, -50.0, 50.0, [3, 5]),
+        rect_area(5, 200.0, 300.0, -50.0, 50.0, [4]),
+    ]
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+priv fn make_bomb_plant(tick: i32, site: str, x: f32, y: f32, z: f32) -> bloodhound.datasets.BombEvent {
+    bloodhound.datasets.BombEvent {
+        tick, event: "planted",
+        entity_id: .None, entity_serial: .None,
+        steamid: .None, name: .None,
+        bombsite: .Some(site.clone()),
+        x: .Some(x), y: .Some(y), z: .Some(z),
+    }
+}
+
+test "utility ledger: flash join, facing geometry, and team classification" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 400))
+    m.grenade_throws.push(make_throw(
+        7, 1, 1001, "counter-terrorist", "flashbang", 100, .Some(110), .Some(112),
+        100.0, 0.0, 55.0,
+    ))
+    push_snap_pose(mut m.snapshots, 110, 2002, 2, 0.0, 0.0, 0.0, 0.0, 0.0)
+    push_snap_pose(mut m.snapshots, 110, 2003, 2, 0.0, 0.0, 0.0, 180.0, 0.0)
+    push_snap_pose(mut m.snapshots, 110, 1002, 3, 0.0, 0.0, 0.0, 0.0, 0.0)
+    push_snap_pose(mut m.snapshots, 110, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    m.blinds.push(make_blind(110, 1001, "counter-terrorist", 2002, "terrorist", 2.0))
+    m.blinds.push(make_blind(110, 1001, "counter-terrorist", 2003, "terrorist", 1.5))
+    m.blinds.push(make_blind(110, 1001, "counter-terrorist", 2004, "terrorist", 1.0))
+    m.blinds.push(make_blind(110, 1001, "counter-terrorist", 1002, "counter-terrorist", 0.5))
+    m.blinds.push(make_blind(110, 1001, "counter-terrorist", 1001, "counter-terrorist", 0.25))
+
+    let led = bloodhound.utility_ledger.build_utility_effect_ledger(
+        m, bloodhound.utility_ledger.UtilityLedgerOptions.default(),
+    )
+    assert led.throws.len() == 1
+    assert led.unmatched_blinds == 0
+    let e = led.throws[0]
+    assert e.throw_idx == 0
+    assert e.source == .GrenadeThrow
+    assert e.source_index == 0
+    assert e.round_num == 1
+    assert e.thrower_steamid == .Some(1001)
+    assert e.grenade_type == "flashbang"
+    assert e.enemy_blinds == 3
+    assert approx_eq(e.enemy_blind_duration_s, 4.5, 1e-4)
+    assert e.team_blinds == 1
+    assert approx_eq(e.team_blind_duration_s, 0.5, 1e-4)
+    assert e.self_blinds == 1
+    assert approx_eq(e.self_blind_duration_s, 0.25, 1e-4)
+    assert e.flash_details.len() == 5
+
+    let want_facing = (std.f64.atan2(9.0, 100.0) * 180.0 / 3.14159265358979323846).to_f32()
+    let want_back = (std.f64.atan2(9.0, 100.0) * 180.0 / 3.14159265358979323846).to_f32()
+    let saw_2002 = false
+    let saw_2003 = false
+    let saw_2004 = false
+    let saw_1002 = false
+    let saw_1001 = false
+    for i in 0..e.flash_details.len() {
+        let d = e.flash_details[i]
+        if d.victim_steamid == 2002 {
+            saw_2002 = true
+            assert d.has_view_sample
+            assert d.is_facing_flashbang
+            assert approx_eq(d.facing_angle_deg, want_facing, 0.1)
+            assert d.enemy_blind
+            assert !d.team_blind
+            assert !d.self_blind
+        } else if d.victim_steamid == 2003 {
+            saw_2003 = true
+            assert d.has_view_sample
+            assert !d.is_facing_flashbang
+            assert approx_eq(d.facing_angle_deg, 180.0 - want_back, 0.2)
+            assert d.enemy_blind
+        } else if d.victim_steamid == 2004 {
+            saw_2004 = true
+            assert !d.has_view_sample
+            assert !d.is_facing_flashbang
+            assert d.enemy_blind
+        } else if d.victim_steamid == 1002 {
+            saw_1002 = true
+            assert d.team_blind
+            assert d.is_facing_flashbang
+        } else if d.victim_steamid == 1001 {
+            saw_1001 = true
+            assert d.self_blind
+            assert d.is_facing_flashbang
+        }
+    }
+    assert saw_2002
+    assert saw_2003
+    assert saw_2004
+    assert saw_1002
+    assert saw_1001
+}
+
+test "utility ledger: HE, fire, followup kills, and fallback joins" {
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 500))
+    m.grenade_throws.push(make_throw(
+        1, 1, 1001, "counter-terrorist", "he", 100, .Some(150), .Some(151), 200.0, 0.0, 0.0,
+    ))
+    m.grenade_throws.push(make_throw(
+        2, 1, 2002, "terrorist", "molotov", 100, .Some(150), .Some(250), 300.0, 0.0, 0.0,
+    ))
+    m.damages.push(make_dmg(150, 1001, "counter-terrorist", 3003, "terrorist", "hegrenade", 45))
+    m.damages.push(make_dmg(150, 1001, "counter-terrorist", 1002, "counter-terrorist", "hegrenade", 10))
+    m.damages.push(make_dmg(150, 1001, "counter-terrorist", 1001, "counter-terrorist", "hegrenade", 5))
+    m.damages.push(make_dmg(170, 2002, "terrorist", 1001, "counter-terrorist", "molotov", 20))
+    m.damages.push(make_dmg(175, 2002, "terrorist", 2003, "terrorist", "molotov", 8))
+    m.damages.push(make_dmg(176, 2002, "terrorist", 2002, "terrorist", "molotov", 4))
+    m.damages.push(make_dmg(400, 2002, "terrorist", 1001, "counter-terrorist", "molotov", 99))
+
+    m.kills.push(make_kill(160, 1003, "counter-terrorist", 3003, "terrorist", false, .None))
+    m.kills.push(make_kill(180, 3003, "terrorist", 1003, "counter-terrorist", false, .None))
+    m.kills.push(make_kill(170, 1004, "counter-terrorist", 1005, "counter-terrorist", false, .None))
+    m.kills.push(make_kill(500, 1006, "counter-terrorist", 3006, "terrorist", false, .None))
+
+    let led = bloodhound.utility_ledger.build_utility_effect_ledger(m, opts)
+    assert led.throws.len() == 2
+    let he = led.throws[0]
+    assert he.grenade_type == "he"
+    assert he.he_enemy_dmg == 45
+    assert he.he_team_dmg == 10
+    assert he.he_self_dmg == 5
+    assert he.fire_enemy_dmg == 0
+    assert he.followup_kills_within_window == 1
+
+    let fire = led.throws[1]
+    assert fire.grenade_type == "molotov"
+    assert fire.fire_enemy_dmg == 20
+    assert fire.fire_team_dmg == 8
+    assert fire.fire_self_dmg == 4
+    assert fire.he_enemy_dmg == 0
+    assert fire.followup_kills_within_window == 1
+
+    // Fallback from blinds + damage when no GrenadeThrow/Grenade exists.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 100, 300))
+    m2.blinds.push(make_blind(110, 1001, "counter-terrorist", 2002, "terrorist", 1.0))
+    m2.blinds.push(make_blind(110, 1001, "counter-terrorist", 2003, "terrorist", 2.0))
+    m2.damages.push(make_dmg(110, 1001, "counter-terrorist", 2002, "terrorist", "hegrenade", 35))
+    let led2 = bloodhound.utility_ledger.build_utility_effect_ledger(m2, opts)
+    assert led2.throws.len() == 2
+    let flash2 = led2.throws[0]
+    assert flash2.source == .Blind
+    assert flash2.source_index == 0
+    assert flash2.enemy_blinds == 2
+    assert approx_eq(flash2.enemy_blind_duration_s, 3.0, 1e-4)
+    assert !flash2.flash_details[0].has_view_sample
+    let he2 = led2.throws[1]
+    assert he2.source == .Damage
+    assert he2.grenade_type == "he"
+    assert he2.he_enemy_dmg == 35
+
+    // Fallback from Grenade rows when GrenadeThrow is absent.
+    let m3 = bloodhound.datasets.MatchData.empty()
+    m3.rounds.push(make_round(1, 100, 300))
+    m3.grenades.push(bloodhound.datasets.Grenade {
+        tick: 100,
+        thrower_name: .None, thrower_steamid: .Some(1001), thrower_side: .Some("counter-terrorist"),
+        grenade_type: "flashbang", entity_id: 5, entity_serial: 1,
+        x: 50.0, y: 0.0, z: 0.0, start_tick: 100, end_tick: 100,
+    })
+    m3.grenades.push(bloodhound.datasets.Grenade {
+        tick: 110,
+        thrower_name: .None, thrower_steamid: .Some(1001), thrower_side: .Some("counter-terrorist"),
+        grenade_type: "flashbang", entity_id: 5, entity_serial: 1,
+        x: 100.0, y: 0.0, z: 0.0, start_tick: 100, end_tick: 110,
+    })
+    m3.blinds.push(make_blind(110, 1001, "counter-terrorist", 2002, "terrorist", 1.0))
+    let led3 = bloodhound.utility_ledger.build_utility_effect_ledger(m3, opts)
+    assert led3.throws.len() == 1
+    assert led3.throws[0].source == .Grenade
+    assert led3.throws[0].throw_tick == 100
+    assert led3.throws[0].detonate_tick == .Some(110)
+    assert led3.throws[0].landing_x == 100.0
+    assert led3.throws[0].enemy_blinds == 1
+}
+
+test "utility ledger: pairwise 10x10 matrix and roster cap" {
+    let m = bloodhound.datasets.MatchData.empty()
+    for i in 0..12 {
+        m.players.push(bloodhound.datasets.Player {
+            steamid: .Some(1000 + i),
+            name: .None,
+            side: .None,
+            team_clan_name: .None,
+        })
+    }
+    m.blinds.push(make_blind(110, 1000, "counter-terrorist", 1001, "terrorist", 1.2))
+    m.kills.push(make_kill(120, 1000, "counter-terrorist", 1001, "terrorist", true, .Some(1000)))
+    m.kills.push(make_kill(130, 1010, "counter-terrorist", 1011, "terrorist", false, .None))
+    m.damages.push(make_dmg(120, 1000, "counter-terrorist", 1001, "terrorist", "ak47", 40))
+    m.damages.push(make_dmg(120, 1000, "counter-terrorist", 1001, "terrorist", "ak47", 20))
+
+    let matrix = bloodhound.utility_ledger.build_pairwise_matrix(m)
+    assert matrix.players.len() == 10
+    assert matrix.player_slot(1000) == .Some(0)
+    assert matrix.player_slot(1001) == .Some(1)
+    assert matrix.player_slot(1010).is_none()
+    assert matrix.player_slot(1011).is_none()
+    let idx = 0u64 * 10 + 1
+    assert approx_eq(matrix.flash_blind_seconds[idx], 1.2, 1e-4)
+    assert matrix.flash_assists[idx] == 1
+    assert matrix.duel_kills[idx] == 1
+    assert matrix.damage_dealt[idx] == 60
+}
+
+test "utility ledger: area denial dwell, crossings, and nav detour" {
+    let nav = grid_nav()
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions {
+        smoke_radius: 40.0,
+        fire_radius: 40.0,
+        ..bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    }
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 300))
+    m.grenade_throws.push(make_throw(
+        1, 1, 1001, "counter-terrorist", "smoke", 90, .Some(100), .Some(120),
+        150.0, 50.0, 0.0,
+    ))
+    for tick_u in 100..=108 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, 1001, 3, 50.0, 50.0, 0.0)
+        if tick <= 102 {
+            push_snap(mut m.snapshots, tick, 1002, 3, 150.0, 50.0, 0.0)
+            push_snap(mut m.snapshots, tick, 2002, 2, 50.0, 50.0, 0.0)
+        } else {
+            push_snap(mut m.snapshots, tick, 1002, 3, 50.0, 50.0, 0.0)
+            push_snap(mut m.snapshots, tick, 2002, 2, 150.0, 50.0, 0.0)
+        }
+    }
+    let episodes = bloodhound.utility_ledger.build_area_denial_episodes(m, nav, opts)
+    assert episodes.len() == 1
+    let ep = episodes[0]
+    assert ep.episode_id == 0
+    assert ep.round_num == 1
+    assert ep.kind == "smoke"
+    assert ep.thrower_steamid == .Some(1001)
+    assert ep.covered_areas.len() == 1
+    assert ep.covered_areas[0] == 2
+    assert ep.enemy_dwell_ticks == 6
+    assert ep.ally_dwell_ticks == 3
+    assert approx_eq(ep.enemy_dwell_seconds, 6.0 / 64.0, 1e-5)
+    assert approx_eq(ep.ally_dwell_seconds, 3.0 / 64.0, 1e-5)
+    assert ep.enemy_crossings == 1
+    assert ep.ally_crossings == 0
+    assert ep.sample_source_area == .Some(1)
+    assert ep.sample_target_area == .Some(3)
+    assert ep.baseline_travel_s is .Some(b) && approx_eq(b, 0.8, 0.05)
+    assert ep.denied_travel_s is .Some(d) && approx_eq(d, 1.6, 0.05)
+    assert ep.detour_cost_s is .Some(c) && approx_eq(c, 0.8, 0.05)
+
+    // Fallback to m.smokes when GrenadeThrow is absent.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 100, 300))
+    m2.smokes.push(bloodhound.datasets.Smoke {
+        start_tick: 100, end_tick: 150,
+        thrower_name: .None, thrower_steamid: .Some(1001), thrower_side: .Some("counter-terrorist"),
+        entity_id: 1, entity_serial: 1,
+        x: 150.0, y: 50.0, z: 0.0,
+    })
+    let eps2 = bloodhound.utility_ledger.build_area_denial_episodes(m2, nav, opts)
+    assert eps2.len() == 1
+    assert eps2[0].covered_areas.len() == 1
+    assert eps2[0].covered_areas[0] == 2
+}
+
+test "utility ledger: site timing arrivals, excess travel, and rotations" {
+    let nav = line5_nav()
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions {
+        site_radius: 60.0,
+        ..bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    }
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 400))
+    m.bomb.push(make_bomb_plant(150, "A", 250.0, 0.0, 0.0))
+    m.bomb.push(make_bomb_plant(150, "B", 50.0, 0.0, 0.0))
+
+    push_snap(mut m.snapshots, 100, 1001, 3, -150.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 100, 1002, 3, -150.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 100, 2002, 2, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 220, 1001, 3, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 220, 1002, 3, -50.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 220, 2002, 2, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 230, 1001, 3, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 230, 1002, 3, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 230, 2002, 2, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 280, 1001, 3, 50.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 280, 1002, 3, 250.0, 0.0, 0.0)
+    push_snap(mut m.snapshots, 280, 2002, 2, 250.0, 0.0, 0.0)
+
+    let traj = bloodhound.utility_ledger.build_site_timing_trajectory(m, nav, opts)
+    assert traj.anchors.len() == 2
+    assert traj.anchors[0].site == "A"
+    assert traj.anchors[0].area_id == .Some(5)
+    assert traj.anchors[1].site == "B"
+    assert traj.anchors[1].area_id == .Some(3)
+    assert traj.arrivals.len() == 4
+    assert traj.rotations.len() == 1
+
+    let saw_a_1001 = false
+    let saw_a_2002 = false
+    let saw_b_1001 = false
+    let saw_a_1002 = false
+    for i in 0..traj.arrivals.len() {
+        let a = traj.arrivals[i]
+        if a.site == "A" && a.steamid == 1001 {
+            saw_a_1001 = true
+            assert a.entry_rank == 2
+            assert a.arrival_tick == 220
+            assert a.spawn_area_id == .Some(1)
+            assert a.site_area_id == .Some(5)
+            assert approx_eq(a.actual_travel_s, 120.0 / 64.0, 1e-4)
+            assert a.ideal_travel_s is .Some(iv) && approx_eq(iv, 1.6, 0.05)
+            assert a.excess_s is .Some(ex) && approx_eq(ex, 120.0 / 64.0 - 1.6, 0.05)
+        } else if a.site == "A" && a.steamid == 2002 {
+            saw_a_2002 = true
+            assert a.entry_rank == 1
+            assert a.arrival_tick == 100
+            assert approx_eq(a.actual_travel_s, 0.0, 1e-4)
+            assert a.ideal_travel_s is .Some(iv) && approx_eq(iv, 0.0, 1e-4)
+            assert a.excess_s is .Some(ex) && approx_eq(ex, 0.0, 1e-4)
+        } else if a.site == "B" && a.steamid == 1001 {
+            saw_b_1001 = true
+            assert a.entry_rank == 1
+            assert a.arrival_tick == 280
+            assert approx_eq(a.actual_travel_s, 180.0 / 64.0, 1e-4)
+            assert a.ideal_travel_s is .Some(iv) && approx_eq(iv, 0.8, 0.05)
+        } else if a.site == "A" && a.steamid == 1002 {
+            saw_a_1002 = true
+            assert a.entry_rank == 3
+            assert a.arrival_tick == 230
+        }
+    }
+    assert saw_a_1001
+    assert saw_a_2002
+    assert saw_b_1001
+    assert saw_a_1002
+
+    let rot = traj.rotations[0]
+    assert rot.round_num == 1
+    assert rot.steamid == 1001
+    assert rot.from_site == "A"
+    assert rot.to_site == "B"
+    assert rot.depart_tick == 230
+    assert rot.arrive_tick == 280
+    assert approx_eq(rot.duration_s, 50.0 / 64.0, 1e-4)
+    assert rot.ideal_travel_s is .Some(iv) && approx_eq(iv, 0.8, 0.05)
+}
+
+test "utility ledger: sequences, spatial role distributions, and aggregate" {
+    let nav = grid_nav()
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions {
+        site_radius: 60.0,
+        ..bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    }
+
+    // Sequences: two T throws and one CT throw; place names resolved.
+    let ms = bloodhound.datasets.MatchData.empty()
+    ms.rounds.push(make_round(1, 100, 500))
+    ms.place_names.push("BombsiteA")
+    ms.place_names.push("Mid")
+    let st0 = make_throw(1, 1, 2002, "terrorist", "smoke", 132, .Some(150), .Some(200), 50.0, 50.0, 0.0)
+    st0.landing_place_idx = 0
+    ms.grenade_throws.push(st0)
+    let st1 = make_throw(2, 1, 2002, "terrorist", "flashbang", 164, .Some(170), .Some(171), 150.0, 50.0, 0.0)
+    st1.landing_place_idx = 1
+    ms.grenade_throws.push(st1)
+    let st2 = make_throw(3, 1, 1001, "counter-terrorist", "smoke", 132, .Some(150), .Some(200), 50.0, 50.0, 0.0)
+    st2.landing_place_idx = 0
+    ms.grenade_throws.push(st2)
+
+    let seqs = bloodhound.utility_ledger.build_utility_sequences(ms, nav, opts)
+    assert seqs.len() == 2
+    assert seqs[0].side == "counter-terrorist"
+    assert seqs[1].side == "terrorist"
+    let tseq = seqs[1]
+    assert tseq.round_num == 1
+    assert tseq.entries.len() == 2
+    assert tseq.entries[0].grenade_type == "smoke"
+    assert approx_eq(tseq.entries[0].time_since_freeze_s, 0.5, 1e-5)
+    assert tseq.entries[0].landing_place == .Some("BombsiteA")
+    assert tseq.entries[0].landing_area_id == .Some(1)
+    assert tseq.entries[1].grenade_type == "flashbang"
+    assert approx_eq(tseq.entries[1].time_since_freeze_s, 1.0, 1e-5)
+    assert tseq.entries[1].landing_place == .Some("Mid")
+    assert tseq.entries[1].landing_area_id == .Some(2)
+    assert tseq.fingerprint == "50|smoke|BombsiteA;100|flashbang|Mid"
+
+    // Spatial role raw distributions: 1 round, 3 players.
+    let mr = bloodhound.datasets.MatchData.empty()
+    mr.rounds.push(make_round(1, 100, 200))
+    mr.bomb.push(make_bomb_plant(150, "A", 250.0, 50.0, 0.0))
+    mr.kills.push(make_kill(105, 1001, "counter-terrorist", 2002, "terrorist", false, .None))
+    for tick_u in 100..=199 {
+        let tick = tick_u.to_i32()
+        push_snap(mut mr.snapshots, tick, 1002, 3, 50.0, 50.0, 0.0)
+        push_snap(mut mr.snapshots, tick, 2002, 2, 250.0, 50.0, 0.0)
+        if tick <= 164 {
+            push_snap(mut mr.snapshots, tick, 1001, 3, 250.0, 50.0, 0.0)
+        }
+    }
+    let roles = bloodhound.utility_ledger.build_spatial_role_feature_ledger(mr, nav, opts)
+    assert roles.features.len() == 3
+    assert roles.features[0].side == "counter-terrorist"
+    assert roles.features[0].steamid == 1001
+    assert roles.features[1].steamid == 1002
+    assert roles.features[2].side == "terrorist"
+    assert roles.features[2].steamid == 2002
+
+    let f1001 = roles.features[0]
+    assert f1001.rounds_observed == 1
+    assert approx_eq(f1001.mean_survival_fraction, 0.65, 1e-4)
+    assert approx_eq(f1001.mean_nearest_teammate_spacing, 200.0, 1e-3)
+    assert approx_eq(f1001.mean_centroid_offset, 100.0, 1e-3)
+    assert approx_eq(f1001.site_dwell_fraction_a, 1.0, 1e-4)
+    assert approx_eq(f1001.site_dwell_fraction_b, 0.0, 1e-4)
+    assert approx_eq(f1001.opening_duel_share, 1.0, 1e-4)
+    assert f1001.opening_duel_rounds == 1
+    assert f1001.samples == 65
+
+    let f1002 = roles.features[1]
+    assert approx_eq(f1002.mean_survival_fraction, 1.0, 1e-4)
+    assert approx_eq(f1002.mean_nearest_teammate_spacing, 200.0, 1e-3)
+    assert approx_eq(f1002.mean_centroid_offset, 100.0, 1e-3)
+    assert approx_eq(f1002.site_dwell_fraction_a, 0.0, 1e-4)
+    assert approx_eq(f1002.opening_duel_share, 0.0, 1e-4)
+    assert f1002.samples == 100
+
+    let f2002 = roles.features[2]
+    assert approx_eq(f2002.mean_survival_fraction, 1.0, 1e-4)
+    assert approx_eq(f2002.site_dwell_fraction_a, 1.0, 1e-4)
+    assert approx_eq(f2002.opening_duel_share, 1.0, 1e-4)
+    assert f2002.samples == 100
+
+    // Aggregate builder wires every ledger component together.
+    let ma = bloodhound.datasets.MatchData.empty()
+    ma.rounds.push(make_round(1, 100, 200))
+    ma.players.push(bloodhound.datasets.Player { steamid: .Some(1001), name: .None, side: .None, team_clan_name: .None })
+    ma.grenade_throws.push(make_throw(
+        1, 1, 1001, "counter-terrorist", "smoke", 90, .Some(100), .Some(120), 150.0, 50.0, 0.0,
+    ))
+    let agg = bloodhound.utility_ledger.build_utility_ledger(ma, nav, opts)
+    assert agg.effects.throws.len() == 1
+    assert agg.denial.len() == 1
+    assert agg.sequences.len() == 1
+    assert agg.pairwise.players.len() == 1
+    assert agg.site_timing.anchors.is_empty()
+    assert agg.spatial_roles.features.is_empty()
+}
