@@ -1,0 +1,287 @@
+namespace bloodhound.grenade_physics
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn floor_mesh() -> bloodhound.geometry.Mesh {
+    let vertices: Vec<[f32; 3]> = [
+        [-500.0, -500.0, 0.0],
+        [500.0, -500.0, 0.0],
+        [500.0, 500.0, 0.0],
+        [-500.0, 500.0, 0.0],
+    ]
+    let triangles: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    bloodhound.geometry.Mesh { vertices: move vertices, triangles: move triangles }
+}
+
+priv fn empty_vis() -> bloodhound.geometry.VisibilityMesh {
+    bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+}
+
+priv fn make_quad_area(id: u32, x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x0, y0, z],
+        [x1, y0, z],
+        [x1, y1, z],
+        [x0, y1, z],
+    ]
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, [], [], [])
+}
+
+test "throw mode scales directions and practice commands" {
+    let lmb = ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
+    let rmb = ThrowMode.new(Stance.Standing, ThrowStrength.Rmb)
+    let both = ThrowMode.new(Stance.Crouched, ThrowStrength.Both)
+    assert near(lmb.speed_scale(), 1.0, 1e-6)
+    assert near(rmb.speed_scale(), 0.67, 1e-6)
+    assert near(both.speed_scale(), 0.83, 1e-6)
+    assert near(lmb.eye_height(), 64.0, 1e-6)
+    assert near(both.eye_height(), 46.0, 1e-6)
+    assert both.as_str() == "crouched_both"
+    assert lmb.key() == 0
+    assert both.key() == 5
+
+    let d0 = throw_direction(0.0, 0.0)
+    assert near(d0[0], 1.0, 1e-5)
+    assert near(d0[1], 0.0, 1e-5)
+    assert near(d0[2], 0.0, 1e-5)
+    let d90 = throw_direction(0.0, 90.0)
+    assert near(d90[0], 0.0, 1e-5)
+    assert near(d90[1], 1.0, 1e-5)
+    // Positive pitch looks down.
+    let down = throw_direction(90.0, 0.0)
+    assert near(down[2], -1.0, 1e-5)
+    let up = throw_direction(-90.0, 0.0)
+    assert near(up[2], 1.0, 1e-5)
+
+    let params = GrenadeSimParams.default()
+    let vel_lmb = throw_velocity(params, lmb, 0.0, 0.0)
+    assert near(vel_lmb[0], params.throw_speed, 1e-2)
+    let vel_rmb = throw_velocity(params, rmb, 0.0, 0.0)
+    assert near(vel_rmb[0], params.throw_speed * 0.67, 1e-2)
+    let vel_both = throw_velocity(params, both, 0.0, 0.0)
+    assert near(vel_both[0], params.throw_speed * 0.83, 1e-2)
+
+    let stand_cmd = practice_command([10.0, 20.0, 30.0], -5.0, 15.0, lmb)
+    assert stand_cmd.contains("setpos 10.0 20.0 30.0")
+    assert stand_cmd.contains("setang -5.0 15.0 0")
+    assert stand_cmd.contains("+attack")
+    assert !stand_cmd.contains("+duck")
+    let crouch_cmd = practice_command([10.0, 20.0, 30.0], -5.0, 15.0, both)
+    assert crouch_cmd.contains("+duck")
+    assert crouch_cmd.contains("-duck")
+    assert crouch_cmd.contains("+attack2")
+}
+
+test "free flight semi implicit integration and fuse detonation" {
+    let mesh = empty_vis()
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let params = GrenadeSimParams {
+        gravity: 320.0,
+        substep_dt: 1.0 / 128.0,
+        elasticity: 0.45,
+        throw_speed: 750.0,
+        detonate_time: 1.0,
+        radius: 2.0,
+        max_bounces: 16,
+        surface_friction: 0.85,
+        kind: GrenadeKind.Smoke,
+    }
+    let traj = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [100.0, 0.0, 0.0], params)
+    assert traj.detonated
+    assert !traj.resting
+    assert traj.bounce_count == 0
+    assert traj.bounces.is_empty()
+    assert near(traj.final_time_s, 1.0, 1e-4)
+    assert traj.final_tick == 64
+    assert near(traj.final_pos[0], 100.0, 1e-2)
+    // Semi-implicit Euler over N=128 steps: -g*dt^2*N*(N+1)/2.
+    let dt = 1.0 / 128.0
+    let expected_z = 100.0 - 320.0 * dt * dt * (128.0 * 129.0 * 0.5)
+    assert near(traj.final_pos[2], expected_z, 0.05)
+    // Trajectory points cover the flight at 64 Hz and end on the final state.
+    assert traj.points.len() >= 64
+    assert traj.points[0].tick == 0
+    assert near(traj.points[0].pos[2], 100.0, 1e-4)
+    let last = traj.points[traj.points.len() - 1]
+    assert near(last.pos[0], traj.final_pos[0], 1e-4)
+    assert last.tick == 64
+}
+
+test "integrate step elasticity friction swept radius and free gravity" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(floor_mesh())
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let params = GrenadeSimParams.default()
+    let dt = params.substep_dt
+
+    // Free gravity only.
+    let free = integrate_step(mesh, scene, [0.0, 0.0, 10.0], [100.0, 0.0, 0.0], params, dt)
+    assert !free.bounced
+    assert near(free.pos[0], 100.0 * dt, 1e-3)
+    assert near(free.pos[2], 10.0 - 320.0 * dt * dt, 1e-4)
+    assert near(free.vel[2], -320.0 * dt, 1e-4)
+
+    // Downward collision at the floor: swept sphere stops radius above z=0,
+    // reflects normal velocity at 0.45 and damps tangential by 0.85.
+    let before: [f32; 3] = [100.0, 0.0, -100.0]
+    let bounce = integrate_step(mesh, scene, [0.0, 0.0, 2.1], before, params, dt)
+    assert bounce.bounced
+    assert bounce.hit_ground
+    assert near(bounce.bounce_pos[2], 0.0, 0.02)
+    assert near(bounce.bounce_normal[2], 1.0, 1e-3)
+    assert near(bounce.pos[2], params.radius + 0.05, 1e-3)
+    let vz_before = before[2] - 320.0 * dt
+    assert near(bounce.vel[2], -vz_before * params.elasticity, 1e-2)
+    assert near(bounce.vel[0], before[0] * params.surface_friction, 1e-2)
+    assert near(bounce.speed_after, std.f32.sqrt(bounce.vel[0] * bounce.vel[0]
+        + bounce.vel[1] * bounce.vel[1] + bounce.vel[2] * bounce.vel[2]), 1e-3)
+
+    // Dynamic OBB collision is visible to the swept sphere.
+    let scene2 = bloodhound.dynamic_scene.VisibilityScene.empty()
+    scene2.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(
+        77, [0.0, 0.0, 50.0], [1.0, 100.0, 100.0], bloodhound.dynamic_scene.DynamicKind.Door))
+    let zero_g = GrenadeSimParams {
+        gravity: 0.0,
+        substep_dt: 1.0 / 64.0,
+        elasticity: 0.45,
+        throw_speed: 750.0,
+        detonate_time: 1.0,
+        radius: 2.0,
+        max_bounces: 16,
+        surface_friction: 0.85,
+        kind: GrenadeKind.Smoke,
+    }
+    let wall = integrate_step(empty_vis(), scene2, [-10.0, 0.0, 50.0], [640.0, 0.0, 0.0], zero_g, 1.0 / 64.0)
+    assert wall.bounced
+    assert near(wall.bounce_normal[0], -1.0, 1e-3)
+    assert near(wall.pos[0], -1.0 - 2.05, 1e-3)
+    assert near(wall.vel[0], -640.0 * 0.45, 1e-2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_integration(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    params: GrenadeSimParams,
+) -> [f32; 3] {
+    let pos: [f32; 3] = [0.0, 0.0, 50.0]
+    let vel: [f32; 3] = [100.0, 10.0, 20.0]
+    let dt = params.substep_dt
+    for _ in 0..64 {
+        let r = integrate_step(mesh, scene, pos, vel, params, dt)
+        pos = r.pos
+        vel = r.vel
+    }
+    pos
+}
+
+test "integrate step hot loop allocates nothing" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(floor_mesh())
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    scene.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(
+        77, [100.0, 0.0, 50.0], [1.0, 100.0, 100.0], bloodhound.dynamic_scene.DynamicKind.Door))
+    let params = GrenadeSimParams.default()
+    let end_pos = exercise_integration(mesh, scene, params)
+    assert end_pos[0] > 0.0
+    assert end_pos[2] > 0.0
+}
+
+test "molotov detonates on ground impact and smoke bounces without sinking" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(floor_mesh())
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+
+    let molotov_params = GrenadeSimParams.for_kind(GrenadeKind.Molotov)
+    let mol = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0], molotov_params)
+    assert mol.detonated
+    assert mol.bounce_count == 1
+    assert mol.bounces.len() == 1
+    assert near(mol.bounces[0].normal[2], 1.0, 1e-3)
+    assert near(mol.bounces[0].pos[2], 0.0, 0.02)
+    assert near(mol.final_pos[2], molotov_params.radius + 0.05, 1e-2)
+    assert mol.final_time_s < 1.0
+
+    let smoke_params = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    let smoke = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0], smoke_params)
+    assert smoke.detonated
+    assert smoke.bounces.len() >= 2
+    assert smoke.bounce_count >= 2
+    for i in 0..smoke.bounces.len() {
+        assert near(smoke.bounces[i].normal[2], 1.0, 1e-3)
+        assert near(smoke.bounces[i].pos[2], 0.0, 0.02)
+        assert smoke.bounces[i].speed_after < 300.0
+    }
+    // The sphere center never tunnels below the floor surface.
+    for i in 0..smoke.points.len() {
+        assert smoke.points[i].pos[2] > smoke_params.radius - 0.1
+    }
+    assert smoke.final_pos[2] > smoke_params.radius - 0.1
+}
+
+test "inverse lineup solver converges and replays to target" {
+    let area = make_quad_area(10, 0.0, 0.0, 250.0, 250.0, 0.0)
+    let nav = bloodhound.nav.Nav.from_areas([move area])
+    let mesh = empty_vis()
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let params = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    let mode = ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
+    let stand: [f32; 3] = [125.0, 125.0, 0.0]
+    let eye: [f32; 3] = [stand[0], stand[1], stand[2] + mode.eye_height()]
+
+    // Seed a known trajectory and ask the solver to find angles that land there.
+    let seed_pitch = -24.0
+    let seed_yaw = 0.0
+    let seed_vel = throw_velocity(params, mode, seed_pitch, seed_yaw)
+    let seed_traj = simulate_grenade(mesh, scene, eye, seed_vel, params)
+    assert seed_traj.detonated
+    assert seed_traj.bounce_count == 0
+    let target = seed_traj.final_pos
+
+    let query = InverseLineupQuery.new(target, 32.0, GrenadeKind.Smoke)
+    query.launch_areas.push(10)
+    query.throw_modes.push(mode)
+    query.coarse_step_deg = 8.0
+    query.fine_step_deg = 1.0
+    query.sim_params = params
+    let candidates = provide { std.tasks.PoolTasks } {
+        solve_inverse_lineups(nav, mesh, scene, query)
+    }
+    assert !candidates.is_empty()
+    let c = candidates[0]
+    assert c.area_id == 10
+    assert c.throw_mode == mode
+    assert c.landing_error <= 32.0
+    assert c.landing_error < 2.0
+    assert near(c.stand_pos[0], 125.0, 1e-3)
+    assert near(c.stand_pos[1], 125.0, 1e-3)
+    assert near(c.flight_time_s, seed_traj.final_time_s, 0.05)
+    assert c.bounce_count == 0
+    assert c.practice_cmd.contains("setpos")
+    assert c.practice_cmd.contains("+attack")
+
+    // Replaying the candidate reproduces the reported landing error.
+    let replay_vel = throw_velocity(params, c.throw_mode, c.pitch, c.yaw)
+    let replay = simulate_grenade(mesh, scene, eye, replay_vel, params)
+    let dx = replay.final_pos[0] - target[0]
+    let dy = replay.final_pos[1] - target[1]
+    let dz = replay.final_pos[2] - target[2]
+    let err = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    assert near(err, c.landing_error, 0.5)
+    assert err <= 32.0
+}
+
+test "inverse lineup solver returns empty when unreachable" {
+    let area = make_quad_area(10, 0.0, 0.0, 250.0, 250.0, 0.0)
+    let nav = bloodhound.nav.Nav.from_areas([move area])
+    let mesh = empty_vis()
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let query = InverseLineupQuery.new([100000.0, 100000.0, 0.0], 1.0, GrenadeKind.Smoke)
+    query.launch_areas.push(10)
+    query.throw_modes.push(ThrowMode.new(Stance.Standing, ThrowStrength.Lmb))
+    query.coarse_step_deg = 12.0
+    query.fine_step_deg = 4.0
+    let candidates = provide { std.tasks.PoolTasks } {
+        solve_inverse_lineups(nav, mesh, scene, query)
+    }
+    assert candidates.is_empty()
+}

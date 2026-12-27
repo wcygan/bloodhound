@@ -1,0 +1,766 @@
+namespace bloodhound.grenade_physics
+
+// Swept-sphere CS2 grenade physics and inverse lineup solver.
+//
+// - `integrate_step` is a single 2x1/128s-capable substep: gravity, swept
+//   sphere collision against static BVH4 triangles + dynamic OBBs via
+//   `VisibilityScene` (`raycast_hit`), normal reflection at elasticity 0.45,
+//   tangential friction, and surface contact reporting. Allocation-free.
+// - `simulate_grenade` integrates a full life (fuse / impact detonation /
+//   rolling rest) and records 64 Hz trajectory points and bounce events.
+// - `solve_inverse_lineups` searches candidate launch nav areas and throw
+//   modes with a coarse-to-fine angular sweep using an allocation-free landing
+//   evaluator, parallelized over (area, mode) with `std.tasks.par_map_dynamic`.
+//
+// Zero `unsafe`. Inner integration and solver evaluation allocate nothing.
+
+const PI: f32 = 3.14159265358979323846
+const DEG_TO_RAD: f32 = PI / 180.0
+const TICK_HZ: f32 = 64.0
+const REST_SPEED: f32 = 20.0
+const REST_CONFIRM_STEPS: u64 = 4
+const COLLISION_EPS: f32 = 0.05
+const MAX_SUBSTEPS: u64 = 128 * 60
+const MOLOTOV_GROUND_Z: f32 = 0.5
+const FUSE_EPS: f32 = 1e-5
+
+pub const EYE_HEIGHT_STANDING: f32 = 64.0
+pub const EYE_HEIGHT_CROUCHED: f32 = 46.0
+pub const THROW_SPEED_LMB_SCALE: f32 = 1.0
+pub const THROW_SPEED_RMB_SCALE: f32 = 0.67
+pub const THROW_SPEED_BOTH_SCALE: f32 = 0.83
+
+const COARSE_KEEP: u64 = 3
+
+@derive(Copy, Eq)
+pub enum GrenadeKind {
+    Smoke
+    Flash
+    He
+    Molotov
+}
+
+/// CS2 detonation criteria: Molotov detonates on a ground-facing impact;
+/// smoke/flash/HE detonate on their fuse (all kinds still explode at fuse end).
+pub fn GrenadeKind.detonates_on_impact(kind: GrenadeKind) -> bool {
+    match kind {
+        .Molotov => true
+        .Smoke => false
+        .Flash => false
+        .He => false
+    }
+}
+
+pub fn GrenadeKind.has_fuse(kind: GrenadeKind) -> bool {
+    match kind {
+        .Molotov => true
+        .Smoke => true
+        .Flash => true
+        .He => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Stance {
+    Standing
+    Crouched
+}
+
+@derive(Copy, Eq)
+pub enum ThrowStrength {
+    Lmb
+    Rmb
+    Both
+}
+
+@derive(Copy, Eq)
+pub struct ThrowMode {
+    pub stance: Stance
+    pub strength: ThrowStrength
+}
+
+pub fn ThrowMode.new(stance: Stance, strength: ThrowStrength) -> ThrowMode {
+    ThrowMode { stance, strength }
+}
+
+pub fn ThrowMode.speed_scale(mode: ThrowMode) -> f32 {
+    let base: f32 = match mode.strength {
+        .Lmb => THROW_SPEED_LMB_SCALE
+        .Rmb => THROW_SPEED_RMB_SCALE
+        .Both => THROW_SPEED_BOTH_SCALE
+    }
+    base
+}
+
+pub fn ThrowMode.eye_height(mode: ThrowMode) -> f32 {
+    match mode.stance {
+        .Standing => EYE_HEIGHT_STANDING
+        .Crouched => EYE_HEIGHT_CROUCHED
+    }
+}
+
+pub fn ThrowMode.key(mode: ThrowMode) -> u8 {
+    let s: u8 = match mode.stance {
+        .Standing => 0
+        .Crouched => 3
+    }
+    let t: u8 = match mode.strength {
+        .Lmb => 0
+        .Rmb => 1
+        .Both => 2
+    }
+    s + t
+}
+
+pub fn ThrowMode.as_str(mode: ThrowMode) -> str {
+    match mode.stance {
+        .Standing => match mode.strength {
+            .Lmb => "standing_lmb"
+            .Rmb => "standing_rmb"
+            .Both => "standing_both"
+        }
+        .Crouched => match mode.strength {
+            .Lmb => "crouched_lmb"
+            .Rmb => "crouched_rmb"
+            .Both => "crouched_both"
+        }
+    }
+}
+
+/// Configurable CS2 grenade physics constants.
+@derive(Copy)
+pub struct GrenadeSimParams {
+    pub gravity: f32
+    pub substep_dt: f32
+    pub elasticity: f32
+    pub throw_speed: f32
+    pub detonate_time: f32
+    pub radius: f32
+    pub max_bounces: u32
+    pub surface_friction: f32
+    pub kind: GrenadeKind
+}
+
+pub fn GrenadeSimParams.default() -> GrenadeSimParams {
+    GrenadeSimParams {
+        gravity: 320.0,
+        substep_dt: 1.0 / 128.0,
+        elasticity: 0.45,
+        throw_speed: 750.0,
+        detonate_time: 1.6,
+        radius: 2.0,
+        max_bounces: 16,
+        surface_friction: 0.85,
+        kind: GrenadeKind.Smoke,
+    }
+}
+
+pub fn GrenadeSimParams.for_kind(kind: GrenadeKind) -> GrenadeSimParams {
+    let p = GrenadeSimParams.default()
+    GrenadeSimParams {
+        gravity: p.gravity,
+        substep_dt: p.substep_dt,
+        elasticity: p.elasticity,
+        throw_speed: p.throw_speed,
+        detonate_time: p.detonate_time,
+        radius: p.radius,
+        max_bounces: p.max_bounces,
+        surface_friction: p.surface_friction,
+        kind,
+    }
+}
+
+@derive(Copy)
+pub struct GrenadePoint {
+    pub time_s: f32
+    pub tick: i32
+    pub pos: [f32; 3]
+    pub vel: [f32; 3]
+}
+
+@derive(Copy)
+pub struct GrenadeBounce {
+    pub tick: i32
+    /// Surface contact point.
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub speed_after: f32
+}
+
+pub struct GrenadeTrajectory {
+    pub points: Vec<GrenadePoint>
+    pub bounces: Vec<GrenadeBounce>
+    pub final_pos: [f32; 3]
+    pub final_tick: i32
+    pub final_time_s: f32
+    pub detonated: bool
+    pub resting: bool
+    pub bounce_count: u32
+}
+
+/// Result of one integration substep (`integrate_step`). Zero-allocation.
+@derive(Copy)
+pub struct GrenadeStepResult {
+    pub pos: [f32; 3]
+    pub vel: [f32; 3]
+    pub bounced: bool
+    /// Surface contact point when `bounced`.
+    pub bounce_pos: [f32; 3]
+    pub bounce_normal: [f32; 3]
+    pub speed_after: f32
+    /// True when the bounce normal faces upward (Molotov detonation trigger).
+    pub hit_ground: bool
+}
+
+@inline(always)
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline(always)
+priv fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@inline(always)
+priv fn tick_of(time_s: f32) -> i32 {
+    std.f32.floor(time_s * TICK_HZ).to_i64().to_i32()
+}
+
+/// Advance a grenade sphere by one substep `dt` (typically 1/128 s).
+///
+/// Gravity is applied, then the center is swept in a straight line against the
+/// static mesh + dynamic scene. On contact the sphere stops at the surface
+/// offset by `radius`, the normal velocity is reflected with `elasticity`, and
+/// tangential velocity is scaled by `surface_friction`. Allocation-free.
+pub fn integrate_step(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    pos: [f32; 3],
+    vel: [f32; 3],
+    params: GrenadeSimParams,
+    dt: f32,
+) -> GrenadeStepResult {
+    let v = [vel[0], vel[1], vel[2] - params.gravity * dt]
+    let disp = [v[0] * dt, v[1] * dt, v[2] * dt]
+    let dist = std.f32.sqrt(dot3(disp, disp))
+    let radius = params.radius
+    if dist <= 1e-9 {
+        return GrenadeStepResult {
+            pos,
+            vel: v,
+            bounced: false,
+            bounce_pos: pos,
+            bounce_normal: [0.0, 0.0, 0.0],
+            speed_after: std.f32.sqrt(dot3(v, v)),
+            hit_ground: false,
+        }
+    }
+    let max_dist = dist + radius + COLLISION_EPS
+    if bloodhound.dynamic_scene.raycast_hit(scene, mesh, pos, disp, max_dist) is .Some(hit) {
+        let travel = std.num.max(0.0, hit.t - radius)
+        if travel <= dist + COLLISION_EPS {
+            let n = hit.normal
+            let contact = [hit.point[0] + n[0] * (radius + COLLISION_EPS),
+                           hit.point[1] + n[1] * (radius + COLLISION_EPS),
+                           hit.point[2] + n[2] * (radius + COLLISION_EPS)]
+            let vn = dot3(v, n)
+            let new_vel = if vn < 0.0 {
+                let friction = params.surface_friction
+                let vn_n = [n[0] * vn, n[1] * vn, n[2] * vn]
+                let vt = [(v[0] - vn_n[0]) * friction,
+                          (v[1] - vn_n[1]) * friction,
+                          (v[2] - vn_n[2]) * friction]
+                let bounce_n = -vn * params.elasticity
+                [vt[0] + n[0] * bounce_n,
+                 vt[1] + n[1] * bounce_n,
+                 vt[2] + n[2] * bounce_n]
+            } else {
+                v
+            }
+            let grounded = n[2] > MOLOTOV_GROUND_Z
+            return GrenadeStepResult {
+                pos: contact,
+                vel: new_vel,
+                bounced: true,
+                bounce_pos: hit.point,
+                bounce_normal: n,
+                speed_after: std.f32.sqrt(dot3(new_vel, new_vel)),
+                hit_ground: grounded,
+            }
+        }
+    }
+    let moved = [pos[0] + disp[0], pos[1] + disp[1], pos[2] + disp[2]]
+    GrenadeStepResult {
+        pos: moved,
+        vel: v,
+        bounced: false,
+        bounce_pos: moved,
+        bounce_normal: [0.0, 0.0, 0.0],
+        speed_after: std.f32.sqrt(dot3(v, v)),
+        hit_ground: false,
+    }
+}
+
+/// Integrated single-grenade simulation over `VisibilityScene` + static mesh.
+///
+/// Records 64 Hz trajectory points and bounce events, returning the final
+/// resting or detonation position. Smoke/flash/HE detonate at `detonate_time`;
+/// Molotovs detonate on a ground-facing impact or at fuse end. Resting is
+/// detected after `REST_CONFIRM_STEPS` consecutive low-speed bounces or when
+/// `max_bounces` is reached.
+pub fn simulate_grenade(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    start_pos: [f32; 3],
+    init_vel: [f32; 3],
+    params: GrenadeSimParams,
+) -> GrenadeTrajectory {
+    let dt = if params.substep_dt > 0.0 { params.substep_dt } else { 1.0 / 128.0 }
+    let det_time = if params.detonate_time > 0.0 { params.detonate_time } else { 5.0 }
+    let max_steps = std.num.min(MAX_SUBSTEPS, std.f32.ceil(det_time / dt).to_u64() + 4)
+
+    let points: Vec<GrenadePoint> = Vec.with_capacity((det_time * TICK_HZ).to_u64() + 8)
+    let bounces: Vec<GrenadeBounce> = []
+    points.push(GrenadePoint { time_s: 0.0, tick: 0, pos: start_pos, vel: init_vel })
+
+    let pos = start_pos
+    let vel = init_vel
+    let time_s: f32 = 0.0
+    let last_tick: i32 = 0
+    let bounce_count: u32 = 0
+    let rest_streak: u64 = 0
+    let resting = false
+    let detonated = false
+
+    let step: u64 = 0
+    while step < max_steps {
+        if resting || detonated { break }
+        let r = integrate_step(mesh, scene, pos, vel, params, dt)
+        pos = r.pos
+        vel = r.vel
+        time_s = time_s + dt
+        let tick = tick_of(time_s)
+
+        if r.bounced {
+            bounce_count += 1
+            bounces.push(GrenadeBounce {
+                tick,
+                pos: r.bounce_pos,
+                normal: r.bounce_normal,
+                speed_after: r.speed_after,
+            })
+            if params.kind.detonates_on_impact() && r.hit_ground {
+                detonated = true
+            }
+            if r.speed_after < REST_SPEED {
+                rest_streak += 1
+                if rest_streak >= REST_CONFIRM_STEPS {
+                    resting = true
+                }
+            } else {
+                rest_streak = 0
+            }
+            if bounce_count >= params.max_bounces {
+                resting = true
+            }
+        } else {
+            rest_streak = 0
+        }
+
+        if !detonated && params.kind.has_fuse() && time_s >= det_time - FUSE_EPS {
+            detonated = true
+        }
+        if !resting && !detonated && tick > last_tick {
+            points.push(GrenadePoint { time_s, tick, pos, vel })
+            last_tick = tick
+        }
+        step += 1
+    }
+
+    let final_tick = tick_of(time_s)
+    points.push(GrenadePoint { time_s, tick: final_tick, pos, vel })
+    GrenadeTrajectory {
+        points: move points,
+        bounces: move bounces,
+        final_pos: pos,
+        final_tick,
+        final_time_s: time_s,
+        detonated,
+        resting,
+        bounce_count,
+    }
+}
+
+// ── Inverse lineup solver ──
+
+pub struct InverseLineupQuery {
+    pub target_pos: [f32; 3]
+    pub target_radius: f32
+    pub kind: GrenadeKind
+    pub launch_areas: Vec<u32>
+    pub throw_modes: Vec<ThrowMode>
+    pub sim_params: GrenadeSimParams
+    pub coarse_step_deg: f32
+    pub fine_step_deg: f32
+    pub pitch_min_deg: f32
+    pub pitch_max_deg: f32
+    pub max_candidates: u64
+}
+
+pub fn InverseLineupQuery.new(target_pos: [f32; 3], target_radius: f32, kind: GrenadeKind) -> InverseLineupQuery {
+    InverseLineupQuery {
+        target_pos,
+        target_radius,
+        kind,
+        launch_areas: [],
+        throw_modes: [],
+        sim_params: GrenadeSimParams.for_kind(kind),
+        coarse_step_deg: 12.0,
+        fine_step_deg: 2.0,
+        pitch_min_deg: -75.0,
+        pitch_max_deg: 45.0,
+        max_candidates: 64,
+    }
+}
+
+pub struct LineupCandidate {
+    pub area_id: u32
+    pub stand_pos: [f32; 3]
+    pub pitch: f32
+    pub yaw: f32
+    pub throw_mode: ThrowMode
+    pub landing_error: f32
+    pub flight_time_s: f32
+    pub bounce_count: u32
+    pub practice_cmd: str
+}
+
+@derive(Copy)
+priv struct LandingEval {
+    error: f32
+    flight_time_s: f32
+    bounce_count: u32
+}
+
+@derive(Copy)
+priv struct Seeds {
+    err: [f32; 3]
+    pitch: [f32; 3]
+    yaw: [f32; 3]
+}
+
+priv fn seeds_empty() -> Seeds {
+    Seeds {
+        err: [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY],
+        pitch: [0.0, 0.0, 0.0],
+        yaw: [0.0, 0.0, 0.0],
+    }
+}
+
+priv fn seeds_insert(s: Seeds, err: f32, pitch: f32, yaw: f32) -> Seeds {
+    if err >= s.err[2] { return s }
+    if err < s.err[0] {
+        return Seeds {
+            err: [err, s.err[0], s.err[1]],
+            pitch: [pitch, s.pitch[0], s.pitch[1]],
+            yaw: [yaw, s.yaw[0], s.yaw[1]],
+        }
+    }
+    if err < s.err[1] {
+        return Seeds {
+            err: [s.err[0], err, s.err[1]],
+            pitch: [s.pitch[0], pitch, s.pitch[1]],
+            yaw: [s.yaw[0], yaw, s.yaw[1]],
+        }
+    }
+    Seeds {
+        err: [s.err[0], s.err[1], err],
+        pitch: [s.pitch[0], s.pitch[1], pitch],
+        yaw: [s.yaw[0], s.yaw[1], yaw],
+    }
+}
+
+priv fn wrap_yaw(y: f32) -> f32 {
+    y - 360.0 * std.f32.floor(y / 360.0)
+}
+
+/// Throw direction from CS2 style `[pitch, yaw]` degrees. Positive pitch looks
+/// down (`setang` convention), yaw 0 points +X.
+pub fn throw_direction(pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
+    let (sp64, cp64) = std.f64.sin_cos((pitch_deg * DEG_TO_RAD).to_f64())
+    let (sy64, cy64) = std.f64.sin_cos((yaw_deg * DEG_TO_RAD).to_f64())
+    let cp = cp64.to_f32()
+    let sp = sp64.to_f32()
+    let cy = cy64.to_f32()
+    let sy = sy64.to_f32()
+    [cp * cy, cp * sy, -sp]
+}
+
+pub fn throw_velocity(params: GrenadeSimParams, mode: ThrowMode, pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
+    let d = throw_direction(pitch_deg, yaw_deg)
+    let speed = params.throw_speed * mode.speed_scale()
+    [d[0] * speed, d[1] * speed, d[2] * speed]
+}
+
+pub fn practice_command(
+    stand_pos: [f32; 3],
+    pitch: f32,
+    yaw: f32,
+    mode: ThrowMode,
+) -> str {
+    let btn: str = match mode.strength {
+        .Lmb => "+attack; -attack"
+        .Rmb => "+attack2; -attack2"
+        .Both => "+attack; +attack2; -attack; -attack2"
+    }
+    let duck: str = match mode.stance {
+        .Standing => ""
+        .Crouched => "+duck; "
+    }
+    let unduck: str = match mode.stance {
+        .Standing => ""
+        .Crouched => "; -duck"
+    }
+    "setpos ${stand_pos[0]} ${stand_pos[1]} ${stand_pos[2]}; setang ${pitch} ${yaw} 0; ${duck}${btn}${unduck}"
+}
+
+// Allocation-free landing evaluation used by the angular search. Mirrors the
+// stopping criteria of `simulate_grenade` so reported errors match a full
+// trajectory replay.
+priv fn evaluate_landing(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    start_pos: [f32; 3],
+    init_vel: [f32; 3],
+    params: GrenadeSimParams,
+    target_pos: [f32; 3],
+) -> LandingEval {
+    let dt = if params.substep_dt > 0.0 { params.substep_dt } else { 1.0 / 128.0 }
+    let det_time = if params.detonate_time > 0.0 { params.detonate_time } else { 5.0 }
+    let max_steps = std.num.min(MAX_SUBSTEPS, std.f32.ceil(det_time / dt).to_u64() + 4)
+    let pos = start_pos
+    let vel = init_vel
+    let time_s: f32 = 0.0
+    let bounce_count: u32 = 0
+    let rest_streak: u64 = 0
+    let resting = false
+    let detonated = false
+    let step: u64 = 0
+    while step < max_steps {
+        if resting || detonated { break }
+        let r = integrate_step(mesh, scene, pos, vel, params, dt)
+        pos = r.pos
+        vel = r.vel
+        time_s = time_s + dt
+        if r.bounced {
+            bounce_count += 1
+            if params.kind.detonates_on_impact() && r.hit_ground {
+                detonated = true
+            }
+            if r.speed_after < REST_SPEED {
+                rest_streak += 1
+                if rest_streak >= REST_CONFIRM_STEPS {
+                    resting = true
+                }
+            } else {
+                rest_streak = 0
+            }
+            if bounce_count >= params.max_bounces {
+                resting = true
+            }
+        } else {
+            rest_streak = 0
+        }
+        if !detonated && params.kind.has_fuse() && time_s >= det_time - FUSE_EPS {
+            detonated = true
+        }
+        step += 1
+    }
+    LandingEval {
+        error: dist3(pos, target_pos),
+        flight_time_s: time_s,
+        bounce_count,
+    }
+}
+
+@derive(Copy)
+priv struct SeedTask {
+    area_idx: u64
+    area_id: u32
+    mode_idx: u64
+}
+
+priv fn solve_seed_task(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    query: InverseLineupQuery,
+    modes: [ThrowMode],
+    task: SeedTask,
+) -> Vec<LineupCandidate> {
+    let out: Vec<LineupCandidate> = []
+    if task.mode_idx >= modes.len() { return out }
+    let mode = modes[task.mode_idx]
+    let area = nav.areas[task.area_idx]
+    let stand_pos = area.centroid
+    let eye = [stand_pos[0], stand_pos[1], stand_pos[2] + mode.eye_height()]
+    let params = query.sim_params
+    let coarse = std.num.max(1.0, query.coarse_step_deg)
+    let fine = std.num.max(0.25, query.fine_step_deg)
+    let p_min = query.pitch_min_deg
+    let p_max = std.num.max(p_min, query.pitch_max_deg)
+
+    let n_yaw = std.num.max(1u64, std.f32.ceil(360.0 / coarse).to_u64())
+    let yaw_step = 360.0 / n_yaw.to_f32()
+    let n_pitch = std.num.max(1u64, std.f32.floor((p_max - p_min) / coarse).to_u64() + 1)
+
+    let seeds = seeds_empty()
+    let pi: u64 = 0
+    while pi < n_pitch {
+        let pitch = p_min + pi.to_f32() * coarse
+        let yi: u64 = 0
+        while yi < n_yaw {
+            let yaw = yi.to_f32() * yaw_step
+            let vel = throw_velocity(params, mode, pitch, yaw)
+            let ev = evaluate_landing(mesh, scene, eye, vel, params, query.target_pos)
+            seeds = seeds_insert(seeds, ev.error, pitch, yaw)
+            yi += 1
+        }
+        pi += 1
+    }
+
+    let best_err = query.target_radius + 1.0
+    let best_pitch: f32 = 0.0
+    let best_yaw: f32 = 0.0
+    let best_valid = false
+    let n_fine = std.num.max(1i64, std.f32.ceil(coarse / fine).to_i64())
+
+    for si in 0..COARSE_KEEP {
+        if seeds.err[si] == std.f32.INFINITY { continue }
+        let seed_pitch = seeds.pitch[si]
+        let seed_yaw = seeds.yaw[si]
+        let kp: i64 = 0
+        while kp <= 2 * n_fine {
+            let dp = (kp - n_fine).to_f32() * fine
+            let pitch_c = seed_pitch + dp
+            let pitch = if pitch_c < p_min { p_min } else if pitch_c > p_max { p_max } else { pitch_c }
+            let ky: i64 = 0
+            while ky <= 2 * n_fine {
+                let dy = (ky - n_fine).to_f32() * fine
+                let yaw_raw = seed_yaw + dy
+                let vel = throw_velocity(params, mode, pitch, yaw_raw)
+                let ev = evaluate_landing(mesh, scene, eye, vel, params, query.target_pos)
+                if ev.error <= query.target_radius && (!best_valid || ev.error < best_err) {
+                    best_valid = true
+                    best_err = ev.error
+                    best_pitch = pitch
+                    best_yaw = wrap_yaw(yaw_raw)
+                }
+                ky += 1
+            }
+            kp += 1
+        }
+    }
+
+    if !best_valid { return out }
+    let final_vel = throw_velocity(params, mode, best_pitch, best_yaw)
+    let final_ev = evaluate_landing(mesh, scene, eye, final_vel, params, query.target_pos)
+    let cmd = practice_command(stand_pos, best_pitch, best_yaw, mode)
+    out.push(LineupCandidate {
+        area_id: task.area_id,
+        stand_pos,
+        pitch: best_pitch,
+        yaw: best_yaw,
+        throw_mode: mode,
+        landing_error: best_err,
+        flight_time_s: final_ev.flight_time_s,
+        bounce_count: final_ev.bounce_count,
+        practice_cmd: cmd,
+    })
+    out
+}
+
+priv fn candidate_less(a: LineupCandidate, b: LineupCandidate) -> Ordering {
+    if a.landing_error < b.landing_error { Ordering.Less }
+    else if a.landing_error > b.landing_error { Ordering.Greater }
+    else if a.area_id < b.area_id { Ordering.Less }
+    else if a.area_id > b.area_id { Ordering.Greater }
+    else {
+        let ka = a.throw_mode.key()
+        let kb = b.throw_mode.key()
+        if ka < kb { Ordering.Less }
+        else if ka > kb { Ordering.Greater }
+        else if a.yaw < b.yaw { Ordering.Less }
+        else if a.yaw > b.yaw { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+/// Coarse-to-fine inverse lineup solver across candidate launch areas and throw
+/// modes. Returns valid candidates within `query.target_radius`, sorted by
+/// landing error. Parallel over `(launch area, throw mode)` tasks.
+pub fn solve_inverse_lineups(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    query: InverseLineupQuery,
+) -> Vec<LineupCandidate> needs { std.tasks.Tasks } {
+    let area_ids: Vec<u32> = Vec.with_capacity(
+        if query.launch_areas.is_empty() { nav.areas.len() } else { query.launch_areas.len() },
+    )
+    if query.launch_areas.is_empty() {
+        for i in 0..nav.areas.len() {
+            area_ids.push(nav.areas[i].area_id)
+        }
+    } else {
+        area_ids.append_copy(query.launch_areas)
+    }
+
+    let default_modes: Vec<ThrowMode> = [
+        ThrowMode.new(Stance.Standing, ThrowStrength.Lmb),
+        ThrowMode.new(Stance.Standing, ThrowStrength.Rmb),
+        ThrowMode.new(Stance.Standing, ThrowStrength.Both),
+        ThrowMode.new(Stance.Crouched, ThrowStrength.Lmb),
+        ThrowMode.new(Stance.Crouched, ThrowStrength.Rmb),
+        ThrowMode.new(Stance.Crouched, ThrowStrength.Both),
+    ]
+    let modes: Vec<ThrowMode> = if query.throw_modes.is_empty() {
+        move default_modes
+    } else {
+        let out: Vec<ThrowMode> = Vec.with_capacity(query.throw_modes.len())
+        out.append_copy(query.throw_modes)
+        out
+    }
+
+    let tasks: Vec<SeedTask> = Vec.with_capacity(area_ids.len() * modes.len())
+    for i in 0..area_ids.len() {
+        let aid = area_ids[i]
+        if nav.area_idx(aid) is .Some(dense) {
+            for mi in 0..modes.len() {
+                tasks.push(SeedTask { area_idx: dense.to_u64(), area_id: aid, mode_idx: mi })
+            }
+        }
+    }
+    if tasks.is_empty() { return [] }
+
+    let mode_view = modes.view_of()
+    let rows = std.tasks.par_map_dynamic(tasks.view_of(), 1, { task =>
+        solve_seed_task(nav, mesh, scene, query, mode_view, task)
+    })
+
+    let out: Vec<LineupCandidate> = []
+    for row in move rows {
+        for c in move row {
+            out.push(move c)
+        }
+    }
+    out.sort_by { a, b => candidate_less(a, b) }
+    if query.max_candidates > 0 && out.len() > query.max_candidates {
+        out.truncate(query.max_candidates)
+    }
+    out
+}
