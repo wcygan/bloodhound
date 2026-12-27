@@ -592,3 +592,133 @@ test "extended Layer-1 and Layer-2 tables round-trip in Arrow IPC, CSV, TSV, and
     assert(!encode_lineup_impact_tsv(li.view_of(), true).is_empty())
     assert(!encode_lineup_impact_jsonl(li.view_of()).is_empty())
 }
+
+priv fn ext_schema_for(d: ExtDataset) -> arrow.Schema {
+    match d {
+        .ShotContexts => shot_contexts_schema()
+        .GrenadeThrows => grenade_throws_schema()
+        .RoundTriggers => round_triggers_schema()
+        .Mechanics => mechanics_schema()
+        .Engagements => engagements_schema()
+        .TickSpatial => tick_spatial_schema()
+        .LineupImpact => lineup_impact_schema()
+    }
+}
+
+test "extended dispatch helpers cover every ExtDataset without changing all_datasets" {
+    let all15 = all_datasets()
+    assert all15.len() == 15 && all15[14] is .Snapshots
+    let ext = all_ext_datasets()
+    assert ext.len() == 7
+    for i in 0u64..7u64 {
+        assert ExtDataset.from_name(ext[i].name()) == .Some(ext[i])
+    }
+    assert ExtDataset.from_name("rounds").is_none()
+
+    let places: Vec<str> = ["Spawn", "A Site"]
+    let sc: Vec<bloodhound.datasets.ShotContext> = [bloodhound.datasets.ShotContext {
+        tick: 1200, round_num: 2, steamid: .Some(76561198000000001u64),
+        side: .Some("terrorist"), weapon: "ak47",
+        x: .Some(10.0), y: .Some(20.0), z: .Some(64.0),
+        pitch: -1.5, yaw: 45.0, inaccuracy: .Some(0.006), stance_bits: 0,
+        speed_curve_xy: [215.0, 120.0, 40.0, 20.0, 10.0, 0.0],
+        vx: 30.0, vy: 26.0, vz: 0.0,
+        aim_delta_6t_deg: 2.5, aim_delta_16t_deg: 8.0,
+        has_subtick: false, click_when: .None, m1_hold_ms: .None,
+        last_move_release_btn: .None, last_move_release_dt_ms: .None,
+        last_move_press_btn: .None, last_move_press_dt_ms: .None,
+        subtick_pitch: .None, subtick_yaw: .None, subtick_aim_vel_deg_s: .None,
+    }]
+    let gt: Vec<bloodhound.datasets.GrenadeThrow> = [bloodhound.datasets.GrenadeThrow {
+        entity_id: 42, entity_serial: 7u32, round_num: 2,
+        throw_tick: 1500, detonate_tick: .Some(1660), expire_tick: .None,
+        thrower_steamid: .Some(76561198000000001u64), thrower_name: .Some("alice"), thrower_side: .Some("terrorist"),
+        grenade_type: "smokegrenade",
+        throw_x: 1.0, throw_y: 2.0, throw_z: 3.0, pitch: -10.0, yaw: 90.0,
+        throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 100.0, init_vy: 200.0, init_vz: 300.0,
+        release_button: "left", throw_type: "jumpthrow", practice_cmd: "setpos 1 2 3",
+        landing_x: 100.0, landing_y: 200.0, landing_z: 64.0, bounces: 1,
+        release_place_idx: 0u16, landing_place_idx: 1u16,
+        fire_cells: [[10.0, 20.0, 30.0]],
+        subtick_when: .None, jump_to_release_ms: .None, click_buttons: 1u32,
+    }]
+    let rt: Vec<bloodhound.datasets.RoundTrigger> = [bloodhound.datasets.RoundTrigger {
+        tick: 1800, round_num: 2, kind: "info_cue", cue_kind: "footstep",
+        steamid: .Some(76561198000000002u64), name: .Some("bob"), side: .Some("counter-terrorist"),
+        x: 50.0, y: 60.0, z: 70.0, from_place_idx: 0u16, place_idx: 1u16,
+        nearest_enemy_dist: 420.0, enemy_heard_count: 2,
+    }]
+    let mech = bloodhound.mechanics.analyze_shots(sc.view_of())
+    let eng: Vec<bloodhound.engagements.Engagement> = [bloodhound.engagements.Engagement {
+        engagement_id: 1u64, round_num: 2, start_tick: 1200, end_tick: 1220, los_ticks: 20,
+        outcome: "a_kill", winner_steamid: .Some(1u64),
+        a_steamid: 1u64, a_side: "terrorist", a_weapon: "ak47",
+        a_first_spotted_tick: .Some(1200), a_first_shot_tick: .Some(1210), a_first_hit_tick: .Some(1212),
+        a_ttfs_ms: .Some(156.25), a_ttd_ms: .Some(187.5),
+        a_aim_error_spotted_deg: .Some(4.0), a_aim_error_shot_deg: .Some(1.0), a_aim_error_post2_deg: .Some(0.8),
+        a_settle_to_click_ticks: .Some(3), a_v_perp: .Some(120.0), a_v_parallel: .Some(10.0), a_peek_angle_deg: .Some(85.0),
+        a_walking: false, a_crouched: false, a_scoped: false, a_corner_distance_ratio: .Some(0.6), a_weak_peek_bits: 0u8,
+        b_steamid: 2u64, b_side: "counter-terrorist", b_weapon: "m4a1_silencer",
+        b_first_spotted_tick: .Some(1200), b_first_shot_tick: .None, b_first_hit_tick: .None,
+        b_ttfs_ms: .None, b_ttd_ms: .None,
+        b_aim_error_spotted_deg: .Some(6.0), b_aim_error_shot_deg: .None, b_aim_error_post2_deg: .None,
+        b_settle_to_click_ticks: .None, b_v_perp: .Some(0.0), b_v_parallel: .Some(0.0), b_peek_angle_deg: .None,
+        b_walking: false, b_crouched: false, b_scoped: false, b_corner_distance_ratio: .Some(0.4), b_weak_peek_bits: 0u8,
+        through_smoke: false, wallbang: false, a_flashed: false, b_flashed: false, crossfire_count_on_loser: 1u8,
+    }]
+    let ts: Vec<bloodhound.spatial_eval.TickSpatialSummary> = [bloodhound.spatial_eval.TickSpatialSummary {
+        tick: 1200, round_num: 2, ct_alive: 5u32, t_alive: 5u32, active_smokes: 1u32, active_fires: 0u32,
+        raycast_ct_frac: 0.5, raycast_t_frac: 0.4, raycast_contested_frac: 0.1, raycast_net_control: 0.1,
+        vision_ct_frac: 0.4, vision_t_frac: 0.4, vision_contested_frac: 0.2, vision_net_control: 0.0,
+        reach_ct_frac: 0.5, reach_t_frac: 0.5, reach_contested_frac: 0.0, reach_net_control: 0.0,
+        t_min_travel_a_sec: .None, t_min_travel_b_sec: .None,
+        ct_min_travel_a_sec: .None, ct_min_travel_b_sec: .None,
+        t_max_lurk_isolation_u: .None, bomb_planted: false, bomb_remaining_sec: .None, ct_best_retake_margin_sec: .None,
+    }]
+    let li: Vec<bloodhound.spatial_eval.LineupImpact> = [bloodhound.spatial_eval.LineupImpact {
+        eval_tick: 1660, is_smoke: true,
+        base_net_control: 0.1, with_net_control: -0.05, delta_net_control: -0.15,
+        base_ct_fraction: 0.5, with_ct_fraction: 0.4, base_t_fraction: 0.4, with_t_fraction: 0.45,
+        sightlines_cut: 12u32, release_nav_area: .None, landing_nav_area: .None,
+    }]
+    let rows = ExtRows {
+        shot_contexts: sc.view_of(),
+        place_names: places.view_of(),
+        grenade_throws: gt.view_of(),
+        round_triggers: rt.view_of(),
+        mechanics: mech.view_of(),
+        engagements: eng.view_of(),
+        tick_spatial: ts.view_of(),
+        lineup_impact: li.view_of(),
+    }
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+    for i in 0u64..7u64 {
+        let d = ext[i]
+        let .Ok(ipc) = try encode_ext_dataset_ipc(d, rows, opts) else { assert(false); return }
+        let .Ok((schema, batches)) = try arrow.read_file(ipc.view_of()) else { assert(false); return }
+        assert(schema == ext_schema_for(d))
+        assert(batches.len() == 1u64 && batches[0u64].num_rows() == 1u64)
+        assert(!encode_ext_dataset_csv(d, rows, true).is_empty())
+        assert(!encode_ext_dataset_tsv(d, rows, true).is_empty())
+        assert(!encode_ext_dataset_jsonl(d, rows).is_empty())
+    }
+
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bh_ext_dispatch_") else { assert(false); return }
+        let base = tmp.path()
+        let formats: [ExportFormat; 4] = [.Arrow, .Csv, .Tsv, .Jsonl]
+        for fi in 0u64..4u64 {
+            let fmt = formats[fi]
+            let out_dir = std.path.join(base, fmt.extension())
+            for d in all_ext_datasets() {
+                let res = try write_ext_dataset(out_dir, d, rows, fmt, opts, true)
+                assert(res.is_ok())
+                let p = std.path.join(out_dir, "${d.name()}.${fmt.extension()}")
+                let .Ok(ex) = try std.sys.Fs.exists(p) else { assert(false); return }
+                assert(ex)
+            }
+        }
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}
