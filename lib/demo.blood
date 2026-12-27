@@ -4542,6 +4542,72 @@ priv fn extract_c4_timer_from_set_convar(payload: [u8]) -> Option<f32> {
     found
 }
 
+// The index stores the cumulative table state after each nonempty
+// keyframe. Borrow it until a message changes this segment's own history.
+priv struct SegmentTables {
+    base: view bloodhound.string_table.StringTables
+    next: u64
+    local: bloodhound.string_table.StringTables
+    detached: bool
+}
+
+priv fn segment_tables(prep: PreparedDemo, seg: SegmentPlan) -> SegmentTables {
+    let snapshots = prep.kf_tables_pre.view_of()
+    let next = 0u64
+    if !seg.is_first {
+        // A pre-tick prefix can contain updates before the starting keyframe.
+        while next < snapshots.len() && snapshots[next].0 < seg.kf_offset { next += 1 }
+    }
+    let base: view bloodhound.string_table.StringTables = if next == 0 {
+        prep.signon_tables
+    } else {
+        snapshots[next - 1].1
+    }
+    SegmentTables { base, next, local: bloodhound.string_table.StringTables.new(), detached: false }
+}
+
+@inline(always)
+priv fn active_tables(t: SegmentTables) -> view bloodhound.string_table.StringTables {
+    if t.detached { t.local } else { t.base }
+}
+
+priv fn SegmentTables.detach(mut t: SegmentTables) {
+    if !t.detached {
+        t.local = t.base.to_owned()
+        t.detached = true
+    }
+}
+
+@inline(never)
+priv fn apply_segment_snapshot(
+    mut t: SegmentTables, prep: PreparedDemo, offset: u64, body: [u8],
+) fails { bloodhound.error.Error } {
+    // A snapshot is an overlay. Reuse the prepared result only when both
+    // the preceding state and the next overlay match the index exactly.
+    let i = t.next
+    if !t.detached && i < prep.kf_tables_pre.len() && prep.kf_tables_pre[i].0 == offset
+        && i < prep.kf_string_tables.len() && prep.kf_string_tables[i].0 == offset
+        && std.bytes.eq(prep.kf_string_tables[i].1.view_of(), body) {
+        t.base = prep.kf_tables_pre[i].1
+        t.next += 1
+        return
+    }
+    t.detach()
+    t.local.apply_full_tables(body)?
+}
+
+@inline(never)
+priv fn apply_segment_table_message(
+    mut t: SegmentTables, mt: u32, payload: [u8],
+) fails { bloodhound.error.Error } {
+    t.detach()
+    if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
+        t.local.handle_create(payload)?
+    } else {
+        t.local.handle_update(payload)?
+    }
+}
+
 pub fn decode_segment_worker(
     data: [u8],
     seg: SegmentPlan,
@@ -4556,21 +4622,7 @@ pub fn decode_segment_worker(
     snap_reserve: u64,
     last_tick: i32,
 ) -> SegmentOut fails { bloodhound.error.Error } {
-    // Start from the last table snapshot strictly before this keyframe.
-    let tables = if seg.is_first {
-        prep.signon_tables.clone()
-    } else {
-        let ktp = prep.kf_tables_pre.view_of()
-        let found: i64 = -1
-        for ki in 0..ktp.len() {
-            if ktp[ki].0 < seg.kf_offset {
-                found = ki.to_i64()
-            } else {
-                break
-            }
-        }
-        if found >= 0 { ktp[found.to_u64()].1.clone() } else { prep.signon_tables.clone() }
-    }
+    let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
     let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
@@ -4734,7 +4786,7 @@ pub fn decode_segment_worker(
             passed_kf = true
             let fp = bloodhound.wire.decode_full_packet(body)?
             if !fp.string_tables.is_empty() {
-                tables.apply_full_tables(fp.string_tables)?
+                apply_segment_snapshot(mut tables, prep, abs_off, fp.string_tables)?
             }
             fp.packet_data
         } else {
@@ -4763,13 +4815,11 @@ pub fn decode_segment_worker(
 
             if mt == bloodhound.wire.SVC_PACKET_ENTITIES {
                 let pe = bloodhound.wire.decode_packet_entities(payload)?
-                st.world.apply_segment_packet(pe, mut decoder, tables)?
+                st.world.apply_segment_packet(pe, mut decoder, active_tables(tables))?
             } else if st.want_subtick && mt == bloodhound.wire.SVC_USER_COMMANDS {
                 let _ = st.subtick.ingest(payload, cur_tick)
-            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
-                tables.handle_create(payload)?
-            } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
-                tables.handle_update(payload)?
+            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE || mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
+                apply_segment_table_message(mut tables, mt, payload)?
             } else if mt == bloodhound.wire.SVC_SERVER_INFO {
                 if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
                     st.world.tick_interval = ti
@@ -7238,21 +7288,7 @@ pub fn decode_segment_worker_profiled(
     let bytes_before = std.perf.heap_bytes()
     let decompressed_bytes: u64 = 0
     let ent_counters = bloodhound.entity.EntityDecodeCounters.zero()
-    // Start from the last table snapshot strictly before this keyframe.
-    let tables = if seg.is_first {
-        prep.signon_tables.clone()
-    } else {
-        let ktp = prep.kf_tables_pre.view_of()
-        let found: i64 = -1
-        for ki in 0..ktp.len() {
-            if ktp[ki].0 < seg.kf_offset {
-                found = ki.to_i64()
-            } else {
-                break
-            }
-        }
-        if found >= 0 { ktp[found.to_u64()].1.clone() } else { prep.signon_tables.clone() }
-    }
+    let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
     let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
@@ -7417,7 +7453,7 @@ pub fn decode_segment_worker_profiled(
             passed_kf = true
             let fp = bloodhound.wire.decode_full_packet(body)?
             if !fp.string_tables.is_empty() {
-                tables.apply_full_tables(fp.string_tables)?
+                apply_segment_snapshot(mut tables, prep, abs_off, fp.string_tables)?
             }
             fp.packet_data
         } else {
@@ -7446,13 +7482,11 @@ pub fn decode_segment_worker_profiled(
 
             if mt == bloodhound.wire.SVC_PACKET_ENTITIES {
                 let pe = bloodhound.wire.decode_packet_entities(payload)?
-                st.world.apply_segment_packet_profiled(pe, mut decoder, tables, mut ent_counters)?
+                st.world.apply_segment_packet_profiled(pe, mut decoder, active_tables(tables), mut ent_counters)?
             } else if st.want_subtick && mt == bloodhound.wire.SVC_USER_COMMANDS {
                 let _ = st.subtick.ingest(payload, cur_tick)
-            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
-                tables.handle_create(payload)?
-            } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
-                tables.handle_update(payload)?
+            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE || mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
+                apply_segment_table_message(mut tables, mt, payload)?
             } else if mt == bloodhound.wire.SVC_SERVER_INFO {
                 if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
                     st.world.tick_interval = ti

@@ -499,6 +499,57 @@ test "compact economy matches full snapshots with side changes and missing ident
     assert b[4].equipment_value == 4503 && b[4].n_players == 3
 }
 
+@budget(max_heap_allocs: 0)
+priv fn check_borrowed_tables(prep: PreparedDemo, seg: SegmentPlan) fails { bloodhound.error.Error } {
+    let tables = segment_tables(prep, seg)
+    assert active_tables(tables).baseline_rev == 1
+    apply_segment_snapshot(mut tables, prep, seg.kf_offset, prep.kf_string_tables[1].1.view_of())?
+    assert active_tables(tables).baseline_rev == 2 && !tables.detached
+    let .Some(b) = active_tables(tables).baseline_for(7) else { assert false; return }
+    assert b.len() == 1 && b[0] == 66
+}
+
+test "segment tables borrow only consecutive unchanged keyframe overlays" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        // Two CDemoStringTables updates to the same baseline.
+        let a: [u8; 28] = b"\x0a\x1a\x0a\x10instancebaseline\x12\x06\x0a\x017\x12\x01A"
+        let b: [u8; 28] = b"\x0a\x1a\x0a\x10instancebaseline\x12\x06\x0a\x017\x12\x01B"
+        let state = prep.signon_tables.clone()
+        state.apply_full_tables(a)?
+        prep.kf_string_tables.push((100, a[0..].to_vec()))
+        prep.kf_tables_pre.push((100, state.clone()))
+        state.apply_full_tables(b)?
+        prep.kf_string_tables.push((200, b[0..].to_vec()))
+        prep.kf_tables_pre.push((200, move state))
+
+        let seg = SegmentPlan {
+            seg_idx: 2, is_first: false, pre_tick_offset: 190,
+            kf_offset: 200, kf_tick: 10, end_offset: 300,
+        }
+        check_borrowed_tables(prep, seg)?
+
+        // A table created in the pre-tick prefix must survive the overlay.
+        let changed = segment_tables(prep, seg)
+        apply_segment_table_message(mut changed, bloodhound.wire.SVC_CREATE_STRING_TABLE, b"\x0a\x01x")?
+        apply_segment_snapshot(mut changed, prep, 200, b)?
+        assert changed.detached && active_tables(changed).tables.len() == 2
+        assert active_tables(changed).tables[1].name == "x"
+        assert prep.kf_tables_pre[0].1.tables.len() == 1 && prep.kf_tables_pre[1].1.tables.len() == 1
+        assert prep.kf_tables_pre[0].1.baselines[7][0] == 65
+
+        // The same offset with different bytes must take the ordinary parser.
+        let other = segment_tables(prep, seg)
+        apply_segment_snapshot(mut other, prep, 200, a)?
+        assert other.detached && active_tables(other).baselines[7][0] == 65
+        let bad = segment_tables(prep, seg)
+        assert (try apply_segment_snapshot(mut bad, prep, 200, b"\x0a\xff")).is_err()
+        check_borrowed_tables(prep, seg)?
+    }
+}
+
 priv fn test_segments() -> Vec<SegmentPlan> {
     let plan: Vec<SegmentPlan> = []
     for i in 0..4 {
