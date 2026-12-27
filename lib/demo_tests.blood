@@ -1535,3 +1535,110 @@ test "upstream MatchData gaps: c4_timer_seconds, defuse_events, spatial PingEven
     assert gps[2].ticks_at_zero_vel == 1 && gps[3].ticks_at_zero_vel == 2
     assert gps[1].last_hit_normal[0] < -0.5 && gps[1].last_hit_normal[2] > 0.3
 }
+
+priv fn smoke_test_throw(slot: i32, serial: u32, tick: i32) -> bloodhound.datasets.GrenadeThrow {
+    bloodhound.datasets.GrenadeThrow {
+        entity_id: slot, entity_serial: serial, round_num: 0, throw_tick: tick,
+        detonate_tick: .None, expire_tick: .None,
+        thrower_steamid: .None, thrower_name: .None, thrower_side: .None,
+        grenade_type: "smoke", throw_x: 0.0, throw_y: 0.0, throw_z: 0.0,
+        pitch: 0.0, yaw: 0.0, throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 0.0, init_vy: 0.0, init_vz: 0.0, release_button: "", throw_type: "",
+        practice_cmd: "", landing_x: 5.0, landing_y: 0.0, landing_z: 0.0, bounces: 0,
+        release_place_idx: 0xFFFF, landing_place_idx: 0xFFFF, fire_cells: [],
+        subtick_when: .None, jump_to_release_ms: .None, click_buttons: 0,
+    }
+}
+
+priv fn smoke_test_track(row: u64) -> ActiveThrowTrack {
+    ActiveThrowTrack { prev_vx: 0.0, prev_vy: 0.0, prev_vz: 0.0, has_prev_vel: false, rev_bounces: 0, row_idx: row }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_bloom(
+    world: bloodhound.entity.EntityWorld,
+    tracks: Map<bloodhound.entity.EntityId, ActiveThrowTrack>,
+    mut throws: Vec<bloodhound.datasets.GrenadeThrow>, tick: i32,
+) {
+    let de = DetEventPos { kind: 13, entity_id: 11, steamid: 0, has_pos: true, x: 5.0, y: 0.0, z: 0.0 }
+    match_smoke_event(world, tracks, mut throws, de, tick)
+}
+
+test "a smoke bloom follows the live serial beyond 320 ticks without taking a nearby throw" {
+    let world = bloodhound.entity.EntityWorld.new(1.0 / 64.0)
+    world.slot_kind[11] = bloodhound.entity.CLS_PROJECTILE
+    world.slot_active[11] = true
+    world.slot_serial[11] = 2
+    let tracks: Map<bloodhound.entity.EntityId, ActiveThrowTrack> = Map.new()
+    tracks.insert(bloodhound.entity.EntityId { index: 11, serial: 1 }, smoke_test_track(0))
+    tracks.insert(bloodhound.entity.EntityId { index: 11, serial: 2 }, smoke_test_track(1))
+    for tick in [420i32, 421, 817] {
+        let rows: Vec<bloodhound.datasets.GrenadeThrow> = [smoke_test_throw(11, 1, 80), smoke_test_throw(11, 2, 100)]
+        rows[1].landing_x = 400.0
+        for i in 0..65 { rows.push(smoke_test_throw(12 + i.to_i32(), 1, tick - 1)) }
+        test_bloom(world, tracks, mut rows, tick)
+        test_bloom(world, tracks, mut rows, tick + 1)
+        assert rows[1].detonate_tick == .Some(tick) && rows[1].landing_x == 5.0
+        for i in 0..rows.len() { if i != 1 { assert rows[i].detonate_tick.is_none() } }
+    }
+    let rows: Vec<bloodhound.datasets.GrenadeThrow> = [smoke_test_throw(11, 1, 80), smoke_test_throw(11, 2, 100)]
+    test_bloom(world, tracks, mut rows, 99)
+    world.slot_active[11] = false
+    test_bloom(world, tracks, mut rows, 421)
+    world.slot_active[11] = true
+    world.slot_serial[11] = 3
+    test_bloom(world, tracks, mut rows, 421)
+    world.slot_serial[11] = 2
+    rows[1].grenade_type = "he"
+    test_bloom(world, tracks, mut rows, 421)
+    assert rows[0].detonate_tick.is_none() && rows[1].detonate_tick.is_none()
+}
+
+test "smoke expiry can follow deletion but cannot cross a reused entity slot" {
+    let world = bloodhound.entity.EntityWorld.new(1.0 / 64.0)
+    let tracks: Map<bloodhound.entity.EntityId, ActiveThrowTrack> = Map.new()
+    tracks.insert(bloodhound.entity.EntityId { index: 11, serial: 1 }, smoke_test_track(0))
+    let rows: Vec<bloodhound.datasets.GrenadeThrow> = [smoke_test_throw(11, 1, 100)]
+    let de = DetEventPos { kind: 14, entity_id: 11, steamid: 0, has_pos: false, x: 0.0, y: 0.0, z: 0.0 }
+    world.slot_serial[11] = 2
+    match_smoke_event(world, tracks, mut rows, de, 500)
+    assert rows[0].expire_tick.is_none()
+    world.slot_serial[11] = 1
+    match_smoke_event(world, tracks, mut rows, de, 501)
+    assert rows[0].expire_tick == .Some(501) && rows[0].detonate_tick.is_none()
+}
+
+test "merge attaches a late smoke bloom across a keyframe only for the original serial" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_GRENADE_THROWS)
+        let plan = bloodhound.entity.CompiledPlan.build(prep.schema, bloodhound.entity.MASK_PROJECTILE)
+        let index = bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+        let world = bloodhound.entity.EntityWorld.new(1.0 / 64.0)
+        world.slot_kind[11] = bloodhound.entity.CLS_PROJECTILE
+        world.slot_active[11] = true
+        world.slot_serial[11] = 2
+        let tracks: Map<bloodhound.entity.EntityId, ActiveThrowTrack> = Map.new()
+        tracks.insert(bloodhound.entity.EntityId { index: 11, serial: 2 }, smoke_test_track(0))
+        let parts: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = []
+        for si in 0..2 {
+            let seg = SegmentPlan { seg_idx: si, is_first: si == 0, pre_tick_offset: 19, kf_offset: 19, kf_tick: 0, end_offset: 19 }
+            let part = decode_segment_worker(data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 0, 900)?
+            if si == 0 {
+                part.first_tick = .Some(1)
+                part.grenade_throws.push(smoke_test_throw(11, 1, 50))
+                part.grenade_throws.push(smoke_test_throw(11, 2, 100))
+            } else {
+                part.first_tick = .Some(200)
+                part.grenade_throws.push(smoke_test_throw(11, 2, 200))
+                test_bloom(world, tracks, mut part.grenade_throws, 521)
+            }
+            parts.push(.Some(.Ok(move part)))
+        }
+        let out = merge_segment_outs(prep, mask, 2, move parts)?
+        assert out.grenade_throws.len() == 2 && out.grenade_throws[0].detonate_tick.is_none()
+        assert out.grenade_throws[1].throw_tick == 100 && out.grenade_throws[1].detonate_tick == .Some(521)
+    }
+}

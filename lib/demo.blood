@@ -2748,6 +2748,37 @@ priv fn emit_info_cue_if_heard(
     })
 }
 
+// A smoke event names a slot, not a serial. Resolve it while the projectile
+// is still in the world. The track table retains older serials of the same
+// slot, so neither a recent throw nor a nearby landing proves identity.
+priv fn match_smoke_event(
+    world: bloodhound.entity.EntityWorld,
+    tracks: Map<bloodhound.entity.EntityId, ActiveThrowTrack>,
+    mut throws: Vec<bloodhound.datasets.GrenadeThrow>,
+    de: DetEventPos, tick: i32,
+) {
+    if de.entity_id <= 0 { return }
+    let slot = de.entity_id.to_u64()
+    if slot >= world.slot_serial.len() { return }
+    // An expire can share a tick with deletion. Deletion retains the serial.
+    if de.kind == 13 && (!world.slot_active[slot] || world.slot_kind[slot] != bloodhound.entity.CLS_PROJECTILE) { return }
+    let id = bloodhound.entity.EntityId { index: de.entity_id, serial: world.slot_serial[slot] }
+    let .Some(ti) = tracks.index_of_opt(id) else { return }
+    let ri = tracks.values_view()[ti].row_idx
+    if throws[ri].grenade_type != "smoke" || tick < throws[ri].throw_tick { return }
+    if de.kind == 14 {
+        if throws[ri].expire_tick.is_none() { throws[ri].expire_tick = .Some(tick) }
+        return
+    }
+    if throws[ri].detonate_tick.is_some() { return }
+    throws[ri].detonate_tick = .Some(tick)
+    if de.has_pos {
+        throws[ri].landing_x = de.x
+        throws[ri].landing_y = de.y
+        throws[ri].landing_z = de.z
+    }
+}
+
 priv fn update_grenade_throws_and_fires(mut s: SegState, tick: i32) {
     // 1. Update active grenade throws and CInferno fire-cell snapshots
     for pri in 0..s.world.projectiles.len() {
@@ -2931,7 +2962,10 @@ priv fn update_grenade_throws_and_fires(mut s: SegState, tick: i32) {
     // 2. Match detonation / expire events on this tick
     for di in 0..s.tick_det_events.len() {
         let de = s.tick_det_events[di]
-        let is_expire = de.kind == 14
+        if de.kind == 13 || de.kind == 14 {
+            match_smoke_event(s.world, s.active_throws, mut s.grenade_throws, de, tick)
+            continue
+        }
         let best_ri: i64 = -1
         let best_d2: f32 = std.f32.INFINITY
         let n = s.grenade_throws.len()
@@ -2940,24 +2974,16 @@ priv fn update_grenade_throws_and_fires(mut s: SegState, tick: i32) {
         while ri > start {
             ri -= 1
             let gt = s.grenade_throws[ri]
-            if !is_expire && (tick < gt.throw_tick || tick > gt.throw_tick + 320) { continue }
-            if is_expire && (tick < gt.throw_tick || tick > gt.throw_tick + 2500) { continue }
+            if tick < gt.throw_tick || tick > gt.throw_tick + 320 || gt.detonate_tick.is_some() { continue }
+            if de.kind == 18 && gt.grenade_type != "molotov" && gt.grenade_type != "incendiary" { continue }
+            if de.kind == 19 && gt.grenade_type != "he" { continue }
+            if de.kind == 4 && gt.grenade_type != "flashbang" { continue }
+            if de.kind == 20 && gt.grenade_type != "decoy" { continue }
             if de.entity_id > 0 && gt.entity_id == de.entity_id {
-                if !is_expire && gt.detonate_tick.is_none() {
-                    best_ri = ri.to_i64()
-                    break
-                }
-                if is_expire && gt.expire_tick.is_none() {
-                    best_ri = ri.to_i64()
-                    break
-                }
+                best_ri = ri.to_i64()
+                break
             }
-            if !is_expire && gt.detonate_tick.is_none() && de.has_pos {
-                if de.kind == 18 && gt.grenade_type != "molotov" && gt.grenade_type != "incendiary" { continue }
-                if de.kind == 19 && gt.grenade_type != "he" { continue }
-                if de.kind == 4 && gt.grenade_type != "flashbang" { continue }
-                if de.kind == 13 && gt.grenade_type != "smoke" { continue }
-                if de.kind == 20 && gt.grenade_type != "decoy" { continue }
+            if de.has_pos {
                 let dx = gt.landing_x - de.x
                 let dy = gt.landing_y - de.y
                 let dz = gt.landing_z - de.z
@@ -2970,15 +2996,11 @@ priv fn update_grenade_throws_and_fires(mut s: SegState, tick: i32) {
         }
         if best_ri >= 0 {
             let u = best_ri.to_u64()
-            if is_expire {
-                s.grenade_throws[u].expire_tick = .Some(tick)
-            } else {
-                s.grenade_throws[u].detonate_tick = .Some(tick)
-                if de.has_pos {
-                    s.grenade_throws[u].landing_x = de.x
-                    s.grenade_throws[u].landing_y = de.y
-                    s.grenade_throws[u].landing_z = de.z
-                }
+            s.grenade_throws[u].detonate_tick = .Some(tick)
+            if de.has_pos {
+                s.grenade_throws[u].landing_x = de.x
+                s.grenade_throws[u].landing_y = de.y
+                s.grenade_throws[u].landing_z = de.z
             }
         }
     }
