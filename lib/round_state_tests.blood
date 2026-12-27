@@ -1,0 +1,372 @@
+namespace bloodhound.round_state_tests
+
+const CT: str = "counter-terrorist"
+const T: str = "terrorist"
+
+priv fn make_round(
+    round_num: i32,
+    start_tick: i32,
+    freeze_end: i32,
+    end_tick: i32,
+    official_end: i32,
+    winner_side: str,
+    reason_name: str,
+) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(start_tick),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(official_end),
+        winner: if winner_side == CT { 3 } else { 2 },
+        winner_side: winner_side.clone(),
+        reason: 0,
+        reason_name: reason_name.clone(),
+        is_knife_round: false,
+    }
+}
+
+priv fn make_kill(tick: i32, att: u64, att_side: str, vic: u64, vic_side: str) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false,
+        dominated: 0, noscope: false, penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn make_dmg(
+    tick: i32, att: u64, att_side: str, vic: u64, vic_side: str,
+    dmg: i32, hp_pre: i32, hp_post: i32,
+) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "ak47", dmg_health: dmg, dmg_armor: 0,
+        hitgroup: 2, hitgroup_name: "chest",
+        health_pre: hp_pre, health_post: hp_post, armor_pre: 100, armor_post: 100,
+    }
+}
+
+priv fn push_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    hp: i32,
+    armor: i32,
+    equip: i32,
+    status_bits: u16,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x: 0.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0,
+        health: hp, armor,
+        equipment_value: equip, equipment_value_round_start: equip, money: 1000,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 29,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits, flash_duration: 0.0,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn make_bomb(tick: i32, event: str, site: Option<str>, sid: u64) -> bloodhound.datasets.BombEvent {
+    bloodhound.datasets.BombEvent {
+        tick, event: event.clone(),
+        entity_id: .None, entity_serial: .None,
+        steamid: .Some(sid), name: .None,
+        bombsite: site.clone(),
+        x: .None, y: .None, z: .None,
+    }
+}
+
+test "round_state: phases Freeze -> Live -> Planted -> Defusing -> Ended and O(log N) state_at" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200, 1000, 1100, CT, "bomb_defused"))
+
+    // 2 CT (10, 11) vs 2 T (20, 21) at freeze start & live
+    push_snap(mut m.snapshots, 100, 10, 3, 100, 100, 4200, 1 << 1) // CT 10 has kit
+    push_snap(mut m.snapshots, 100, 11, 3, 100, 100, 4000, 0)
+    push_snap(mut m.snapshots, 100, 20, 2, 100, 100, 3800, 0)
+    push_snap(mut m.snapshots, 100, 21, 2, 100, 100, 3700, 0)
+
+    // Snapshot during defuse at tick 700 (CT 10 is_defusing = bit 8)
+    push_snap(mut m.snapshots, 700, 10, 3, 60, 80, 4200, (1 << 1) | (1 << 8))
+    push_snap(mut m.snapshots, 700, 20, 2, 100, 100, 3800, 0)
+    // Defuse aborted at tick 760
+    push_snap(mut m.snapshots, 760, 10, 3, 60, 80, 4200, 1 << 1)
+    push_snap(mut m.snapshots, 760, 20, 2, 100, 100, 3800, 0)
+    // Defuse resumed at tick 850
+    push_snap(mut m.snapshots, 850, 10, 3, 60, 80, 4200, (1 << 1) | (1 << 8))
+
+    // Bomb planted at tick 500 on site A
+    m.bomb.push(make_bomb(500, "finish_plant", .Some("A"), 20))
+    m.bomb.push(make_bomb(1000, "defuse", .Some("A"), 10))
+
+    // Kill 0: T 20 kills CT 11 at tick 400 -> CT 10 enters 1v2 clutch (pre-plant)
+    m.damages.push(make_dmg(380, 20, T, 10, CT, 40, 100, 60))
+    m.kills.push(make_kill(400, 20, T, 11, CT))
+    // Kill 1: CT 10 kills T 21 at tick 600 -> 1v1 (post-plant)
+    m.damages.push(make_dmg(600, 10, CT, 21, T, 100, 100, 0))
+    m.kills.push(make_kill(600, 10, CT, 21, T))
+    // Kill 2: CT 10 kills T 20 at tick 800 -> 1v0
+    m.damages.push(make_dmg(800, 10, CT, 20, T, 100, 100, 0))
+    m.kills.push(make_kill(800, 10, CT, 20, T))
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+
+    // Freeze at tick 150
+    let .Some(iv_freeze) = tl.state_at(1, 150) else { assert false; return }
+    assert iv_freeze.phase == bloodhound.round_state.RoundPhase.Freeze
+    assert iv_freeze.ct_alive == 2 && iv_freeze.t_alive == 2
+    assert iv_freeze.ct_equip_sum == 8200 && iv_freeze.t_equip_sum == 7500
+    assert iv_freeze.bomb_site.is_none() && iv_freeze.bomb_ticks_remaining.is_none()
+
+    // Live 2v2 at tick 300
+    let .Some(iv_live) = tl.state_at(1, 300) else { assert false; return }
+    assert iv_live.phase == bloodhound.round_state.RoundPhase.Live
+    assert iv_live.ct_alive == 2 && iv_live.t_alive == 2
+
+    // Live 1v2 at tick 450 (after CT 11 died at 400, CT 10 took 40 dmg at 380 -> 60 HP)
+    let .Some(iv_1v2) = tl.state_at(1, 450) else { assert false; return }
+    assert iv_1v2.phase == bloodhound.round_state.RoundPhase.Live
+    assert iv_1v2.ct_alive == 1 && iv_1v2.t_alive == 2
+    assert iv_1v2.ct_hp_sum == 60
+
+    // Planted 1v2 at tick 550 (plant at 500, 40s * 64 = 2560 ticks)
+    let .Some(iv_plant) = tl.state_at(1, 550) else { assert false; return }
+    assert iv_plant.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv_plant.bomb_site == .Some("A")
+    assert iv_plant.bomb_plant_tick == .Some(500)
+    assert iv_plant.bomb_ticks_remaining == .Some(2560)
+
+    // Defusing at tick 720
+    let .Some(iv_def1) = tl.state_at(1, 720) else { assert false; return }
+    assert iv_def1.phase == bloodhound.round_state.RoundPhase.Defusing
+    assert iv_def1.bomb_ticks_remaining == .Some(2560 - 200)
+
+    // Back to Planted after defuse abort at tick 760
+    let .Some(iv_abort) = tl.state_at(1, 770) else { assert false; return }
+    assert iv_abort.phase == bloodhound.round_state.RoundPhase.Planted
+
+    // Defusing again at tick 900 (1v0)
+    let .Some(iv_def2) = tl.state_at(1, 900) else { assert false; return }
+    assert iv_def2.phase == bloodhound.round_state.RoundPhase.Defusing
+    assert iv_def2.ct_alive == 1 && iv_def2.t_alive == 0
+
+    // Ended at tick 1050
+    let .Some(iv_end) = tl.state_at(1, 1050) else { assert false; return }
+    assert iv_end.phase == bloodhound.round_state.RoundPhase.Ended
+    assert iv_end.bomb_ticks_remaining.is_none()
+
+    // Out-of-bounds ticks return None
+    assert tl.state_at(1, 50).is_none()
+    assert tl.state_at(1, 1200).is_none()
+    assert tl.state_at(99, 300).is_none()
+
+    // Kill transitions exist for all 3 kills
+    assert tl.kill_state_ids(0).is_some()
+    assert tl.kill_state_ids(1).is_some()
+    assert tl.kill_state_ids(2).is_some()
+
+    // Clutches: CT 10 won a 1v2 clutch (and T 20 lost a 1v1 clutch when T 21 died!)
+    assert tl.clutches.len() == 2
+    let c0 = tl.clutches[0]
+    assert c0.clutch_steamid == 10 && c0.side == CT
+    assert c0.opponents_start == 2 && c0.opponents_end == 0
+    assert c0.start_tick == 400 && c0.end_tick == 1000
+    assert c0.start_hp == 60 && c0.has_kit && !c0.bomb_planted_at_start
+    assert c0.kills_during == 2 && c0.damage_during == 200
+    assert c0.won_round && c0.survived && c0.round_end_reason == "bomb_defused"
+
+    let c1 = tl.clutches[1]
+    assert c1.clutch_steamid == 20 && c1.side == T
+    assert c1.opponents_start == 1 && c1.opponents_end == 1
+    assert c1.start_tick == 600 && c1.end_tick == 800
+    assert c1.bomb_planted_at_start
+    assert !c1.won_round && !c1.survived
+}
+
+test "round_state: 1v5 clutch won, 1v3 clutch lost, knife round excluded from clutches" {
+    let m = bloodhound.datasets.MatchData.empty()
+    // Round 0: Knife round
+    let kr = make_round(0, 0, 10, 90, 95, T, "terrorists_win")
+    kr.is_knife_round = true
+    m.rounds.push(kr)
+    // Round 1: CT 1 wins a 1v5 clutch
+    m.rounds.push(make_round(1, 100, 120, 500, 520, CT, "ct_win"))
+    // Round 2: T 11 loses a 1v3 clutch
+    m.rounds.push(make_round(2, 600, 620, 900, 920, CT, "ct_win"))
+
+    // Knife round kill (should emit Knife phase, NOT a clutch)
+    m.kills.push(make_kill(40, 11, T, 2, CT))
+    m.kills.push(make_kill(50, 11, T, 1, CT))
+
+    // Round 1 snapshots: 5 CT (1..5) vs 5 T (11..15)
+    for sid in 1u64..=5u64 { push_snap(mut m.snapshots, 100, sid, 3, 100, 100, 4000, 0) }
+    for sid in 11u64..=15u64 { push_snap(mut m.snapshots, 100, sid, 2, 100, 100, 4000, 0) }
+    // CTs 2, 3, 4, 5 die -> CT 1 is in a 1v5 at tick 230
+    m.kills.push(make_kill(200, 11, T, 2, CT))
+    m.kills.push(make_kill(210, 12, T, 3, CT))
+    m.kills.push(make_kill(220, 13, T, 4, CT))
+    m.kills.push(make_kill(230, 14, T, 5, CT))
+    // CT 1 kills all 5 Ts (including two on the exact same tick 300!)
+    m.kills.push(make_kill(250, 1, CT, 11, T))
+    m.kills.push(make_kill(270, 1, CT, 12, T))
+    m.kills.push(make_kill(300, 1, CT, 13, T))
+    m.kills.push(make_kill(300, 1, CT, 14, T))
+    m.kills.push(make_kill(400, 1, CT, 15, T))
+
+    // Round 2: 3 CT (1..3) vs 3 T (11..13) — T 12 & 13 die -> T 11 in 1v3, kills 1, then dies
+    for sid in 1u64..=3u64 { push_snap(mut m.snapshots, 600, sid, 3, 100, 100, 4000, 0) }
+    for sid in 11u64..=13u64 { push_snap(mut m.snapshots, 600, sid, 2, 100, 100, 4000, 0) }
+    m.kills.push(make_kill(650, 1, CT, 12, T))
+    m.kills.push(make_kill(660, 2, CT, 13, T))
+    m.damages.push(make_dmg(700, 11, T, 1, CT, 100, 100, 0))
+    m.kills.push(make_kill(700, 11, T, 1, CT))
+    m.damages.push(make_dmg(740, 11, T, 2, CT, 45, 100, 55))
+    m.kills.push(make_kill(760, 2, CT, 11, T))
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+
+    // Knife round interval has Knife phase
+    let .Some(iv_k) = tl.state_at(0, 30) else { assert false; return }
+    assert iv_k.phase == bloodhound.round_state.RoundPhase.Knife
+
+    // Same-tick collateral kills at tick 300 have distinct sequential state_ids
+    let .Some((b1, a1)) = tl.kill_state_ids(8) else { assert false; return }
+    let .Some((b2, a2)) = tl.kill_state_ids(9) else { assert false; return }
+    assert a1 == b2 && b1 != a1 && b2 != a2
+    assert tl.intervals[a1].t_alive == 2
+    assert tl.intervals[a2].t_alive == 1
+
+    // Round 1 clutches: CT 1 (1v5 won) + T 15 (1v1 lost at tick 300)
+    // Round 2 clutches: T 11 (1v3 lost)
+    assert tl.clutches.len() == 3
+    let c_1v5 = tl.clutches[0]
+    assert c_1v5.round_num == 1 && c_1v5.clutch_steamid == 1
+    assert c_1v5.opponents_start == 5 && c_1v5.opponents_end == 0
+    assert c_1v5.kills_during == 5 && c_1v5.won_round && c_1v5.survived
+
+    let c_1v1 = tl.clutches[1]
+    assert c_1v1.round_num == 1 && c_1v1.clutch_steamid == 15
+    assert c_1v1.opponents_start == 1 && c_1v1.opponents_end == 1
+    assert !c_1v1.won_round && !c_1v1.survived
+
+    let c_1v3 = tl.clutches[2]
+    assert c_1v3.round_num == 2 && c_1v3.clutch_steamid == 11
+    assert c_1v3.opponents_start == 3 && c_1v3.opponents_end == 2
+    assert c_1v3.kills_during == 1 && c_1v3.damage_during == 145
+    assert !c_1v3.won_round && !c_1v3.survived
+}
+
+test "round_state: halftime side flip without snapshots and 1v4 clutch win" {
+    let m = bloodhound.datasets.MatchData.empty()
+    // Half 1: Round 1 (players 1..5 CT, 11..15 T)
+    m.rounds.push(make_round(1, 0, 20, 200, 220, CT, "ct_win"))
+    // Half 2: Round 2 (sides flipped: players 1..5 T, 11..15 CT)
+    m.rounds.push(make_round(2, 300, 320, 600, 620, T, "target_bombed"))
+
+    // Round 1 observations (events only, zero snapshots)
+    m.kills.push(make_kill(50, 1, CT, 11, T))
+    m.kills.push(make_kill(60, 2, CT, 12, T))
+    m.kills.push(make_kill(70, 3, CT, 13, T))
+    m.kills.push(make_kill(80, 4, CT, 14, T))
+    m.kills.push(make_kill(90, 5, CT, 15, T))
+
+    // Round 2: sides flipped; 11..14 CT kill 2..5 T -> T 1 enters 1v4 clutch vs 11..14,
+    // plants bomb, kills 11 & 12, survives as bomb explodes (target_bombed)
+    m.kills.push(make_kill(350, 11, CT, 2, T))
+    m.kills.push(make_kill(360, 12, CT, 3, T))
+    m.kills.push(make_kill(370, 13, CT, 4, T))
+    m.kills.push(make_kill(380, 14, CT, 5, T))
+    m.bomb.push(make_bomb(420, "finish_plant", .Some("B"), 1))
+    m.kills.push(make_kill(450, 1, T, 11, CT))
+    m.kills.push(make_kill(470, 1, T, 12, CT))
+
+    // Also test custom C4 timer (35s) and include_knife_rounds=false
+    let opts = bloodhound.round_state.RoundStateOptions {
+        c4_timer_seconds: 35.0,
+        include_knife_rounds: false,
+    }
+    let tl = bloodhound.round_state.build_round_state_timeline_with(m, opts)
+
+    let .Some(iv_r2) = tl.state_at(2, 430) else { assert false; return }
+    assert iv_r2.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv_r2.bomb_site == .Some("B")
+    // 35s * 64 = 2240 ticks at plant tick 420
+    assert iv_r2.bomb_ticks_remaining == .Some(2240)
+    assert iv_r2.t_alive == 1 && iv_r2.ct_alive == 4
+
+    // Round 1 had 1v5 clutch for T 15 (lost); Round 2 had 1v4 clutch for T 1 (won!)
+    assert tl.clutches.len() == 2
+    let c1 = tl.clutches[0]
+    assert c1.round_num == 1 && c1.clutch_steamid == 15 && c1.opponents_start == 5 && !c1.won_round
+    let c2 = tl.clutches[1]
+    assert c2.round_num == 2 && c2.clutch_steamid == 1 && c2.side == T
+    assert c2.opponents_start == 4 && c2.opponents_end == 2
+    assert c2.kills_during == 2 && c2.won_round && c2.survived
+    assert c2.round_end_reason == "target_bombed"
+}
+
+test "round_state: empty match returns empty timeline" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    assert tl.intervals.is_empty() && tl.clutches.is_empty()
+    assert tl.state_at(1, 0).is_none()
+    assert tl.state_id_at(1, 0).is_none()
+    assert tl.kill_state_ids(0).is_none()
+}
+
+test "round_state: explicit defuse events without snapshots and post-round exit frag excluded from clutches" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 10, 200, 350, T, "target_bombed"))
+
+    // 2 CT (1, 2) vs 2 T (11, 12) observed via events only
+    m.bomb.push(make_bomb(100, "finish_plant", .Some("A"), 11))
+    m.bomb.push(make_bomb(120, "begin_defuse", .Some("A"), 1))
+    m.bomb.push(make_bomb(150, "abort_defuse", .Some("A"), 1))
+    // No kills before end_tick=200; at tick 250 (post-round exit frag), T 11 kills CT 2 -> CT 1 left 1v2 in Ended phase
+    m.kills.push(make_kill(250, 11, T, 2, CT))
+    // Also register CT 1 and T 12 via shots so rosters have 2v2
+    m.shots.push(bloodhound.datasets.Shot {
+        tick: 50, entity_id: .None, entity_serial: .None,
+        steamid: .Some(1), name: .None, side: .Some(CT),
+        x: .None, y: .None, z: .None, pitch: .None, yaw: .None,
+        weapon: "m4a1", scoped: .None, inaccuracy: .None, num_bullets_remaining: .None,
+    })
+    m.shots.push(bloodhound.datasets.Shot {
+        tick: 50, entity_id: .None, entity_serial: .None,
+        steamid: .Some(12), name: .None, side: .Some(T),
+        x: .None, y: .None, z: .None, pitch: .None, yaw: .None,
+        weapon: "ak47", scoped: .None, inaccuracy: .None, num_bullets_remaining: .None,
+    })
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some(iv_def) = tl.state_at(1, 130) else { assert false; return }
+    assert iv_def.phase == bloodhound.round_state.RoundPhase.Defusing
+    let .Some(iv_ab) = tl.state_at(1, 160) else { assert false; return }
+    assert iv_ab.phase == bloodhound.round_state.RoundPhase.Planted
+    let .Some(iv_exit) = tl.state_at(1, 260) else { assert false; return }
+    assert iv_exit.phase == bloodhound.round_state.RoundPhase.Ended
+    assert iv_exit.ct_alive == 1 && iv_exit.t_alive == 2
+    // Exit frag after round end must NOT create a clutch episode
+    assert tl.clutches.is_empty()
+}

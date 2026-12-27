@@ -1,0 +1,965 @@
+namespace bloodhound.credit_graph
+
+// Layer-2 causal kill attribution graph and spatial death-response edges.
+// - Raw-measurements-first: exact damage shares, flash assist links, trade chains,
+//   3D Euclidean distances, Nav TravelTime to victim / killer / first-LOS area, and
+//   exact BVH4 visibility booleans at death and across the response window.
+// - Provides both geometry-free `build_credit_graph` and full spatial
+//   `build_credit_graph_spatial` reusing a single `DijkstraScratch` and `ShadowCache`.
+
+const DEFAULT_TICKRATE: f32 = 64.0
+const RUN_SPEED_F64: f64 = 250.0
+
+/// Configurable windows, assist thresholds, and hitbox heights for credit graph analysis.
+@derive(Copy, Eq)
+pub struct KillCreditOptions {
+    pub flash_window_ticks: i32
+    pub trade_window_ticks: i32
+    pub assist_dmg_threshold: i32
+    pub response_window_ticks: i32
+    pub eye_height: f32
+    pub crouch_eye_height: f32
+    pub chest_height: f32
+    pub crouch_chest_height: f32
+    pub head_height: f32
+    pub crouch_head_height: f32
+    pub flash_threshold: f32
+}
+
+pub fn KillCreditOptions.default() -> KillCreditOptions {
+    KillCreditOptions {
+        flash_window_ticks: 384,
+        trade_window_ticks: 336,
+        assist_dmg_threshold: 40,
+        response_window_ticks: 336,
+        eye_height: 64.0,
+        crouch_eye_height: 46.0,
+        chest_height: 46.0,
+        crouch_chest_height: 34.0,
+        head_height: 64.0,
+        crouch_head_height: 46.0,
+        flash_threshold: 0.5,
+    }
+}
+
+/// One enemy player's damage contribution toward a kill.
+@derive(Copy)
+pub struct DamageContributor {
+    pub steamid: u64
+    pub raw_dmg: i32
+    pub hp_capped_dmg: i32
+    pub share_of_victim_hp: f32
+}
+
+/// Per-kill causal attribution node linked to round state transitions, damage/flash
+/// contributors, multikill index, and bidirectional trade edges.
+pub struct KillCreditNode {
+    pub kill_idx: u64
+    pub round_num: i32
+    pub tick: i32
+    pub killer_steamid: Option<u64>
+    pub victim_steamid: Option<u64>
+    pub state_before_id: Option<u64>
+    pub state_after_id: Option<u64>
+    pub opening_kill_in_round: bool
+    pub multikill_index: i32
+    pub contributors: Vec<DamageContributor>
+    pub damage_assisters: Vec<u64>
+    pub flash_assisters: Vec<u64>
+    pub is_trade_of_kill_idx: Option<u64>
+    pub traded_by_kill_idx: Option<u64>
+    pub trade_delay_ticks: Option<i32>
+}
+
+/// For a teammate's death, exact physical proximity, nav travel times, LOS state,
+/// and retaliation telemetry for one living teammate of the victim.
+pub struct DeathResponseEdge {
+    pub death_kill_idx: u64
+    pub round_num: i32
+    pub death_tick: i32
+    pub victim_steamid: u64
+    pub killer_steamid: Option<u64>
+    pub teammate_steamid: u64
+    pub dist_to_victim: Option<f32>
+    pub dist_to_killer: Option<f32>
+    pub nav_time_to_victim_s: Option<f32>
+    pub nav_time_to_killer_s: Option<f32>
+    pub nav_time_to_los_killer_s: Option<f32>
+    pub had_los_to_killer_at_death: Option<bool>
+    pub had_los_during_window: Option<bool>
+    pub teammate_hp: i32
+    pub teammate_flashed: bool
+    pub teammate_weapon: str
+    pub dealt_damage_in_window: i32
+    pub got_revenge_kill: bool
+    pub revenge_delay_ticks: Option<i32>
+}
+
+/// Complete causal kill credit graph and death response edges for a match.
+pub struct CreditGraph {
+    pub kills: Vec<KillCreditNode>
+    pub death_responses: Vec<DeathResponseEdge>
+}
+
+// ── Internal helpers ──
+
+priv fn valid_tickrate(tr: f32) -> f32 {
+    if std.f32.is_finite(tr) && tr > 0.0 { tr } else { DEFAULT_TICKRATE }
+}
+
+priv fn side_code_str(s: str) -> u8 {
+    match s {
+        "terrorist" | "T" | "t" => 2
+        "counter-terrorist" | "CT" | "ct" => 3
+        _ => 0
+    }
+}
+
+priv fn side_code_opt(s: Option<str>) -> u8 {
+    match s {
+        .Some(v) => side_code_str(v)
+        .None => 0
+    }
+}
+
+priv fn is_enemy_sides(a: Option<str>, b: Option<str>) -> bool {
+    let sa = side_code_opt(a)
+    let sb = side_code_opt(b)
+    if sa != 0 && sb != 0 { sa != sb } else { true }
+}
+
+priv fn is_confirmed_enemy_sides(a: Option<str>, b: Option<str>) -> bool {
+    let sa = side_code_opt(a)
+    let sb = side_code_opt(b)
+    sa != 0 && sb != 0 && sa != sb
+}
+
+priv fn round_start_tick(r: bloodhound.datasets.Round) -> i32 {
+    match r.start_tick {
+        .Some(t) => t
+        .None => match r.freeze_end_tick {
+            .Some(t) => t
+            .None => r.end_tick
+        }
+    }
+}
+
+priv fn round_official_end(r: bloodhound.datasets.Round) -> i32 {
+    match r.official_end_tick {
+        .Some(oe) if oe > r.end_tick => oe
+        _ => r.end_tick
+    }
+}
+
+priv fn lower_bound_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] < val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn round_index_for_tick(
+    tick: i32,
+    starts: [i32],
+    official_ends: [i32],
+) -> Option<u64> {
+    if starts.is_empty() || tick < starts[0] { return .None }
+    let pp = bloodhound.datasets.partition_point_i32(starts, tick)
+    if pp == 0 { return .None }
+    let r = pp - 1
+    if tick <= official_ends[r] { .Some(r) } else { .None }
+}
+
+priv fn dist3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn dist3_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = a[0].to_f64() - b[0].to_f64()
+    let dy = a[1].to_f64() - b[1].to_f64()
+    let dz = a[2].to_f64() - b[2].to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn insert_sorted_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for i in 0..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+    let i = xs.len() - 1
+    while i > 0 && xs[i - 1] > xs[i] {
+        let tmp = xs[i - 1]
+        xs[i - 1] = xs[i]
+        xs[i] = tmp
+        i -= 1
+    }
+}
+
+@derive(Copy)
+priv struct SnapSample {
+    valid: bool
+    has_pos: bool
+    x: f32
+    y: f32
+    z: f32
+    hp: i32
+    weapon_id: u8
+    crouched: bool
+    flash_duration: f32
+    tick: i32
+}
+
+priv fn empty_snap_sample() -> SnapSample {
+    SnapSample {
+        valid: false,
+        has_pos: false,
+        x: 0.0, y: 0.0, z: 0.0,
+        hp: 100,
+        weapon_id: 0,
+        crouched: false,
+        flash_duration: 0.0,
+        tick: std.i32.MIN,
+    }
+}
+
+@derive(Copy)
+priv struct DmgEntry {
+    tick: i32
+    attacker: u64
+    has_attacker: bool
+    victim: u64
+    has_victim: bool
+    is_enemy: bool
+    raw_dmg: i32
+    hp_capped: i32
+    health_post: i32
+}
+
+priv struct RoundBuckets {
+    kills: Vec<u64>
+    damages: Vec<DmgEntry>
+    blinds: Vec<u64>
+}
+
+@inline(always)
+priv fn eye_point(p: [f32; 3], crouched: bool, opts: KillCreditOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_eye_height } else { opts.eye_height }
+    [p[0], p[1], p[2] + h]
+}
+
+@inline(always)
+priv fn chest_point(p: [f32; 3], crouched: bool, opts: KillCreditOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_chest_height } else { opts.chest_height }
+    [p[0], p[1], p[2] + h]
+}
+
+@inline(always)
+priv fn head_point(p: [f32; 3], crouched: bool, opts: KillCreditOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_head_height } else { opts.head_height }
+    [p[0], p[1], p[2] + h]
+}
+
+@inline(always)
+priv fn has_mesh_los(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: [f32; 3],
+    target_pos: [f32; 3],
+    target_crouched: bool,
+    opts: KillCreditOptions,
+    mut sc: bloodhound.geometry.ShadowCache,
+) -> bool {
+    let chest = chest_point(target_pos, target_crouched, opts)
+    if !mesh.is_occluded_cached(eye, chest, mut sc) { return true }
+    let head = head_point(target_pos, target_crouched, opts)
+    !mesh.is_occluded_cached(eye, head, mut sc)
+}
+
+priv fn check_los_during_window(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    snap_end: u64,
+    death_tick: i32,
+    window_end: i32,
+    teammate_id: u64,
+    killer_id: u64,
+    opts: KillCreditOptions,
+    mut sc: bloodhound.geometry.ShadowCache,
+) -> bool {
+    let si = bloodhound.datasets.partition_point_i32(snap_v.tick, death_tick)
+    while si < snap_end && snap_v.tick[si] <= window_end {
+        let t = snap_v.tick[si]
+        let tm_found = false
+        let tm_pos: [f32; 3] = [0.0, 0.0, 0.0]
+        let tm_crouch = false
+        let kl_found = false
+        let kl_pos: [f32; 3] = [0.0, 0.0, 0.0]
+        let kl_crouch = false
+
+        while si < snap_end && snap_v.tick[si] == t {
+            if snap_v.has_steamid[si] && snap_v.has_pos[si] && snap_v.health[si] > 0 {
+                let sid = snap_v.steamid[si]
+                if sid == teammate_id {
+                    tm_found = true
+                    tm_pos = [snap_v.x[si], snap_v.y[si], snap_v.z[si]]
+                    tm_crouch = (snap_v.status_bits[si] & (1 << 3)) != 0
+                } else if sid == killer_id {
+                    kl_found = true
+                    kl_pos = [snap_v.x[si], snap_v.y[si], snap_v.z[si]]
+                    kl_crouch = (snap_v.status_bits[si] & (1 << 3)) != 0
+                }
+            }
+            si += 1
+        }
+        if tm_found && kl_found {
+            let tm_eye = eye_point(tm_pos, tm_crouch, opts)
+            if has_mesh_los(mesh, tm_eye, kl_pos, kl_crouch, opts, mut sc) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_nav_time_to_los(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    tm_pos: [f32; 3],
+    tm_area: u32,
+    killer_pos: [f32; 3],
+    killer_crouched: bool,
+    opts: KillCreditOptions,
+    d_sc: bloodhound.nav.DijkstraScratch,
+    mut cand_areas: Vec<(f64, u32)>,
+    mut shadow_sc: bloodhound.geometry.ShadowCache,
+) -> Option<f32> {
+    let n = nav.areas.len()
+    let g = d_sc.gen
+    cand_areas.clear()
+    for ai in 0..n {
+        if d_sc.seen[ai] != g { continue }
+        let t_eff: f64 = if ai.to_u32() == tm_area {
+            dist3_f64(tm_pos, nav.areas[ai].centroid) / RUN_SPEED_F64
+        } else {
+            d_sc.dist[ai]
+        }
+        if std.f64.is_finite(t_eff) {
+            cand_areas.push((t_eff, ai.to_u32()))
+        }
+    }
+    cand_areas.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less }
+        else if a.0 > b.0 { Ordering.Greater }
+        else { a.1.cmp(b.1) }
+    }
+    for ci in 0..cand_areas.len() {
+        let (t_eff, a_idx) = cand_areas[ci]
+        let c = nav.areas[a_idx.to_u64()].centroid
+        let eye: [f32; 3] = [c[0], c[1], c[2] + opts.eye_height]
+        if has_mesh_los(mesh, eye, killer_pos, killer_crouched, opts, mut shadow_sc) {
+            return .Some(t_eff.to_f32())
+        }
+    }
+    .None
+}
+
+priv fn is_player_flashed_by_blind(
+    blinds: [bloodhound.datasets.Blind],
+    round_blinds: [u64],
+    steamid: u64,
+    at_tick: i32,
+    tr64: f64,
+    opts: KillCreditOptions,
+) -> bool {
+    for i in 0..round_blinds.len() {
+        let b = blinds[round_blinds[i]]
+        if b.victim_steamid is .Some(vsid) && vsid == steamid && std.f32.is_finite(b.duration) && b.duration > 0.0 {
+            let dt = at_tick - b.tick
+            if dt >= 0 && dt <= opts.flash_window_ticks {
+                let rem = b.duration.to_f64() - (dt.to_f64() / tr64)
+                if rem >= opts.flash_threshold.to_f64() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn build_credit_graph_impl(
+    m: bloodhound.datasets.MatchData,
+    timeline: bloodhound.round_state.RoundStateTimeline,
+    nav_opt: Option<view bloodhound.nav.Nav>,
+    mesh_opt: Option<view bloodhound.geometry.VisibilityMesh>,
+    opts: KillCreditOptions,
+) -> CreditGraph {
+    let nr = m.rounds.len()
+    if nr == 0 || m.kills.is_empty() {
+        return CreditGraph { kills: [], death_responses: [] }
+    }
+
+    let tr = valid_tickrate(m.tickrate)
+    let tr64 = tr.to_f64()
+
+    let starts: Vec<i32> = Vec.with_capacity(nr)
+    let official_ends: Vec<i32> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        starts.push(round_start_tick(m.rounds[r]))
+        official_ends.push(round_official_end(m.rounds[r]))
+    }
+    let sview = starts.view_of()
+    let oeview = official_ends.view_of()
+
+    // Bucket kills, damages, and blinds into rounds in exact chronological order.
+    let buckets: Vec<RoundBuckets> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        buckets.push(RoundBuckets { kills: [], damages: [], blinds: [] })
+    }
+
+    let k_order: Vec<u64> = Vec.with_capacity(m.kills.len())
+    let k_sorted = true
+    for i in 0..m.kills.len() {
+        k_order.push(i)
+        if i > 0 && m.kills[i].tick < m.kills[i - 1].tick { k_sorted = false }
+    }
+    if !k_sorted {
+        k_order.sort_by { a, b =>
+            let ta = m.kills[a].tick
+            let tb = m.kills[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+    for oi in 0..k_order.len() {
+        let ki = k_order[oi]
+        if round_index_for_tick(m.kills[ki].tick, sview, oeview) is .Some(r) {
+            buckets[r].kills.push(ki)
+        }
+    }
+
+    let d_order: Vec<u64> = Vec.with_capacity(m.damages.len())
+    let d_sorted = true
+    for i in 0..m.damages.len() {
+        d_order.push(i)
+        if i > 0 && m.damages[i].tick < m.damages[i - 1].tick { d_sorted = false }
+    }
+    if !d_sorted {
+        d_order.sort_by { a, b =>
+            let ta = m.damages[a].tick
+            let tb = m.damages[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+
+    // Precompute exact HP-chain-capped damage per damage event per round.
+    let victim_hp_chain: Map<(u64, u64), i32> = Map.new()
+    for oi in 0..d_order.len() {
+        let di = d_order[oi]
+        let d = m.damages[di]
+        let .Some(r) = round_index_for_tick(d.tick, sview, oeview) else { continue }
+        let before: i32 = match d.victim_steamid {
+            .Some(vsid) => victim_hp_chain.replace((r, vsid), d.health_post) ?? 100
+            .None => d.health_pre
+        }
+        let dmg_pos = if d.dmg_health > 0 { d.dmg_health } else { 0 }
+        let bef_pos = if before > 0 { before } else { 0 }
+        let removed = if dmg_pos < bef_pos { dmg_pos } else { bef_pos }
+        let (has_att, att_id) = match d.attacker_steamid { .Some(a) => (true, a), .None => (false, 0u64) }
+        let (has_vic, vic_id) = match d.victim_steamid { .Some(v) => (true, v), .None => (false, 0u64) }
+        let enemy = has_att && has_vic && att_id != vic_id && is_confirmed_enemy_sides(d.attacker_side, d.victim_side)
+        buckets[r].damages.push(DmgEntry {
+            tick: d.tick,
+            attacker: att_id,
+            has_attacker: has_att,
+            victim: vic_id,
+            has_victim: has_vic,
+            is_enemy: enemy,
+            raw_dmg: dmg_pos,
+            hp_capped: removed,
+            health_post: if d.health_post >= 0 { d.health_post } else { 0 },
+        })
+    }
+
+    for bi in 0..m.blinds.len() {
+        let b = m.blinds[bi]
+        if round_index_for_tick(b.tick, sview, oeview) is .Some(r) {
+            buckets[r].blinds.push(bi)
+        }
+    }
+
+    let snap_v = m.snapshots.view_of()
+    let has_spatial = nav_opt.is_some() && mesh_opt.is_some()
+
+    // Allocate reusable spatial scratch once for the whole match.
+    let n_nav_areas: u64 = match nav_opt {
+        .Some(nav) => nav.areas.len()
+        .None => 0
+    }
+    let d_sc = bloodhound.nav.DijkstraScratch.new(n_nav_areas)
+    let shadow_sc = bloodhound.geometry.ShadowCache.empty()
+    let cand_areas: Vec<(f64, u32)> = Vec.with_capacity(n_nav_areas)
+
+    let out_kills: Vec<KillCreditNode> = Vec.with_capacity(m.kills.len())
+    let out_edges: Vec<DeathResponseEdge> = []
+
+    // Reusable per-round maps
+    let killer_round_kills: Map<u64, i32> = Map.new()
+    let dmg_totals_by_victim: Map<u64, i32> = Map.new()
+    let dmg_by_pair: Map<(u64, u64), (i32, i32)> = Map.new()
+    let victim_contributors_ids: Map<u64, Vec<u64>> = Map.new()
+    let snap_state: Map<u64, SnapSample> = Map.new()
+
+    for r in 0..nr {
+        let round = m.rounds[r]
+        let rkills = buckets[r].kills.view_of()
+        if rkills.is_empty() { continue }
+        let rdmgs = buckets[r].damages.view_of()
+        let rblinds = buckets[r].blinds.view_of()
+        let r_start = starts[r]
+        let r_end = round.end_tick
+        let r_off_end = official_ends[r]
+
+        // 1. Compute per-round trade pairs (strictly within this round).
+        let nk = rkills.len()
+        let trade_of: Vec<Option<u64>> = Vec.filled(nk, .None)
+        let traded_by: Vec<Option<u64>> = Vec.filled(nk, .None)
+        let used_revenge: Vec<bool> = Vec.filled(nk, false)
+        for pos in 0..nk {
+            let ki = rkills[pos]
+            let k = m.kills[ki]
+            let .Some(killer) = k.attacker_steamid else { continue }
+            let vside = side_code_opt(k.victim_side)
+            if vside == 0 { continue }
+            let dtick = k.tick
+            let deadline = dtick.to_i64() + opts.trade_window_ticks.to_i64()
+            for pos2 in (pos + 1)..nk {
+                let kj = rkills[pos2]
+                let rk = m.kills[kj]
+                if rk.tick.to_i64() > deadline { break }
+                if !used_revenge[pos2] && rk.tick > dtick {
+                    if rk.victim_steamid is .Some(rv) && rv == killer {
+                        let ras = side_code_opt(rk.attacker_side)
+                        let self_kill = match rk.attacker_steamid { .Some(a) => a == killer, .None => false }
+                        if ras == vside && !self_kill {
+                            used_revenge[pos2] = true
+                            traded_by[pos] = .Some(kj)
+                            trade_of[pos2] = .Some(ki)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Replay snapshots, damages, and kills chronologically through the round.
+        killer_round_kills.clear()
+        dmg_totals_by_victim.clear()
+        dmg_by_pair.clear()
+        victim_contributors_ids.clear()
+        snap_state.clear()
+
+        let snap_lo = lower_bound_i32(snap_v.tick, r_start)
+        let snap_hi = bloodhound.datasets.partition_point_i32(snap_v.tick, r_off_end)
+        let snap_cursor = snap_lo
+        let dmg_cursor: u64 = 0
+        let has_opening = false
+
+        for pos in 0..nk {
+            let ki = rkills[pos]
+            let k = m.kills[ki]
+            let ktick = k.tick
+
+            // Advance snapshots up to ktick
+            while snap_cursor < snap_hi && snap_v.tick[snap_cursor] <= ktick {
+                if snap_v.has_steamid[snap_cursor] {
+                    let sid = snap_v.steamid[snap_cursor]
+                    let sb = snap_v.status_bits[snap_cursor]
+                    snap_state.insert(sid, SnapSample {
+                        valid: true,
+                        has_pos: snap_v.has_pos[snap_cursor],
+                        x: snap_v.x[snap_cursor],
+                        y: snap_v.y[snap_cursor],
+                        z: snap_v.z[snap_cursor],
+                        hp: if snap_v.health[snap_cursor] > 0 { snap_v.health[snap_cursor] } else { 0 },
+                        weapon_id: snap_v.active_weapon[snap_cursor],
+                        crouched: (sb & (1 << 3)) != 0,
+                        flash_duration: snap_v.flash_duration[snap_cursor],
+                        tick: snap_v.tick[snap_cursor],
+                    })
+                }
+                snap_cursor += 1
+            }
+
+            // Advance damages up to ktick
+            while dmg_cursor < rdmgs.len() && rdmgs[dmg_cursor].tick <= ktick {
+                let de = rdmgs[dmg_cursor]
+                dmg_cursor += 1
+                if de.has_victim {
+                    let prev_tot = dmg_totals_by_victim.lookup(de.victim) ?? 0
+                    dmg_totals_by_victim.insert(de.victim, prev_tot + de.hp_capped)
+                    if snap_state.lookup(de.victim) is .Some(st) {
+                        let upd = st
+                        upd.hp = de.health_post
+                        snap_state.insert(de.victim, upd)
+                    } else {
+                        let st = empty_snap_sample()
+                        st.hp = de.health_post
+                        snap_state.insert(de.victim, st)
+                    }
+                    if de.is_enemy && de.has_attacker {
+                        let pair = (de.victim, de.attacker)
+                        let prev = dmg_by_pair.lookup(pair) ?? (0i32, 0i32)
+                        if prev.0 == 0 && prev.1 == 0 {
+                            victim_contributors_ids.push_entry(de.victim, de.attacker)
+                        }
+                        dmg_by_pair.insert(pair, (prev.0 + de.raw_dmg, prev.1 + de.hp_capped))
+                    }
+                }
+            }
+
+            // Opening kill & multikill index
+            let is_opening = false
+            if !round.is_knife_round && !has_opening {
+                has_opening = true
+                is_opening = true
+            }
+            let mk_idx: i32 = 0
+            if k.attacker_steamid is .Some(att) {
+                let same_v = match k.victim_steamid { .Some(v) => v == att, .None => false }
+                if !same_v && is_enemy_sides(k.attacker_side, k.victim_side) {
+                    let prev_mk = killer_round_kills.lookup(att) ?? 0
+                    mk_idx = prev_mk + 1
+                    killer_round_kills.insert(att, mk_idx)
+                }
+            }
+
+            // Damage contributors & damage assisters
+            let contributors: Vec<DamageContributor> = []
+            let damage_assisters: Vec<u64> = []
+            if k.victim_steamid is .Some(vsid) {
+                let tot_rem = dmg_totals_by_victim.lookup(vsid) ?? 0
+                let denom = (if tot_rem > bloodhound.datasets.MAX_HEALTH { tot_rem } else { bloodhound.datasets.MAX_HEALTH }).to_f32()
+                if victim_contributors_ids.get_view(vsid) is .Some(att_list) {
+                    for ai in 0..att_list.len() {
+                        let asid = att_list[ai]
+                        if dmg_by_pair.lookup((vsid, asid)) is .Some(pair_dmg) {
+                            if pair_dmg.1 > 0 || pair_dmg.0 > 0 {
+                                contributors.push(DamageContributor {
+                                    steamid: asid,
+                                    raw_dmg: pair_dmg.0,
+                                    hp_capped_dmg: pair_dmg.1,
+                                    share_of_victim_hp: pair_dmg.1.to_f32() / denom,
+                                })
+                                let is_killer = match k.attacker_steamid { .Some(ka) => ka == asid, .None => false }
+                                if !is_killer && pair_dmg.1 >= opts.assist_dmg_threshold {
+                                    insert_sorted_unique_u64(mut damage_assisters, asid)
+                                }
+                            }
+                        }
+                    }
+                }
+                contributors.sort_by { a, b =>
+                    if b.hp_capped_dmg < a.hp_capped_dmg { Ordering.Less }
+                    else if b.hp_capped_dmg > a.hp_capped_dmg { Ordering.Greater }
+                    else { a.steamid.cmp(b.steamid) }
+                }
+            }
+
+            // Flash assisters (recorded on kill event + active blinds within flash_window_ticks)
+            let flash_assisters: Vec<u64> = []
+            if k.assist_flash {
+                if k.assister_steamid is .Some(asid) {
+                    let same_att = match k.attacker_steamid { .Some(a) => a == asid, .None => false }
+                    let same_vic = match k.victim_steamid { .Some(v) => v == asid, .None => false }
+                    let same_side = match (k.assister_side, k.victim_side) {
+                        (.Some(sa), .Some(sv)) => side_code_str(sa) == side_code_str(sv)
+                        _ => false
+                    }
+                    if !same_att && !same_vic && !same_side {
+                        insert_sorted_unique_u64(mut flash_assisters, asid)
+                    }
+                }
+            }
+            if k.victim_steamid is .Some(vsid)
+                && k.attacker_steamid is .Some(asid_k)
+                && asid_k != vsid
+                && is_confirmed_enemy_sides(k.attacker_side, k.victim_side)
+            {
+                let k_att_code = side_code_opt(k.attacker_side)
+                for bi_pos in 0..rblinds.len() {
+                    let b = m.blinds[rblinds[bi_pos]]
+                    let .Some(bv) = b.victim_steamid else { continue }
+                    if bv != vsid { continue }
+                    if !std.f32.is_finite(b.duration) || b.duration <= 0.0 { continue }
+                    let .Some(thrower) = b.attacker_steamid else { continue }
+                    if thrower == asid_k || thrower == vsid { continue }
+                    if side_code_opt(b.attacker_side) != k_att_code { continue }
+                    let dt = ktick - b.tick
+                    if dt < 0 || dt > opts.flash_window_ticks { continue }
+                    let elapsed_s = dt.to_f64() / tr64
+                    if elapsed_s >= b.duration.to_f64() { continue }
+                    if k.victim_entity_id is .Some(kid) && k.victim_entity_serial is .Some(kser)
+                        && b.victim_entity_id is .Some(bid) && b.victim_entity_serial is .Some(bser)
+                    {
+                        if kid != bid || kser != bser { continue }
+                    }
+                    insert_sorted_unique_u64(mut flash_assisters, thrower)
+                }
+            }
+
+            // State transition links from RoundStateTimeline
+            let (st_before, st_after): (Option<u64>, Option<u64>) = match timeline.kill_state_ids(ki) {
+                .Some(pair) => (.Some(pair.0), .Some(pair.1))
+                .None => (
+                    timeline.state_id_at(round.round_num, ktick - 1),
+                    timeline.state_id_at(round.round_num, ktick),
+                )
+            }
+
+            let trade_delay: Option<i32> = match trade_of[pos] {
+                .Some(d_idx) => .Some(ktick - m.kills[d_idx].tick)
+                .None => .None
+            }
+
+            out_kills.push(KillCreditNode {
+                kill_idx: ki,
+                round_num: round.round_num,
+                tick: ktick,
+                killer_steamid: k.attacker_steamid,
+                victim_steamid: k.victim_steamid,
+                state_before_id: st_before,
+                state_after_id: st_after,
+                opening_kill_in_round: is_opening,
+                multikill_index: mk_idx,
+                contributors: move contributors,
+                damage_assisters: move damage_assisters,
+                flash_assisters: move flash_assisters,
+                is_trade_of_kill_idx: trade_of[pos],
+                traded_by_kill_idx: traded_by[pos],
+                trade_delay_ticks: trade_delay,
+            })
+
+            // 3. Emit DeathResponseEdge for every living teammate of the victim (non-knife, <= r_end).
+            if round.is_knife_round || ktick > r_end { continue }
+            let .Some(vic_sid) = k.victim_steamid else { continue }
+            let vside = side_code_opt(k.victim_side)
+            if vside != 2 && vside != 3 { continue }
+            let .Some(after_id) = st_after else { continue }
+            if after_id >= timeline.intervals.len() { continue }
+
+            // Resolve victim & killer 3D positions at death_tick
+            let vic_snap = snap_state.lookup(vic_sid) ?? empty_snap_sample()
+            let vic_pos_opt: Option<[f32; 3]> = match (k.victim_x, k.victim_y, k.victim_z) {
+                (.Some(vx), .Some(vy), .Some(vz)) => .Some([vx, vy, vz])
+                _ => if vic_snap.valid && vic_snap.has_pos { .Some([vic_snap.x, vic_snap.y, vic_snap.z]) } else { .None }
+            }
+
+            let killer_is_enemy = match k.attacker_steamid {
+                .Some(ka) => ka != vic_sid && is_enemy_sides(k.attacker_side, k.victim_side)
+                .None => false
+            }
+            let killer_sid_opt: Option<u64> = if killer_is_enemy { k.attacker_steamid } else { .None }
+            let killer_snap = match killer_sid_opt {
+                .Some(ks) => snap_state.lookup(ks) ?? empty_snap_sample()
+                .None => empty_snap_sample()
+            }
+            let killer_pos_opt: Option<[f32; 3]> = if killer_is_enemy {
+                match (k.attacker_x, k.attacker_y, k.attacker_z) {
+                    (.Some(ax), .Some(ay), .Some(az)) => .Some([ax, ay, az])
+                    _ => if killer_snap.valid && killer_snap.has_pos { .Some([killer_snap.x, killer_snap.y, killer_snap.z]) } else { .None }
+                }
+            } else { .None }
+
+            let resp_end_64 = ktick.to_i64() + opts.response_window_ticks.to_i64()
+            let resp_end: i32 = if resp_end_64 > r_end.to_i64() { r_end } else { resp_end_64.to_i32() }
+
+            // Resolve victim & killer nav area indices once per death if spatial is active
+            let vic_area_opt: Option<u32> = match (nav_opt, vic_pos_opt) {
+                (.Some(nav), .Some(vp)) => nav.find_area_idx(vp)
+                _ => .None
+            }
+            let killer_area_opt: Option<u32> = match (nav_opt, killer_pos_opt) {
+                (.Some(nav), .Some(kp)) => nav.find_area_idx(kp)
+                _ => .None
+            }
+
+            let teammates = if vside == 3 {
+                timeline.intervals[after_id].ct_alive_ids.view_of()
+            } else {
+                timeline.intervals[after_id].t_alive_ids.view_of()
+            }
+
+            for ti in 0..teammates.len() {
+                let tm_sid = teammates[ti]
+                if tm_sid == vic_sid { continue }
+
+                let tm_snap = snap_state.lookup(tm_sid) ?? empty_snap_sample()
+                let tm_pos_opt: Option<[f32; 3]> = if tm_snap.valid && tm_snap.has_pos {
+                    .Some([tm_snap.x, tm_snap.y, tm_snap.z])
+                } else { .None }
+
+                let d_vic: Option<f32> = match (tm_pos_opt, vic_pos_opt) {
+                    (.Some(tp), .Some(vp)) => .Some(dist3_f32(tp, vp))
+                    _ => .None
+                }
+                let d_kil: Option<f32> = match (tm_pos_opt, killer_pos_opt) {
+                    (.Some(tp), .Some(kp)) => .Some(dist3_f32(tp, kp))
+                    _ => .None
+                }
+
+                // Damage dealt by teammate to killer in [death_tick, resp_end]
+                let dmg_in_win: i32 = 0
+                if killer_sid_opt is .Some(ksid) {
+                    let di = dmg_cursor
+                    // Include same-tick damages at ktick that might already have been consumed
+                    let scan_lo = dmg_cursor
+                    while scan_lo > 0 && rdmgs[scan_lo - 1].tick >= ktick {
+                        scan_lo -= 1
+                    }
+                    di = scan_lo
+                    while di < rdmgs.len() && rdmgs[di].tick <= resp_end {
+                        let de = rdmgs[di]
+                        if de.has_attacker && de.has_victim && de.attacker == tm_sid && de.victim == ksid {
+                            dmg_in_win += de.hp_capped
+                        }
+                        di += 1
+                    }
+                }
+
+                // Did this teammate get the revenge kill on killer within response_window_ticks?
+                let got_rev = false
+                let rev_delay: Option<i32> = .None
+                if killer_sid_opt is .Some(ksid) {
+                    for pos2 in (pos + 1)..nk {
+                        let rk = m.kills[rkills[pos2]]
+                        if rk.tick > resp_end { break }
+                        if rk.tick > ktick
+                            && rk.attacker_steamid is .Some(ra) && ra == tm_sid
+                            && rk.victim_steamid is .Some(rv) && rv == ksid
+                        {
+                            got_rev = true
+                            rev_delay = .Some(rk.tick - ktick)
+                            break
+                        }
+                    }
+                }
+
+                // Spatial nav travel times & LOS checks
+                let nav_t_vic: Option<f32> = .None
+                let nav_t_kil: Option<f32> = .None
+                let nav_t_los: Option<f32> = .None
+                let los_at_death: Option<bool> = .None
+                let los_in_win: Option<bool> = .None
+
+                if has_spatial {
+                    if nav_opt is .Some(nav) && mesh_opt is .Some(mesh) {
+                        // 1. Direct LOS at death_tick
+                        if tm_pos_opt is .Some(tp) && killer_pos_opt is .Some(kp) {
+                            let tm_eye = eye_point(tp, tm_snap.crouched, opts)
+                            let vis = has_mesh_los(mesh, tm_eye, kp, killer_snap.crouched, opts, mut shadow_sc)
+                            los_at_death = .Some(vis)
+                            if vis {
+                                nav_t_los = .Some(0.0)
+                                los_in_win = .Some(true)
+                            }
+                        }
+
+                        // 2. Single Dijkstra from teammate nav area for all 3 nav_time metrics
+                        if tm_pos_opt is .Some(tp) {
+                            if nav.find_area_idx(tp) is .Some(tm_area) {
+                                let srcs: [u32; 1] = [tm_area]
+                                nav.multi_source_dense(srcs, bloodhound.nav.PathWeight.TravelTime, [], mut d_sc)
+                                if vic_area_opt is .Some(va) {
+                                    let vau = va.to_u64()
+                                    if d_sc.seen[vau] == d_sc.gen && std.f64.is_finite(d_sc.dist[vau]) {
+                                        nav_t_vic = .Some(d_sc.dist[vau].to_f32())
+                                    }
+                                }
+                                if killer_area_opt is .Some(ka) {
+                                    let kau = ka.to_u64()
+                                    if d_sc.seen[kau] == d_sc.gen && std.f64.is_finite(d_sc.dist[kau]) {
+                                        nav_t_kil = .Some(d_sc.dist[kau].to_f32())
+                                    }
+                                }
+                                if nav_t_los.is_none() {
+                                    if killer_pos_opt is .Some(kp) {
+                                        nav_t_los = compute_nav_time_to_los(
+                                            nav, mesh, tp, tm_area, kp, killer_snap.crouched,
+                                            opts, d_sc, mut cand_areas, mut shadow_sc,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. LOS during response window (if not already true at death_tick)
+                        if los_in_win.is_none() {
+                            if killer_sid_opt is .Some(ksid) {
+                                let wvis = check_los_during_window(
+                                    mesh, snap_v, snap_hi, ktick, resp_end,
+                                    tm_sid, ksid, opts, mut shadow_sc,
+                                )
+                                los_in_win = .Some(wvis)
+                            }
+                        }
+                    }
+                }
+
+                let tm_flashed = (tm_snap.valid && tm_snap.flash_duration >= opts.flash_threshold)
+                    || is_player_flashed_by_blind(m.blinds.view_of(), rblinds, tm_sid, ktick, tr64, opts)
+                let tm_weapon = if tm_snap.valid && tm_snap.weapon_id != 0 {
+                    bloodhound.tables.weapon_name_by_id(tm_snap.weapon_id)
+                } else { "" }
+
+                out_edges.push(DeathResponseEdge {
+                    death_kill_idx: ki,
+                    round_num: round.round_num,
+                    death_tick: ktick,
+                    victim_steamid: vic_sid,
+                    killer_steamid: killer_sid_opt,
+                    teammate_steamid: tm_sid,
+                    dist_to_victim: d_vic,
+                    dist_to_killer: d_kil,
+                    nav_time_to_victim_s: nav_t_vic,
+                    nav_time_to_killer_s: nav_t_kil,
+                    nav_time_to_los_killer_s: nav_t_los,
+                    had_los_to_killer_at_death: los_at_death,
+                    had_los_during_window: los_in_win,
+                    teammate_hp: tm_snap.hp,
+                    teammate_flashed: tm_flashed,
+                    teammate_weapon: tm_weapon,
+                    dealt_damage_in_window: dmg_in_win,
+                    got_revenge_kill: got_rev,
+                    revenge_delay_ticks: rev_delay,
+                })
+            }
+        }
+    }
+
+    CreditGraph {
+        kills: move out_kills,
+        death_responses: move out_edges,
+    }
+}
+
+/// Build the geometry-free kill credit graph and death response edges (nav/LOS fields are `.None`).
+pub fn build_credit_graph(
+    m: bloodhound.datasets.MatchData,
+    timeline: bloodhound.round_state.RoundStateTimeline,
+    opts: KillCreditOptions,
+) -> CreditGraph {
+    build_credit_graph_impl(m, timeline, .None, .None, opts)
+}
+
+/// Build the full spatial kill credit graph and death response edges using `Nav` and `VisibilityMesh`.
+pub fn build_credit_graph_spatial(
+    m: bloodhound.datasets.MatchData,
+    timeline: bloodhound.round_state.RoundStateTimeline,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: KillCreditOptions,
+) -> CreditGraph {
+    build_credit_graph_impl(m, timeline, .Some(nav), .Some(mesh), opts)
+}

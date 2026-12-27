@@ -1,0 +1,1104 @@
+namespace bloodhound.round_state
+
+// Layer-2 exact per-round phase & man-count state timeline and 1vX clutch episode detector.
+// - Produces compact, contiguous RoundStateInterval spans per round (Freeze, Live, Planted,
+//   Defusing, Ended, Knife) rather than redundant per-tick rows.
+// - Combines snapshot observations with event-inferred rosters (with automatic halftime
+//   side-flip propagation) so it works identically with 64 Hz, 16 Hz, 1 Hz, or event-only data.
+// - Provides O(log N) lookup via `RoundStateTimeline.state_at(round_num, tick)` plus exact
+//   per-kill `(state_before_id, state_after_id)` transition mapping for same-tick kills.
+
+const DEFAULT_TICKRATE: f32 = 64.0
+const DEFAULT_C4_TIMER_S: f32 = 40.0
+
+/// Discrete phase of a CS2 round.
+@derive(Copy, Eq, Show)
+pub enum RoundPhase {
+    Freeze
+    Live
+    Planted
+    Defusing
+    Ended
+    Knife
+}
+
+/// Configurable parameters for round state timeline construction.
+@derive(Copy, Eq)
+pub struct RoundStateOptions {
+    pub c4_timer_seconds: f32
+    pub include_knife_rounds: bool
+}
+
+pub fn RoundStateOptions.default() -> RoundStateOptions {
+    RoundStateOptions {
+        c4_timer_seconds: DEFAULT_C4_TIMER_S,
+        include_knife_rounds: true,
+    }
+}
+
+/// One exact phase & man-count state interval within a round.
+pub struct RoundStateInterval {
+    pub round_num: i32
+    pub state_id: u64
+    pub start_tick: i32
+    pub end_tick: i32
+    pub phase: RoundPhase
+    pub ct_alive: i32
+    pub t_alive: i32
+    pub ct_alive_ids: Vec<u64>
+    pub t_alive_ids: Vec<u64>
+    pub ct_hp_sum: i32
+    pub t_hp_sum: i32
+    pub ct_equip_sum: i32
+    pub t_equip_sum: i32
+    pub bomb_site: Option<str>
+    pub bomb_plant_tick: Option<i32>
+    pub bomb_ticks_remaining: Option<i32>
+}
+
+/// One detected 1vX clutch episode with exact physical state at clutch start and outcome.
+pub struct ClutchEpisode {
+    pub round_num: i32
+    pub clutch_steamid: u64
+    pub side: str
+    pub opponents_start: i32
+    pub opponents_end: i32
+    pub start_tick: i32
+    pub end_tick: i32
+    pub start_hp: i32
+    pub start_armor: i32
+    pub has_kit: bool
+    pub bomb_planted_at_start: bool
+    pub kills_during: i32
+    pub damage_during: i32
+    pub won_round: bool
+    pub survived: bool
+    pub round_end_reason: str
+}
+
+/// Compact round state timeline with O(log N) state lookup and detected 1vX clutches.
+pub struct RoundStateTimeline {
+    pub intervals: Vec<RoundStateInterval>
+    pub clutches: Vec<ClutchEpisode>
+    round_spans: Map<i32, (u64, u64)>
+    kill_transitions: Map<u64, (u64, u64)>
+}
+
+/// O(log N) lookup of the active `RoundStateInterval` at `(round_num, tick)`.
+/// Returns the last interval in `round_num` whose `[start_tick, end_tick]` covers `tick`.
+pub fn RoundStateTimeline.state_at(
+    tl: RoundStateTimeline,
+    round_num: i32,
+    tick: i32,
+) -> Option<view RoundStateInterval> {
+    let .Some(span) = tl.round_spans.lookup(round_num) else { return .None }
+    let lo = span.0
+    let hi = span.1
+    if lo >= hi { return .None }
+    // Binary search for first index in [lo, hi) with start_tick > tick.
+    let l = lo
+    let r = hi
+    while l < r {
+        let mid = l + ((r - l) >> 1)
+        if tl.intervals[mid].start_tick <= tick {
+            l = mid + 1
+        } else {
+            r = mid
+        }
+    }
+    if l == lo { return .None }
+    let idx = l - 1
+    let iv = tl.intervals[idx]
+    if tick >= iv.start_tick && tick <= iv.end_tick {
+        tl.intervals.get_view(idx)
+    } else {
+        .None
+    }
+}
+
+/// O(log N) lookup returning only the `state_id` at `(round_num, tick)`.
+pub fn RoundStateTimeline.state_id_at(
+    tl: RoundStateTimeline,
+    round_num: i32,
+    tick: i32,
+) -> Option<u64> {
+    if tl.state_at(round_num, tick) is .Some(iv) {
+        .Some(iv.state_id)
+    } else {
+        .None
+    }
+}
+
+/// Exact `(state_before_id, state_after_id)` transition recorded for `kill_idx` in `MatchData.kills`.
+/// Handles multiple kills occurring on the exact same tick without ambiguity.
+pub fn RoundStateTimeline.kill_state_ids(
+    tl: RoundStateTimeline,
+    kill_idx: u64,
+) -> Option<(u64, u64)> {
+    tl.kill_transitions.lookup(kill_idx)
+}
+
+// ── Internal helpers ──
+
+priv fn valid_tickrate(tr: f32) -> f32 {
+    if std.f32.is_finite(tr) && tr > 0.0 { tr } else { DEFAULT_TICKRATE }
+}
+
+priv fn side_code_str(s: str) -> u8 {
+    match s {
+        "terrorist" | "T" | "t" => 2
+        "counter-terrorist" | "CT" | "ct" => 3
+        _ => 0
+    }
+}
+
+priv fn side_code_opt(s: Option<str>) -> u8 {
+    match s {
+        .Some(v) => side_code_str(v)
+        .None => 0
+    }
+}
+
+priv fn canonical_side(code: u8) -> str {
+    if code == 3 { "counter-terrorist" } else if code == 2 { "terrorist" } else { "" }
+}
+
+priv fn round_start_tick(r: bloodhound.datasets.Round) -> i32 {
+    match r.start_tick {
+        .Some(t) => t
+        .None => match r.freeze_end_tick {
+            .Some(t) => t
+            .None => r.end_tick
+        }
+    }
+}
+
+priv fn round_freeze_end(r: bloodhound.datasets.Round) -> i32 {
+    match r.freeze_end_tick {
+        .Some(t) => t
+        .None => round_start_tick(r)
+    }
+}
+
+priv fn round_official_end(r: bloodhound.datasets.Round) -> i32 {
+    match r.official_end_tick {
+        .Some(oe) if oe > r.end_tick => oe
+        _ => r.end_tick
+    }
+}
+
+priv fn lower_bound_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] < val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn round_index_for_tick(
+    tick: i32,
+    starts: [i32],
+    official_ends: [i32],
+) -> Option<u64> {
+    if starts.is_empty() || tick < starts[0] { return .None }
+    let pp = bloodhound.datasets.partition_point_i32(starts, tick)
+    if pp == 0 { return .None }
+    let r = pp - 1
+    if tick <= official_ends[r] { .Some(r) } else { .None }
+}
+
+priv fn vec_contains_u64(xs: [u64], v: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn vec_remove_u64_ordered(mut xs: Vec<u64>, v: u64) -> bool {
+    let found = false
+    let pos: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i] == v {
+            found = true
+            pos = i
+            break
+        }
+    }
+    if !found { return false }
+    let n = xs.len()
+    for i in (pos + 1)..n {
+        xs[i - 1] = xs[i]
+    }
+    xs.truncate(n - 1)
+    true
+}
+
+priv fn clone_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn insert_sorted_unique(mut xs: Vec<u64>, v: u64) {
+    if vec_contains_u64(xs.view_of(), v) { return }
+    xs.push(v)
+    let i = xs.len() - 1
+    while i > 0 && xs[i - 1] > xs[i] {
+        let tmp = xs[i - 1]
+        xs[i - 1] = xs[i]
+        xs[i] = tmp
+        i -= 1
+    }
+}
+
+priv struct RoundRoster {
+    obs: Map<u64, u8>
+    roster_ct: Vec<u64>
+    roster_t: Vec<u64>
+    kills: Vec<u64>
+    damages: Vec<u64>
+    bomb_events: Vec<u64>
+}
+
+priv fn record_side_obs(mut rdata: Vec<RoundRoster>, r: u64, sid_opt: Option<u64>, side_opt: Option<str>) {
+    if sid_opt is .Some(sid) {
+        let sc = side_code_opt(side_opt)
+        if sc == 2 || sc == 3 {
+            rdata[r].obs.insert(sid, sc)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PlayerLiveState {
+    hp: i32
+    armor: i32
+    equip: i32
+    has_kit: bool
+    last_snap_tick: i32
+    has_snap: bool
+}
+
+priv fn default_live_state() -> PlayerLiveState {
+    PlayerLiveState {
+        hp: 100,
+        armor: 0,
+        equip: 0,
+        has_kit: false,
+        last_snap_tick: std.i32.MIN,
+        has_snap: false,
+    }
+}
+
+// Event kind codes for chronological per-round timeline replay.
+// Ordering priority on identical ticks:
+//   0: FreezeEnd -> 1: Plant -> 2: DefuseStart -> 3: DefuseAbort -> 4: Kill -> 5: RoundEnd
+const EV_FREEZE_END: u8 = 0
+const EV_PLANT: u8 = 1
+const EV_DEFUSE_START: u8 = 2
+const EV_DEFUSE_ABORT: u8 = 3
+const EV_KILL: u8 = 4
+const EV_ROUND_END: u8 = 5
+
+@derive(Copy)
+priv struct TimelineEvent {
+    tick: i32
+    kind: u8
+    seq: u64
+    payload_idx: u64
+}
+
+@derive(Copy)
+priv struct ActiveClutch {
+    active: bool
+    recorded: bool
+    steamid: u64
+    side: u8
+    opponents_start: i32
+    start_tick: i32
+    start_hp: i32
+    start_armor: i32
+    has_kit: bool
+    bomb_planted_at_start: bool
+    kills_during: i32
+    damage_during: i32
+    ended: bool
+    end_tick: i32
+    opponents_end: i32
+    survived: bool
+}
+
+priv fn empty_clutch(side: u8) -> ActiveClutch {
+    ActiveClutch {
+        active: false,
+        recorded: false,
+        steamid: 0,
+        side,
+        opponents_start: 0,
+        start_tick: 0,
+        start_hp: 100,
+        start_armor: 0,
+        has_kit: false,
+        bomb_planted_at_start: false,
+        kills_during: 0,
+        damage_during: 0,
+        ended: false,
+        end_tick: 0,
+        opponents_end: 0,
+        survived: false,
+    }
+}
+
+priv fn calc_bomb_remaining(
+    phase: RoundPhase,
+    plant_tick: Option<i32>,
+    at_tick: i32,
+    c4_ticks: i32,
+) -> Option<i32> {
+    match phase {
+        .Planted | .Defusing => match plant_tick {
+            .Some(pt) => {
+                let elapsed = at_tick - pt
+                let rem = c4_ticks - elapsed
+                .Some(if rem > 0 { rem } else { 0 })
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn sum_team_stats(
+    alive_ids: [u64],
+    states: Map<u64, PlayerLiveState>,
+) -> (i32, i32) {
+    let hp_sum: i32 = 0
+    let eq_sum: i32 = 0
+    for i in 0..alive_ids.len() {
+        let sid = alive_ids[i]
+        if states.lookup(sid) is .Some(st) {
+            if st.hp > 0 { hp_sum += st.hp }
+            if st.equip > 0 { eq_sum += st.equip }
+        } else {
+            hp_sum += 100
+        }
+    }
+    (hp_sum, eq_sum)
+}
+
+priv fn advance_snapshots_and_damages(
+    target_tick: i32,
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    snap_end: u64,
+    mut snap_cursor: u64,
+    damages: [bloodhound.datasets.Damage],
+    round_dmgs: [u64],
+    mut dmg_cursor: u64,
+    mut states: Map<u64, PlayerLiveState>,
+    mut ct_clutch: ActiveClutch,
+    mut t_clutch: ActiveClutch,
+    round_end_tick: i32,
+) {
+    // Interleave snapshots and damages chronologically up to target_tick.
+    while true {
+        let next_snap_tick = if snap_cursor < snap_end { snap_v.tick[snap_cursor] } else { std.i32.MAX }
+        let next_dmg_tick = if dmg_cursor < round_dmgs.len() { damages[round_dmgs[dmg_cursor]].tick } else { std.i32.MAX }
+        let min_t = if next_snap_tick < next_dmg_tick { next_snap_tick } else { next_dmg_tick }
+        if min_t > target_tick || min_t == std.i32.MAX { break }
+
+        // Apply snapshots at min_t first, then damages at min_t (damages may refine post-hit HP).
+        while snap_cursor < snap_end && snap_v.tick[snap_cursor] == min_t {
+            if snap_v.has_steamid[snap_cursor] {
+                let sid = snap_v.steamid[snap_cursor]
+                let sc = snap_v.side[snap_cursor]
+                if sc == 2 || sc == 3 {
+                    let sb = snap_v.status_bits[snap_cursor]
+                    let hp = snap_v.health[snap_cursor]
+                    let arm = snap_v.armor[snap_cursor]
+                    let eq = snap_v.equipment_value[snap_cursor]
+                    states.insert(sid, PlayerLiveState {
+                        hp: if hp > 0 { hp } else { 0 },
+                        armor: if arm > 0 { arm } else { 0 },
+                        equip: if eq > 0 { eq } else { 0 },
+                        has_kit: (sb & (1 << 1)) != 0,
+                        last_snap_tick: min_t,
+                        has_snap: true,
+                    })
+                }
+            }
+            snap_cursor += 1
+        }
+
+        while dmg_cursor < round_dmgs.len() && damages[round_dmgs[dmg_cursor]].tick == min_t {
+            let d = damages[round_dmgs[dmg_cursor]]
+            dmg_cursor += 1
+            let .Some(vsid) = d.victim_steamid else { continue }
+            let cur = states.lookup(vsid) ?? default_live_state()
+            let before = if cur.hp > 0 { cur.hp } else { 0 }
+            let dmg_pos = if d.dmg_health > 0 { d.dmg_health } else { 0 }
+            let removed = if dmg_pos < before { dmg_pos } else { before }
+            let post = if d.health_post >= 0 { d.health_post } else if before > removed { before - removed } else { 0 }
+            let arm_post = if d.armor_post >= 0 { d.armor_post } else { cur.armor }
+            states.insert(vsid, PlayerLiveState {
+                hp: post,
+                armor: arm_post,
+                equip: cur.equip,
+                has_kit: cur.has_kit,
+                last_snap_tick: cur.last_snap_tick,
+                has_snap: cur.has_snap,
+            })
+
+            // Attribute enemy damage dealt during an active clutch.
+            if min_t <= round_end_tick {
+                if d.attacker_steamid is .Some(asid) && asid != vsid {
+                    let att_sc = side_code_opt(d.attacker_side)
+                    let vic_sc = side_code_opt(d.victim_side)
+                    let enemy = att_sc != 0 && vic_sc != 0 && att_sc != vic_sc
+                    if enemy {
+                        if ct_clutch.active && !ct_clutch.ended && ct_clutch.steamid == asid && min_t >= ct_clutch.start_tick {
+                            ct_clutch.damage_during += removed
+                        }
+                        if t_clutch.active && !t_clutch.ended && t_clutch.steamid == asid && min_t >= t_clutch.start_tick {
+                            t_clutch.damage_during += removed
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_rosters(
+    m: bloodhound.datasets.MatchData,
+    starts: [i32],
+    official_ends: [i32],
+) -> Vec<RoundRoster> {
+    let nr = m.rounds.len()
+    let rdata: Vec<RoundRoster> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        rdata.push(RoundRoster {
+            obs: Map.new(),
+            roster_ct: [],
+            roster_t: [],
+            kills: [],
+            damages: [],
+            bomb_events: [],
+        })
+    }
+
+    // 1. Collect per-round side observations from snapshots (authoritative when present).
+    let snap_v = m.snapshots.view_of()
+    let n_snaps = snap_v.tick.len()
+    for r in 0..nr {
+        let r_start = starts[r]
+        let r_end = official_ends[r]
+        let lo = lower_bound_i32(snap_v.tick, r_start)
+        let i = lo
+        while i < n_snaps && snap_v.tick[i] <= r_end {
+            if snap_v.has_steamid[i] {
+                let sc = snap_v.side[i]
+                if sc == 2 || sc == 3 {
+                    let sid = snap_v.steamid[i]
+                    rdata[r].obs.insert(sid, sc)
+                }
+            }
+            i += 1
+        }
+    }
+
+    // 2. Collect per-round side observations and bucket events (kills, damages, bomb).
+    // Sort kill indices chronologically preserving input order on ties.
+    let k_order: Vec<u64> = Vec.with_capacity(m.kills.len())
+    let k_sorted = true
+    for i in 0..m.kills.len() {
+        k_order.push(i)
+        if i > 0 && m.kills[i].tick < m.kills[i - 1].tick { k_sorted = false }
+    }
+    if !k_sorted {
+        k_order.sort_by { a, b =>
+            let ta = m.kills[a].tick
+            let tb = m.kills[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+    for oi in 0..k_order.len() {
+        let ki = k_order[oi]
+        let k = m.kills[ki]
+        if round_index_for_tick(k.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, k.attacker_steamid, k.attacker_side)
+            record_side_obs(mut rdata, r, k.victim_steamid, k.victim_side)
+            record_side_obs(mut rdata, r, k.assister_steamid, k.assister_side)
+            rdata[r].kills.push(ki)
+        }
+    }
+
+    let d_order: Vec<u64> = Vec.with_capacity(m.damages.len())
+    let d_sorted = true
+    for i in 0..m.damages.len() {
+        d_order.push(i)
+        if i > 0 && m.damages[i].tick < m.damages[i - 1].tick { d_sorted = false }
+    }
+    if !d_sorted {
+        d_order.sort_by { a, b =>
+            let ta = m.damages[a].tick
+            let tb = m.damages[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+    for oi in 0..d_order.len() {
+        let di = d_order[oi]
+        let d = m.damages[di]
+        if round_index_for_tick(d.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, d.attacker_steamid, d.attacker_side)
+            record_side_obs(mut rdata, r, d.victim_steamid, d.victim_side)
+            rdata[r].damages.push(di)
+        }
+    }
+
+    for bi in 0..m.blinds.len() {
+        let b = m.blinds[bi]
+        if round_index_for_tick(b.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, b.attacker_steamid, b.attacker_side)
+            record_side_obs(mut rdata, r, b.victim_steamid, b.victim_side)
+        }
+    }
+    for si in 0..m.shots.len() {
+        let s = m.shots[si]
+        if round_index_for_tick(s.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, s.steamid, s.side)
+        }
+    }
+    for bi in 0..m.bomb.len() {
+        let b = m.bomb[bi]
+        if round_index_for_tick(b.tick, starts, official_ends) is .Some(r) {
+            rdata[r].bomb_events.push(bi)
+        }
+    }
+    for ii in 0..m.item_events.len() {
+        let ie = m.item_events[ii]
+        if round_index_for_tick(ie.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, ie.steamid, ie.side)
+        }
+    }
+
+    // 3. Detect halftime/OT side flips and propagate per-half rosters (matching stats.blood).
+    let half: Vec<u64> = Vec.with_capacity(nr)
+    for _ in 0..nr { half.push(0) }
+    for r in 1..nr {
+        let sw: u64 = if bloodhound.datasets.sides_flipped(rdata[r - 1].obs, rdata[r].obs) { 1 } else { 0 }
+        half[r] = half[r - 1] + sw
+    }
+
+    let spans: Map<u64, (u64, u64)> = Map.new()
+    for r in 0..nr {
+        let players = rdata[r].obs.keys_view()
+        for j in 0..players.len() {
+            let pi = spans.ensure(players[j], (r, r))
+            let entries = spans.values_view_mut()
+            entries[pi].1 = r
+        }
+    }
+
+    let sids = spans.keys_view()
+    let bounds = spans.values_view()
+    for pi in 0..sids.len() {
+        let sid = sids[pi]
+        let (first, last) = bounds[pi]
+        let start = first
+        while start <= last {
+            let end = start
+            let side: u8 = 0
+            while end <= last && half[end] == half[start] {
+                if side == 0 { side = rdata[end].obs.lookup(sid) ?? 0 }
+                end += 1
+            }
+            for r in start..end {
+                let r_side = rdata[r].obs.lookup(sid) ?? side
+                if r_side == 2 {
+                    insert_sorted_unique(mut rdata[r].roster_t, sid)
+                } else if r_side == 3 {
+                    insert_sorted_unique(mut rdata[r].roster_ct, sid)
+                }
+            }
+            start = end
+        }
+    }
+
+    // Also include MatchData.players if a round had zero observations for them and single half.
+    if nr > 0 && half[nr - 1] == 0 {
+        for pi in 0..m.players.len() {
+            let p = m.players[pi]
+            let .Some(sid) = p.steamid else { continue }
+            let sc = side_code_opt(p.side)
+            if sc != 2 && sc != 3 { continue }
+            if spans.contains(sid) { continue }
+            for r in 0..nr {
+                if sc == 2 { insert_sorted_unique(mut rdata[r].roster_t, sid) }
+                else { insert_sorted_unique(mut rdata[r].roster_ct, sid) }
+            }
+        }
+    }
+
+    rdata
+}
+
+/// Build the complete per-round state timeline and 1vX clutch episodes using default options.
+pub fn build_round_state_timeline(m: bloodhound.datasets.MatchData) -> RoundStateTimeline {
+    build_round_state_timeline_with(m, RoundStateOptions.default())
+}
+
+/// Build the complete per-round state timeline and 1vX clutch episodes with explicit options.
+pub fn build_round_state_timeline_with(
+    m: bloodhound.datasets.MatchData,
+    opts: RoundStateOptions,
+) -> RoundStateTimeline {
+    let nr = m.rounds.len()
+    if nr == 0 {
+        return RoundStateTimeline {
+            intervals: [],
+            clutches: [],
+            round_spans: Map.new(),
+            kill_transitions: Map.new(),
+        }
+    }
+
+    let tr = valid_tickrate(m.tickrate)
+    let c4_ticks = std.f32.round(opts.c4_timer_seconds * tr).to_i32()
+
+    let starts: Vec<i32> = Vec.with_capacity(nr)
+    let official_ends: Vec<i32> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        starts.push(round_start_tick(m.rounds[r]))
+        official_ends.push(round_official_end(m.rounds[r]))
+    }
+    let sview = starts.view_of()
+    let oeview = official_ends.view_of()
+
+    let rdata = build_rosters(m, sview, oeview)
+    let snap_v = m.snapshots.view_of()
+
+    let intervals: Vec<RoundStateInterval> = []
+    let clutches: Vec<ClutchEpisode> = []
+    let round_spans: Map<i32, (u64, u64)> = Map.new()
+    let kill_transitions: Map<u64, (u64, u64)> = Map.new()
+
+    // Reusable per-round scratch buffers
+    let events: Vec<TimelineEvent> = Vec.with_capacity(32)
+    let states: Map<u64, PlayerLiveState> = Map.new()
+
+    for r in 0..nr {
+        let round = m.rounds[r]
+        if round.is_knife_round && !opts.include_knife_rounds { continue }
+
+        let r_start = starts[r]
+        let r_freeze_end = round_freeze_end(round)
+        let r_end = round.end_tick
+        let r_off_end = official_ends[r]
+        if r_off_end < r_start { continue }
+
+        let span_lo = intervals.len()
+
+        // Snapshot window [snap_lo, snap_hi) for this round
+        let snap_lo = lower_bound_i32(snap_v.tick, r_start)
+        let snap_hi = bloodhound.datasets.partition_point_i32(snap_v.tick, r_off_end)
+
+        // Initialize per-player live state map for this round
+        states.clear()
+        for i in 0..rdata[r].roster_ct.len() {
+            states.insert(rdata[r].roster_ct[i], default_live_state())
+        }
+        for i in 0..rdata[r].roster_t.len() {
+            states.insert(rdata[r].roster_t[i], default_live_state())
+        }
+
+        // Seed initial state from the first snapshot tick in this round (if at r_start)
+        let snap_cursor = snap_lo
+        let dmg_cursor: u64 = 0
+
+        let alive_ct = clone_u64_vec(rdata[r].roster_ct.view_of())
+        let alive_t = clone_u64_vec(rdata[r].roster_t.view_of())
+
+        // Build chronological transition events for this round.
+        events.clear()
+        let seq: u64 = 0
+
+        let has_freeze = !round.is_knife_round
+            && round.start_tick is .Some(st)
+            && round.freeze_end_tick is .Some(fe)
+            && st < fe
+        if has_freeze {
+            events.push(TimelineEvent { tick: r_freeze_end, kind: EV_FREEZE_END, seq, payload_idx: 0 })
+            seq += 1
+        }
+
+        // Bomb events (plant, explicit defuse start/abort)
+        let plant_tick_seen: Option<i32> = .None
+        let has_explicit_defuse = false
+        for bi_pos in 0..rdata[r].bomb_events.len() {
+            let bi = rdata[r].bomb_events[bi_pos]
+            let b = m.bomb[bi]
+            if b.tick > r_end { continue }
+            if b.event == "finish_plant" || b.event == "bomb_planted" {
+                events.push(TimelineEvent { tick: b.tick, kind: EV_PLANT, seq, payload_idx: bi })
+                seq += 1
+                if plant_tick_seen.is_none() { plant_tick_seen = .Some(b.tick) }
+            } else if b.event == "begin_defuse" || b.event == "start_defuse" || b.event == "bomb_begindefuse" {
+                events.push(TimelineEvent { tick: b.tick, kind: EV_DEFUSE_START, seq, payload_idx: bi })
+                seq += 1
+                has_explicit_defuse = true
+            } else if b.event == "abort_defuse" || b.event == "interrupt_defuse" || b.event == "bomb_abortdefuse" {
+                events.push(TimelineEvent { tick: b.tick, kind: EV_DEFUSE_ABORT, seq, payload_idx: bi })
+                seq += 1
+                has_explicit_defuse = true
+            }
+        }
+
+        // Also infer defuse start/abort transitions from snapshots (`status_bits & (1 << 8)`)
+        // when the bomb is planted and no explicit bomb defuse events were supplied.
+        if !round.is_knife_round && !has_explicit_defuse {
+            if plant_tick_seen is .Some(pt) {
+                let was_defusing = false
+                let si = lower_bound_i32(snap_v.tick, pt)
+                while si < snap_hi && snap_v.tick[si] <= r_end {
+                    let t = snap_v.tick[si]
+                    let any_defusing = false
+                    while si < snap_hi && snap_v.tick[si] == t {
+                        if snap_v.side[si] == 3 && snap_v.health[si] > 0 && (snap_v.status_bits[si] & (1 << 8)) != 0 {
+                            any_defusing = true
+                        }
+                        si += 1
+                    }
+                    if any_defusing && !was_defusing {
+                        events.push(TimelineEvent { tick: t, kind: EV_DEFUSE_START, seq, payload_idx: 0 })
+                        seq += 1
+                        was_defusing = true
+                    } else if !any_defusing && was_defusing {
+                        events.push(TimelineEvent { tick: t, kind: EV_DEFUSE_ABORT, seq, payload_idx: 0 })
+                        seq += 1
+                        was_defusing = false
+                    }
+                }
+            }
+        }
+
+        // Kills in this round
+        for ki_pos in 0..rdata[r].kills.len() {
+            let ki = rdata[r].kills[ki_pos]
+            let k = m.kills[ki]
+            if k.tick >= r_start && k.tick <= r_off_end {
+                events.push(TimelineEvent { tick: k.tick, kind: EV_KILL, seq, payload_idx: ki })
+                seq += 1
+            }
+        }
+
+        // Round end transition (for non-knife rounds)
+        if !round.is_knife_round {
+            events.push(TimelineEvent { tick: r_end, kind: EV_ROUND_END, seq, payload_idx: 0 })
+            seq += 1
+        }
+
+        events.sort_by { a, b =>
+            if a.tick < b.tick { Ordering.Less }
+            else if a.tick > b.tick { Ordering.Greater }
+            else if a.kind < b.kind { Ordering.Less }
+            else if a.kind > b.kind { Ordering.Greater }
+            else { a.seq.cmp(b.seq) }
+        }
+
+        // Seed snapshots/damages at r_start
+        let ct_clutch = empty_clutch(3)
+        let t_clutch = empty_clutch(2)
+        advance_snapshots_and_damages(
+            r_start, snap_v, snap_hi, mut snap_cursor,
+            m.damages.view_of(), rdata[r].damages.view_of(), mut dmg_cursor,
+            mut states, mut ct_clutch, mut t_clutch, r_end,
+        )
+
+        let init_phase: RoundPhase = if round.is_knife_round {
+            RoundPhase.Knife
+        } else if has_freeze {
+            RoundPhase.Freeze
+        } else {
+            RoundPhase.Live
+        }
+
+        let cur_phase = init_phase
+        let cur_site: Option<str> = .None
+        let cur_plant_tick: Option<i32> = .None
+
+        let (ct_hp0, ct_eq0) = sum_team_stats(alive_ct.view_of(), states)
+        let (t_hp0, t_eq0) = sum_team_stats(alive_t.view_of(), states)
+
+        // Open initial interval for this round
+        let open_id = intervals.len()
+        intervals.push(RoundStateInterval {
+            round_num: round.round_num,
+            state_id: open_id,
+            start_tick: r_start,
+            end_tick: r_off_end,
+            phase: cur_phase,
+            ct_alive: alive_ct.len().to_i32(),
+            t_alive: alive_t.len().to_i32(),
+            ct_alive_ids: clone_u64_vec(alive_ct.view_of()),
+            t_alive_ids: clone_u64_vec(alive_t.view_of()),
+            ct_hp_sum: ct_hp0,
+            t_hp_sum: t_hp0,
+            ct_equip_sum: ct_eq0,
+            t_equip_sum: t_eq0,
+            bomb_site: cur_site.clone(),
+            bomb_plant_tick: cur_plant_tick,
+            bomb_ticks_remaining: calc_bomb_remaining(cur_phase, cur_plant_tick, r_start, c4_ticks),
+        })
+
+        // Replay transition events in exact chronological order
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            advance_snapshots_and_damages(
+                ev.tick, snap_v, snap_hi, mut snap_cursor,
+                m.damages.view_of(), rdata[r].damages.view_of(), mut dmg_cursor,
+                mut states, mut ct_clutch, mut t_clutch, r_end,
+            )
+
+            let prev_id = open_id
+            let changed = false
+
+            match ev.kind {
+                0 => {
+                    // EV_FREEZE_END
+                    if cur_phase == RoundPhase.Freeze {
+                        cur_phase = RoundPhase.Live
+                        changed = true
+                    }
+                }
+                1 => {
+                    // EV_PLANT
+                    if cur_phase != RoundPhase.Ended && cur_phase != RoundPhase.Knife {
+                        let b = m.bomb[ev.payload_idx]
+                        cur_phase = RoundPhase.Planted
+                        cur_site = b.bombsite.clone()
+                        cur_plant_tick = .Some(ev.tick)
+                        changed = true
+                    }
+                }
+                2 => {
+                    // EV_DEFUSE_START
+                    if cur_phase == RoundPhase.Planted {
+                        cur_phase = RoundPhase.Defusing
+                        changed = true
+                    }
+                }
+                3 => {
+                    // EV_DEFUSE_ABORT
+                    if cur_phase == RoundPhase.Defusing {
+                        cur_phase = RoundPhase.Planted
+                        changed = true
+                    }
+                }
+                4 => {
+                    // EV_KILL
+                    let ki = ev.payload_idx
+                    let k = m.kills[ki]
+                    if k.victim_steamid is .Some(vic) {
+                        let sc = side_code_opt(k.victim_side)
+                        let vside: u8 = if sc == 2 || sc == 3 {
+                            sc
+                        } else if vec_contains_u64(alive_t.view_of(), vic) {
+                            2
+                        } else if vec_contains_u64(alive_ct.view_of(), vic) {
+                            3
+                        } else {
+                            0
+                        }
+
+                        let removed = if vside == 3 {
+                            vec_remove_u64_ordered(mut alive_ct, vic)
+                        } else if vside == 2 {
+                            vec_remove_u64_ordered(mut alive_t, vic)
+                        } else {
+                            false
+                        }
+
+                        // Update active clutches (kills_during, clutcher death, or new 1vX start)
+                        if !round.is_knife_round && ev.tick <= r_end {
+                            if k.attacker_steamid is .Some(att) && att != vic {
+                                let asc = side_code_opt(k.attacker_side)
+                                if asc != vside {
+                                    if ct_clutch.active && !ct_clutch.ended && ct_clutch.steamid == att {
+                                        ct_clutch.kills_during += 1
+                                    }
+                                    if t_clutch.active && !t_clutch.ended && t_clutch.steamid == att {
+                                        t_clutch.kills_during += 1
+                                    }
+                                }
+                            }
+                            if ct_clutch.active && !ct_clutch.ended && ct_clutch.steamid == vic {
+                                ct_clutch.ended = true
+                                ct_clutch.end_tick = ev.tick
+                                ct_clutch.opponents_end = alive_t.len().to_i32()
+                                ct_clutch.survived = false
+                            }
+                            if t_clutch.active && !t_clutch.ended && t_clutch.steamid == vic {
+                                t_clutch.ended = true
+                                t_clutch.end_tick = ev.tick
+                                t_clutch.opponents_end = alive_ct.len().to_i32()
+                                t_clutch.survived = false
+                            }
+                            // Check if a team just dropped to 1 alive against >= 1 opponent
+                            if removed && vside == 3 && !ct_clutch.recorded && alive_ct.len() == 1 && alive_t.len() > 0 {
+                                let csid = alive_ct[0]
+                                let cst = states.lookup(csid) ?? default_live_state()
+                                ct_clutch.active = true
+                                ct_clutch.recorded = true
+                                ct_clutch.steamid = csid
+                                ct_clutch.opponents_start = alive_t.len().to_i32()
+                                ct_clutch.start_tick = ev.tick
+                                ct_clutch.start_hp = cst.hp
+                                ct_clutch.start_armor = cst.armor
+                                ct_clutch.has_kit = cst.has_kit
+                                ct_clutch.bomb_planted_at_start = cur_phase == RoundPhase.Planted || cur_phase == RoundPhase.Defusing
+                            } else if removed && vside == 2 && !t_clutch.recorded && alive_t.len() == 1 && alive_ct.len() > 0 {
+                                let csid = alive_t[0]
+                                let cst = states.lookup(csid) ?? default_live_state()
+                                t_clutch.active = true
+                                t_clutch.recorded = true
+                                t_clutch.steamid = csid
+                                t_clutch.opponents_start = alive_ct.len().to_i32()
+                                t_clutch.start_tick = ev.tick
+                                t_clutch.start_hp = cst.hp
+                                t_clutch.start_armor = cst.armor
+                                t_clutch.has_kit = cst.has_kit
+                                t_clutch.bomb_planted_at_start = cur_phase == RoundPhase.Planted || cur_phase == RoundPhase.Defusing
+                            }
+                        }
+
+                        if removed {
+                            changed = true
+                        } else {
+                            // Even if victim was not in alive list, record self transition for lookup completeness
+                            kill_transitions.insert(ki, (prev_id, prev_id))
+                        }
+                    }
+                }
+                5 => {
+                    // EV_ROUND_END
+                    if cur_phase != RoundPhase.Ended {
+                        cur_phase = RoundPhase.Ended
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+
+            if changed {
+                // Close previous interval just before ev.tick (or at start_tick for same-tick transitions)
+                let prev_start = intervals[open_id].start_tick
+                intervals[open_id].end_tick = if ev.tick > prev_start { ev.tick - 1 } else { prev_start }
+
+                let (ct_hp, ct_eq) = sum_team_stats(alive_ct.view_of(), states)
+                let (t_hp, t_eq) = sum_team_stats(alive_t.view_of(), states)
+                let new_id = intervals.len()
+                intervals.push(RoundStateInterval {
+                    round_num: round.round_num,
+                    state_id: new_id,
+                    start_tick: ev.tick,
+                    end_tick: r_off_end,
+                    phase: cur_phase,
+                    ct_alive: alive_ct.len().to_i32(),
+                    t_alive: alive_t.len().to_i32(),
+                    ct_alive_ids: clone_u64_vec(alive_ct.view_of()),
+                    t_alive_ids: clone_u64_vec(alive_t.view_of()),
+                    ct_hp_sum: ct_hp,
+                    t_hp_sum: t_hp,
+                    ct_equip_sum: ct_eq,
+                    t_equip_sum: t_eq,
+                    bomb_site: cur_site.clone(),
+                    bomb_plant_tick: cur_plant_tick,
+                    bomb_ticks_remaining: calc_bomb_remaining(cur_phase, cur_plant_tick, ev.tick, c4_ticks),
+                })
+                open_id = new_id
+                if ev.kind == EV_KILL {
+                    kill_transitions.insert(ev.payload_idx, (prev_id, new_id))
+                }
+            }
+        }
+
+        // Drain any remaining snapshots/damages up to r_end so surviving clutch damage is complete
+        advance_snapshots_and_damages(
+            r_end, snap_v, snap_hi, mut snap_cursor,
+            m.damages.view_of(), rdata[r].damages.view_of(), mut dmg_cursor,
+            mut states, mut ct_clutch, mut t_clutch, r_end,
+        )
+
+        // Finalize any active clutches for this round
+        let winner_code = side_code_str(round.winner_side)
+        if ct_clutch.active {
+            let end_t = if ct_clutch.ended { ct_clutch.end_tick } else { r_end }
+            let opp_end = if ct_clutch.ended { ct_clutch.opponents_end } else { alive_t.len().to_i32() }
+            let surv = if ct_clutch.ended { ct_clutch.survived } else { vec_contains_u64(alive_ct.view_of(), ct_clutch.steamid) }
+            clutches.push(ClutchEpisode {
+                round_num: round.round_num,
+                clutch_steamid: ct_clutch.steamid,
+                side: canonical_side(3),
+                opponents_start: ct_clutch.opponents_start,
+                opponents_end: opp_end,
+                start_tick: ct_clutch.start_tick,
+                end_tick: end_t,
+                start_hp: ct_clutch.start_hp,
+                start_armor: ct_clutch.start_armor,
+                has_kit: ct_clutch.has_kit,
+                bomb_planted_at_start: ct_clutch.bomb_planted_at_start,
+                kills_during: ct_clutch.kills_during,
+                damage_during: ct_clutch.damage_during,
+                won_round: winner_code == 3,
+                survived: surv,
+                round_end_reason: round.reason_name.clone(),
+            })
+        }
+        if t_clutch.active {
+            let end_t = if t_clutch.ended { t_clutch.end_tick } else { r_end }
+            let opp_end = if t_clutch.ended { t_clutch.opponents_end } else { alive_ct.len().to_i32() }
+            let surv = if t_clutch.ended { t_clutch.survived } else { vec_contains_u64(alive_t.view_of(), t_clutch.steamid) }
+            clutches.push(ClutchEpisode {
+                round_num: round.round_num,
+                clutch_steamid: t_clutch.steamid,
+                side: canonical_side(2),
+                opponents_start: t_clutch.opponents_start,
+                opponents_end: opp_end,
+                start_tick: t_clutch.start_tick,
+                end_tick: end_t,
+                start_hp: t_clutch.start_hp,
+                start_armor: t_clutch.start_armor,
+                has_kit: t_clutch.has_kit,
+                bomb_planted_at_start: t_clutch.bomb_planted_at_start,
+                kills_during: t_clutch.kills_during,
+                damage_during: t_clutch.damage_during,
+                won_round: winner_code == 2,
+                survived: surv,
+                round_end_reason: round.reason_name.clone(),
+            })
+        }
+
+        let span_hi = intervals.len()
+        if span_hi > span_lo {
+            round_spans.insert(round.round_num, (span_lo, span_hi))
+        }
+    }
+
+    // Sort clutches deterministically by (round_num, start_tick, clutch_steamid)
+    clutches.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else if a.start_tick < b.start_tick { Ordering.Less }
+        else if a.start_tick > b.start_tick { Ordering.Greater }
+        else { a.clutch_steamid.cmp(b.clutch_steamid) }
+    }
+
+    RoundStateTimeline {
+        intervals: move intervals,
+        clutches: move clutches,
+        round_spans: move round_spans,
+        kill_transitions: move kill_transitions,
+    }
+}

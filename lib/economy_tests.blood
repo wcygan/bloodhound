@@ -1,0 +1,309 @@
+namespace bloodhound.economy_tests
+
+const CT: str = "counter-terrorist"
+const T: str = "terrorist"
+
+priv fn make_round(round_num: i32, start: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(start),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick + 32),
+        winner: 3,
+        winner_side: CT,
+        reason: 8,
+        reason_name: "ct_win",
+        is_knife_round: false,
+    }
+}
+
+priv fn push_econ_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    money: i32,
+    equip: i32,
+    he: i32, fl: i32, sm: i32, fi: i32, dc: i32,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x: 0.0, y: 0.0, z: 0.0,
+        has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0,
+        health: 100, armor: 100,
+        equipment_value: equip, equipment_value_round_start: equip, money,
+        active_weapon: 1, primary_weapon: 1, secondary_weapon: 29,
+        he_grenades: he, flashbangs: fl, smoke_grenades: sm, fire_grenades: fi, decoy_grenades: dc,
+        status_bits: 0, flash_duration: 0.0,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn make_item_event(
+    tick: i32,
+    action: str,
+    steamid: u64,
+    side: str,
+    item: str,
+    orig: Option<u64>,
+    cost: Option<i32>,
+    near_buy: Option<bool>,
+) -> bloodhound.datasets.ItemEvent {
+    bloodhound.datasets.ItemEvent {
+        tick,
+        entity_id: .None, entity_serial: .None,
+        action: action.clone(),
+        steamid: .Some(steamid), name: .None, side: .Some(side.clone()),
+        item: item.clone(),
+        x: .None, y: .None, z: .None,
+        original_owner_steamid: orig,
+        cost,
+        near_buy_zone: near_buy,
+    }
+}
+
+priv fn make_kill(tick: i32, att: u64, att_side: str, vic: u64, vic_side: str) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false,
+        dominated: 0, noscope: false, penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn make_grenade_shot(tick: i32, sid: u64, side: str, weapon: str) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick, entity_id: .None, entity_serial: .None,
+        steamid: .Some(sid), name: .None, side: .Some(side.clone()),
+        x: .None, y: .None, z: .None, pitch: .None, yaw: .None,
+        weapon: weapon.clone(), scoped: .None, inaccuracy: .None, num_bullets_remaining: .None,
+    }
+}
+
+priv fn find_player(
+    rows: [bloodhound.economy.PlayerRoundBuy],
+    round_num: i32,
+    steamid: u64,
+) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].round_num == round_num && rows[i].steamid == steamid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "economy: buy-zone refund reconciliation, teammate weapon drop, saves, and unused utility on death" {
+    let m = bloodhound.datasets.MatchData.empty()
+    // Round 1 (pistol), Round 2 (full vs eco)
+    m.rounds.push(make_round(1, 0, 64, 400))
+    m.rounds.push(make_round(2, 500, 564, 1000))
+
+    // Round 1 snapshots (pistol): CT 1, 2 vs T 11, 12
+    push_econ_snap(mut m.snapshots, 0, 1, 3, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 0, 2, 3, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 0, 11, 2, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 0, 12, 2, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 1, 3, 150, 850, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 2, 3, 150, 850, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 11, 2, 150, 850, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 12, 2, 150, 850, 0, 0, 0, 0, 0)
+
+    // Round 2:
+    //   CT 1 starts with $8000: buys M4A1-S ($2900) for self, buys AWP ($4750) then REFUNDS AWP,
+    //   then buys M4A1-S ($2900) and DROPS it to CT 2, plus buys kevlar+helm ($1000 not in item_events) -> freeze_end money = $1200!
+    //   Wait: 8000 - 2900 (self M4) - 2900 (dropped M4) - 1000 (armor) = 1200! (AWP $4750 bought & refunded)
+    //   CT 2 starts with $1500: receives M4A1-S drop from CT 1, buys full util (HE 300, 2x flash 400, smoke 300, inc 500 = $1500 -> $0).
+    //   CT 2 throws 1 flash at tick 700, then DIES at tick 750 carrying: 1 HE (300) + 1 flash (200) + 1 smoke (300) + 1 inc (500) = 4 nades, $1300 wasted!
+    //   CT 1 survives with equip_value = 4300.
+    //   T 11 starts with $2000 (eco), buys p250 ($300), dies at tick 800 with 1 molotov ($400) unused.
+    //   T 12 starts with $2000 (eco), buys nothing, survives with equip_value = 200.
+    push_econ_snap(mut m.snapshots, 500, 1, 3, 8000, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 500, 2, 3, 1500, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 500, 11, 2, 2000, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 500, 12, 2, 2000, 200, 0, 0, 0, 0, 0)
+
+    // Freeze end snapshots at tick 564
+    push_econ_snap(mut m.snapshots, 564, 1, 3, 1200, 4300, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 564, 2, 3, 0, 4400, 1, 2, 1, 1, 0)
+    push_econ_snap(mut m.snapshots, 564, 11, 2, 1300, 900, 0, 0, 0, 1, 0)
+    push_econ_snap(mut m.snapshots, 564, 12, 2, 2000, 200, 0, 0, 0, 0, 0)
+
+    // Round end snapshots at tick 1000
+    push_econ_snap(mut m.snapshots, 1000, 1, 3, 1500, 4300, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 1000, 12, 2, 2000, 200, 0, 0, 0, 0, 0)
+
+    // Item events in Round 2 freeze time:
+    m.item_events.push(make_item_event(510, "purchase", 1, CT, "m4a1_silencer", .Some(1), .Some(2900), .None))
+    m.item_events.push(make_item_event(515, "purchase", 1, CT, "awp", .Some(1), .Some(4750), .None))
+    // Inferred buy-zone refund: CT 1 drops AWP near buy zone, nobody picks it up, freeze_end money reconciles!
+    m.item_events.push(make_item_event(520, "drop", 1, CT, "awp", .Some(1), .None, .Some(true)))
+    // Teammate drop: CT 1 buys another M4A1-S, drops it, CT 2 picks it up
+    m.item_events.push(make_item_event(530, "purchase", 1, CT, "m4a1_silencer", .Some(1), .Some(2900), .None))
+    m.item_events.push(make_item_event(535, "drop", 1, CT, "m4a1_silencer", .Some(1), .None, .Some(true)))
+    m.item_events.push(make_item_event(540, "pickup", 2, CT, "m4a1_silencer", .Some(1), .None, .None))
+    // T 11 buys p250 + molotov
+    m.item_events.push(make_item_event(525, "purchase", 11, T, "p250", .Some(11), .Some(300), .None))
+    m.item_events.push(make_item_event(526, "purchase", 11, T, "molotov", .Some(11), .Some(400), .None))
+
+    // CT 2 throws 1 flashbang at tick 700 (after last snapshot 564, before dying at 750!)
+    m.shots.push(make_grenade_shot(700, 2, CT, "flashbang"))
+    // Deaths in Round 2
+    m.kills.push(make_kill(750, 11, T, 2, CT))
+    m.kills.push(make_kill(800, 1, CT, 11, T))
+
+    let ledger = bloodhound.economy.build_round_buy_states(m)
+
+    // Exactly 1 WeaponDropEdge: CT 1 -> CT 2 m4a1_silencer ($2900)
+    assert ledger.drop_edges.len() == 1
+    let de = ledger.drop_edges[0]
+    assert de.round_num == 2 && de.tick == 540
+    assert de.from_steamid == 1 && de.to_steamid == 2
+    assert de.item_name == "m4a1_silencer" && de.item_cost_est == 2900
+
+    // Verify CT 1 in Round 2: gross = 11550, refunded = 4750, net = 6800 (2900 + 2900 + 1000 armor!)
+    let .Some(i1) = find_player(ledger.players.view_of(), 2, 1) else { assert false; return }
+    let p1 = ledger.players[i1]
+    assert p1.start_money == 8000 && p1.freeze_end_money == 1200 && p1.round_end_money == 1500
+    assert p1.refunded_amount == 4750 && p1.net_spent == 6800 && p1.gross_spent == 11550
+    assert p1.items_refunded.len() == 1 && p1.items_refunded[0] == "awp"
+    assert p1.drops_given == 1 && p1.drops_received == 0
+    assert p1.survived && p1.saved_equip_value == 4300
+    assert p1.unused_nades_on_death == 0 && p1.unused_nade_value_on_death == 0
+
+    // Verify CT 2 in Round 2: received 1 drop, died with 4 nades (HE 300 + 1 flash 200 + smoke 300 + inc 500 = 1300)
+    let .Some(i2) = find_player(ledger.players.view_of(), 2, 2) else { assert false; return }
+    let p2 = ledger.players[i2]
+    assert p2.drops_given == 0 && p2.drops_received == 1
+    assert !p2.survived && p2.saved_equip_value == 0
+    assert p2.unused_nades_on_death == 4 && p2.unused_nade_value_on_death == 1300
+
+    // Verify T 11 in Round 2: died with 1 molotov ($400, T price)
+    let .Some(i11) = find_player(ledger.players.view_of(), 2, 11) else { assert false; return }
+    let p11 = ledger.players[i11]
+    assert !p11.survived && p11.unused_nades_on_death == 1 && p11.unused_nade_value_on_death == 400
+
+    // Verify TeamRoundBuy rows: Round 1 is "pistol", Round 2 CT equip=8700 ("force") vs T equip=1100 ("eco"), delta=+7600
+    assert ledger.teams.len() == 4
+    assert ledger.teams[0].round_num == 1 && ledger.teams[0].buy_type == "pistol"
+    assert ledger.teams[1].round_num == 1 && ledger.teams[1].buy_type == "pistol"
+
+    let r2_ct = ledger.teams[2]
+    let r2_t = ledger.teams[3]
+    assert r2_ct.round_num == 2 && r2_ct.side == CT
+    assert r2_ct.team_equip_value == 8700 && r2_ct.opponent_equip_value == 1100
+    assert r2_ct.equip_value_delta == 7600
+    assert r2_ct.buy_type == "force"
+    assert r2_ct.drop_edges.len() == 1
+    assert r2_ct.unused_nades_on_death_sum == 4 && r2_ct.unused_nade_value_on_death_sum == 1300
+    assert r2_ct.survivors == 1 && r2_ct.saved_equip_sum == 4300
+
+    assert r2_t.round_num == 2 && r2_t.side == T
+    assert r2_t.equip_value_delta == -7600 && r2_t.buy_type == "eco"
+    assert r2_t.drop_edges.is_empty()
+}
+
+test "economy: explicit refund event, enemy pickup excluded from drops, and RoundEconomy override" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 400))
+
+    // Explicit RoundEconomy reference row
+    m.round_economy.push(bloodhound.datasets.RoundEconomy {
+        round_num: 1, side: CT, equipment_value: 22500, buy_type: "full", n_players: 1,
+    })
+    m.round_economy.push(bloodhound.datasets.RoundEconomy {
+        round_num: 1, side: T, equipment_value: 21000, buy_type: "full", n_players: 1,
+    })
+
+    // CT 1 buys AK? buys M4A4 ($2900), explicitly refunds it, buys FAMAS ($1950)
+    m.item_events.push(make_item_event(10, "purchase", 1, CT, "m4a1", .Some(1), .Some(2900), .None))
+    m.item_events.push(make_item_event(15, "refund", 1, CT, "m4a1", .Some(1), .Some(2900), .None))
+    m.item_events.push(make_item_event(20, "purchase", 1, CT, "famas", .Some(1), .Some(1950), .None))
+    // T 11 drops AK47 and enemy CT 1 picks it up -> NOT a teammate WeaponDropEdge!
+    m.item_events.push(make_item_event(200, "drop", 11, T, "ak47", .Some(11), .None, .Some(false)))
+    m.item_events.push(make_item_event(210, "pickup", 1, CT, "ak47", .Some(11), .None, .None))
+
+    let ledger = bloodhound.economy.build_round_buy_states(m)
+
+    // Enemy scavenge is not a teammate drop edge
+    assert ledger.drop_edges.is_empty()
+
+    let .Some(i1) = find_player(ledger.players.view_of(), 1, 1) else { assert false; return }
+    let p1 = ledger.players[i1]
+    assert p1.gross_spent == 4850 && p1.refunded_amount == 2900 && p1.net_spent == 1950
+    assert p1.items_bought.len() == 2 && p1.items_refunded.len() == 1
+    assert p1.drops_given == 0 && p1.drops_received == 0
+
+    // Team rows honor m.round_economy equipment_value and buy_type
+    assert ledger.teams.len() == 2
+    assert ledger.teams[0].side == CT && ledger.teams[0].team_equip_value == 22500 && ledger.teams[0].buy_type == "full"
+    assert ledger.teams[0].equip_value_delta == 1500
+    assert ledger.teams[1].side == T && ledger.teams[1].equip_value_delta == -1500
+}
+
+test "economy: item_cost_estimate catalog and weapon_ prefix handling" {
+    assert bloodhound.economy.item_cost_estimate("ak47") == 2700
+    assert bloodhound.economy.item_cost_estimate("weapon_awp") == 4750
+    assert bloodhound.economy.item_cost_estimate("m4a1_silencer") == 2900
+    assert bloodhound.economy.item_cost_estimate("incendiary") == 500
+    assert bloodhound.economy.item_cost_estimate("molotov") == 400
+    assert bloodhound.economy.item_cost_estimate("knife") == 0
+    assert bloodhound.economy.item_cost_estimate("c4") == 0
+}
+
+test "economy: ground drop without refund is not falsely refunded, and halftime pistol detection" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 300))
+    m.rounds.push(make_round(2, 400, 464, 700))
+    // Halftime flip in round 3
+    m.rounds.push(make_round(3, 800, 864, 1100))
+
+    // Round 1 (pistol): CT 1 vs T 11
+    push_econ_snap(mut m.snapshots, 0, 1, 3, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 0, 11, 2, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 1, 3, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 64, 11, 2, 800, 200, 0, 0, 0, 0, 0)
+
+    // Round 2: T 11 buys AK ($2700) and drops it on the ground in buy zone WITHOUT refunding ($4000 -> $1300)
+    push_econ_snap(mut m.snapshots, 400, 1, 3, 4000, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 400, 11, 2, 4000, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 464, 1, 3, 4000, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 464, 11, 2, 1300, 200, 0, 0, 0, 0, 0)
+    m.item_events.push(make_item_event(410, "purchase", 11, T, "ak47", .Some(11), .Some(2700), .None))
+    m.item_events.push(make_item_event(420, "drop", 11, T, "ak47", .Some(11), .None, .Some(true)))
+
+    // Round 3: sides flip (1 -> T, 11 -> CT) -> second half pistol round!
+    push_econ_snap(mut m.snapshots, 800, 1, 2, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 800, 11, 3, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 864, 1, 2, 800, 200, 0, 0, 0, 0, 0)
+    push_econ_snap(mut m.snapshots, 864, 11, 3, 800, 200, 0, 0, 0, 0, 0)
+
+    let ledger = bloodhound.economy.build_round_buy_states(m)
+
+    // T 11 in round 2 must NOT have AK counted as refunded
+    let .Some(i11) = find_player(ledger.players.view_of(), 2, 11) else { assert false; return }
+    assert ledger.players[i11].refunded_amount == 0
+    assert ledger.players[i11].items_refunded.is_empty()
+    assert ledger.players[i11].net_spent == 2700 && ledger.players[i11].gross_spent == 2700
+
+    // Round 3 both teams detected as "pistol" after halftime flip
+    assert ledger.teams.len() == 6
+    assert ledger.teams[4].round_num == 3 && ledger.teams[4].buy_type == "pistol"
+    assert ledger.teams[5].round_num == 3 && ledger.teams[5].buy_type == "pistol"
+
+    // Empty match returns empty ledger
+    let empty_ledger = bloodhound.economy.build_round_buy_states(bloodhound.datasets.MatchData.empty())
+    assert empty_ledger.players.is_empty() && empty_ledger.teams.is_empty() && empty_ledger.drop_edges.is_empty()
+}
