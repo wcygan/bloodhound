@@ -1,0 +1,1473 @@
+namespace bloodhound.engagements
+
+// Layer 2 per-round parallel LOS & engagement duel analyzer.
+// - Operates on MatchData (at any snapshot step: 16 Hz, 64 Hz, fresh or .bhc cache)
+// - Parallelizes independently by round (zero cross-keyframe stitching, 1w == 18w exact)
+// - Uses optional MapControlPvs for fast single-bit culling with strict box & centroid guards
+// - Uses VisibilityMesh BVH4 (chest ray first, head ray only if chest occluded)
+// - Tracks smoke sphere bloom/fade occlusion, directional camera FOV, crosshair error,
+//   weak-peek decomposition, corner distance ratio, wallbang, and crossfire count.
+
+const PI: f32 = 3.14159265358979323846
+const DEG_TO_RAD: f32 = PI / 180.0
+const RAD_TO_DEG: f32 = 180.0 / PI
+const F32_EPSILON: f32 = 1.1920929e-7
+const SEG_EPS: f32 = 1e-4
+const PARALLEL_EPS: f32 = 1e-8
+const LEAF_FLAG: u32 = 0x8000_0000
+const EMPTY_CHILD: u32 = 0xFFFF_FFFF
+const SETTLE_AIM_DEG: f32 = 2.0
+
+pub const WEAK_PEEK_DIAGONAL: u8 = 1 << 0
+pub const WEAK_PEEK_SLOW_WALK: u8 = 1 << 1
+pub const WEAK_PEEK_CROUCH_WALK: u8 = 1 << 2
+pub const WEAK_PEEK_CLOSE_CORNER: u8 = 1 << 3
+
+/// Smoke sphere lifecycle span (can be derived from `datasets.Smoke` or `GrenadeThrow`).
+@derive(Copy)
+pub struct SmokeSpan {
+    pub start_tick: i32
+    pub end_tick: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32
+}
+
+/// Optional subtick aim hint attached to a fired shot (maps directly from Layer-1 `ShotContext`).
+@derive(Copy)
+pub struct ShotAimHint {
+    pub tick: i32
+    pub steamid: u64
+    pub when: f32
+    pub pitch: f32
+    pub yaw: f32
+}
+
+/// Configurable thresholds and player hitbox heights for engagement analysis.
+@derive(Copy)
+pub struct EngagementOptions {
+    pub grace_ticks: i32
+    pub max_distance: f32
+    pub eye_height: f32
+    pub crouch_eye_height: f32
+    pub chest_height: f32
+    pub crouch_chest_height: f32
+    pub head_height: f32
+    pub crouch_head_height: f32
+    pub fov_horiz_deg: f32
+    pub fov_vert_deg: f32
+    pub scoped_fov_horiz_deg: f32
+    pub scoped_fov_vert_deg: f32
+    pub smoke_radius: f32
+    pub smoke_bloom_ticks: i32
+    pub smoke_fade_ticks: i32
+    pub corner_close_threshold: f32
+    pub flash_threshold: f32
+    pub post_shot_ticks: i32
+    pub min_speed_for_peek: f32
+    pub crossfire_window_ticks: i32
+    pub pvs_centroid_tol_xy: f32
+    pub pvs_centroid_tol_z: f32
+}
+
+pub fn EngagementOptions.default() -> EngagementOptions {
+    EngagementOptions {
+        grace_ticks: 96,
+        max_distance: 4096.0,
+        eye_height: 64.0,
+        crouch_eye_height: 46.0,
+        chest_height: 46.0,
+        crouch_chest_height: 34.0,
+        head_height: 64.0,
+        crouch_head_height: 46.0,
+        fov_horiz_deg: 90.0,
+        fov_vert_deg: 74.0,
+        scoped_fov_horiz_deg: 40.0,
+        scoped_fov_vert_deg: 30.0,
+        smoke_radius: 144.0,
+        smoke_bloom_ticks: 32,
+        smoke_fade_ticks: 96,
+        corner_close_threshold: 0.35,
+        flash_threshold: 0.5,
+        post_shot_ticks: 2,
+        min_speed_for_peek: 10.0,
+        crossfire_window_ticks: 96,
+        pvs_centroid_tol_xy: 0.0,
+        pvs_centroid_tol_z: 0.0,
+    }
+}
+
+/// One detected CT-vs-T engagement duel with physical sightline, timing, aim, and peek telemetry.
+pub struct Engagement {
+    pub engagement_id: u64
+    pub round_num: i32
+    pub start_tick: i32
+    pub end_tick: i32
+    pub los_ticks: i32
+    pub outcome: str
+    pub winner_steamid: Option<u64>
+
+    pub a_steamid: u64
+    pub a_side: str
+    pub a_weapon: str
+    pub a_first_spotted_tick: Option<i32>
+    pub a_first_shot_tick: Option<i32>
+    pub a_first_hit_tick: Option<i32>
+    pub a_ttfs_ms: Option<f32>
+    pub a_ttd_ms: Option<f32>
+    pub a_aim_error_spotted_deg: Option<f32>
+    pub a_aim_error_shot_deg: Option<f32>
+    pub a_aim_error_post2_deg: Option<f32>
+    pub a_settle_to_click_ticks: Option<i32>
+    pub a_v_perp: Option<f32>
+    pub a_v_parallel: Option<f32>
+    pub a_peek_angle_deg: Option<f32>
+    pub a_walking: bool
+    pub a_crouched: bool
+    pub a_scoped: bool
+    pub a_corner_distance_ratio: Option<f32>
+    pub a_weak_peek_bits: u8
+
+    pub b_steamid: u64
+    pub b_side: str
+    pub b_weapon: str
+    pub b_first_spotted_tick: Option<i32>
+    pub b_first_shot_tick: Option<i32>
+    pub b_first_hit_tick: Option<i32>
+    pub b_ttfs_ms: Option<f32>
+    pub b_ttd_ms: Option<f32>
+    pub b_aim_error_spotted_deg: Option<f32>
+    pub b_aim_error_shot_deg: Option<f32>
+    pub b_aim_error_post2_deg: Option<f32>
+    pub b_settle_to_click_ticks: Option<i32>
+    pub b_v_perp: Option<f32>
+    pub b_v_parallel: Option<f32>
+    pub b_peek_angle_deg: Option<f32>
+    pub b_walking: bool
+    pub b_crouched: bool
+    pub b_scoped: bool
+    pub b_corner_distance_ratio: Option<f32>
+    pub b_weak_peek_bits: u8
+
+    pub through_smoke: bool
+    pub wallbang: bool
+    pub a_flashed: bool
+    pub b_flashed: bool
+    pub crossfire_count_on_loser: u8
+}
+
+/// Convert `datasets.Smoke` rows into `SmokeSpan` records using the given bloom radius.
+pub fn smokes_from_match(smokes: [bloodhound.datasets.Smoke], radius: f32) -> Vec<SmokeSpan> {
+    let out: Vec<SmokeSpan> = Vec.with_capacity(smokes.len())
+    for i in 0..smokes.len() {
+        let s = smokes[i]
+        out.push(SmokeSpan {
+            start_tick: s.start_tick,
+            end_tick: s.end_tick,
+            x: s.x,
+            y: s.y,
+            z: s.z,
+            radius,
+        })
+    }
+    out
+}
+
+// ── Vector, FOV, Smoke & Aim Math ──
+
+@inline(always)
+priv fn wrap_deg(a: f32) -> f32 {
+    let d = a
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    d
+}
+
+@inline(always)
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn eye_pos(x: f32, y: f32, z: f32, crouched: bool, opts: EngagementOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_eye_height } else { opts.eye_height }
+    [x, y, z + h]
+}
+
+@inline(always)
+priv fn chest_pos(x: f32, y: f32, z: f32, crouched: bool, opts: EngagementOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_chest_height } else { opts.chest_height }
+    [x, y, z + h]
+}
+
+@inline(always)
+priv fn head_pos(x: f32, y: f32, z: f32, crouched: bool, opts: EngagementOptions) -> [f32; 3] {
+    let h = if crouched { opts.crouch_head_height } else { opts.head_height }
+    [x, y, z + h]
+}
+
+/// 3D angular error in degrees between camera view `(yaw, pitch)` and `target`.
+/// Source 2 pitch convention: positive pitch looks DOWN, negative pitch looks UP.
+@inline(always)
+pub fn aim_error_deg(eye: [f32; 3], yaw: f32, pitch: f32, target: [f32; 3]) -> f32 {
+    let dx = target[0] - eye[0]
+    let dy = target[1] - eye[1]
+    let dz = target[2] - eye[2]
+    let len2 = dx * dx + dy * dy + dz * dz
+    if len2 <= F32_EPSILON { return 0.0 }
+    let inv_len = 1.0 / std.f32.sqrt(len2)
+    let tx = dx * inv_len
+    let ty = dy * inv_len
+    let tz = dz * inv_len
+
+    let (sp, cp) = std.f64.sin_cos((-pitch * DEG_TO_RAD).to_f64())
+    let (sy, cy) = std.f64.sin_cos((yaw * DEG_TO_RAD).to_f64())
+    let fx = (cp * cy).to_f32()
+    let fy = (cp * sy).to_f32()
+    let fz = sp.to_f32()
+
+    let dot = clamp_f32(fx * tx + fy * ty + fz * tz, -1.0, 1.0)
+    (std.f64.acos(dot.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+}
+
+/// Check if `target` lies inside the directional horizontal/vertical camera frustum.
+@inline(always)
+pub fn in_camera_fov(
+    eye: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    target: [f32; 3],
+    scoped: bool,
+    opts: EngagementOptions,
+) -> bool {
+    let dx = target[0] - eye[0]
+    let dy = target[1] - eye[1]
+    let dz = target[2] - eye[2]
+    let hdist2 = dx * dx + dy * dy
+    if hdist2 <= F32_EPSILON { return true }
+    let hdist = std.f32.sqrt(hdist2)
+
+    let target_yaw = (std.f64.atan2(dy.to_f64(), dx.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+    let dyaw = std.f32.abs(wrap_deg(target_yaw - yaw))
+    let half_h = (if scoped { opts.scoped_fov_horiz_deg } else { opts.fov_horiz_deg }) * 0.5
+    if dyaw > half_h { return false }
+
+    let target_elev = (std.f64.atan2(dz.to_f64(), hdist.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+    let view_elev = -pitch
+    let dpitch = std.f32.abs(wrap_deg(target_elev - view_elev))
+    let half_v = (if scoped { opts.scoped_fov_vert_deg } else { opts.fov_vert_deg }) * 0.5
+    dpitch <= half_v
+}
+
+/// Effective smoke sphere radius at `tick`, modeling bloom ramp-up and fade-out.
+@inline(always)
+pub fn smoke_radius_at(s: SmokeSpan, tick: i32, opts: EngagementOptions) -> f32 {
+    if tick < s.start_tick || tick > s.end_tick { return 0.0 }
+    let factor: f32 = 1.0
+    if opts.smoke_bloom_ticks > 0 {
+        let elapsed = tick - s.start_tick
+        if elapsed < opts.smoke_bloom_ticks {
+            factor = elapsed.to_f32() / opts.smoke_bloom_ticks.to_f32()
+        }
+    }
+    if opts.smoke_fade_ticks > 0 {
+        let rem = s.end_tick - tick
+        if rem < opts.smoke_fade_ticks {
+            let ff = rem.to_f32() / opts.smoke_fade_ticks.to_f32()
+            if ff < factor { factor = ff }
+        }
+    }
+    if factor <= 0.0 { return 0.0 }
+    s.radius * factor
+}
+
+@inline(always)
+priv fn segment_hits_sphere(a: [f32; 3], b: [f32; 3], cx: f32, cy: f32, cz: f32, r: f32) -> bool {
+    let abx = b[0] - a[0]
+    let aby = b[1] - a[1]
+    let abz = b[2] - a[2]
+    let len2 = abx * abx + aby * aby + abz * abz
+    let t: f32 = if len2 <= F32_EPSILON {
+        0.0
+    } else {
+        clamp_f32(((cx - a[0]) * abx + (cy - a[1]) * aby + (cz - a[2]) * abz) / len2, 0.0, 1.0)
+    }
+    let dx = (a[0] + abx * t) - cx
+    let dy = (a[1] + aby * t) - cy
+    let dz = (a[2] + abz * t) - cz
+    dx * dx + dy * dy + dz * dz <= r * r
+}
+
+@inline(always)
+priv fn hits_active_smoke(a: [f32; 3], b: [f32; 3], smokes: [ActiveSmoke]) -> bool {
+    for i in 0..smokes.len() {
+        let s = smokes[i]
+        if segment_hits_sphere(a, b, s.x, s.y, s.z, s.r) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ActiveSmoke {
+    x: f32
+    y: f32
+    z: f32
+    r: f32
+}
+
+// ── Exact BVH4 closest-hit ray fraction (for corner_distance_ratio) ──
+
+@inline(always)
+priv fn slab_hit_mask(
+    ox: f32, oy: f32, oz: f32,
+    ix: f32, iy: f32, iz: f32,
+    t_max: f32,
+    node: bloodhound.geometry.Bvh4Node,
+) -> u32 {
+    let v_ox = std.simd.f32x4.splat(ox)
+    let v_oy = std.simd.f32x4.splat(oy)
+    let v_oz = std.simd.f32x4.splat(oz)
+    let v_ix = std.simd.f32x4.splat(ix)
+    let v_iy = std.simd.f32x4.splat(iy)
+    let v_iz = std.simd.f32x4.splat(iz)
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_tmax = std.simd.f32x4.splat(t_max)
+
+    let neg_x = v_ix < v_zero
+    let neg_y = v_iy < v_zero
+    let neg_z = v_iz < v_zero
+
+    let x0 = (std.simd.f32x4.from_array(node.min_x) - v_ox) * v_ix
+    let x1 = (std.simd.f32x4.from_array(node.max_x) - v_ox) * v_ix
+    let y0 = (std.simd.f32x4.from_array(node.min_y) - v_oy) * v_iy
+    let y1 = (std.simd.f32x4.from_array(node.max_y) - v_oy) * v_iy
+    let z0 = (std.simd.f32x4.from_array(node.min_z) - v_oz) * v_iz
+    let z1 = (std.simd.f32x4.from_array(node.max_z) - v_oz) * v_iz
+
+    let tmin = std.simd.f32x4.max(
+        std.simd.f32x4.select(neg_z, z1, z0),
+        std.simd.f32x4.max(
+            std.simd.f32x4.select(neg_y, y1, y0),
+            std.simd.f32x4.max(std.simd.f32x4.select(neg_x, x1, x0), v_zero),
+        ),
+    )
+    let tmax = std.simd.f32x4.min(
+        std.simd.f32x4.select(neg_z, z0, z1),
+        std.simd.f32x4.min(
+            std.simd.f32x4.select(neg_y, y0, y1),
+            std.simd.f32x4.min(std.simd.f32x4.select(neg_x, x0, x1), v_tmax),
+        ),
+    )
+    std.simd.boolx4.bitmask(tmin <= tmax) & node.valid_mask
+}
+
+@inline(always)
+priv fn leaf_closest_t(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    q: bloodhound.geometry.TriQuad4,
+    valid: u32,
+    best_t: f32,
+) -> f32 {
+    let best = best_t
+    for lane in 0..4 {
+        if (valid & (1u32 << lane.to_u32())) == 0 { continue }
+        let e1x = q.e1x[lane]; let e1y = q.e1y[lane]; let e1z = q.e1z[lane]
+        let e2x = q.e2x[lane]; let e2y = q.e2y[lane]; let e2z = q.e2z[lane]
+        let px = dy * e2z - dz * e2y
+        let py = dz * e2x - dx * e2z
+        let pz = dx * e2y - dy * e2x
+        let det = e1x * px + e1y * py + e1z * pz
+        if det > -PARALLEL_EPS && det < PARALLEL_EPS { continue }
+        let inv_det = 1.0 / det
+        let sx = ox - q.v0x[lane]
+        let sy = oy - q.v0y[lane]
+        let sz = oz - q.v0z[lane]
+        let u = (sx * px + sy * py + sz * pz) * inv_det
+        if u < 0.0 || u > 1.0 { continue }
+        let qx = sy * e1z - sz * e1y
+        let qy = sz * e1x - sx * e1z
+        let qz = sx * e1y - sy * e1x
+        let v = (dx * qx + dy * qy + dz * qz) * inv_det
+        if v < 0.0 || u + v > 1.0 { continue }
+        let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+        if t > SEG_EPS && t < best { best = t }
+    }
+    best
+}
+
+/// Closest ray-triangle hit fraction along segment `a -> b`, or `.None` if unobstructed.
+pub fn ray_hit_t(mesh: bloodhound.geometry.VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    if mesh.root_ref == EMPTY_CHILD { return .None }
+    let ox = a[0]; let oy = a[1]; let oz = a[2]
+    let dx = b[0] - ox; let dy = b[1] - oy; let dz = b[2] - oz
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return .None }
+    let lquads = mesh.leaf_quads.view_of()
+    let best: f32 = 1.0 - SEG_EPS
+    let hit_any = false
+    if (mesh.root_ref & LEAF_FLAG) != 0 {
+        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
+        let valid = (mesh.root_ref >> 27) & 0xF
+        let t = leaf_closest_t(ox, oy, oz, dx, dy, dz, lquads[lid], valid, best)
+        return if t < best { .Some(t) } else { .None }
+    }
+    let ix = 1.0 / dx
+    let iy = 1.0 / dy
+    let iz = 1.0 / dz
+    let nodes = mesh.nodes4.view_of()
+    let stack: [u32; 156] = [0; 156]
+    let sp: u64 = 1
+    stack[0] = mesh.root_ref
+    while sp > 0 {
+        sp -= 1
+        let node = nodes[stack[sp].to_u64()]
+        let mask = slab_hit_mask(ox, oy, oz, ix, iy, iz, best, node)
+        while mask != 0 {
+            let slot = std.u32.trailing_zeros(mask).to_u64()
+            mask &= mask - 1
+            let cref = node.child[slot]
+            if (cref & LEAF_FLAG) != 0 {
+                let lid = (cref & 0x07FF_FFFF).to_u64()
+                let valid = (cref >> 27) & 0xF
+                let t = leaf_closest_t(ox, oy, oz, dx, dy, dz, lquads[lid], valid, best)
+                if t < best {
+                    best = t
+                    hit_any = true
+                }
+            } else if sp < 156 {
+                stack[sp] = cref
+                sp += 1
+            }
+        }
+    }
+    if hit_any { .Some(best) } else { .None }
+}
+
+// ── Weak-Peek Decomposition ──
+
+@derive(Copy)
+pub struct PeekMetrics {
+    pub v_perp: f32
+    pub v_parallel: f32
+    pub peek_angle_deg: f32
+    pub walking: bool
+    pub crouched: bool
+    pub scoped: bool
+    pub corner_distance_ratio: Option<f32>
+    pub weak_peek_bits: u8
+}
+
+/// Decompose peeker velocity relative to enemy XY line of sight and compute weak-peek flags.
+pub fn compute_peek_metrics(
+    peeker_xy: [f32; 2],
+    enemy_xy: [f32; 2],
+    vx: f32,
+    vy: f32,
+    walking: bool,
+    crouched: bool,
+    scoped: bool,
+    corner_distance_ratio: Option<f32>,
+    opts: EngagementOptions,
+) -> PeekMetrics {
+    let dx = enemy_xy[0] - peeker_xy[0]
+    let dy = enemy_xy[1] - peeker_xy[1]
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    let (ux, uy): (f32, f32) = if dist > F32_EPSILON { (dx / dist, dy / dist) } else { (1.0, 0.0) }
+    let v_parallel = vx * ux + vy * uy
+    let v_perp = std.f32.abs(-vx * uy + vy * ux)
+    let speed = std.f32.sqrt(vx * vx + vy * vy)
+    let peek_angle_deg: f32 = if speed > F32_EPSILON {
+        (std.f64.atan2(v_perp.to_f64(), std.f32.abs(v_parallel).to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+    } else {
+        0.0
+    }
+    let bits: u8 = 0
+    if speed > opts.min_speed_for_peek {
+        if peek_angle_deg < 45.0 && v_parallel > 0.0 { bits |= WEAK_PEEK_DIAGONAL }
+        if walking { bits |= WEAK_PEEK_SLOW_WALK }
+        if crouched { bits |= WEAK_PEEK_CROUCH_WALK }
+    }
+    if corner_distance_ratio is .Some(r) && r < opts.corner_close_threshold {
+        bits |= WEAK_PEEK_CLOSE_CORNER
+    }
+    PeekMetrics {
+        v_perp,
+        v_parallel,
+        peek_angle_deg,
+        walking,
+        crouched,
+        scoped,
+        corner_distance_ratio,
+        weak_peek_bits: bits,
+    }
+}
+
+// ── PVS conservative cull helper ──
+
+@inline(always)
+priv fn point_in_box(p: [f32; 3], b: bloodhound.geometry.Aabb) -> bool {
+    p[0] >= b.min[0] && p[0] <= b.max[0]
+        && p[1] >= b.min[1] && p[1] <= b.max[1]
+        && p[2] >= b.min[2] && p[2] <= b.max[2]
+}
+
+priv fn build_area_to_morton(nav: bloodhound.nav.Nav) -> Vec<u32> {
+    let n = nav.areas.len()
+    let inv: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let order = nav.morton_order.view_of()
+    for m in 0..order.len() {
+        let ai = order[m].to_u64()
+        if ai < n { inv[ai] = m.to_u32() }
+    }
+    inv
+}
+
+@inline(always)
+priv fn pvs_definitely_occluded(
+    nav: bloodhound.nav.Nav,
+    pvs: bloodhound.map_control.MapControlPvs,
+    area_to_morton: [u32],
+    eye: [f32; 3],
+    eye_crouched: bool,
+    target: [f32; 3],
+    opts: EngagementOptions,
+) -> bool {
+    if pvs.area_count != nav.areas.len() || area_to_morton.len() != nav.areas.len() { return false }
+    let .Some(ai_u32) = nav.find_area_idx(eye) else { return false }
+    let .Some(bi_u32) = nav.find_area_idx(target) else { return false }
+    let ai = ai_u32.to_u64()
+    let bi = bi_u32.to_u64()
+    if ai >= pvs.area_count || bi >= pvs.area_count { return false }
+
+    // Guard: target must be close to area B's PVS centroid target height/XY so zero FN.
+    let bc = nav.areas[bi].centroid
+    let dcx = target[0] - bc[0]
+    let dcy = target[1] - bc[1]
+    let dcz = std.f32.abs(target[2] - (bc[2] + pvs.target_height))
+    if dcx * dcx + dcy * dcy > opts.pvs_centroid_tol_xy * opts.pvs_centroid_tol_xy
+        || dcz > opts.pvs_centroid_tol_z {
+        return false
+    }
+
+    let m = area_to_morton[bi]
+    if m == std.u32.MAX { return false }
+    let mu = m.to_u64()
+    let word_idx = ai * pvs.row_words + (mu >> 6)
+    let bit = 1u64 << (mu & 63)
+
+    if eye_crouched {
+        if point_in_box(eye, pvs.crouch_boxes[ai]) {
+            return (pvs.crouch_bits[word_idx] & bit) == 0
+        }
+        if point_in_box(eye, pvs.stand_boxes[ai]) {
+            return (pvs.stand_bits[word_idx] & bit) == 0
+        }
+    } else {
+        if point_in_box(eye, pvs.stand_boxes[ai]) {
+            return (pvs.stand_bits[word_idx] & bit) == 0
+        }
+        if point_in_box(eye, pvs.crouch_boxes[ai]) {
+            return (pvs.crouch_bits[word_idx] & bit) == 0
+        }
+    }
+    false
+}
+
+// ── Per-Tick Compact Player Sample ──
+
+@derive(Copy)
+priv struct PlayerSample {
+    valid: bool
+    steamid: u64
+    x: f32
+    y: f32
+    z: f32
+    vx: f32
+    vy: f32
+    pitch: f32
+    yaw: f32
+    weapon_id: u8
+    crouched: bool
+    walking: bool
+    scoped: bool
+    flash_duration: f32
+}
+
+priv fn empty_sample() -> PlayerSample {
+    PlayerSample {
+        valid: false, steamid: 0, x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0,
+        pitch: 0.0, yaw: 0.0, weapon_id: 0,
+        crouched: false, walking: false, scoped: false, flash_duration: 0.0,
+    }
+}
+
+// ── Open Pair Engagement State ──
+
+priv struct OpenPair {
+    ct_id: u64
+    t_id: u64
+    start_tick: i32
+    last_los_tick: i32
+    los_ticks: i32
+    through_smoke: bool
+    wallbang: bool
+    a_flashed: bool
+    b_flashed: bool
+    a_weapon: u8
+    b_weapon: u8
+
+    a_first_spotted: Option<i32>
+    a_first_shot: Option<i32>
+    a_first_hit: Option<i32>
+    a_aim_spotted: Option<f32>
+    a_aim_shot: Option<f32>
+    a_aim_post2: Option<f32>
+    a_first_settle: Option<i32>
+    a_peek: Option<PeekMetrics>
+    a_last_los_tick: i32
+
+    b_first_spotted: Option<i32>
+    b_first_shot: Option<i32>
+    b_first_hit: Option<i32>
+    b_aim_spotted: Option<f32>
+    b_aim_shot: Option<f32>
+    b_aim_post2: Option<f32>
+    b_first_settle: Option<i32>
+    b_peek: Option<PeekMetrics>
+    b_last_los_tick: i32
+
+    has_damage: bool
+    damage_winner: Option<u64>
+    closed: bool
+    outcome: str
+    winner: Option<u64>
+    end_tick: i32
+}
+
+priv fn new_open_pair(ct_id: u64, t_id: u64, tick: i32, a_weapon: u8, b_weapon: u8) -> OpenPair {
+    OpenPair {
+        ct_id, t_id,
+        start_tick: tick, last_los_tick: tick, los_ticks: 0,
+        through_smoke: false, wallbang: false, a_flashed: false, b_flashed: false,
+        a_weapon, b_weapon,
+        a_first_spotted: .None, a_first_shot: .None, a_first_hit: .None,
+        a_aim_spotted: .None, a_aim_shot: .None, a_aim_post2: .None,
+        a_first_settle: .None, a_peek: .None, a_last_los_tick: -1,
+        b_first_spotted: .None, b_first_shot: .None, b_first_hit: .None,
+        b_aim_spotted: .None, b_aim_shot: .None, b_aim_post2: .None,
+        b_first_settle: .None, b_peek: .None, b_last_los_tick: -1,
+        has_damage: false, damage_winner: .None,
+        closed: false, outcome: "disengage", winner: .None, end_tick: tick,
+    }
+}
+
+priv fn weapon_str(id: u8) -> str {
+    if id == 0 { "" } else { bloodhound.tables.weapon_name_by_id(id) }
+}
+
+priv fn finalize_engagement(p: OpenPair, round_num: i32, tickrate: f32, crossfire: u8) -> Engagement {
+    let ms_per_tick: f32 = if tickrate > 0.0 { 1000.0 / tickrate } else { 15.625 }
+    let a_ttfs: Option<f32> = match (p.a_first_spotted, p.a_first_shot) {
+        (.Some(sp), .Some(sh)) if sh >= sp => .Some((sh - sp).to_f32() * ms_per_tick)
+        _ => .None
+    }
+    let a_ttd: Option<f32> = match (p.a_first_spotted, p.a_first_hit) {
+        (.Some(sp), .Some(ht)) if ht >= sp => .Some((ht - sp).to_f32() * ms_per_tick)
+        _ => .None
+    }
+    let a_settle_click: Option<i32> = match (p.a_first_settle, p.a_first_shot) {
+        (.Some(st), .Some(sh)) if sh >= st => .Some(sh - st)
+        (.None, .Some(_)) => .None
+        _ => .None
+    }
+    let b_ttfs: Option<f32> = match (p.b_first_spotted, p.b_first_shot) {
+        (.Some(sp), .Some(sh)) if sh >= sp => .Some((sh - sp).to_f32() * ms_per_tick)
+        _ => .None
+    }
+    let b_ttd: Option<f32> = match (p.b_first_spotted, p.b_first_hit) {
+        (.Some(sp), .Some(ht)) if ht >= sp => .Some((ht - sp).to_f32() * ms_per_tick)
+        _ => .None
+    }
+    let b_settle_click: Option<i32> = match (p.b_first_settle, p.b_first_shot) {
+        (.Some(st), .Some(sh)) if sh >= st => .Some(sh - st)
+        (.None, .Some(_)) => .None
+        _ => .None
+    }
+
+    let (a_vp, a_vpar, a_pa, a_wk, a_cr, a_sc, a_cdr, a_wb): (
+        Option<f32>, Option<f32>, Option<f32>, bool, bool, bool, Option<f32>, u8,
+    ) = match p.a_peek {
+        .Some(m) => (
+            .Some(m.v_perp), .Some(m.v_parallel), .Some(m.peek_angle_deg),
+            m.walking, m.crouched, m.scoped, m.corner_distance_ratio, m.weak_peek_bits,
+        )
+        .None => (.None, .None, .None, false, false, false, .None, 0u8)
+    }
+    let (b_vp, b_vpar, b_pa, b_wk, b_cr, b_sc, b_cdr, b_wb): (
+        Option<f32>, Option<f32>, Option<f32>, bool, bool, bool, Option<f32>, u8,
+    ) = match p.b_peek {
+        .Some(m) => (
+            .Some(m.v_perp), .Some(m.v_parallel), .Some(m.peek_angle_deg),
+            m.walking, m.crouched, m.scoped, m.corner_distance_ratio, m.weak_peek_bits,
+        )
+        .None => (.None, .None, .None, false, false, false, .None, 0u8)
+    }
+
+    Engagement {
+        engagement_id: 0,
+        round_num,
+        start_tick: p.start_tick,
+        end_tick: p.end_tick,
+        los_ticks: p.los_ticks,
+        outcome: p.outcome.clone(),
+        winner_steamid: p.winner,
+
+        a_steamid: p.ct_id,
+        a_side: "counter-terrorist",
+        a_weapon: weapon_str(p.a_weapon),
+        a_first_spotted_tick: p.a_first_spotted,
+        a_first_shot_tick: p.a_first_shot,
+        a_first_hit_tick: p.a_first_hit,
+        a_ttfs_ms: a_ttfs,
+        a_ttd_ms: a_ttd,
+        a_aim_error_spotted_deg: p.a_aim_spotted,
+        a_aim_error_shot_deg: p.a_aim_shot,
+        a_aim_error_post2_deg: p.a_aim_post2,
+        a_settle_to_click_ticks: a_settle_click,
+        a_v_perp: a_vp,
+        a_v_parallel: a_vpar,
+        a_peek_angle_deg: a_pa,
+        a_walking: a_wk,
+        a_crouched: a_cr,
+        a_scoped: a_sc,
+        a_corner_distance_ratio: a_cdr,
+        a_weak_peek_bits: a_wb,
+
+        b_steamid: p.t_id,
+        b_side: "terrorist",
+        b_weapon: weapon_str(p.b_weapon),
+        b_first_spotted_tick: p.b_first_spotted,
+        b_first_shot_tick: p.b_first_shot,
+        b_first_hit_tick: p.b_first_hit,
+        b_ttfs_ms: b_ttfs,
+        b_ttd_ms: b_ttd,
+        b_aim_error_spotted_deg: p.b_aim_spotted,
+        b_aim_error_shot_deg: p.b_aim_shot,
+        b_aim_error_post2_deg: p.b_aim_post2,
+        b_settle_to_click_ticks: b_settle_click,
+        b_v_perp: b_vp,
+        b_v_parallel: b_vpar,
+        b_peek_angle_deg: b_pa,
+        b_walking: b_wk,
+        b_crouched: b_cr,
+        b_scoped: b_sc,
+        b_corner_distance_ratio: b_cdr,
+        b_weak_peek_bits: b_wb,
+
+        through_smoke: p.through_smoke,
+        wallbang: p.wallbang,
+        a_flashed: p.a_flashed,
+        b_flashed: p.b_flashed,
+        crossfire_count_on_loser: crossfire,
+    }
+}
+
+// ── Binary search helpers for sorted event slices ──
+
+priv fn lower_bound_tick_shots(shots: [bloodhound.datasets.Shot], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = shots.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if shots[mid].tick < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lower_bound_tick_damages(damages: [bloodhound.datasets.Damage], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = damages.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if damages[mid].tick < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lower_bound_tick_kills(kills: [bloodhound.datasets.Kill], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = kills.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if kills[mid].tick < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lower_bound_tick_snaps(ticks: [i32], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = ticks.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ticks[mid] < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline(always)
+priv fn pair_key(ct_id: u64, t_id: u64) -> (u64, u64) {
+    (ct_id, t_id)
+}
+
+@inline(always)
+priv fn sample_from_soa(v: bloodhound.datasets.PlayerTickSoAView, idx: u64) -> PlayerSample {
+    let sb = v.status_bits[idx]
+    PlayerSample {
+        valid: true,
+        steamid: v.steamid[idx],
+        x: v.x[idx],
+        y: v.y[idx],
+        z: v.z[idx],
+        vx: if v.has_vel[idx] { v.vx[idx] } else { 0.0 },
+        vy: if v.has_vel[idx] { v.vy[idx] } else { 0.0 },
+        pitch: v.pitch[idx],
+        yaw: v.yaw[idx],
+        weapon_id: v.active_weapon[idx],
+        crouched: (sb & (1 << 3)) != 0,
+        walking: (sb & (1 << 4)) != 0,
+        scoped: (sb & (1 << 7)) != 0,
+        flash_duration: v.flash_duration[idx],
+    }
+}
+
+priv fn lookup_sample_in_frame(frame: [PlayerSample], steamid: u64) -> Option<PlayerSample> {
+    for i in 0..frame.len() {
+        if frame[i].valid && frame[i].steamid == steamid { return .Some(frame[i]) }
+    }
+    .None
+}
+
+priv fn lookup_aim_hint(hints: [ShotAimHint], tick: i32, steamid: u64) -> Option<ShotAimHint> {
+    let best: Option<ShotAimHint> = .None
+    for i in 0..hints.len() {
+        let h = hints[i]
+        if h.tick == tick && h.steamid == steamid {
+            match best {
+                .None => { best = .Some(h) }
+                .Some(prev) => { if h.when < prev.when { best = .Some(h) } }
+            }
+        }
+    }
+    best
+}
+
+priv fn count_crossfire(
+    open: [OpenPair],
+    loser_is_ct: bool,
+    loser_id: u64,
+    at_tick: i32,
+    window: i32,
+) -> u8 {
+    let count: u8 = 0
+    for i in 0..open.len() {
+        let p = open[i]
+        if p.closed { continue }
+        if loser_is_ct {
+            if p.ct_id == loser_id && p.b_last_los_tick >= 0 && at_tick - p.b_last_los_tick <= window {
+                if count < 255 { count += 1 }
+            }
+        } else {
+            if p.t_id == loser_id && p.a_last_los_tick >= 0 && at_tick - p.a_last_los_tick <= window {
+                if count < 255 { count += 1 }
+            }
+        }
+    }
+    count
+}
+
+priv fn ray_pair_visible(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs_opt: Option<view bloodhound.map_control.MapControlPvs>,
+    area_to_morton: [u32],
+    eye: [f32; 3],
+    eye_crouched: bool,
+    target_chest: [f32; 3],
+    target_head: [f32; 3],
+    active_smokes: [ActiveSmoke],
+    opts: EngagementOptions,
+    mut sc: bloodhound.geometry.ShadowCache,
+) -> (bool, bool) {
+    // Returns (geo_visible, smoke_blocked)
+    if pvs_opt is .Some(pvs) {
+        if pvs_definitely_occluded(nav, pvs, area_to_morton, eye, eye_crouched, target_chest, opts)
+            && pvs_definitely_occluded(nav, pvs, area_to_morton, eye, eye_crouched, target_head, opts) {
+            return (false, false)
+        }
+    }
+    // Chest ray first; head ray only if chest is occluded.
+    if !mesh.is_occluded_cached(eye, target_chest, mut sc) {
+        if hits_active_smoke(eye, target_chest, active_smokes) {
+            // Check head ray in case top of head clears the smoke sphere.
+            if !mesh.is_occluded_cached(eye, target_head, mut sc)
+                && !hits_active_smoke(eye, target_head, active_smokes) {
+                return (true, false)
+            }
+            return (true, true)
+        }
+        return (true, false)
+    }
+    if !mesh.is_occluded_cached(eye, target_head, mut sc) {
+        if hits_active_smoke(eye, target_head, active_smokes) {
+            return (true, true)
+        }
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn compute_corner_ratio(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    prev_peeker: Option<PlayerSample>,
+    prev_enemy: Option<PlayerSample>,
+    opts: EngagementOptions,
+) -> Option<f32> {
+    let .Some(pp) = prev_peeker else { return .None }
+    let .Some(pe) = prev_enemy else { return .None }
+    let e_eye = eye_pos(pe.x, pe.y, pe.z, pe.crouched, opts)
+    let p_chest = chest_pos(pp.x, pp.y, pp.z, pp.crouched, opts)
+    if ray_hit_t(mesh, e_eye, p_chest) is .Some(t_wall) {
+        return .Some(clamp_f32(1.0 - t_wall, 0.0, 1.0))
+    }
+    let p_head = head_pos(pp.x, pp.y, pp.z, pp.crouched, opts)
+    if ray_hit_t(mesh, e_eye, p_head) is .Some(t_wall) {
+        return .Some(clamp_f32(1.0 - t_wall, 0.0, 1.0))
+    }
+    .None
+}
+
+// ── Per-Round Analyzer ──
+
+priv fn analyze_round(
+    round: bloodhound.datasets.Round,
+    tickrate: f32,
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    shots: [bloodhound.datasets.Shot],
+    damages: [bloodhound.datasets.Damage],
+    kills: [bloodhound.datasets.Kill],
+    all_smokes: [SmokeSpan],
+    aim_hints: [ShotAimHint],
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs_opt: Option<view bloodhound.map_control.MapControlPvs>,
+    area_to_morton: [u32],
+    opts: EngagementOptions,
+) -> Vec<Engagement> {
+    let start_tick = match round.freeze_end_tick {
+        .Some(t) => t
+        .None => round.live_start()
+    }
+    let end_tick = round.end_tick
+    if end_tick < start_tick || snap_v.tick.is_empty() { return [] }
+
+    // Filter smokes active anywhere in this round
+    let round_smokes: Vec<SmokeSpan> = []
+    for i in 0..all_smokes.len() {
+        let s = all_smokes[i]
+        if s.end_tick >= start_tick && s.start_tick <= end_tick {
+            round_smokes.push(s)
+        }
+    }
+
+    let s_idx = lower_bound_tick_snaps(snap_v.tick, start_tick)
+    let shot_idx = lower_bound_tick_shots(shots, start_tick)
+    let dmg_idx = lower_bound_tick_damages(damages, start_tick)
+    let kill_idx = lower_bound_tick_kills(kills, start_tick)
+
+    let max_dist2 = if opts.max_distance > 0.0 { opts.max_distance * opts.max_distance } else { -1.0 }
+
+    let open: Vec<OpenPair> = []
+    let pair_map: Map<(u64, u64), u64> = Map.new()
+    let dead_ids: Set<u64> = Set.new()
+    let finished: Vec<Engagement> = []
+
+    let prev_ct: Vec<PlayerSample> = Vec.with_capacity(8)
+    let prev_t: Vec<PlayerSample> = Vec.with_capacity(8)
+    let cur_ct: Vec<PlayerSample> = Vec.with_capacity(8)
+    let cur_t: Vec<PlayerSample> = Vec.with_capacity(8)
+    let active_smokes: Vec<ActiveSmoke> = Vec.with_capacity(8)
+    let sc = bloodhound.geometry.ShadowCache.empty()
+
+    // Track pending post-shot aim error ticks: (open_idx, is_ct, target_tick)
+    let pending_post2: Vec<(u64, bool, i32)> = []
+
+    let n_snaps = snap_v.tick.len()
+    while s_idx < n_snaps {
+        let tick = snap_v.tick[s_idx]
+        if tick > end_tick { break }
+
+        cur_ct.clear()
+        cur_t.clear()
+        while s_idx < n_snaps && snap_v.tick[s_idx] == tick {
+            if snap_v.has_steamid[s_idx] && snap_v.has_pos[s_idx] && snap_v.health[s_idx] > 0 {
+                let sid = snap_v.steamid[s_idx]
+                if !dead_ids.contains(sid) {
+                    let side = snap_v.side[s_idx]
+                    if side == 3 {
+                        cur_ct.push(sample_from_soa(snap_v, s_idx))
+                    } else if side == 2 {
+                        cur_t.push(sample_from_soa(snap_v, s_idx))
+                    }
+                }
+            }
+            s_idx += 1
+        }
+
+        // Update active smoke spheres for this tick
+        active_smokes.clear()
+        for si in 0..round_smokes.len() {
+            let sm = round_smokes[si]
+            let r = smoke_radius_at(sm, tick, opts)
+            if r > 0.0 {
+                active_smokes.push(ActiveSmoke { x: sm.x, y: sm.y, z: sm.z, r })
+            }
+        }
+        let asm = active_smokes.view_of()
+
+        // Fulfill any pending post-shot aim error measurements
+        if !pending_post2.is_empty() {
+            let still_pending: Vec<(u64, bool, i32)> = []
+            for pi in 0..pending_post2.len() {
+                let (oi, is_ct, tgt_tick) = pending_post2[pi]
+                if tick >= tgt_tick {
+                    let op = open[oi]
+                    if !op.closed {
+                        if lookup_sample_in_frame(cur_ct.view_of(), op.ct_id) is .Some(ct_s)
+                            && lookup_sample_in_frame(cur_t.view_of(), op.t_id) is .Some(t_s) {
+                            if is_ct && open[oi].a_aim_post2.is_none() {
+                                let ae = aim_error_deg(
+                                    eye_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts),
+                                    ct_s.yaw, ct_s.pitch,
+                                    chest_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts),
+                                )
+                                open[oi].a_aim_post2 = .Some(ae)
+                            } else if !is_ct && open[oi].b_aim_post2.is_none() {
+                                let ae = aim_error_deg(
+                                    eye_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts),
+                                    t_s.yaw, t_s.pitch,
+                                    chest_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts),
+                                )
+                                open[oi].b_aim_post2 = .Some(ae)
+                            }
+                        }
+                    }
+                } else {
+                    still_pending.push((oi, is_ct, tgt_tick))
+                }
+            }
+            pending_post2 = move still_pending
+        }
+
+        // Test all alive CT-vs-T pairs
+        for ci in 0..cur_ct.len() {
+            let ct = cur_ct[ci]
+            let ct_eye = eye_pos(ct.x, ct.y, ct.z, ct.crouched, opts)
+            let ct_chest = chest_pos(ct.x, ct.y, ct.z, ct.crouched, opts)
+            let ct_head = head_pos(ct.x, ct.y, ct.z, ct.crouched, opts)
+
+            for ti in 0..cur_t.len() {
+                let t = cur_t[ti]
+                if max_dist2 >= 0.0 {
+                    let dx = t.x - ct.x
+                    let dy = t.y - ct.y
+                    let dz = t.z - ct.z
+                    if dx * dx + dy * dy + dz * dz > max_dist2 { continue }
+                }
+
+                let t_eye = eye_pos(t.x, t.y, t.z, t.crouched, opts)
+                let t_chest = chest_pos(t.x, t.y, t.z, t.crouched, opts)
+                let t_head = head_pos(t.x, t.y, t.z, t.crouched, opts)
+
+                // Directional FOV checks before raycasting
+                let ct_fov = in_camera_fov(ct_eye, ct.yaw, ct.pitch, t_chest, ct.scoped, opts)
+                    || in_camera_fov(ct_eye, ct.yaw, ct.pitch, t_head, ct.scoped, opts)
+                let t_fov = in_camera_fov(t_eye, t.yaw, t.pitch, ct_chest, t.scoped, opts)
+                    || in_camera_fov(t_eye, t.yaw, t.pitch, ct_head, t.scoped, opts)
+                if !ct_fov && !t_fov { continue }
+
+                let ct_sees = false
+                let t_sees = false
+                let smoke_hit = false
+
+                if ct_fov {
+                    let (gv, sb) = ray_pair_visible(
+                        nav, mesh, pvs_opt, area_to_morton,
+                        ct_eye, ct.crouched, t_chest, t_head, asm, opts, mut sc,
+                    )
+                    if gv {
+                        if sb { smoke_hit = true } else { ct_sees = true }
+                    }
+                }
+                if t_fov {
+                    let (gv, sb) = ray_pair_visible(
+                        nav, mesh, pvs_opt, area_to_morton,
+                        t_eye, t.crouched, ct_chest, ct_head, asm, opts, mut sc,
+                    )
+                    if gv {
+                        if sb { smoke_hit = true } else { t_sees = true }
+                    }
+                }
+
+                if !ct_sees && !t_sees && !smoke_hit { continue }
+
+                let key = pair_key(ct.steamid, t.steamid)
+                let oi: u64 = 0
+                if pair_map.lookup(key) is .Some(existing) && !open[existing].closed {
+                    oi = existing
+                } else {
+                    oi = open.len()
+                    open.push(new_open_pair(ct.steamid, t.steamid, tick, ct.weapon_id, t.weapon_id))
+                    pair_map.insert(key, oi)
+                }
+
+                if smoke_hit { open[oi].through_smoke = true }
+                if ct_sees || t_sees {
+                    open[oi].last_los_tick = tick
+                    open[oi].los_ticks += 1
+                }
+                if ct.flash_duration >= opts.flash_threshold { open[oi].a_flashed = true }
+                if t.flash_duration >= opts.flash_threshold { open[oi].b_flashed = true }
+
+                if ct_sees {
+                    open[oi].a_last_los_tick = tick
+                    let ae = aim_error_deg(ct_eye, ct.yaw, ct.pitch, t_chest)
+                    if open[oi].a_first_spotted.is_none() {
+                        open[oi].a_first_spotted = .Some(tick)
+                        open[oi].a_aim_spotted = .Some(ae)
+                        open[oi].a_weapon = ct.weapon_id
+                        let cdr = compute_corner_ratio(
+                            mesh,
+                            lookup_sample_in_frame(prev_ct.view_of(), ct.steamid),
+                            lookup_sample_in_frame(prev_t.view_of(), t.steamid),
+                            opts,
+                        )
+                        open[oi].a_peek = .Some(compute_peek_metrics(
+                            [ct.x, ct.y], [t.x, t.y], ct.vx, ct.vy,
+                            ct.walking, ct.crouched, ct.scoped, cdr, opts,
+                        ))
+                    }
+                    if open[oi].a_first_settle.is_none() && ae <= SETTLE_AIM_DEG {
+                        open[oi].a_first_settle = .Some(tick)
+                    }
+                }
+                if t_sees {
+                    open[oi].b_last_los_tick = tick
+                    let ae = aim_error_deg(t_eye, t.yaw, t.pitch, ct_chest)
+                    if open[oi].b_first_spotted.is_none() {
+                        open[oi].b_first_spotted = .Some(tick)
+                        open[oi].b_aim_spotted = .Some(ae)
+                        open[oi].b_weapon = t.weapon_id
+                        let cdr = compute_corner_ratio(
+                            mesh,
+                            lookup_sample_in_frame(prev_t.view_of(), t.steamid),
+                            lookup_sample_in_frame(prev_ct.view_of(), ct.steamid),
+                            opts,
+                        )
+                        open[oi].b_peek = .Some(compute_peek_metrics(
+                            [t.x, t.y], [ct.x, ct.y], t.vx, t.vy,
+                            t.walking, t.crouched, t.scoped, cdr, opts,
+                        ))
+                    }
+                    if open[oi].b_first_settle.is_none() && ae <= SETTLE_AIM_DEG {
+                        open[oi].b_first_settle = .Some(tick)
+                    }
+                }
+            }
+        }
+
+        // Attach shots occurring at or before this tick (since last frame)
+        while shot_idx < shots.len() && shots[shot_idx].tick <= tick {
+            let sh = shots[shot_idx]
+            shot_idx += 1
+            let .Some(sid) = sh.steamid else { continue }
+            for oi in 0..open.len() {
+                if open[oi].closed { continue }
+                let is_ct = open[oi].ct_id == sid
+                let is_t = open[oi].t_id == sid
+                if !is_ct && !is_t { continue }
+                if is_ct && open[oi].a_first_shot.is_none() {
+                    open[oi].a_first_shot = .Some(sh.tick)
+                    if lookup_sample_in_frame(cur_ct.view_of(), open[oi].ct_id) is .Some(ct_s)
+                        && lookup_sample_in_frame(cur_t.view_of(), open[oi].t_id) is .Some(t_s) {
+                        let (use_yaw, use_pitch) = if lookup_aim_hint(aim_hints, sh.tick, sid) is .Some(h) {
+                            (h.yaw, h.pitch)
+                        } else {
+                            (sh.yaw ?? ct_s.yaw, sh.pitch ?? ct_s.pitch)
+                        }
+                        let ae = aim_error_deg(
+                            eye_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts),
+                            use_yaw, use_pitch,
+                            chest_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts),
+                        )
+                        open[oi].a_aim_shot = .Some(ae)
+                        pending_post2.push((oi, true, tick + opts.post_shot_ticks))
+                    }
+                } else if is_t && open[oi].b_first_shot.is_none() {
+                    open[oi].b_first_shot = .Some(sh.tick)
+                    if lookup_sample_in_frame(cur_ct.view_of(), open[oi].ct_id) is .Some(ct_s)
+                        && lookup_sample_in_frame(cur_t.view_of(), open[oi].t_id) is .Some(t_s) {
+                        let (use_yaw, use_pitch) = if lookup_aim_hint(aim_hints, sh.tick, sid) is .Some(h) {
+                            (h.yaw, h.pitch)
+                        } else {
+                            (sh.yaw ?? t_s.yaw, sh.pitch ?? t_s.pitch)
+                        }
+                        let ae = aim_error_deg(
+                            eye_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts),
+                            use_yaw, use_pitch,
+                            chest_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts),
+                        )
+                        open[oi].b_aim_shot = .Some(ae)
+                        pending_post2.push((oi, false, tick + opts.post_shot_ticks))
+                    }
+                }
+            }
+        }
+
+        // Attach damages occurring at or before this tick
+        while dmg_idx < damages.len() && damages[dmg_idx].tick <= tick {
+            let dm = damages[dmg_idx]
+            dmg_idx += 1
+            let .Some(aid) = dm.attacker_steamid else { continue }
+            let .Some(vid) = dm.victim_steamid else { continue }
+            if aid == vid { continue }
+
+            let key_ct_t = pair_key(aid, vid)
+            let key_t_ct = pair_key(vid, aid)
+            let found_ct_att = false
+            let oi: u64 = 0
+            if pair_map.lookup(key_ct_t) is .Some(ex) && !open[ex].closed {
+                oi = ex
+                found_ct_att = true
+            } else if pair_map.lookup(key_t_ct) is .Some(ex) && !open[ex].closed {
+                oi = ex
+                found_ct_att = false
+            } else {
+                continue
+            }
+            open[oi].has_damage = true
+            if open[oi].damage_winner.is_none() { open[oi].damage_winner = .Some(aid) }
+            if found_ct_att {
+                if open[oi].a_first_hit.is_none() { open[oi].a_first_hit = .Some(dm.tick) }
+            } else {
+                if open[oi].b_first_hit.is_none() { open[oi].b_first_hit = .Some(dm.tick) }
+            }
+            // Wallbang check on hurt tick
+            if lookup_sample_in_frame(cur_ct.view_of(), open[oi].ct_id) is .Some(ct_s)
+                && lookup_sample_in_frame(cur_t.view_of(), open[oi].t_id) is .Some(t_s) {
+                let s_eye = if found_ct_att {
+                    eye_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts)
+                } else {
+                    eye_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts)
+                }
+                let v_chest = if found_ct_att {
+                    chest_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts)
+                } else {
+                    chest_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts)
+                }
+                let v_head = if found_ct_att {
+                    head_pos(t_s.x, t_s.y, t_s.z, t_s.crouched, opts)
+                } else {
+                    head_pos(ct_s.x, ct_s.y, ct_s.z, ct_s.crouched, opts)
+                }
+                if mesh.is_occluded(s_eye, v_chest) && mesh.is_occluded(s_eye, v_head) {
+                    open[oi].wallbang = true
+                }
+            }
+        }
+
+        // Attach kills occurring at or before this tick (closes engagements immediately)
+        while kill_idx < kills.len() && kills[kill_idx].tick <= tick {
+            let kl = kills[kill_idx]
+            kill_idx += 1
+            let .Some(vid) = kl.victim_steamid else { continue }
+            dead_ids.insert(vid)
+            let aid_opt = kl.attacker_steamid
+            for oi in 0..open.len() {
+                if open[oi].closed { continue }
+                let involves_victim = open[oi].ct_id == vid || open[oi].t_id == vid
+                if !involves_victim { continue }
+                let is_killer_pair = if aid_opt is .Some(aid) {
+                    (open[oi].ct_id == aid && open[oi].t_id == vid)
+                        || (open[oi].t_id == aid && open[oi].ct_id == vid)
+                } else {
+                    false
+                }
+                if is_killer_pair {
+                    let aid = aid_opt ?? 0
+                    if kl.thrusmoke { open[oi].through_smoke = true }
+                    if kl.penetrated > 0 { open[oi].wallbang = true }
+                    if open[oi].ct_id == aid && open[oi].a_first_hit.is_none() {
+                        open[oi].a_first_hit = .Some(kl.tick)
+                    } else if open[oi].t_id == aid && open[oi].b_first_hit.is_none() {
+                        open[oi].b_first_hit = .Some(kl.tick)
+                    }
+                    let loser_is_ct = open[oi].ct_id == vid
+                    let cf = count_crossfire(open.view_of(), loser_is_ct, vid, kl.tick, opts.crossfire_window_ticks)
+                    open[oi].closed = true
+                    open[oi].outcome = "kill"
+                    open[oi].winner = .Some(aid)
+                    open[oi].end_tick = kl.tick
+                    finished.push(finalize_engagement(open[oi].clone(), round.round_num, tickrate, cf))
+                } else {
+                    // Victim died to someone else: close this open pair as disengage/damage
+                    let out_str = if open[oi].has_damage { "damage" } else { "disengage" }
+                    let win_opt: Option<u64> = if open[oi].has_damage { open[oi].damage_winner } else { .None }
+                    let cf: u8 = if win_opt is .Some(wid) {
+                        let loser_is_ct = open[oi].ct_id != wid
+                        let lid = if loser_is_ct { open[oi].ct_id } else { open[oi].t_id }
+                        count_crossfire(open.view_of(), loser_is_ct, lid, kl.tick, opts.crossfire_window_ticks)
+                    } else {
+                        0
+                    }
+                    open[oi].closed = true
+                    open[oi].outcome = out_str
+                    open[oi].winner = win_opt
+                    open[oi].end_tick = kl.tick
+                    finished.push(finalize_engagement(open[oi].clone(), round.round_num, tickrate, cf))
+                }
+            }
+        }
+
+        // Close stale engagements past grace window
+        for oi in 0..open.len() {
+            if open[oi].closed { continue }
+            if tick - open[oi].last_los_tick > opts.grace_ticks {
+                let out_str = if open[oi].has_damage { "damage" } else { "disengage" }
+                let win_opt: Option<u64> = if open[oi].has_damage { open[oi].damage_winner } else { .None }
+                let cf: u8 = if win_opt is .Some(wid) {
+                    let loser_is_ct = open[oi].ct_id != wid
+                    let lid = if loser_is_ct { open[oi].ct_id } else { open[oi].t_id }
+                    count_crossfire(open.view_of(), loser_is_ct, lid, open[oi].last_los_tick, opts.crossfire_window_ticks)
+                } else {
+                    0
+                }
+                open[oi].closed = true
+                open[oi].outcome = out_str
+                open[oi].winner = win_opt
+                open[oi].end_tick = open[oi].last_los_tick
+                finished.push(finalize_engagement(open[oi].clone(), round_num_of(round), tickrate, cf))
+            }
+        }
+
+        // Rotate previous frame buffers
+        prev_ct.clear()
+        for k in 0..cur_ct.len() { prev_ct.push(cur_ct[k]) }
+        prev_t.clear()
+        for k in 0..cur_t.len() { prev_t.push(cur_t[k]) }
+    }
+
+    // Close any remaining open engagements at round end
+    for oi in 0..open.len() {
+        if open[oi].closed { continue }
+        let out_str = if open[oi].has_damage { "damage" } else { "disengage" }
+        let win_opt: Option<u64> = if open[oi].has_damage { open[oi].damage_winner } else { .None }
+        let cf: u8 = if win_opt is .Some(wid) {
+            let loser_is_ct = open[oi].ct_id != wid
+            let lid = if loser_is_ct { open[oi].ct_id } else { open[oi].t_id }
+            count_crossfire(open.view_of(), loser_is_ct, lid, end_tick, opts.crossfire_window_ticks)
+        } else {
+            0
+        }
+        open[oi].closed = true
+        open[oi].outcome = out_str
+        open[oi].winner = win_opt
+        open[oi].end_tick = end_tick
+        finished.push(finalize_engagement(open[oi].clone(), round.round_num, tickrate, cf))
+    }
+
+    finished.sort_by { a, b =>
+        if a.start_tick < b.start_tick { Ordering.Less }
+        else if a.start_tick > b.start_tick { Ordering.Greater }
+        else if a.a_steamid < b.a_steamid { Ordering.Less }
+        else if a.a_steamid > b.a_steamid { Ordering.Greater }
+        else { a.b_steamid.cmp(b.b_steamid) }
+    }
+    finished
+}
+
+@inline(always)
+priv fn round_num_of(r: bloodhound.datasets.Round) -> i32 { r.round_num }
+
+/// Analyze all rounds of `match_data` in parallel across the task pool.
+/// Deterministic: `1w` and `18w` produce identical ordered `Engagement` rows.
+pub fn analyze_engagements(
+    match_data: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: Option<view bloodhound.map_control.MapControlPvs>,
+    smokes: Option<[SmokeSpan]>,
+    aim_hints: Option<[ShotAimHint]>,
+    options: EngagementOptions,
+) -> Vec<Engagement> needs { std.tasks.Tasks } {
+    if match_data.rounds.is_empty() || match_data.snapshots.tick.is_empty() { return [] }
+
+    let derived_smokes: Vec<SmokeSpan> = if smokes.is_none() && !match_data.smokes.is_empty() {
+        smokes_from_match(match_data.smokes.view_of(), options.smoke_radius)
+    } else {
+        []
+    }
+    let smoke_view: [SmokeSpan] = match smokes {
+        .Some(s) => s
+        .None => derived_smokes.view_of()
+    }
+    let empty_hints: [ShotAimHint; 0] = []
+    let hint_view: [ShotAimHint] = match aim_hints {
+        .Some(h) => h
+        .None => empty_hints
+    }
+
+    let area_to_morton: Vec<u32> = if pvs.is_some() {
+        build_area_to_morton(nav)
+    } else {
+        []
+    }
+    let a2m_view = area_to_morton.view_of()
+    let snap_v = match_data.snapshots.view_of()
+    let shots_v = match_data.shots.view_of()
+    let dmgs_v = match_data.damages.view_of()
+    let kills_v = match_data.kills.view_of()
+    let rounds_v = match_data.rounds.view_of()
+
+    let round_idxs: Vec<u64> = Vec.with_capacity(rounds_v.len())
+    for ri in 0..rounds_v.len() { round_idxs.push(ri) }
+
+    let per_round = std.tasks.par_map_dynamic(round_idxs.view_of(), 1, { ri =>
+        analyze_round(
+            rounds_v[ri],
+            match_data.tickrate,
+            snap_v,
+            shots_v,
+            dmgs_v,
+            kills_v,
+            smoke_view,
+            hint_view,
+            nav,
+            mesh,
+            pvs,
+            a2m_view,
+            options,
+        )
+    })
+
+    let out: Vec<Engagement> = []
+    let next_id: u64 = 0
+    for batch in move per_round {
+        for e in move batch {
+            e.engagement_id = next_id
+            next_id += 1
+            out.push(move e)
+        }
+    }
+    out
+}

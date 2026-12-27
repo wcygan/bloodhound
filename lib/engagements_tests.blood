@@ -1,0 +1,393 @@
+namespace bloodhound.engagements
+
+// Synthetic 3D scene tests for Layer-2 per-round parallel engagements analyzer.
+
+priv fn test_nav(min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> bloodhound.nav.Nav {
+    let corners: Vec<[f32; 3]> = [
+        [min_x, min_y, 0.0],
+        [max_x, min_y, 0.0],
+        [max_x, max_y, 0.0],
+        [min_x, max_y, 0.0],
+    ]
+    let area = bloodhound.nav.NavArea.new(1, 0, 0, move corners, [], [], [])
+    bloodhound.nav.Nav.from_areas([move area])
+}
+
+priv fn add_wall_x(mut mesh: bloodhound.geometry.Mesh, x: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
+    let base = mesh.vertices.len().to_u32()
+    mesh.vertices.push([x, y0, z0])
+    mesh.vertices.push([x, y1, z0])
+    mesh.vertices.push([x, y1, z1])
+    mesh.vertices.push([x, y0, z1])
+    mesh.triangles.push([base, base + 1, base + 2])
+    mesh.triangles.push([base, base + 2, base + 3])
+}
+
+priv fn push_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+    vx: f32, vy: f32,
+    yaw: f32, pitch: f32,
+    crouched: bool, walking: bool, scoped: bool,
+    flash_dur: f32,
+) {
+    let sb: u16 = 0
+    if crouched { sb |= 1 << 3 }
+    if walking { sb |= 1 << 4 }
+    if scoped { sb |= 1 << 7 }
+    let vel = std.f32.sqrt(vx * vx + vy * vy)
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x, y, z,
+        has_vel: true, vx, vy, vz: 0.0, velocity: vel,
+        pitch, yaw,
+        health: 100, armor: 100,
+        equipment_value: 4000, equipment_value_round_start: 4000, money: 1000,
+        active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: sb, flash_duration: flash_dur,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn make_round(round_num: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(freeze_end),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "elimination",
+        is_knife_round: false,
+    }
+}
+
+priv fn make_shot(tick: i32, steamid: u64, yaw: f32, pitch: f32) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick, entity_id: .None, entity_serial: .None,
+        steamid: .Some(steamid), name: .None, side: .None,
+        x: .None, y: .None, z: .None,
+        pitch: .Some(pitch), yaw: .Some(yaw),
+        weapon: "ak47", scoped: .Some(false),
+        inaccuracy: .None, num_bullets_remaining: .None,
+    }
+}
+
+priv fn make_damage(tick: i32, att: u64, vic: u64, dmg: i32) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .None,
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .None,
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "ak47", dmg_health: dmg, dmg_armor: 0,
+        hitgroup: 1, hitgroup_name: "head",
+        health_pre: 100, health_post: 100 - dmg, armor_pre: 100, armor_post: 100,
+    }
+}
+
+priv fn make_kill(tick: i32, att: u64, vic: u64, thrusmoke: bool, penetrated: i32) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .Some("CT"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .Some("T"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: true, assist_flash: false,
+        dominated: 0, noscope: false, penetrated, revenge: 0, thrusmoke,
+        hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    }
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "engagements: first_spotted_tick, ttfs_ms, ttd_ms, kill outcome" {
+    let nav = test_nav(-100.0, 600.0, -200.0, 200.0)
+    let raw = bloodhound.geometry.Mesh.empty()
+    // Wall blocks y in [-200, 0] at x = 200; y > 0 is open.
+    add_wall_x(mut raw, 200.0, -200.0, 0.0, -10.0, 120.0)
+    let mesh = bloodhound.geometry.VisibilityMesh.build(raw)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(make_round(1, 100, 140))
+
+    let ct: u64 = 1001
+    let t: u64 = 2002
+
+    for tick_u in 100..=120 {
+        let tick = tick_u.to_i32()
+        let ty: f32 = if tick < 105 { -50.0 } else { 30.0 }
+        let tvy: f32 = if tick < 105 { 0.0 } else { 215.0 }
+        push_snap(mut m.snapshots, tick, ct, 3, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+        push_snap(mut m.snapshots, tick, t, 2, 400.0, ty, 0.0, 0.0, tvy, 180.0, 0.0, false, false, false, 0.0)
+    }
+    m.shots.push(make_shot(113, ct, 0.0, 0.0))
+    m.damages.push(make_damage(113, ct, t, 40))
+    m.kills.push(make_kill(117, ct, t, false, 0))
+
+    let opts = EngagementOptions.default()
+    let out = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m, nav, mesh, .None, .None, .None, opts)
+    }
+    assert out.len() == 1
+    let e = out[0]
+    assert e.round_num == 1
+    assert e.outcome == "kill"
+    assert e.winner_steamid == .Some(ct)
+    assert e.a_first_spotted_tick == .Some(105)
+    assert e.a_first_shot_tick == .Some(113)
+    assert e.a_first_hit_tick == .Some(113)
+    let ttfs = e.a_ttfs_ms ?? -1.0
+    let ttd = e.a_ttd_ms ?? -1.0
+    assert approx_eq(ttfs, 125.0, 0.01)
+    assert approx_eq(ttd, 125.0, 0.01)
+    assert e.crossfire_count_on_loser == 1
+}
+
+test "engagements: weak-peek decomposition (perp vs diagonal vs walk vs crouch)" {
+    let opts = EngagementOptions.default()
+
+    // Pure perpendicular strafe along +Y while enemy is at +X
+    let perp = compute_peek_metrics([0.0, 0.0], [300.0, 0.0], 0.0, 215.0, false, false, false, .None, opts)
+    assert approx_eq(perp.v_parallel, 0.0, 0.01)
+    assert approx_eq(perp.v_perp, 215.0, 0.01)
+    assert approx_eq(perp.peek_angle_deg, 90.0, 0.01)
+    assert perp.weak_peek_bits == 0
+
+    // W-key diagonal/forward peek toward enemy
+    let diag = compute_peek_metrics([0.0, 0.0], [300.0, 0.0], 180.0, 100.0, false, false, false, .None, opts)
+    assert diag.v_parallel > 0.0
+    assert diag.peek_angle_deg < 45.0
+    assert (diag.weak_peek_bits & WEAK_PEEK_DIAGONAL) != 0
+
+    // Slow shift-walk peek
+    let walk = compute_peek_metrics([0.0, 0.0], [300.0, 0.0], 0.0, 110.0, true, false, false, .None, opts)
+    assert (walk.weak_peek_bits & WEAK_PEEK_SLOW_WALK) != 0
+
+    // Crab-walk crouch peek
+    let crab = compute_peek_metrics([0.0, 0.0], [300.0, 0.0], 0.0, 75.0, false, true, false, .None, opts)
+    assert (crab.weak_peek_bits & WEAK_PEEK_CROUCH_WALK) != 0
+}
+
+test "engagements: close-corner t_corner asymmetry" {
+    let nav = test_nav(-100.0, 400.0, -200.0, 200.0)
+    let opts = EngagementOptions.default()
+    let ct: u64 = 1001
+    let t: u64 = 2002
+
+    // Case 1: wall near T (x=180, CT at x=0, T at x=200) -> t_corner = 0.10 < 0.35
+    let raw_near = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw_near, 180.0, -200.0, 0.0, -10.0, 120.0)
+    let mesh_near = bloodhound.geometry.VisibilityMesh.build(raw_near)
+
+    let m_near = bloodhound.datasets.MatchData.empty()
+    m_near.rounds.push(make_round(1, 100, 110))
+    push_snap(mut m_near.snapshots, 100, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_near.snapshots, 100, t, 2, 200.0, -20.0, 0.0, 0.0, 200.0, 180.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_near.snapshots, 101, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_near.snapshots, 101, t, 2, 200.0, 20.0, 0.0, 0.0, 200.0, 180.0, 0.0, false, false, false, 0.0)
+
+    let out_near = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m_near, nav, mesh_near, .None, .None, .None, opts)
+    }
+    assert out_near.len() == 1
+    let r_near = out_near[0].b_corner_distance_ratio ?? -1.0
+    assert approx_eq(r_near, 0.10, 0.02)
+    assert (out_near[0].b_weak_peek_bits & WEAK_PEEK_CLOSE_CORNER) != 0
+
+    // Case 2: wall far from T (x=20, CT at x=0, T at x=200) -> t_corner = 0.90 >= 0.35
+    let raw_far = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw_far, 20.0, -200.0, 0.0, -10.0, 120.0)
+    let mesh_far = bloodhound.geometry.VisibilityMesh.build(raw_far)
+
+    let out_far = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m_near, nav, mesh_far, .None, .None, .None, opts)
+    }
+    assert out_far.len() == 1
+    let r_far = out_far[0].b_corner_distance_ratio ?? -1.0
+    assert approx_eq(r_far, 0.90, 0.02)
+    assert (out_far[0].b_weak_peek_bits & WEAK_PEEK_CLOSE_CORNER) == 0
+}
+
+test "engagements: through_smoke with bloom/fade and wallbang" {
+    let nav = test_nav(-100.0, 600.0, -200.0, 200.0)
+    let empty_mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let opts = EngagementOptions.default()
+    let ct: u64 = 1001
+    let t: u64 = 2002
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 160))
+    for tick_u in 100..=150 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+        push_snap(mut m.snapshots, tick, t, 2, 400.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    }
+    let smokes: Vec<SmokeSpan> = [SmokeSpan {
+        start_tick: 100, end_tick: 300, x: 200.0, y: 0.0, z: 0.0, radius: 144.0,
+    }]
+    assert smoke_radius_at(smokes[0], 99, opts) == 0.0
+    assert approx_eq(smoke_radius_at(smokes[0], 116, opts), 72.0, 0.1)
+    assert approx_eq(smoke_radius_at(smokes[0], 140, opts), 144.0, 0.1)
+
+    let out_sm = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m, nav, empty_mesh, .None, .Some(smokes.view_of()), .None, opts)
+    }
+    assert out_sm.len() == 1
+    assert out_sm[0].through_smoke
+
+    // Wallbang: solid wall between CT and T on hurt/kill tick
+    let raw_wall = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw_wall, 200.0, -200.0, 100.0, -10.0, 120.0)
+    let mesh_wall = bloodhound.geometry.VisibilityMesh.build(raw_wall)
+    let m_wb = bloodhound.datasets.MatchData.empty()
+    m_wb.rounds.push(make_round(1, 100, 120))
+    push_snap(mut m_wb.snapshots, 100, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_wb.snapshots, 100, t, 2, 400.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    // Open LOS at tick 101 by placing T above wall edge? No, simulate wallbang on tick 101
+    push_snap(mut m_wb.snapshots, 101, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_wb.snapshots, 101, t, 2, 400.0, 250.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_wb.snapshots, 102, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+    push_snap(mut m_wb.snapshots, 102, t, 2, 400.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    m_wb.damages.push(make_damage(102, ct, t, 50))
+    m_wb.kills.push(make_kill(102, ct, t, false, 0))
+
+    let out_wb = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m_wb, nav, mesh_wall, .None, .None, .None, opts)
+    }
+    assert out_wb.len() == 1
+    assert out_wb[0].wallbang
+}
+
+test "engagements: crossfire count = 2" {
+    let nav = test_nav(-100.0, 600.0, -200.0, 200.0)
+    let empty_mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let opts = EngagementOptions.default()
+    let ct1: u64 = 1001
+    let ct2: u64 = 1002
+    let t: u64 = 2002
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 120))
+    for tick_u in 100..=110 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, ct1, 3, 0.0, -40.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+        push_snap(mut m.snapshots, tick, ct2, 3, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+        push_snap(mut m.snapshots, tick, t, 2, 400.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    }
+    m.kills.push(make_kill(105, ct1, t, false, 0))
+
+    let out = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m, nav, empty_mesh, .None, .None, .None, opts)
+    }
+    assert out.len() == 2
+    let kill_found = false
+    for i in 0..out.len() {
+        if out[i].outcome == "kill" {
+            assert out[i].crossfire_count_on_loser == 2
+            kill_found = true
+        }
+    }
+    assert kill_found
+}
+
+test "engagements: fov, scoped fov, aim_error_deg pitch sign, and ShotAimHint" {
+    let opts = EngagementOptions.default()
+    let eye: [f32; 3] = [0.0, 0.0, 64.0]
+    let target_down: [f32; 3] = [100.0, 0.0, -36.0]
+    // Positive pitch looks DOWN in Source 2 (+45 deg aims directly at target_down)
+    assert approx_eq(aim_error_deg(eye, 0.0, 45.0, target_down), 0.0, 0.05)
+    assert aim_error_deg(eye, 0.0, -45.0, target_down) > 85.0
+
+    // Target 30 deg off center horizontally: visible unscoped (90 deg FOV), culled scoped (40 deg FOV)
+    let tgt_30: [f32; 3] = [100.0, 57.735, 64.0]
+    assert in_camera_fov(eye, 0.0, 0.0, tgt_30, false, opts)
+    assert !in_camera_fov(eye, 0.0, 0.0, tgt_30, true, opts)
+
+    // ShotAimHint overrides snapshot aim angle
+    let nav = test_nav(-100.0, 500.0, -200.0, 200.0)
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 110))
+    let ct: u64 = 1001
+    let t: u64 = 2002
+    for tick_u in 100..=105 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, ct, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, false, false, false, 0.0)
+        push_snap(mut m.snapshots, tick, t, 2, 400.0, 0.0, 0.0, 0.0, 0.0, 180.0, 0.0, false, false, false, 0.0)
+    }
+    m.shots.push(make_shot(102, ct, 10.0, 0.0))
+    let hints: Vec<ShotAimHint> = [ShotAimHint {
+        tick: 102, steamid: ct, when: 0.25, pitch: 2.57, yaw: 0.0,
+    }]
+    let out = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m, nav, mesh, .None, .None, .Some(hints.view_of()), opts)
+    }
+    assert out.len() == 1
+    let shot_err = out[0].a_aim_error_shot_deg ?? 99.0
+    assert shot_err < 0.2
+}
+
+test "engagements: 1w == 18w determinism and PVS parity" {
+    let nav = test_nav(-100.0, 600.0, -200.0, 200.0)
+    let raw = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw, 200.0, -200.0, 0.0, -10.0, 120.0)
+    let mesh = bloodhound.geometry.VisibilityMesh.build(raw)
+    let pvs = provide { std.tasks.PoolTasks } {
+        bloodhound.map_control.MapControlPvs.build(nav, mesh, bloodhound.map_control.Params.default())
+    }
+
+    let m = bloodhound.datasets.MatchData.empty()
+    let ct: u64 = 1001
+    let t: u64 = 2002
+    for r_u in 1..=6 {
+        let r = r_u.to_i32()
+        let base = r * 100
+        m.rounds.push(make_round(r, base, base + 30))
+        for k_u in 0..=20 {
+            let k = k_u.to_i32()
+            let tick = base + k
+            let ty: f32 = if k < 5 { -50.0 } else { 40.0 }
+            push_snap(mut m.snapshots, tick, ct, 3, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, 0.0)
+            push_snap(mut m.snapshots, tick, t, 2, 400.0, ty, 0.0, 0.0, 200.0, 180.0, 0.0, false, false, false, 0.0)
+        }
+        m.shots.push(make_shot(base + 10, ct, 0.0, 0.0))
+        m.kills.push(make_kill(base + 15, ct, t, false, 0))
+    }
+
+    let opts = EngagementOptions.default()
+    let r1 = provide { std.tasks.Tasks.Deterministic } {
+        analyze_engagements(m, nav, mesh, .None, .None, .None, opts)
+    }
+    let r18 = provide { std.tasks.PoolTasks } {
+        analyze_engagements(m, nav, mesh, .Some(pvs), .None, .None, opts)
+    }
+    assert r1.len() == 6
+    assert r1.len() == r18.len()
+    for i in 0..r1.len() {
+        assert r1[i].engagement_id == r18[i].engagement_id
+        assert r1[i].round_num == r18[i].round_num
+        assert r1[i].start_tick == r18[i].start_tick
+        assert r1[i].end_tick == r18[i].end_tick
+        assert r1[i].outcome == r18[i].outcome
+        assert r1[i].winner_steamid == r18[i].winner_steamid
+        assert r1[i].a_first_spotted_tick == r18[i].a_first_spotted_tick
+    }
+}
