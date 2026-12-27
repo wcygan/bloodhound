@@ -7232,6 +7232,10 @@ pub fn decode_segment_worker_profiled(
 ) -> (SegmentOut, bloodhound.profile.WorkerSpan, u64, u64) fails { bloodhound.error.Error } {
     let t_start = std.perf.now_ns()
     let raw_tid = std.perf.thread_id()
+    // Both counters are thread-local. Sample inside the decode, including
+    // work stolen by this lane or run inline on the calling thread.
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
     let decompressed_bytes: u64 = 0
     let ent_counters = bloodhound.entity.EntityDecodeCounters.zero()
     // Start from the last table snapshot strictly before this keyframe.
@@ -7606,6 +7610,8 @@ pub fn decode_segment_worker_profiled(
         decompressed_bytes,
         entity_updates: ent_counters.entity_updates,
         fast_skips_limit0: ent_counters.fast_skips_limit0,
+        heap_allocs: std.perf.heap_allocs() - allocs_before,
+        heap_bytes: std.perf.heap_bytes() - bytes_before,
     }
     let seg_out = SegmentOut {
         first_tick: st.first_tick,
@@ -7729,6 +7735,8 @@ pub fn decode_segments_profiled(
     let decompressed_bytes: u64 = 0
     let entity_updates: u64 = 0
     let fast_skips_limit0: u64 = 0
+    let segment_heap_allocs: u64 = 0
+    let segment_heap_bytes: u64 = 0
     let peak_scratch_bytes: u64 = 0
 
     if n_plan == 1 || max_workers <= 1 {
@@ -7745,6 +7753,8 @@ pub fn decode_segments_profiled(
                     decompressed_bytes += span.decompressed_bytes
                     entity_updates += span.entity_updates
                     fast_skips_limit0 += span.fast_skips_limit0
+                    segment_heap_allocs += span.heap_allocs
+                    segment_heap_bytes += span.heap_bytes
                     if peak > peak_scratch_bytes { peak_scratch_bytes = peak }
                     ordered[i] = .Some(.Ok(move seg_out))
                 }
@@ -7778,6 +7788,8 @@ pub fn decode_segments_profiled(
                     decompressed_bytes += span.decompressed_bytes
                     entity_updates += span.entity_updates
                     fast_skips_limit0 += span.fast_skips_limit0
+                    segment_heap_allocs += span.heap_allocs
+                    segment_heap_bytes += span.heap_bytes
                     if peak > peak_scratch_bytes { peak_scratch_bytes = peak }
                     ordered[idx] = .Some(.Ok(move seg_out))
                 }
@@ -7802,6 +7814,8 @@ pub fn decode_segments_profiled(
     profile.entity_updates = entity_updates
     profile.fast_skips_limit0 = fast_skips_limit0
     profile.peak_scratch_bytes = peak_scratch_bytes
+    profile.segment_heap_allocs = segment_heap_allocs
+    profile.segment_heap_bytes = segment_heap_bytes
     (move ordered, move spans, profile)
 }
 

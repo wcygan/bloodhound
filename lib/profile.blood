@@ -31,6 +31,12 @@ pub struct ParseProfile {
     pub entity_updates: u64
     pub fast_skips_limit0: u64
     pub peak_scratch_bytes: u64
+    /// Thread-local allocation deltas summed over successful segment decodes.
+    /// Includes inline work. Adding the caller's count can double count it.
+    pub segment_heap_allocs: u64
+    /// Cumulative requested bytes over the same decodes. Excludes preparation,
+    /// scheduling and merge. This measures allocation traffic, not live memory.
+    pub segment_heap_bytes: u64
 }
 
 pub fn ParseProfile.zero() -> ParseProfile {
@@ -51,6 +57,8 @@ pub fn ParseProfile.zero() -> ParseProfile {
         entity_updates: 0,
         fast_skips_limit0: 0,
         peak_scratch_bytes: 0,
+        segment_heap_allocs: 0,
+        segment_heap_bytes: 0,
     }
 }
 
@@ -93,6 +101,8 @@ pub fn ParseProfile.accumulate(mut p: ParseProfile, other: ParseProfile) {
     p.decompressed_bytes += other.decompressed_bytes
     p.entity_updates += other.entity_updates
     p.fast_skips_limit0 += other.fast_skips_limit0
+    p.segment_heap_allocs += other.segment_heap_allocs
+    p.segment_heap_bytes += other.segment_heap_bytes
     if other.peak_scratch_bytes > p.peak_scratch_bytes {
         p.peak_scratch_bytes = other.peak_scratch_bytes
     }
@@ -202,6 +212,10 @@ pub struct WorkerSpan {
     pub decompressed_bytes: u64
     pub entity_updates: u64
     pub fast_skips_limit0: u64
+    /// Allocations on this executing thread from table setup through the
+    /// final row flush, before returning the segment to the scheduler.
+    pub heap_allocs: u64
+    pub heap_bytes: u64
 }
 
 pub fn WorkerSpan.zero() -> WorkerSpan {
@@ -213,6 +227,8 @@ pub fn WorkerSpan.zero() -> WorkerSpan {
         decompressed_bytes: 0,
         entity_updates: 0,
         fast_skips_limit0: 0,
+        heap_allocs: 0,
+        heap_bytes: 0,
     }
 }
 
@@ -247,7 +263,7 @@ priv fn push_f64_3dp(mut b: std.bytes.Bytes, v: f64) {
 }
 
 /// Append compact PII-free JSON representation of `ParseProfile` to `b`.
-/// Zero heap allocations when `b` has >= 512 bytes of spare capacity.
+/// Zero heap allocations when `b` has >= 768 bytes of spare capacity.
 pub fn ParseProfile.push_json(p: ParseProfile, mut b: std.bytes.Bytes) {
     b.push_str("{\"prep_ns\":"); b.push_u64(p.prep_ns)
     b.push_str(",\"keyframe_scan_ns\":"); b.push_u64(p.keyframe_scan_ns)
@@ -266,11 +282,13 @@ pub fn ParseProfile.push_json(p: ParseProfile, mut b: std.bytes.Bytes) {
     b.push_str(",\"entity_updates\":"); b.push_u64(p.entity_updates)
     b.push_str(",\"fast_skips_limit0\":"); b.push_u64(p.fast_skips_limit0)
     b.push_str(",\"peak_scratch_bytes\":"); b.push_u64(p.peak_scratch_bytes)
+    b.push_str(",\"segment_heap_allocs\":"); b.push_u64(p.segment_heap_allocs)
+    b.push_str(",\"segment_heap_bytes\":"); b.push_u64(p.segment_heap_bytes)
     b.push_byte('}')
 }
 
 pub fn ParseProfile.to_json(p: ParseProfile) -> str {
-    let b = std.bytes.Bytes.with_capacity(512)
+    let b = std.bytes.Bytes.with_capacity(768)
     p.push_json(mut b)
     std.bytes.Bytes.into_str_lossy(move b)
 }
@@ -456,7 +474,7 @@ pub fn encode_chrome_trace_parse(
     merge_start_ns: u64,
     stats_start_ns: u64,
 ) -> str {
-    let b = std.bytes.Bytes.with_capacity(1024 + spans.len() * 192)
+    let b = std.bytes.Bytes.with_capacity(1536 + spans.len() * 288)
     b.push_str("{\"traceEvents\":[")
     push_meta_process(mut b, "bloodhound", true)
     push_meta_thread(mut b, 0, "main")
@@ -519,6 +537,10 @@ pub fn encode_chrome_trace_parse(
         b.push_u64(sp.entity_updates)
         b.push_str(",\"fast_skips_limit0\":")
         b.push_u64(sp.fast_skips_limit0)
+        b.push_str(",\"heap_allocs\":")
+        b.push_u64(sp.heap_allocs)
+        b.push_str(",\"heap_bytes\":")
+        b.push_u64(sp.heap_bytes)
         b.push_str("}}")
     }
 
