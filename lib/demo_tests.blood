@@ -580,6 +580,31 @@ test "empty segment keeps its trace position without decoder allocations" {
     }
 }
 
+test "command scratch accounts for an interior table only in the segment that reads it" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        let seg = SegmentPlan {
+            seg_idx: 0, is_first: true, pre_tick_offset: 19,
+            kf_offset: 19, kf_tick: -1, end_offset: 300,
+        }
+        assert command_capacity(prep, seg, segment_tables(prep, seg)) == 112 * 1024
+        prep.kf_string_tables.push((200, b"x"[0..].to_vec()))
+        prep.kf_tables_pre.push((200, prep.signon_tables.clone()))
+        assert command_capacity(prep, seg, segment_tables(prep, seg)) == 224 * 1024
+        seg.end_offset = 200
+        assert command_capacity(prep, seg, segment_tables(prep, seg)) == 112 * 1024
+        seg = SegmentPlan {
+            seg_idx: 1, is_first: false, pre_tick_offset: 200,
+            kf_offset: 200, kf_tick: 10, end_offset: 300,
+        }
+        assert command_capacity(prep, seg, segment_tables(prep, seg)) == 224 * 1024
+        seg.kf_offset = 250
+        assert command_capacity(prep, seg, segment_tables(prep, seg)) == 112 * 1024
+    }
+}
+
 test "both decoder buffers grow for a large unaligned compressed message" {
     provide { std.tasks.PoolTasks } {
         let header = test_demo_header()
