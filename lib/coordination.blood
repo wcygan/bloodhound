@@ -1,0 +1,636 @@
+namespace bloodhound.coordination
+
+// Tier 3B — Cooperative tactical geometry:
+// - Crossfire subtended angles and minimum escape time from sightline union
+// - Geometric tradeability to any nav area with LOS onto the killer
+// - Nav travel-time Voronoi territory and exact retake deadline feasibility
+//
+// All geometry is exact against `Nav` + `VisibilityMesh`; calibrated duration
+// constants (run speed, defuse times) are explicit and small.
+
+const PI_F64: f64 = 3.14159265358979323846
+const DEG_TO_RAD: f64 = PI_F64 / 180.0
+const RAD_TO_DEG: f64 = 180.0 / PI_F64
+const RUN_SPEED_UPS: f64 = 250.0
+const DEFUSE_KIT_S: f32 = 5.0
+const DEFUSE_NO_KIT_S: f32 = 10.0
+
+@inline(always)
+priv fn observer_eye(o: bloodhound.map_control.Observer, params: bloodhound.map_control.Params) -> [f32; 3] {
+    let h = if o.crouched { params.crouch_eye_height } else { params.eye_height }
+    [o.pos[0], o.pos[1], o.pos[2] + h]
+}
+
+@inline(always)
+priv fn area_target(nav: bloodhound.nav.Nav, idx: u64, params: bloodhound.map_control.Params) -> [f32; 3] {
+    let c = nav.areas[idx].centroid
+    [c[0], c[1], c[2] + params.target_height]
+}
+
+@inline(always)
+priv fn point_visible(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: [f32; 3],
+    target: [f32; 3],
+    params: bloodhound.map_control.Params,
+) -> bool {
+    if params.max_distance is .Some(max_d) {
+        let dx = target[0] - eye[0]
+        let dy = target[1] - eye[1]
+        let dz = target[2] - eye[2]
+        if dx * dx + dy * dy + dz * dz > max_d * max_d { return false }
+    }
+    !mesh.is_occluded(eye, target)
+}
+
+@inline(always)
+priv fn angle_at_x_deg(x: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let ax = a[0].to_f64() - x[0].to_f64()
+    let ay = a[1].to_f64() - x[1].to_f64()
+    let az = a[2].to_f64() - x[2].to_f64()
+    let bx = b[0].to_f64() - x[0].to_f64()
+    let by = b[1].to_f64() - x[1].to_f64()
+    let bz = b[2].to_f64() - x[2].to_f64()
+    let la = std.f64.sqrt(ax * ax + ay * ay + az * az)
+    let lb = std.f64.sqrt(bx * bx + by * by + bz * bz)
+    if la <= 1e-12 || lb <= 1e-12 { return 0.0 }
+    let dot = (ax * bx + ay * by + az * bz) / (la * lb)
+    let clamped = std.num.max(-1.0, std.num.min(1.0, dot))
+    (std.f64.acos(clamped) * RAD_TO_DEG).to_f32()
+}
+
+// ── Crossfire geometry ──
+
+pub struct CrossfireResult {
+    /// Areas visible from at least two non-blind allied observers.
+    pub overlap_area_ids: Vec<u32>
+    /// Best (widest) subtended observer angle per overlapping area, parallel to IDs.
+    pub area_angles_deg: Vec<f32>
+    /// Minimum escape time per overlapping area to any area outside the sightline union.
+    pub escape_times_s: Vec<Option<f32>>
+    pub min_angle: Option<f32>
+    pub max_angle: Option<f32>
+    pub mean_angle: Option<f32>
+    pub min_escape_time_s: Option<f32>
+    pub max_escape_time_s: Option<f32>
+}
+
+/// Evaluate geometric crossfire across allied observers.
+///
+/// Visibility is pure LOS (blind observers skipped; observer yaw/FOV ignored, matching
+/// raycast map control). For each overlapping area X the per-area angle is the widest
+/// `angle(A - X - B)` across pairs of observers that can see X, using eye positions and
+/// X at the area centroid plus `params.target_height`. Escape time is the shortest nav
+/// travel time from each overlapping area to any area visible by no observer.
+pub fn evaluate_crossfire(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [bloodhound.map_control.Observer],
+    params: bloodhound.map_control.Params,
+) -> CrossfireResult {
+    let sc = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    evaluate_crossfire_with(nav, mesh, observers, params, mut sc)
+}
+
+pub fn evaluate_crossfire_with(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [bloodhound.map_control.Observer],
+    params: bloodhound.map_control.Params,
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> CrossfireResult {
+    let n = nav.areas.len()
+    let visible_any: Vec<u8> = Vec.filled(n, 0u8)
+    let visible_sets: Vec<bloodhound.belief.ReachableBitset> = Vec.with_capacity(observers.len())
+    for j in 0..observers.len() {
+        let o = observers[j]
+        let bits = bloodhound.belief.ReachableBitset.empty(n)
+        if !o.blind {
+            let eye = observer_eye(o, params)
+            for i in 0..n {
+                let target = area_target(nav, i, params)
+                if point_visible(mesh, eye, target, params) {
+                    bits.set(i)
+                    visible_any[i] = 1
+                }
+            }
+        }
+        visible_sets.push(move bits)
+    }
+
+    let overlap_area_ids: Vec<u32> = []
+    let area_angles_deg: Vec<f32> = []
+    let overlap_dense: Vec<u32> = []
+    let min_angle: Option<f32> = .None
+    let max_angle: Option<f32> = .None
+    let mean_angle: Option<f32> = .None
+    let sum_angle: f64 = 0.0
+
+    if observers.len() >= 2 {
+        for i in 0..n {
+            let vis_obs: Vec<u64> = []
+            for j in 0..observers.len() {
+                if visible_sets[j].area_possible(i) { vis_obs.push(j) }
+            }
+            if vis_obs.len() < 2 { continue }
+            let x = area_target(nav, i, params)
+            let best_dist_angle: f32 = -1.0
+            for p in 0..vis_obs.len() {
+                let ea = observer_eye(observers[vis_obs[p]], params)
+                for q in p + 1..vis_obs.len() {
+                    let eb = observer_eye(observers[vis_obs[q]], params)
+                    let ang = angle_at_x_deg(x, ea, eb)
+                    if ang > best_dist_angle { best_dist_angle = ang }
+                }
+            }
+            if best_dist_angle < 0.0 { continue }
+            overlap_area_ids.push(nav.areas[i].area_id)
+            area_angles_deg.push(best_dist_angle)
+            overlap_dense.push(i.to_u32())
+            sum_angle += best_dist_angle.to_f64()
+            min_angle = match min_angle {
+                .Some(cur) => .Some(if best_dist_angle < cur { best_dist_angle } else { cur })
+                .None => .Some(best_dist_angle)
+            }
+            max_angle = match max_angle {
+                .Some(cur) => .Some(if best_dist_angle > cur { best_dist_angle } else { cur })
+                .None => .Some(best_dist_angle)
+            }
+            mean_angle = .Some(best_dist_angle)
+        }
+        if !overlap_dense.is_empty() {
+            mean_angle = .Some((sum_angle / overlap_dense.len().to_f64()).to_f32())
+        }
+    }
+
+    let escape_times_s: Vec<Option<f32>> = Vec.with_capacity(overlap_dense.len())
+    let min_escape_time_s: Option<f32> = .None
+    let max_escape_time_s: Option<f32> = .None
+    for k in 0..overlap_dense.len() {
+        let sources: [u32; 1] = [overlap_dense[k]]
+        nav.multi_source_dense(sources, bloodhound.nav.PathWeight.TravelTime, [], mut sc)
+        let best: Option<f32> = .None
+        for i in 0..n {
+            if visible_any[i] != 0 { continue }
+            if sc.seen[i] != sc.gen { continue }
+            let d = sc.dist[i]
+            if !std.f64.is_finite(d) || d < 0.0 { continue }
+            let t = d.to_f32()
+            best = match best {
+                .Some(cur) => .Some(if t < cur { t } else { cur })
+                .None => .Some(t)
+            }
+        }
+        escape_times_s.push(best)
+        if best is .Some(t) {
+            min_escape_time_s = match min_escape_time_s {
+                .Some(cur) => .Some(if t < cur { t } else { cur })
+                .None => .Some(t)
+            }
+            max_escape_time_s = match max_escape_time_s {
+                .Some(cur) => .Some(if t > cur { t } else { cur })
+                .None => .Some(t)
+            }
+        }
+    }
+
+    CrossfireResult {
+        overlap_area_ids,
+        area_angles_deg,
+        escape_times_s,
+        min_angle,
+        max_angle,
+        mean_angle,
+        min_escape_time_s,
+        max_escape_time_s,
+    }
+}
+
+// ── Geometric tradeability ──
+
+@derive(Copy)
+pub struct TradeabilityAlly {
+    pub steamid: u64
+    pub pos: [f32; 3]
+}
+
+/// Per-ally minimum nav travel time to reach any nav area with direct LOS onto the killer.
+@derive(Copy)
+pub struct AllyTradeability {
+    pub steamid: u64
+    pub already_has_los: bool
+    pub min_time_to_los_s: Option<f32>
+    pub best_los_area_id: Option<u32>
+    pub from_area_id: Option<u32>
+}
+
+pub struct TradeabilityResult {
+    pub victim_area_id: Option<u32>
+    pub killer_area_id: Option<u32>
+    pub allies: Vec<AllyTradeability>
+    pub fastest_ally_idx: Option<u32>
+    pub fastest_time_to_los_s: Option<f32>
+}
+
+/// Geometric tradeability: for each ally, minimum nav travel time to any nav area
+/// whose eye position has direct LOS to the killer's torso target (`killer_pos` plus
+/// `params.target_height`). `already_has_los` tests the ally's own eye immediately.
+/// With `AllPairsDist`, distance / 250 u/s converts the distance matrix to travel time.
+pub fn evaluate_tradeability(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    apd_opt: Option<view bloodhound.nav.AllPairsDist>,
+    mut sc: bloodhound.nav.DijkstraScratch,
+    victim_pos: [f32; 3],
+    killer_pos: [f32; 3],
+    allies: [TradeabilityAlly],
+    params: bloodhound.map_control.Params,
+) -> TradeabilityResult {
+    let n = nav.areas.len()
+    let victim_area_id = nav.find_area(victim_pos)
+    let killer_area_id = nav.find_area(killer_pos)
+    let killer_target: [f32; 3] = [
+        killer_pos[0],
+        killer_pos[1],
+        killer_pos[2] + params.target_height,
+    ]
+
+    // All nav areas that can currently see the killer target.
+    let los_dense: Vec<u32> = []
+    let los_area_ids: Vec<u32> = []
+    for i in 0..n {
+        let c = nav.areas[i].centroid
+        let eye: [f32; 3] = [c[0], c[1], c[2] + params.eye_height]
+        if point_visible(mesh, eye, killer_target, params) {
+            los_dense.push(i.to_u32())
+            los_area_ids.push(nav.areas[i].area_id)
+        }
+    }
+
+    let entries: Vec<AllyTradeability> = Vec.with_capacity(allies.len())
+    let fastest_ally_idx: Option<u32> = .None
+    let fastest_time_to_los_s: Option<f32> = .None
+    let has_apd = apd_opt.is_some()
+
+    for k in 0..allies.len() {
+        let ally = allies[k]
+        let ally_eye: [f32; 3] = [ally.pos[0], ally.pos[1], ally.pos[2] + params.eye_height]
+        let from_area_idx = nav.find_area_idx(ally.pos)
+        let from_area_id = nav.find_area(ally.pos)
+        let already_has_los = !mesh.is_occluded(ally_eye, killer_target)
+        let min_time: Option<f32> = .None
+        let best_area_id: Option<u32> = .None
+
+        if already_has_los {
+            min_time = .Some(0.0)
+            best_area_id = from_area_id
+        } else if from_area_idx is .Some(src_idx_u32) {
+            let src_idx = src_idx_u32.to_u64()
+            if has_apd {
+                let .Some(apd) = apd_opt else { continue }
+                for li in 0..los_dense.len() {
+                    let dst = los_dense[li].to_u64()
+                    let d = apd.dist[src_idx * apd.n + dst]
+                    if !std.f64.is_finite(d) || d < 0.0 { continue }
+                    let t = (d / RUN_SPEED_UPS).to_f32()
+                    let better = match min_time {
+                        .Some(cur) => t < cur,
+                        .None => true,
+                    }
+                    if better {
+                        min_time = .Some(t)
+                        best_area_id = .Some(los_area_ids[li])
+                    }
+                }
+            } else {
+                let sources: [u32; 1] = [src_idx_u32]
+                nav.multi_source_dense(sources, bloodhound.nav.PathWeight.TravelTime, [], mut sc)
+                for li in 0..los_dense.len() {
+                    let dst = los_dense[li].to_u64()
+                    if sc.seen[dst] != sc.gen { continue }
+                    let d = sc.dist[dst]
+                    if !std.f64.is_finite(d) || d < 0.0 { continue }
+                    let t = d.to_f32()
+                    let better = match min_time {
+                        .Some(cur) => t < cur,
+                        .None => true,
+                    }
+                    if better {
+                        min_time = .Some(t)
+                        best_area_id = .Some(los_area_ids[li])
+                    }
+                }
+            }
+        }
+
+        entries.push(AllyTradeability {
+            steamid: ally.steamid,
+            already_has_los,
+            min_time_to_los_s: min_time,
+            best_los_area_id: best_area_id,
+            from_area_id,
+        })
+        if min_time is .Some(t) {
+            let better = match fastest_time_to_los_s {
+                .Some(cur) => t < cur,
+                .None => true,
+            }
+            if better {
+                fastest_time_to_los_s = .Some(t)
+                fastest_ally_idx = .Some(k.to_u32())
+            }
+        }
+    }
+
+    TradeabilityResult {
+        victim_area_id,
+        killer_area_id,
+        allies: entries,
+        fastest_ally_idx,
+        fastest_time_to_los_s,
+    }
+}
+
+// ── Nav travel-time Voronoi territory ──
+
+@derive(Copy, Eq)
+pub enum VoronoiOwner {
+    Ct
+    T
+    Contested
+    Unreachable
+}
+
+@derive(Copy)
+pub struct VoronoiArea {
+    pub area_id: u32
+    pub earliest_ct_s: Option<f32>
+    pub earliest_t_s: Option<f32>
+    pub owner_side: VoronoiOwner
+    /// |t - ct| when both sides reach; INFINITY when one side reaches; 0 when neither.
+    pub margin_s: f32
+    /// Index into the input CT position list of the closest CT source player.
+    pub closest_ct_idx: Option<u32>
+    /// Index into the input T position list of the closest T source player.
+    pub closest_t_idx: Option<u32>
+}
+
+pub struct VoronoiTerritory {
+    pub areas: Vec<VoronoiArea>
+    pub ct_area_count: u64
+    pub t_area_count: u64
+    pub contested_area_count: u64
+    pub unreachable_area_count: u64
+}
+
+priv fn collect_sources(
+    nav: bloodhound.nav.Nav,
+    positions: [[f32; 3]],
+) -> (Vec<u32>, Vec<u32>) {
+    let src_idxs: Vec<u32> = []
+    let player_idxs: Vec<u32> = []
+    for i in 0..positions.len() {
+        if nav.find_area_idx(positions[i]) is .Some(idx) {
+            src_idxs.push(idx)
+            player_idxs.push(i.to_u32())
+        }
+    }
+    (src_idxs, player_idxs)
+}
+
+// Attribute every reachable nav area to a closest source player by following
+// tight shortest-path edges from the multi-source labels. O(V + E) with no extra search.
+priv fn source_tags(
+    nav: bloodhound.nav.Nav,
+    sources: [u32],
+    player_idxs: [u32],
+    sc: bloodhound.nav.DijkstraScratch,
+) -> Vec<u32> {
+    let n = nav.areas.len()
+    let tags: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let queue: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..sources.len() {
+        let s = sources[k]
+        let si = s.to_u64()
+        if si >= n { continue }
+        if tags[si] == std.u32.MAX {
+            tags[si] = player_idxs[k]
+            queue.push(s)
+        }
+    }
+    let off = nav.adj_off.view_of()
+    let dst = nav.adj_dst.view_of()
+    let times = nav.adj_time.view_of()
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let ui = u.to_u64()
+        let tag = tags[ui]
+        for e in off[ui].to_u64()..off[ui + 1].to_u64() {
+            let v = dst[e]
+            let vi = v.to_u64()
+            if vi >= n || sc.seen[vi] != sc.gen || tags[vi] != std.u32.MAX { continue }
+            if sc.dist[ui] + times[e] == sc.dist[vi] {
+                tags[vi] = tag
+                queue.push(v)
+            }
+        }
+    }
+    tags
+}
+
+pub fn evaluate_voronoi_territory(
+    nav: bloodhound.nav.Nav,
+    ct_positions: [[f32; 3]],
+    t_positions: [[f32; 3]],
+) -> VoronoiTerritory {
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    let sc_t = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    evaluate_voronoi_territory_with(nav, ct_positions, t_positions, mut sc_ct, mut sc_t)
+}
+
+/// Travel-time Voronoi territory from all CT and T player positions simultaneously.
+/// Player positions off the nav mesh are skipped; `closest_*_idx` indexes the original
+/// input position list. Ties in earliest travel time are `Contested`.
+pub fn evaluate_voronoi_territory_with(
+    nav: bloodhound.nav.Nav,
+    ct_positions: [[f32; 3]],
+    t_positions: [[f32; 3]],
+    mut sc_ct: bloodhound.nav.DijkstraScratch,
+    mut sc_t: bloodhound.nav.DijkstraScratch,
+) -> VoronoiTerritory {
+    let n = nav.areas.len()
+    let (ct_src, ct_players) = collect_sources(nav, ct_positions)
+    let (t_src, t_players) = collect_sources(nav, t_positions)
+    nav.multi_source_dense(ct_src.view_of(), bloodhound.nav.PathWeight.TravelTime, [], mut sc_ct)
+    nav.multi_source_dense(t_src.view_of(), bloodhound.nav.PathWeight.TravelTime, [], mut sc_t)
+    let ct_tags = source_tags(nav, ct_src.view_of(), ct_players.view_of(), sc_ct)
+    let t_tags = source_tags(nav, t_src.view_of(), t_players.view_of(), sc_t)
+
+    let areas: Vec<VoronoiArea> = Vec.with_capacity(n)
+    let ct_count: u64 = 0
+    let t_count: u64 = 0
+    let contested_count: u64 = 0
+    let unreachable_count: u64 = 0
+    let g_ct = sc_ct.gen
+    let g_t = sc_t.gen
+
+    for i in 0..n {
+        let seen_ct = sc_ct.seen[i] == g_ct
+        let seen_t = sc_t.seen[i] == g_t
+        let earliest_ct_s: Option<f32> = if seen_ct { .Some(sc_ct.dist[i].to_f32()) } else { .None }
+        let earliest_t_s: Option<f32> = if seen_t { .Some(sc_t.dist[i].to_f32()) } else { .None }
+        let owner: VoronoiOwner = if seen_ct && seen_t {
+            if sc_ct.dist[i] < sc_t.dist[i] { VoronoiOwner.Ct }
+            else if sc_t.dist[i] < sc_ct.dist[i] { VoronoiOwner.T }
+            else { VoronoiOwner.Contested }
+        } else if seen_ct { VoronoiOwner.Ct }
+        else if seen_t { VoronoiOwner.T }
+        else { VoronoiOwner.Unreachable }
+
+        match owner {
+            .Ct => ct_count += 1
+            .T => t_count += 1
+            .Contested => contested_count += 1
+            .Unreachable => unreachable_count += 1
+        }
+
+        let margin_s: f32 = if seen_ct && seen_t {
+            std.f64.abs(sc_t.dist[i] - sc_ct.dist[i]).to_f32()
+        } else if seen_ct || seen_t {
+            std.f32.INFINITY
+        } else {
+            0.0
+        }
+        let closest_ct_idx: Option<u32> = if seen_ct && ct_tags[i] != std.u32.MAX {
+            .Some(ct_tags[i])
+        } else { .None }
+        let closest_t_idx: Option<u32> = if seen_t && t_tags[i] != std.u32.MAX {
+            .Some(t_tags[i])
+        } else { .None }
+
+        areas.push(VoronoiArea {
+            area_id: nav.areas[i].area_id,
+            earliest_ct_s,
+            earliest_t_s,
+            owner_side: owner,
+            margin_s,
+            closest_ct_idx,
+            closest_t_idx,
+        })
+    }
+
+    VoronoiTerritory {
+        areas,
+        ct_area_count: ct_count,
+        t_area_count: t_count,
+        contested_area_count: contested_count,
+        unreachable_area_count: unreachable_count,
+    }
+}
+
+// ── Retake deadline feasibility ──
+
+@derive(Copy)
+pub struct RetakeEntry {
+    pub area_id: u32
+    pub travel_s: Option<f32>
+    pub defuse_s: f32
+    pub slack_s: Option<f32>
+    pub feasible: bool
+}
+
+pub struct RetakeFeasibility {
+    pub bomb_area_id: u32,
+    pub remaining_s: f32,
+    pub defuse_s: f32,
+    pub players: Vec<RetakeEntry>
+    pub any_feasible: bool
+    pub best_slack_s: Option<f32>
+}
+
+/// Exact retake deadline feasibility per CT player.
+/// `ct_areas` and `bomb_area` are nav area IDs. `bomb_ticks_remaining / tickrate`
+/// gives remaining seconds; defuse takes 5 s with a kit or 10 s without.
+/// `slack_s = remaining_s - (min_travel_s + defuse_time_s)`; feasible when slack >= 0.
+pub fn retake_feasibility(
+    nav: bloodhound.nav.Nav,
+    ct_areas: [u32],
+    bomb_area: u32,
+    bomb_ticks_remaining: i32,
+    tickrate: f32,
+    has_kit: bool,
+) -> RetakeFeasibility {
+    let sc = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    retake_feasibility_with(nav, ct_areas, bomb_area, bomb_ticks_remaining, tickrate, has_kit, mut sc)
+}
+
+pub fn retake_feasibility_with(
+    nav: bloodhound.nav.Nav,
+    ct_areas: [u32],
+    bomb_area: u32,
+    bomb_ticks_remaining: i32,
+    tickrate: f32,
+    has_kit: bool,
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> RetakeFeasibility {
+    let defuse_s: f32 = if has_kit { DEFUSE_KIT_S } else { DEFUSE_NO_KIT_S }
+    let remaining_s: f32 = if tickrate > 0.0 {
+        bomb_ticks_remaining.to_f32() / tickrate
+    } else { 0.0 }
+    let bomb_idx_opt = nav.area_idx(bomb_area)
+    let players: Vec<RetakeEntry> = Vec.with_capacity(ct_areas.len())
+    let any_feasible = false
+    let best_slack_s: Option<f32> = .None
+
+    for k in 0..ct_areas.len() {
+        let area_id = ct_areas[k]
+        let travel_s: Option<f32> = .None
+        if nav.area_idx(area_id) is .Some(src_idx_u32) && bomb_idx_opt is .Some(bomb_idx) {
+            if src_idx_u32 == bomb_idx {
+                travel_s = .Some(0.0)
+            } else {
+                let sources: [u32; 1] = [src_idx_u32]
+                nav.multi_source_dense(sources, bloodhound.nav.PathWeight.TravelTime, [], mut sc)
+                if sc.seen[bomb_idx.to_u64()] == sc.gen {
+                    let d = sc.dist[bomb_idx.to_u64()]
+                    if std.f64.is_finite(d) && d >= 0.0 {
+                        travel_s = .Some(d.to_f32())
+                    }
+                }
+            }
+        }
+        let slack_s: Option<f32> = match travel_s {
+            .Some(t) => .Some(remaining_s - (t + defuse_s)),
+            .None => .None,
+        }
+        let feasible: bool = match slack_s {
+            .Some(s) => s >= 0.0,
+            .None => false,
+        }
+        if feasible { any_feasible = true }
+        if slack_s is .Some(s) {
+            best_slack_s = match best_slack_s {
+                .Some(cur) => .Some(if s > cur { s } else { cur })
+                .None => .Some(s)
+            }
+        }
+        players.push(RetakeEntry {
+            area_id,
+            travel_s,
+            defuse_s,
+            slack_s,
+            feasible,
+        })
+    }
+
+    RetakeFeasibility {
+        bomb_area_id: bomb_area,
+        remaining_s,
+        defuse_s,
+        players,
+        any_feasible,
+        best_slack_s,
+    }
+}

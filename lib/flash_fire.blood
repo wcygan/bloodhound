@@ -1,0 +1,717 @@
+namespace bloodhound.flash_fire
+
+// Tier 3B — 3D flashbang probe geometry and exact molotov/inferno nav denial.
+//
+// Raw-measurements-first boundary:
+// - `probe_flash` reports exact 4-ray visibility, view angle, distance and facing band.
+// - `probe_flash_with` additionally fills `turnable_time_s` and a parameterized
+//   `estimated_blind_s` from an explicit `FlashCurveParams` curve.
+// - `evaluate_fire_denial` computes exact 2D polygon/circle union geometry in f64
+//   over nav-area polygons, with smoke extinguish overlap and articulation chokepoints.
+
+const PI_F64: f64 = 3.14159265358979323846
+const DEG_TO_RAD: f64 = PI_F64 / 180.0
+const RAD_TO_DEG: f64 = 180.0 / PI_F64
+const AREA_EPS: f64 = 1e-9
+const CHOKEPOINT_MIN_OVERLAP: f32 = 0.5
+
+@derive(Copy, Eq)
+pub enum FlashFacingBand {
+    Full
+    Side
+    Away
+}
+
+@derive(Copy)
+pub struct FlashProbeParams {
+    pub probe_offset: f32
+    pub full_max_deg: f32
+    pub away_min_deg: f32
+}
+
+pub fn FlashProbeParams.default() -> FlashProbeParams {
+    FlashProbeParams {
+        probe_offset: 32.0,
+        full_max_deg: 50.0,
+        away_min_deg: 110.0,
+    }
+}
+
+/// Timing metadata for the interval between the flash becoming visible and detonating.
+@derive(Copy)
+pub struct FlashTiming {
+    pub first_visible_tick: Option<i32>
+    pub detonate_tick: i32
+    pub tickrate: f32
+}
+
+/// Explicitly parameterized blind-duration model. Geometry stays raw in `FlashProbeResult`;
+/// only `estimate_flash_blind` applies these calibrated constants.
+@derive(Copy)
+pub struct FlashCurveParams {
+    pub full_band_s: f32
+    pub side_band_s: f32
+    pub away_band_s: f32
+    pub probe_only_scale: f32
+    pub distance_full_s: f32
+    pub distance_zero_s: f32
+}
+
+pub fn FlashCurveParams.default() -> FlashCurveParams {
+    FlashCurveParams {
+        full_band_s: 2.5,
+        side_band_s: 1.4,
+        away_band_s: 0.5,
+        probe_only_scale: 0.45,
+        distance_full_s: 512.0,
+        distance_zero_s: 2048.0,
+    }
+}
+
+/// Raw 4-probe flash geometry plus optional parameterized model outputs.
+@derive(Copy)
+pub struct FlashProbeResult {
+    pub direct_clear: bool
+    pub probe_clear: [bool; 3]
+    pub clear_count: u8
+    pub view_angle_deg: f32
+    pub distance: f32
+    pub facing_band: FlashFacingBand
+    pub turnable_time_s: Option<f32>
+    pub estimated_blind_s: Option<f32>
+}
+
+// ── Vector helpers ──
+
+@inline(always)
+priv fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@inline(always)
+priv fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline(always)
+priv fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+@inline(always)
+priv fn v3_len(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(v3_dot(a, a))
+}
+
+@inline(always)
+priv fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = v3_len(a)
+    if l <= 1e-12 { return [0.0, 0.0, 1.0] }
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+@inline(always)
+priv fn to_f64_3(p: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+
+@inline(always)
+priv fn to_f32_3(p: [f64; 3]) -> [f32; 3] {
+    [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()]
+}
+
+@inline(always)
+priv fn view_dir(view_yaw_deg: f32, view_pitch_deg: f32) -> [f64; 3] {
+    let yaw = view_yaw_deg.to_f64() * DEG_TO_RAD
+    let pitch = view_pitch_deg.to_f64() * DEG_TO_RAD
+    let cp = std.f64.cos(pitch)
+    [cp * std.f64.cos(yaw), cp * std.f64.sin(yaw), std.f64.sin(pitch)]
+}
+
+@inline(always)
+priv fn facing_band_for(angle_deg: f32, params: FlashProbeParams) -> FlashFacingBand {
+    if angle_deg <= params.full_max_deg { FlashFacingBand.Full }
+    else if angle_deg >= params.away_min_deg { FlashFacingBand.Away }
+    else { FlashFacingBand.Side }
+}
+
+/// Time between the flash first becoming visible and detonation.
+pub fn flash_turnable_time(timing: FlashTiming) -> Option<f32> {
+    match timing.first_visible_tick {
+        .Some(first_tick) => {
+            if timing.tickrate <= 0.0 { return .None }
+            let ticks = timing.detonate_tick - first_tick
+            let clamped: i32 = if ticks < 0 { 0 } else { ticks }
+            .Some(clamped.to_f32() / timing.tickrate)
+        }
+        .None => .None
+    }
+}
+
+/// Parameterized blind-duration estimate. `None` when the flash is invisible or fully faded.
+pub fn estimate_flash_blind(probe: FlashProbeResult, curve: FlashCurveParams) -> Option<f32> {
+    if probe.clear_count == 0 { return .None }
+    let base = match probe.facing_band {
+        .Full => curve.full_band_s
+        .Side => curve.side_band_s
+        .Away => curve.away_band_s
+    }
+    let clearance: f32 = if probe.direct_clear {
+        probe.clear_count.to_f32() / 4.0
+    } else {
+        curve.probe_only_scale * (probe.clear_count.to_f32() / 3.0)
+    }
+    let dist_factor: f32 = if probe.distance <= curve.distance_full_s {
+        1.0
+    } else if curve.distance_zero_s <= curve.distance_full_s {
+        if probe.distance <= curve.distance_full_s { 1.0 } else { 0.0 }
+    } else if probe.distance >= curve.distance_zero_s {
+        0.0
+    } else {
+        (curve.distance_zero_s - probe.distance) / (curve.distance_zero_s - curve.distance_full_s)
+    }
+    let blind = base * clearance * dist_factor
+    if blind > 0.0 { .Some(blind) } else { .None }
+}
+
+/// Raw 3D 4-probe flash geometry. Casts the direct ray plus three orthogonal
+/// offset probes around the flash (right, up, and toward the viewer) to model
+/// near-corner peek/bleed. Returns `.None` for timing-derived model fields.
+pub fn probe_flash(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    flash_pos: [f32; 3],
+    eye_pos: [f32; 3],
+    view_yaw_deg: f32,
+    view_pitch_deg: f32,
+    probe_params: FlashProbeParams,
+) -> FlashProbeResult {
+    let flash_f = to_f64_3(flash_pos)
+    let eye_f = to_f64_3(eye_pos)
+    let to_eye = v3_sub(eye_f, flash_f)
+    let distance = v3_len(to_eye)
+    let fwd = v3_norm(to_eye)
+    let ref_up: [f64; 3] = if std.f64.abs(fwd[2]) < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    let right = v3_norm(v3_cross(fwd, ref_up))
+    let up = v3_cross(right, fwd)
+    let off = probe_params.probe_offset.to_f64()
+
+    let p0 = to_f32_3([flash_f[0] + right[0] * off, flash_f[1] + right[1] * off, flash_f[2] + right[2] * off])
+    let p1 = to_f32_3([flash_f[0] + up[0] * off, flash_f[1] + up[1] * off, flash_f[2] + up[2] * off])
+    let p2 = to_f32_3([flash_f[0] - fwd[0] * off, flash_f[1] - fwd[1] * off, flash_f[2] - fwd[2] * off])
+
+    let direct_clear = !mesh.is_occluded(eye_pos, flash_pos)
+    let probe_clear: [bool; 3] = [
+        !mesh.is_occluded(eye_pos, p0),
+        !mesh.is_occluded(eye_pos, p1),
+        !mesh.is_occluded(eye_pos, p2),
+    ]
+
+    let view_angle_deg: f32 = if distance <= 1e-9 {
+        0.0
+    } else {
+        let to_flash = v3_norm(v3_sub(flash_f, eye_f))
+        let dir = view_dir(view_yaw_deg, view_pitch_deg)
+        let dot = std.num.max(-1.0, std.num.min(1.0, v3_dot(to_flash, dir)))
+        (std.f64.acos(dot) * RAD_TO_DEG).to_f32()
+    }
+    let clear_count: u8 = (if direct_clear { 1u8 } else { 0u8 })
+        + (if probe_clear[0] { 1u8 } else { 0u8 })
+        + (if probe_clear[1] { 1u8 } else { 0u8 })
+        + (if probe_clear[2] { 1u8 } else { 0u8 })
+
+    FlashProbeResult {
+        direct_clear,
+        probe_clear,
+        clear_count,
+        view_angle_deg,
+        distance: distance.to_f32(),
+        facing_band: facing_band_for(view_angle_deg, probe_params),
+        turnable_time_s: .None,
+        estimated_blind_s: .None,
+    }
+}
+
+/// Full probe with timing and parameterized blind-duration curve populated.
+pub fn probe_flash_with(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    flash_pos: [f32; 3],
+    eye_pos: [f32; 3],
+    view_yaw_deg: f32,
+    view_pitch_deg: f32,
+    probe_params: FlashProbeParams,
+    timing: FlashTiming,
+    curve: FlashCurveParams,
+) -> FlashProbeResult {
+    let raw = probe_flash(mesh, flash_pos, eye_pos, view_yaw_deg, view_pitch_deg, probe_params)
+    let turnable = flash_turnable_time(timing)
+    let blind = estimate_flash_blind(raw, curve)
+    FlashProbeResult {
+        turnable_time_s: turnable,
+        estimated_blind_s: blind,
+        ..raw
+    }
+}
+
+// ── Molotov / Inferno nav-area denial ──
+
+/// Circular fire cell on the nav plane (`pos` uses x/y for the disk center, z is contextual).
+@derive(Copy)
+pub struct FireCell {
+    pub pos: [f32; 3]
+    pub radius: f32
+}
+
+pub fn FireCell.new(pos: [f32; 3], radius: f32) -> FireCell {
+    FireCell { pos, radius }
+}
+
+/// Exact denial geometry against `NavArea` polygons:
+/// - `denied_area_ids`: areas whose overlap fraction exceeds `1e-6`.
+/// - `denied_area_fractions`: per-denied-area overlap fractions (parallel to IDs).
+/// - `area_overlap_fraction`: total denied area / total nav area.
+/// - `total_denied_area_u2`: exact denied area in square units.
+/// - `chokepoint_blocked`: a >= 50% denied area is an articulation vertex of the nav graph.
+/// - `smoke_extinguish_overlap_fraction`: fraction of denied area covered by active smoke circles.
+pub struct FireDenialResult {
+    pub denied_area_ids: Vec<u32>
+    pub denied_area_fractions: Vec<f32>
+    pub area_overlap_fraction: f32
+    pub total_denied_area_u2: f32
+    pub chokepoint_blocked: bool
+    pub smoke_extinguish_overlap_fraction: f32
+}
+
+@derive(Copy)
+priv struct Circle2 {
+    cx: f64
+    cy: f64
+    r: f64
+}
+
+/// Boundary branch for exact vertical-slab integration.
+/// kind 0: line y = a*x + b (a=slope, b=intercept)
+/// kind 1: upper circle branch y = b + sqrt(r^2 - (x-a)^2)
+/// kind 2: lower circle branch y = b - sqrt(r^2 - (x-a)^2)
+@derive(Copy)
+priv struct Branch {
+    kind: u8
+    a: f64
+    b: f64
+    r: f64
+}
+
+@inline(always)
+priv fn circle_sqrt_integral(u: f64, r: f64) -> f64 {
+    if r <= 0.0 { return 0.0 }
+    let t = std.num.max(-1.0, std.num.min(1.0, u / r))
+    let s = std.f64.sqrt(std.num.max(0.0, 1.0 - t * t))
+    0.5 * r * r * (t * s + std.f64.asin(t))
+}
+
+@inline(always)
+priv fn Branch.integral(br: Branch, x0: f64, x1: f64) -> f64 {
+    if br.kind == 0 {
+        return 0.5 * br.a * (x1 * x1 - x0 * x0) + br.b * (x1 - x0)
+    }
+    let base = br.b * (x1 - x0)
+    let part = circle_sqrt_integral(x1 - br.a, br.r) - circle_sqrt_integral(x0 - br.a, br.r)
+    if br.kind == 1 { base + part } else { base - part }
+}
+
+// Non-Copy to keep struct-passing explicit; fields are all Copy.
+priv struct Interval {
+    lo: Branch
+    hi: Branch
+    lo_y: f64
+    hi_y: f64
+}
+
+@derive(Copy)
+priv struct YBranch {
+    y: f64
+    branch: Branch
+}
+
+priv fn circle_of_cell(cell: FireCell, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Option<Circle2> {
+    if cell.radius <= 0.0 { return .None }
+    let cx = cell.pos[0].to_f64()
+    let cy = cell.pos[1].to_f64()
+    let r = cell.radius.to_f64()
+    if cx + r < min_x || cx - r > max_x || cy + r < min_y || cy - r > max_y { return .None }
+    .Some(Circle2 { cx, cy, r })
+}
+
+priv fn circle_of_smoke(smoke: bloodhound.map_control.Occluder, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Option<Circle2> {
+    if smoke.radius <= 0.0 { return .None }
+    let cx = smoke.center[0].to_f64()
+    let cy = smoke.center[1].to_f64()
+    let r = smoke.radius.to_f64()
+    if cx + r < min_x || cx - r > max_x || cy + r < min_y || cy - r > max_y { return .None }
+    .Some(Circle2 { cx, cy, r })
+}
+
+priv fn push_clipped_x(mut xs: Vec<f64>, x: f64, min_x: f64, max_x: f64) {
+    if x >= min_x - AREA_EPS && x <= max_x + AREA_EPS { xs.push(x) }
+}
+
+priv fn add_circle_polygon_intersections(
+    mut xs: Vec<f64>,
+    c: Circle2,
+    corners: [[f32; 3]],
+    min_x: f64,
+    max_x: f64,
+) {
+    let n = corners.len()
+    for i in 0..n {
+        let a = corners[i]
+        let b = corners[(i + 1) % n]
+        let x0 = a[0].to_f64()
+        let y0 = a[1].to_f64()
+        let dx = b[0].to_f64() - x0
+        let dy = b[1].to_f64() - y0
+        let aa = dx * dx + dy * dy
+        if aa <= 1e-18 { continue }
+        let fx = x0 - c.cx
+        let fy = y0 - c.cy
+        let bb = 2.0 * (dx * fx + dy * fy)
+        let cc = fx * fx + fy * fy - c.r * c.r
+        let disc = bb * bb - 4.0 * aa * cc
+        if disc < 0.0 { continue }
+        let sd = std.f64.sqrt(disc)
+        let t0 = (-bb - sd) / (2.0 * aa)
+        let t1 = (-bb + sd) / (2.0 * aa)
+        if t0 >= 0.0 && t0 <= 1.0 { push_clipped_x(mut xs, x0 + dx * t0, min_x, max_x) }
+        if t1 >= 0.0 && t1 <= 1.0 && sd > 1e-12 { push_clipped_x(mut xs, x0 + dx * t1, min_x, max_x) }
+    }
+}
+
+priv fn add_circle_circle_intersections(mut xs: Vec<f64>, c0: Circle2, c1: Circle2, min_x: f64, max_x: f64) {
+    let dx = c1.cx - c0.cx
+    let dy = c1.cy - c0.cy
+    let d2 = dx * dx + dy * dy
+    if d2 <= 1e-18 { return }
+    let d = std.f64.sqrt(d2)
+    if d > c0.r + c1.r || d < std.f64.abs(c0.r - c1.r) { return }
+    let a = (c0.r * c0.r - c1.r * c1.r + d2) / (2.0 * d)
+    let h2 = c0.r * c0.r - a * a
+    let h = if h2 > 0.0 { std.f64.sqrt(h2) } else { 0.0 }
+    let bx = c0.cx + a * dx / d
+    let ox = -dy * h / d
+    // x coordinates only; the y offset does not change x critical points.
+    push_clipped_x(mut xs, bx + ox, min_x, max_x)
+    if h > 1e-12 { push_clipped_x(mut xs, bx - ox, min_x, max_x) }
+}
+
+priv fn polygon_intervals(corners: [[f32; 3]], x: f64) -> Vec<Interval> {
+    let pts: Vec<YBranch> = Vec.with_capacity(corners.len())
+    let n = corners.len()
+    for i in 0..n {
+        let a = corners[i]
+        let b = corners[(i + 1) % n]
+        let x0 = a[0].to_f64()
+        let y0 = a[1].to_f64()
+        let x1 = b[0].to_f64()
+        let y1 = b[1].to_f64()
+        if (x0 <= x && x1 > x) || (x1 <= x && x0 > x) {
+            let slope = (y1 - y0) / (x1 - x0)
+            let intercept = y0 - slope * x0
+            let br = Branch { kind: 0, a: slope, b: intercept, r: 0.0 }
+            pts.push(YBranch { y: slope * x + intercept, branch: br })
+        }
+    }
+    pts.sort_by { a, b => a.y.cmp(b.y) }
+    let out: Vec<Interval> = Vec.with_capacity(pts.len() / 2)
+    let pairs = pts.len() / 2
+    for k in 0..pairs {
+        let lo = pts[2 * k]
+        let hi = pts[2 * k + 1]
+        if hi.y > lo.y {
+            out.push(Interval { lo: lo.branch, hi: hi.branch, lo_y: lo.y, hi_y: hi.y })
+        }
+    }
+    out
+}
+
+priv fn circle_intervals(circles: [Circle2], x: f64) -> Vec<Interval> {
+    let raw: Vec<Interval> = Vec.with_capacity(circles.len())
+    for i in 0..circles.len() {
+        let c = circles[i]
+        let dx = x - c.cx
+        let inside = c.r * c.r - dx * dx
+        if inside <= 0.0 { continue }
+        let s = std.f64.sqrt(inside)
+        let lo_br = Branch { kind: 2, a: c.cx, b: c.cy, r: c.r }
+        let hi_br = Branch { kind: 1, a: c.cx, b: c.cy, r: c.r }
+        raw.push(Interval { lo: lo_br, hi: hi_br, lo_y: c.cy - s, hi_y: c.cy + s })
+    }
+    raw.sort_by { a, b => a.lo_y.cmp(b.lo_y) }
+    let out: Vec<Interval> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let lo_y = raw[i].lo_y
+        let hi_y = raw[i].hi_y
+        let lo = raw[i].lo
+        let hi = raw[i].hi
+        if out.is_empty() {
+            out.push(Interval { lo, hi, lo_y, hi_y })
+        } else {
+            let last_i = out.len() - 1
+            if lo_y <= out[last_i].hi_y {
+                if hi_y > out[last_i].hi_y {
+                    out[last_i].hi = hi
+                    out[last_i].hi_y = hi_y
+                }
+            } else {
+                out.push(Interval { lo, hi, lo_y, hi_y })
+            }
+        }
+    }
+    out
+}
+
+priv fn intersect_intervals(a: [Interval], b: [Interval]) -> Vec<Interval> {
+    let out: Vec<Interval> = Vec.with_capacity(std.num.min(a.len(), b.len()))
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let lo_is_a = a[i].lo_y >= b[j].lo_y
+        let lo_y = if lo_is_a { a[i].lo_y } else { b[j].lo_y }
+        let lo = if lo_is_a { a[i].lo } else { b[j].lo }
+        let hi_is_a = a[i].hi_y <= b[j].hi_y
+        let hi_y = if hi_is_a { a[i].hi_y } else { b[j].hi_y }
+        let hi = if hi_is_a { a[i].hi } else { b[j].hi }
+        if hi_y > lo_y {
+            out.push(Interval { lo, hi, lo_y, hi_y })
+        }
+        let a_hi = a[i].hi_y
+        let b_hi = b[j].hi_y
+        if a_hi <= b_hi { i += 1 }
+        if b_hi <= a_hi { j += 1 }
+    }
+    out
+}
+
+priv fn integrate_intervals(intervals: [Interval], x0: f64, x1: f64) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..intervals.len() {
+        let upper = intervals[i].hi.integral(x0, x1)
+        let lower = intervals[i].lo.integral(x0, x1)
+        total += upper - lower
+    }
+    total
+}
+
+priv fn polygon_area_xy(corners: [[f32; 3]]) -> f64 {
+    let n = corners.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let a = corners[i]
+        let b = corners[(i + 1) % n]
+        sum += a[0].to_f64() * b[1].to_f64() - b[0].to_f64() * a[1].to_f64()
+    }
+    std.f64.abs(sum) * 0.5
+}
+
+priv fn polygon_bounds_xy(corners: [[f32; 3]]) -> (f64, f64, f64, f64) {
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for i in 0..corners.len() {
+        let p = corners[i]
+        let x = p[0].to_f64()
+        let y = p[1].to_f64()
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
+/// Integrate the area of `(union_fire ∩ polygon)` and optionally
+/// `(union_fire ∩ union_smoke ∩ polygon)` over the area using exact
+/// vertical-slab integration with critical x-breakpoints.
+priv fn overlap_areas_for_polygon(
+    corners: [[f32; 3]],
+    fire_cells: [FireCell],
+    smokes: [bloodhound.map_control.Occluder],
+) -> (f64, f64) {
+    let n = corners.len()
+    if n < 3 { return (0.0, 0.0) }
+    let (min_x, max_x, min_y, max_y) = polygon_bounds_xy(corners)
+    if max_x <= min_x { return (0.0, 0.0) }
+
+    let fire_c: Vec<Circle2> = []
+    for i in 0..fire_cells.len() {
+        if circle_of_cell(fire_cells[i], min_x, max_x, min_y, max_y) is .Some(c) {
+            fire_c.push(c)
+        }
+    }
+    if fire_c.is_empty() { return (0.0, 0.0) }
+    let smoke_c: Vec<Circle2> = []
+    for i in 0..smokes.len() {
+        if circle_of_smoke(smokes[i], min_x, max_x, min_y, max_y) is .Some(c) {
+            smoke_c.push(c)
+        }
+    }
+    let all_c: Vec<Circle2> = Vec.with_capacity(fire_c.len() + smoke_c.len())
+    for i in 0..fire_c.len() { all_c.push(fire_c[i]) }
+    for i in 0..smoke_c.len() { all_c.push(smoke_c[i]) }
+
+    let xs: Vec<f64> = Vec.with_capacity(16 + all_c.len() * (n * 2 + 4) + all_c.len() * all_c.len())
+    xs.push(min_x)
+    xs.push(max_x)
+    for i in 0..n {
+        xs.push(corners[i][0].to_f64())
+    }
+    for i in 0..all_c.len() {
+        let c = all_c[i]
+        push_clipped_x(mut xs, c.cx - c.r, min_x, max_x)
+        push_clipped_x(mut xs, c.cx + c.r, min_x, max_x)
+        add_circle_polygon_intersections(mut xs, c, corners, min_x, max_x)
+    }
+    for i in 0..all_c.len() {
+        for j in i + 1..all_c.len() {
+            add_circle_circle_intersections(mut xs, all_c[i], all_c[j], min_x, max_x)
+        }
+    }
+    xs.sort_by { a, b => a.cmp(b) }
+
+    let fire_area: f64 = 0.0
+    let smoke_overlap: f64 = 0.0
+    let has_smoke = !smoke_c.is_empty()
+    for k in 0..xs.len() - 1 {
+        let x0 = xs[k]
+        let x1 = xs[k + 1]
+        if x1 - x0 <= AREA_EPS { continue }
+        let xm = 0.5 * (x0 + x1)
+        let poly_iv = polygon_intervals(corners, xm)
+        if poly_iv.is_empty() { continue }
+        let fire_union = circle_intervals(fire_c.view_of(), xm)
+        if fire_union.is_empty() { continue }
+        let fire_in_poly = intersect_intervals(poly_iv.view_of(), fire_union.view_of())
+        if fire_in_poly.is_empty() { continue }
+        fire_area += integrate_intervals(fire_in_poly.view_of(), x0, x1)
+        if has_smoke {
+            let smoke_union = circle_intervals(smoke_c.view_of(), xm)
+            if !smoke_union.is_empty() {
+                let fire_smoke = intersect_intervals(fire_in_poly.view_of(), smoke_union.view_of())
+                if !fire_smoke.is_empty() {
+                    smoke_overlap += integrate_intervals(fire_smoke.view_of(), x0, x1)
+                }
+            }
+        }
+    }
+    (fire_area, smoke_overlap)
+}
+
+priv fn count_components(nav: bloodhound.nav.Nav, skip: i64) -> u64 {
+    let n = nav.areas.len()
+    if n == 0 { return 0 }
+    let visited: Vec<u8> = Vec.filled(n, 0u8)
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let comps: u64 = 0
+    let off = nav.adj_off.view_of()
+    let dst = nav.adj_dst.view_of()
+    for start in 0..n {
+        if (skip >= 0 && start.to_i64() == skip) || visited[start] != 0 { continue }
+        comps += 1
+        visited[start] = 1
+        stack.push(start.to_u32())
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let u = stack[top]
+            stack.truncate(top)
+            let ui = u.to_u64()
+            for e in off[ui].to_u64()..off[ui + 1].to_u64() {
+                let v = dst[e].to_u64()
+                if v >= n || (skip >= 0 && v.to_i64() == skip) || visited[v] != 0 { continue }
+                visited[v] = 1
+                stack.push(v.to_u32())
+            }
+        }
+    }
+    comps
+}
+
+priv fn is_nav_chokepoint(nav: bloodhound.nav.Nav, area_idx: u64, baseline_components: u64) -> bool {
+    if nav.areas.len() <= 1 { return true }
+    let after = count_components(nav, area_idx.to_i64())
+    after > baseline_components
+}
+
+pub fn evaluate_fire_denial(
+    nav: bloodhound.nav.Nav,
+    fire_cells: [FireCell],
+    smokes: [bloodhound.map_control.Occluder],
+) -> FireDenialResult {
+    let denied_area_ids: Vec<u32> = []
+    let denied_area_fractions: Vec<f32> = []
+    let denied_dense: Vec<u32> = []
+    let total_nav_area: f64 = 0.0
+    let total_denied: f64 = 0.0
+    let smoke_overlap: f64 = 0.0
+
+    if !fire_cells.is_empty() && !nav.areas.is_empty() {
+        for i in 0..nav.areas.len() {
+            let a = nav.areas[i]
+            let corners = a.corners.view_of()
+            if corners.len() < 3 { continue }
+            let poly_area = polygon_area_xy(corners)
+            if poly_area <= 0.0 { continue }
+            total_nav_area += poly_area
+            let (area_fire_raw, area_smoke_raw) = overlap_areas_for_polygon(corners, fire_cells, smokes)
+            let area_fire = std.num.min(poly_area, std.num.max(0.0, area_fire_raw))
+            let area_smoke = std.num.min(area_fire, std.num.max(0.0, area_smoke_raw))
+            let frac = (area_fire / poly_area).to_f32()
+            if frac > 1e-6 {
+                denied_area_ids.push(a.area_id)
+                denied_area_fractions.push(frac)
+                denied_dense.push(i.to_u32())
+                total_denied += area_fire
+                smoke_overlap += area_smoke
+            }
+        }
+    } else {
+        for i in 0..nav.areas.len() {
+            let a = nav.areas[i]
+            if a.corners.len() < 3 { continue }
+            total_nav_area += polygon_area_xy(a.corners.view_of())
+        }
+    }
+
+    let area_overlap_fraction: f32 = if total_nav_area > 0.0 {
+        (total_denied / total_nav_area).to_f32()
+    } else { 0.0 }
+    let smoke_fraction: f32 = if total_denied > 0.0 {
+        (smoke_overlap / total_denied).to_f32()
+    } else { 0.0 }
+
+    let chokepoint_blocked: bool = if denied_dense.is_empty() {
+        false
+    } else {
+        let baseline = count_components(nav, -1)
+        let hit = for i in 0..denied_dense.len() {
+            if denied_area_fractions[i] >= CHOKEPOINT_MIN_OVERLAP
+                && is_nav_chokepoint(nav, denied_dense[i].to_u64(), baseline) {
+                break true
+            }
+        } else { false }
+        hit
+    }
+
+    FireDenialResult {
+        denied_area_ids,
+        denied_area_fractions,
+        area_overlap_fraction,
+        total_denied_area_u2: total_denied.to_f32(),
+        chokepoint_blocked,
+        smoke_extinguish_overlap_fraction: smoke_fraction,
+    }
+}
+

@@ -1,0 +1,298 @@
+namespace bloodhound.belief
+
+// Synthetic tests for acoustic audibility, bitset helpers, and bounded-speed
+// nav reachable-set belief propagation with LOS clear history.
+
+priv fn bel_approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn bel_wall_x_add(mut mesh: bloodhound.geometry.Mesh, x: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
+    let j = mesh.vertices.len().to_u32()
+    mesh.vertices.push([x, y0, z0])
+    mesh.vertices.push([x, y1, z0])
+    mesh.vertices.push([x, y1, z1])
+    mesh.vertices.push([x, y0, z1])
+    mesh.triangles.push([j, j + 1, j + 2])
+    mesh.triangles.push([j, j + 2, j + 3])
+}
+
+priv fn bel_wall_mesh(x: f32, y0: f32, y1: f32, z0: f32, z1: f32) -> bloodhound.geometry.VisibilityMesh {
+    let mesh = bloodhound.geometry.Mesh.empty()
+    bel_wall_x_add(mut mesh, x, y0, y1, z0, z1)
+    bloodhound.geometry.VisibilityMesh.build(mesh)
+}
+
+priv fn bel_empty_mesh() -> bloodhound.geometry.VisibilityMesh {
+    bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+}
+
+priv fn bel_area(id: u32, cx: f32, move edges: Vec<u32>) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [cx - 25.0, -25.0, 0.0],
+        [cx + 25.0, -25.0, 0.0],
+        [cx + 25.0, 25.0, 0.0],
+        [cx - 25.0, 25.0, 0.0],
+    ]
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, move edges, [], [])
+}
+
+priv fn bel_line3_nav() -> bloodhound.nav.Nav {
+    bloodhound.nav.Nav.from_areas([
+        bel_area(1, 0.0, [2]),
+        bel_area(2, 100.0, [1, 3]),
+        bel_area(3, 200.0, [2]),
+    ])
+}
+
+priv fn bel_knowledge(seen_tick: Option<i32>, seen_area: Option<u32>, heard_tick: Option<i32>, heard_area: Option<u32>, alive: bool) -> EnemyKnowledge {
+    EnemyKnowledge {
+        steamid: 76561198000000001,
+        last_seen_tick: seen_tick,
+        last_seen_area: seen_area,
+        last_heard_tick: heard_tick,
+        last_heard_area: heard_area,
+        is_alive: alive,
+    }
+}
+
+test "acoustic curve interpolates sorted piecewise-linear points" {
+    let points: Vec<AcousticPoint> = [
+        AcousticPoint { distance: 2000.0, gain: 0.2 },
+        AcousticPoint { distance: 0.0, gain: 1.0 },
+        AcousticPoint { distance: 1000.0, gain: 0.6 },
+    ]
+    let curve = AcousticCurve.new(move points, 0.5)
+    assert bel_approx(curve.gain_at(-10.0), 1.0, 1e-6)
+    assert bel_approx(curve.gain_at(0.0), 1.0, 1e-6)
+    assert bel_approx(curve.gain_at(500.0), 0.8, 1e-5)
+    assert bel_approx(curve.gain_at(1000.0), 0.6, 1e-5)
+    assert bel_approx(curve.gain_at(1500.0), 0.4, 1e-5)
+    assert bel_approx(curve.gain_at(2000.0), 0.2, 1e-5)
+    assert bel_approx(curve.gain_at(3000.0), 0.2, 1e-5)
+
+    let empty_points: Vec<AcousticPoint> = []
+    let empty = AcousticCurve.new(move empty_points, 0.5)
+    assert empty.gain_at(100.0) == 0.0
+}
+
+test "audibility reports exact distances, occlusion attenuation, and radius cutoff" {
+    let mesh = bel_empty_mesh()
+    let curve = AcousticCurve.default()
+    let listeners: [Listener; 2] = [
+        Listener { steamid: 10, pos: [0.0, 0.0, 64.0] },
+        Listener { steamid: 20, pos: [0.0, 100.0, 64.0] },
+    ]
+    let events: [SoundEvent; 3] = [
+        SoundEvent { tick: 1, source_steamid: 100, pos: [600.0, 0.0, 64.0], kind: SoundKind.Gunshot, max_audible_radius: 1000.0 },
+        SoundEvent { tick: 2, source_steamid: 101, pos: [3000.0, 0.0, 64.0], kind: SoundKind.Footstep, max_audible_radius: 1000.0 },
+        SoundEvent { tick: 3, source_steamid: 102, pos: [0.0, 0.0, 64.0], kind: SoundKind.Reload, max_audible_radius: 500.0 },
+    ]
+    let edges = evaluate_audibility(mesh, events, listeners, curve)
+    assert edges.len() == 6
+    // Event 0 / listener 10: distance 600.
+    assert edges[0].event_idx == 0 && edges[0].listener_steamid == 10
+    assert bel_approx(edges[0].distance, 600.0, 1e-2)
+    assert !edges[0].occluded
+    assert bel_approx(edges[0].effective_volume, curve.gain_at(600.0), 1e-6)
+    assert edges[0].audible
+    // Event 1: outside radius.
+    assert edges[2].event_idx == 1 && edges[2].listener_steamid == 10
+    assert bel_approx(edges[2].distance, 3000.0, 1e-2)
+    assert !edges[2].audible && edges[2].effective_volume == 0.0
+    // Event 2 / listener 10: zero distance gives gain 1.0 within radius.
+    assert edges[4].event_idx == 2 && edges[4].listener_steamid == 10
+    assert edges[4].distance == 0.0 && !edges[4].occluded && edges[4].audible
+    assert bel_approx(edges[4].effective_volume, 1.0, 1e-6)
+    // Event 2 / listener 20: distance 100 inside radius 500.
+    assert edges[5].audible && bel_approx(edges[5].distance, 100.0, 1e-3)
+}
+
+test "acoustic occlusion applies wall attenuation while clear side rays remain direct" {
+    let mesh = bel_wall_mesh(500.0, -100.0, 100.0, 0.0, 200.0)
+    let curve = AcousticCurve.default()
+    let listener: [Listener; 1] = [
+        Listener { steamid: 77, pos: [0.0, 0.0, 64.0] },
+    ]
+    let events: [SoundEvent; 2] = [
+        SoundEvent { tick: 10, source_steamid: 5, pos: [1000.0, 0.0, 64.0], kind: SoundKind.Gunshot, max_audible_radius: 2000.0 },
+        SoundEvent { tick: 11, source_steamid: 6, pos: [1000.0, 300.0, 64.0], kind: SoundKind.JumpLand, max_audible_radius: 2000.0 },
+    ]
+    let edges = evaluate_audibility(mesh, events, listener, curve)
+    assert edges.len() == 2
+    assert edges[0].occluded
+    let expected = curve.gain_at(1000.0) * 0.35
+    assert bel_approx(edges[0].effective_volume, expected, 1e-4)
+    assert edges[0].audible
+    assert !edges[1].occluded
+    assert bel_approx(edges[1].effective_volume, curve.gain_at(edges[1].distance), 1e-5)
+    assert edges[1].audible
+    // Curve reaching zero gain is not audible even inside max radius.
+    let zero_points: Vec<AcousticPoint> = [
+        AcousticPoint { distance: 0.0, gain: 1.0 },
+        AcousticPoint { distance: 100.0, gain: 0.0 },
+    ]
+    let zero_curve = AcousticCurve.new(move zero_points, 0.5)
+    let far_event: [SoundEvent; 1] = [
+        SoundEvent { tick: 12, source_steamid: 8, pos: [150.0, 0.0, 64.0], kind: SoundKind.Defuse, max_audible_radius: 500.0 },
+    ]
+    let z = evaluate_audibility(bel_empty_mesh(), far_event, listener, zero_curve)
+    assert z[0].effective_volume == 0.0 && !z[0].audible
+}
+
+test "reachable bitset sets, clears, masks padding bits, and maps to nav area IDs" {
+    assert ReachableBitset.word_count(0) == 0
+    assert ReachableBitset.word_count(1) == 1
+    assert ReachableBitset.word_count(64) == 1
+    assert ReachableBitset.word_count(65) == 2
+    assert ReachableBitset.word_count(130) == 3
+
+    let nav = bel_line3_nav()
+    let bits = ReachableBitset.empty(3)
+    assert bits.possible_count() == 0
+    assert !bits.area_possible(0) && !bits.area_possible(3)
+    bits.set(0)
+    bits.set(2)
+    bits.set(99)
+    assert bits.area_possible(0) && !bits.area_possible(1) && bits.area_possible(2)
+    assert !bits.area_possible(99)
+    assert bits.possible_count() == 2
+    let ids = bits.possible_area_ids(nav)
+    assert ids.len() == 2 && ids[0] == 1 && ids[1] == 3
+    assert bel_approx(bits.possible_area_fraction(nav), 2.0 / 3.0, 1e-6)
+    bits.clear(0)
+    assert !bits.area_possible(0) && bits.possible_count() == 1
+    bits.clear(2)
+    assert bits.possible_count() == 0
+
+    // Padding bits beyond n_areas never count.
+    let padded = ReachableBitset.empty(65)
+    padded.words[1] = 1u64 << 5
+    assert padded.possible_count() == 0
+    padded.set(64)
+    assert padded.possible_count() == 1 && padded.area_possible(64)
+    let empty = ReachableBitset.empty(0)
+    assert empty.possible_count() == 0 && empty.possible_area_ids(nav).is_empty()
+    assert empty.possible_area_fraction(nav) == 0.0
+}
+
+test "reachable propagation rounds within tick budget and speed limits" {
+    let nav = bel_line3_nav()
+    let knowledge = bel_knowledge(.Some(0), .Some(1), .None, .None, true)
+    let cleared: [i32; 3] = [-1, -1, -1]
+
+    let sc1 = bloodhound.nav.DijkstraScratch.new(3)
+    let at_16 = propagate_reachable(nav, .None, mut sc1, knowledge, 16, 64.0, 250.0, cleared)
+    assert at_16.possible_count() == 1 && at_16.area_possible(0)
+
+    let sc2 = bloodhound.nav.DijkstraScratch.new(3)
+    let at_26 = propagate_reachable(nav, .None, mut sc2, knowledge, 26, 64.0, 250.0, cleared)
+    assert at_26.possible_count() == 2 && at_26.area_possible(0) && at_26.area_possible(1)
+    assert !at_26.area_possible(2)
+
+    let sc3 = bloodhound.nav.DijkstraScratch.new(3)
+    let at_64 = propagate_reachable(nav, .None, mut sc3, knowledge, 64, 64.0, 250.0, cleared)
+    assert at_64.possible_count() == 3
+    let ids = at_64.possible_area_ids(nav)
+    assert ids.len() == 3 && ids[0] == 1 && ids[1] == 2 && ids[2] == 3
+
+    // Rifle speed 180 u/s cannot reach the third area in one second.
+    let sc4 = bloodhound.nav.DijkstraScratch.new(3)
+    let rifle = propagate_reachable(nav, .None, mut sc4, knowledge, 64, 64.0, 180.0, cleared)
+    assert rifle.possible_count() == 2 && rifle.area_possible(0) && rifle.area_possible(1)
+    assert !rifle.area_possible(2)
+
+    // Zero speed keeps only the last known area.
+    let sc5 = bloodhound.nav.DijkstraScratch.new(3)
+    let stationary = propagate_reachable(nav, .None, mut sc5, knowledge, 64, 64.0, 0.0, cleared)
+    assert stationary.possible_count() == 1 && stationary.area_possible(0)
+}
+
+test "reachable propagation matches AllPairsDist and DijkstraScratch backends" {
+    provide { std.tasks.PoolTasks } {
+        let nav = bel_line3_nav()
+        let apd = bloodhound.nav.AllPairsDist.build(nav)
+        let knowledge = bel_knowledge(.Some(0), .Some(1), .None, .None, true)
+        let cleared: [i32; 3] = [-1, -1, -1]
+        let sc = bloodhound.nav.DijkstraScratch.new(3)
+        let via_scratch = propagate_reachable(nav, .None, mut sc, knowledge, 64, 64.0, 250.0, cleared)
+        let sc_apd = bloodhound.nav.DijkstraScratch.new(3)
+        let via_apd = propagate_reachable(nav, .Some(apd), mut sc_apd, knowledge, 64, 64.0, 250.0, cleared)
+        for i in 0..3 {
+            assert via_scratch.area_possible(i) == via_apd.area_possible(i)
+        }
+        assert via_apd.possible_count() == 3 && via_scratch.possible_count() == 3
+    }
+}
+
+test "reachable propagation prefers recent hearing, handles dead and unknown knowledge" {
+    let nav = bel_line3_nav()
+    let cleared: [i32; 3] = [-1, -1, -1]
+
+    // Heard at area 2 at tick 0; tick 16 only covers area 2, tick 32 covers all neighbors.
+    let heard = bel_knowledge(.None, .None, .Some(0), .Some(2), true)
+    let sc1 = bloodhound.nav.DijkstraScratch.new(3)
+    let heard_short = propagate_reachable(nav, .None, mut sc1, heard, 16, 64.0, 250.0, cleared)
+    assert heard_short.possible_count() == 1 && heard_short.area_possible(1)
+    let sc2 = bloodhound.nav.DijkstraScratch.new(3)
+    let heard_long = propagate_reachable(nav, .None, mut sc2, heard, 32, 64.0, 250.0, cleared)
+    assert heard_long.possible_count() == 3
+
+    // More recent heard tick overrides older seen tick.
+    let mixed = bel_knowledge(.Some(0), .Some(1), .Some(40), .Some(3), true)
+    let sc3 = bloodhound.nav.DijkstraScratch.new(3)
+    let recent = propagate_reachable(nav, .None, mut sc3, mixed, 64, 64.0, 250.0, cleared)
+    assert recent.possible_count() == 1 && recent.area_possible(2)
+
+    // Dead target has no possible areas.
+    let dead = bel_knowledge(.Some(0), .Some(1), .None, .None, false)
+    let sc4 = bloodhound.nav.DijkstraScratch.new(3)
+    let empty = propagate_reachable(nav, .None, mut sc4, dead, 64, 64.0, 250.0, cleared)
+    assert empty.possible_count() == 0 && empty.possible_area_ids(nav).is_empty()
+
+    // No observation: every area not currently cleared is conservatively possible.
+    let none = bel_knowledge(.None, .None, .None, .None, true)
+    let partial_clear: [i32; 3] = [-1, -1, 64]
+    let sc5 = bloodhound.nav.DijkstraScratch.new(3)
+    let unknown = propagate_reachable(nav, .None, mut sc5, none, 64, 64.0, 250.0, partial_clear)
+    assert unknown.possible_count() == 2 && unknown.area_possible(0) && unknown.area_possible(1)
+    assert !unknown.area_possible(2)
+
+    // Unknown last area id also falls back to all uncleared areas.
+    let bogus = bel_knowledge(.Some(0), .Some(99), .None, .None, true)
+    let sc6 = bloodhound.nav.DijkstraScratch.new(3)
+    let bogus_bits = propagate_reachable(nav, .None, mut sc6, bogus, 64, 64.0, 250.0, cleared)
+    assert bogus_bits.possible_count() == 3
+}
+
+test "reachable propagation excludes current LOS but keeps re-reachability after historical clears" {
+    let nav = bel_line3_nav()
+    let knowledge = bel_knowledge(.Some(0), .Some(1), .None, .None, true)
+
+    // Currently cleared area 2 is excluded, while area 3 remains possible through it.
+    let current_clear: [i32; 3] = [-1, 64, -1]
+    let sc0 = bloodhound.nav.DijkstraScratch.new(3)
+    let cur = propagate_reachable(nav, .None, mut sc0, knowledge, 64, 64.0, 250.0, current_clear)
+    assert cur.possible_count() == 2 && cur.area_possible(0) && cur.area_possible(2)
+    assert !cur.area_possible(1)
+
+    // Cleared at tick 40: earliest arrival 0.4s is before clear 0.625s, and only
+    // 0.375s have elapsed since clear, less than one incoming edge (0.4s).
+    let late_clear: [i32; 3] = [-1, 40, -1]
+    let sc1 = bloodhound.nav.DijkstraScratch.new(3)
+    let late = propagate_reachable(nav, .None, mut sc1, knowledge, 64, 64.0, 250.0, late_clear)
+    assert !late.area_possible(1) && late.possible_count() == 2
+
+    // Cleared at tick 32: 0.5s elapsed since clear is enough to re-enter area 2.
+    let mid_clear: [i32; 3] = [-1, 32, -1]
+    let sc2 = bloodhound.nav.DijkstraScratch.new(3)
+    let mid = propagate_reachable(nav, .None, mut sc2, knowledge, 64, 64.0, 250.0, mid_clear)
+    assert mid.possible_count() == 3 && mid.area_possible(1)
+
+    // Cleared at tick 16: earliest arrival 0.4s is after the 0.25s clear, so the
+    // enemy could arrive after the clear naturally.
+    let early_clear: [i32; 3] = [-1, 16, -1]
+    let sc3 = bloodhound.nav.DijkstraScratch.new(3)
+    let early = propagate_reachable(nav, .None, mut sc3, knowledge, 64, 64.0, 250.0, early_clear)
+    assert early.possible_count() == 3 && early.area_possible(1)
+}
