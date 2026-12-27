@@ -102,6 +102,23 @@ pub fn Round.live_start(r: Round) -> i32 {
     }
 }
 
+/// Match a final surrender with no recorded live phase. Pass the complete
+/// round sequence and a zero-based index. A truncated sequence can hide a
+/// later round. This checks recorded boundaries only and leaves events and
+/// the player_stats round windows unchanged.
+pub fn is_terminal_freeze_surrender(rounds: [Round], index: u64) -> bool {
+    if rounds.is_empty() || index != rounds.len() - 1 { return false }
+    let r = rounds[index]
+    let .Some(start) = r.start_tick else { return false }
+    if r.round_num <= 0 || r.is_knife_round || start < 0 || r.end_tick < start
+        || r.freeze_end_tick.is_some() || r.official_end_tick.is_some() { return false }
+    match r.reason {
+        17 => r.winner == 3 // Terrorists surrendered.
+        18 => r.winner == 2 // Counter-terrorists surrendered.
+        _ => false
+    }
+}
+
 pub struct Kill {
     pub tick: i32
     pub attacker_entity_id: Option<i32>
