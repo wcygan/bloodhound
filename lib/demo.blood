@@ -4724,8 +4724,11 @@ priv fn apply_segment_table_message(
 // larger commands and unaligned packet messages.
 priv fn command_capacity(prep: PreparedDemo, seg: SegmentPlan, tables: SegmentTables) -> u64 {
     let next = tables.next
-    if next < prep.kf_string_tables.len() && prep.kf_string_tables[next].0 == seg.kf_offset {
-        return 224 * 1024
+    if next < prep.kf_string_tables.len() {
+        // An unsplit decode starts after signon and may reach its first
+        // large table well inside the segment.
+        let off = prep.kf_string_tables[next].0
+        if off >= seg.kf_offset && off < seg.end_offset { return 224 * 1024 }
     }
     112 * 1024
 }
