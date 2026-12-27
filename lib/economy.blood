@@ -315,7 +315,51 @@ priv struct DropRec {
     item: str
     original_owner: Option<u64>
     near_buy_zone: bool
+    has_pos: bool
+    x: f32
+    y: f32
+    z: f32
     matched: bool
+}
+
+const DROP_TIME_WEIGHT: f32 = 2.0
+
+priv fn dist_3d(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn resolve_item_pos(
+    ie: bloodhound.datasets.ItemEvent,
+    sid: u64,
+    snap_pos: Map<u64, Vec<(i32, f32, f32, f32)>>,
+) -> (bool, f32, f32, f32) {
+    if ie.x is .Some(x) && ie.y is .Some(y) && ie.z is .Some(z) {
+        return (true, x, y, z)
+    }
+    if snap_pos.get_view(sid) is .Some(samples) && !samples.is_empty() {
+        let n = samples.len()
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if samples[mid].0 < ie.tick { lo = mid + 1 } else { hi = mid }
+        }
+        let best_i: u64 = if lo == 0 {
+            0
+        } else if lo >= n {
+            n - 1
+        } else {
+            let d_prev = ie.tick - samples[lo - 1].0
+            let d_next = samples[lo].0 - ie.tick
+            if d_prev <= d_next { lo - 1 } else { lo }
+        }
+        let s = samples[best_i]
+        return (true, s.1, s.2, s.3)
+    }
+    (false, 0.0, 0.0, 0.0)
 }
 
 priv struct PlayerEconAcc {
@@ -523,6 +567,7 @@ pub fn build_round_buy_states_with(
     // Reusable per-round scratch structures
     let death_ticks: Map<u64, i32> = Map.new()
     let snap_summaries: Map<u64, SnapEconSummary> = Map.new()
+    let snap_pos: Map<u64, Vec<(i32, f32, f32, f32)>> = Map.new()
     let death_nades: Map<u64, NadeCounts> = Map.new()
     let first_kill_tick_by_player: Map<u64, i32> = Map.new()
     let paccs: Vec<PlayerEconAcc> = []
@@ -543,6 +588,7 @@ pub fn build_round_buy_states_with(
         death_ticks.clear()
         first_kill_tick_by_player.clear()
         snap_summaries.clear()
+        snap_pos.clear()
         death_nades.clear()
         paccs.clear()
         p_idx.clear()
@@ -591,6 +637,9 @@ pub fn build_round_buy_states_with(
                     let t = snap_v.tick[si]
                     let mon = snap_v.money[si]
                     let eq = snap_v.equipment_value[si]
+                    if snap_v.has_pos[si] {
+                        snap_pos.push_entry(sid, (t, snap_v.x[si], snap_v.y[si], snap_v.z[si]))
+                    }
 
                     let sum = snap_summaries.lookup(sid) ?? empty_snap_summary()
                     let sb = snap_v.status_bits[si]
@@ -721,6 +770,7 @@ pub fn build_round_buy_states_with(
                 }
             } else if ie.action == "drop" {
                 if !is_non_drop_item(ie.item) {
+                    let (d_has_pos, dx, dy, dz) = resolve_item_pos(ie, sid, snap_pos)
                     drops.push(DropRec {
                         tick: ie.tick,
                         steamid: sid,
@@ -728,13 +778,23 @@ pub fn build_round_buy_states_with(
                         item: ie.item.clone(),
                         original_owner: ie.original_owner_steamid,
                         near_buy_zone: ie.near_buy_zone ?? false,
+                        has_pos: d_has_pos,
+                        x: dx,
+                        y: dy,
+                        z: dz,
                         matched: false,
                     })
                 }
             } else if ie.action == "pickup" {
                 if is_non_drop_item(ie.item) { continue }
-                // Try matching to the most recent unmatched teammate drop of the same item within window.
+                // Match to the best unmatched teammate drop of the same item within window,
+                // prioritizing exact original_owner match, then spatial proximity + closest-in-time.
+                let (p_has_pos, px, py, pz) = resolve_item_pos(ie, sid, snap_pos)
                 let best_drop: Option<u64> = .None
+                let best_tier: u8 = 2
+                let best_both_pos = false
+                let best_score: f32 = std.f32.INFINITY
+                let best_dt: i32 = std.i32.MAX
                 let k = drops.len()
                 while k > 0 {
                     k -= 1
@@ -743,13 +803,38 @@ pub fn build_round_buy_states_with(
                     if eff_side != 0 && d.side != 0 && d.side != eff_side { continue }
                     let dt = ie.tick - d.tick
                     if dt < 0 || dt > opts.drop_match_window_ticks { continue }
-                    // Prefer exact original_owner match when present
-                    if ie.original_owner_steamid is .Some(oo) && (d.steamid == oo || d.original_owner == .Some(oo)) {
-                        best_drop = .Some(k)
-                        break
+                    let owner_match = ie.original_owner_steamid is .Some(oo)
+                        && (d.steamid == oo || d.original_owner == .Some(oo))
+                    let tier: u8 = if owner_match { 0 } else { 1 }
+                    let both_pos = p_has_pos && d.has_pos
+                    let score: f32 = if both_pos {
+                        dist_3d(px, py, pz, d.x, d.y, d.z) + DROP_TIME_WEIGHT * dt.to_f32()
+                    } else {
+                        dt.to_f32()
                     }
-                    if best_drop.is_none() {
+                    let better = if best_drop.is_none() {
+                        true
+                    } else if tier < best_tier {
+                        true
+                    } else if tier > best_tier {
+                        false
+                    } else if both_pos && best_both_pos {
+                        if score + 1e-4 < best_score {
+                            true
+                        } else if best_score + 1e-4 < score {
+                            false
+                        } else {
+                            dt < best_dt
+                        }
+                    } else {
+                        dt < best_dt
+                    }
+                    if better {
                         best_drop = .Some(k)
+                        best_tier = tier
+                        best_both_pos = both_pos
+                        best_score = score
+                        best_dt = dt
                     }
                 }
 

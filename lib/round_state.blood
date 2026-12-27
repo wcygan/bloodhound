@@ -36,6 +36,32 @@ pub fn RoundStateOptions.default() -> RoundStateOptions {
     }
 }
 
+/// Convenience constructor with an explicit `c4_timer_seconds` override
+/// (non-positive or non-finite values fall back cleanly to 40.0 s).
+pub fn RoundStateOptions.with_c4_timer(c4_timer_seconds: f32) -> RoundStateOptions {
+    RoundStateOptions {
+        c4_timer_seconds: valid_c4_timer(c4_timer_seconds),
+        include_knife_rounds: true,
+    }
+}
+
+/// Build options from server convars, overriding `c4_timer_seconds` from `mp_c4timer`
+/// when present and valid.
+pub fn RoundStateOptions.from_convars(convars: Map<str, str>) -> RoundStateOptions {
+    let timer = DEFAULT_C4_TIMER_S
+    if convars.get_view("mp_c4timer") is .Some(raw) {
+        let parsed = try { std.num.parse_f64(raw.trim())? } catch { std.Malformed { .. } => 0.0 }
+        let pf = parsed.to_f32()
+        if std.f32.is_finite(pf) && pf > 0.0 {
+            timer = pf
+        }
+    }
+    RoundStateOptions {
+        c4_timer_seconds: timer,
+        include_knife_rounds: true,
+    }
+}
+
 /// One exact phase & man-count state interval within a round.
 pub struct RoundStateInterval {
     pub round_num: i32
@@ -142,6 +168,24 @@ pub fn RoundStateTimeline.kill_state_ids(
 
 priv fn valid_tickrate(tr: f32) -> f32 {
     if std.f32.is_finite(tr) && tr > 0.0 { tr } else { DEFAULT_TICKRATE }
+}
+
+priv fn valid_c4_timer(secs: f32) -> f32 {
+    if std.f32.is_finite(secs) && secs > 0.0 { secs } else { DEFAULT_C4_TIMER_S }
+}
+
+priv fn is_defuse_begin_cue(cue: str) -> bool {
+    cue == "begin_defuse"
+        || cue == "begindefuse"
+        || cue == "start_defuse"
+        || cue == "bomb_begindefuse"
+}
+
+priv fn is_defuse_abort_cue(cue: str) -> bool {
+    cue == "abort_defuse"
+        || cue == "abortdefuse"
+        || cue == "interrupt_defuse"
+        || cue == "bomb_abortdefuse"
 }
 
 priv fn side_code_str(s: str) -> u8 {
@@ -260,6 +304,7 @@ priv struct RoundRoster {
     kills: Vec<u64>
     damages: Vec<u64>
     bomb_events: Vec<u64>
+    defuse_triggers: Vec<u64>
 }
 
 priv fn record_side_obs(mut rdata: Vec<RoundRoster>, r: u64, sid_opt: Option<u64>, side_opt: Option<str>) {
@@ -485,6 +530,7 @@ priv fn build_rosters(
             kills: [],
             damages: [],
             bomb_events: [],
+            defuse_triggers: [],
         })
     }
 
@@ -582,6 +628,16 @@ priv fn build_rosters(
             record_side_obs(mut rdata, r, ie.steamid, ie.side)
         }
     }
+    for ti in 0..m.round_triggers.len() {
+        let tr = m.round_triggers[ti]
+        if round_index_for_tick(tr.tick, starts, official_ends) is .Some(r) {
+            record_side_obs(mut rdata, r, tr.steamid, tr.side)
+            let cue = if tr.cue_kind.is_empty() { tr.kind } else { tr.cue_kind }
+            if is_defuse_begin_cue(cue) || is_defuse_abort_cue(cue) {
+                rdata[r].defuse_triggers.push(ti)
+            }
+        }
+    }
 
     // 3. Detect halftime/OT side flips and propagate per-half rosters (matching stats.blood).
     let half: Vec<u64> = Vec.with_capacity(nr)
@@ -665,7 +721,8 @@ pub fn build_round_state_timeline_with(
     }
 
     let tr = valid_tickrate(m.tickrate)
-    let c4_ticks = std.f32.round(opts.c4_timer_seconds * tr).to_i32()
+    let c4_secs = valid_c4_timer(opts.c4_timer_seconds)
+    let c4_ticks = std.f32.round(c4_secs * tr).to_i32()
 
     let starts: Vec<i32> = Vec.with_capacity(nr)
     let official_ends: Vec<i32> = Vec.with_capacity(nr)
@@ -740,19 +797,39 @@ pub fn build_round_state_timeline_with(
             let bi = rdata[r].bomb_events[bi_pos]
             let b = m.bomb[bi]
             if b.tick > r_end { continue }
-            if b.event == "finish_plant" || b.event == "bomb_planted" {
+            if b.event == "finish_plant" || b.event == "bomb_planted" || b.event == "planted" {
                 events.push(TimelineEvent { tick: b.tick, kind: EV_PLANT, seq, payload_idx: bi })
                 seq += 1
                 if plant_tick_seen.is_none() { plant_tick_seen = .Some(b.tick) }
-            } else if b.event == "begin_defuse" || b.event == "start_defuse" || b.event == "bomb_begindefuse" {
+            } else if is_defuse_begin_cue(b.event) {
                 events.push(TimelineEvent { tick: b.tick, kind: EV_DEFUSE_START, seq, payload_idx: bi })
                 seq += 1
                 has_explicit_defuse = true
-            } else if b.event == "abort_defuse" || b.event == "interrupt_defuse" || b.event == "bomb_abortdefuse" {
+            } else if is_defuse_abort_cue(b.event) {
                 events.push(TimelineEvent { tick: b.tick, kind: EV_DEFUSE_ABORT, seq, payload_idx: bi })
                 seq += 1
                 has_explicit_defuse = true
             }
+        }
+
+        // Ingest defuse start/abort cues from `m.round_triggers` when present.
+        let has_trigger_abort = false
+        for ti_pos in 0..rdata[r].defuse_triggers.len() {
+            let ti = rdata[r].defuse_triggers[ti_pos]
+            let trig = m.round_triggers[ti]
+            if trig.tick > r_end { continue }
+            let cue = if trig.cue_kind.is_empty() { trig.kind } else { trig.cue_kind }
+            if is_defuse_begin_cue(cue) {
+                events.push(TimelineEvent { tick: trig.tick, kind: EV_DEFUSE_START, seq, payload_idx: ti })
+                seq += 1
+            } else if is_defuse_abort_cue(cue) {
+                events.push(TimelineEvent { tick: trig.tick, kind: EV_DEFUSE_ABORT, seq, payload_idx: ti })
+                seq += 1
+                has_trigger_abort = true
+            }
+        }
+        if has_trigger_abort {
+            has_explicit_defuse = true
         }
 
         // Also infer defuse start/abort transitions from snapshots (`status_bits & (1 << 8)`)

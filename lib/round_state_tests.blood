@@ -370,3 +370,89 @@ test "round_state: explicit defuse events without snapshots and post-round exit 
     // Exit frag after round end must NOT create a clutch episode
     assert tl.clutches.is_empty()
 }
+
+test "round_state: ingests begin_defuse and abort_defuse cues from round_triggers" {
+    // 1. Event-only match with round_triggers supplying both begin_defuse and abort_defuse.
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 20, 900, 960, T, "target_bombed"))
+    m.bomb.push(make_bomb(500, "finish_plant", .Some("A"), 11))
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 600, round_num: 1, kind: "info_cue", cue_kind: "begin_defuse",
+        steamid: .Some(1), name: .None, side: .Some(CT),
+        x: 0.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0xFFFF,
+        nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+    })
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 680, round_num: 1, kind: "info_cue", cue_kind: "abort_defuse",
+        steamid: .Some(1), name: .None, side: .Some(CT),
+        x: 0.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0xFFFF,
+        nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+    })
+
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some(iv_pre) = tl.state_at(1, 550) else { assert false; return }
+    assert iv_pre.phase == bloodhound.round_state.RoundPhase.Planted
+    let .Some(iv_def) = tl.state_at(1, 620) else { assert false; return }
+    assert iv_def.phase == bloodhound.round_state.RoundPhase.Defusing
+    assert iv_def.start_tick == 600
+    let .Some(iv_ab) = tl.state_at(1, 700) else { assert false; return }
+    assert iv_ab.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv_ab.start_tick == 680
+
+    // 2. Real-demo audio cue "begindefuse" (without abort cue) enters Defusing at exact tick 600
+    //    and falls back to snapshot status_bits (bit 8 cleared at tick 704) for the abort.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 0, 20, 900, 960, T, "target_bombed"))
+    m2.bomb.push(make_bomb(500, "finish_plant", .Some("B"), 11))
+    push_snap(mut m2.snapshots, 576, 1, 3, 100, 100, 4000, 0)
+    push_snap(mut m2.snapshots, 640, 1, 3, 100, 100, 4000, 1u16 << 8)
+    push_snap(mut m2.snapshots, 704, 1, 3, 100, 100, 4000, 0)
+    m2.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 600, round_num: 1, kind: "info_cue", cue_kind: "begindefuse",
+        steamid: .Some(1), name: .None, side: .Some(CT),
+        x: 0.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0xFFFF,
+        nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+    })
+
+    let tl2 = bloodhound.round_state.build_round_state_timeline(m2)
+    let .Some(iv2_def) = tl2.state_at(1, 610) else { assert false; return }
+    assert iv2_def.phase == bloodhound.round_state.RoundPhase.Defusing
+    assert iv2_def.start_tick == 600
+    let .Some(iv2_ab) = tl2.state_at(1, 720) else { assert false; return }
+    assert iv2_ab.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv2_ab.start_tick == 704
+}
+
+test "round_state: clean c4_timer_seconds override via with_c4_timer, from_convars, and invalid fallback" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 20, 900, 960, T, "target_bombed"))
+    m.bomb.push(make_bomb(500, "planted", .Some("A"), 11))
+
+    // Explicit 35s override via with_c4_timer -> 35 * 64 = 2240 ticks.
+    let tl35 = bloodhound.round_state.build_round_state_timeline_with(
+        m, bloodhound.round_state.RoundStateOptions.with_c4_timer(35.0),
+    )
+    let .Some(iv35) = tl35.state_at(1, 510) else { assert false; return }
+    assert iv35.bomb_ticks_remaining == .Some(2240)
+
+    // Non-positive c4_timer_seconds cleanly falls back to 40.0s (2560 ticks).
+    let tl_bad = bloodhound.round_state.build_round_state_timeline_with(
+        m, bloodhound.round_state.RoundStateOptions { c4_timer_seconds: -5.0, include_knife_rounds: true },
+    )
+    let .Some(iv_bad) = tl_bad.state_at(1, 510) else { assert false; return }
+    assert iv_bad.bomb_ticks_remaining == .Some(2560)
+
+    // Convar override from mp_c4timer = "45" -> 45 * 64 = 2880 ticks.
+    let cv: Map<str, str> = Map.new()
+    cv.insert("mp_c4timer", "45")
+    let opts_cv = bloodhound.round_state.RoundStateOptions.from_convars(cv)
+    assert opts_cv.c4_timer_seconds == 45.0
+    let tl45 = bloodhound.round_state.build_round_state_timeline_with(m, opts_cv)
+    let .Some(iv45) = tl45.state_at(1, 510) else { assert false; return }
+    assert iv45.bomb_ticks_remaining == .Some(2880)
+
+    // Malformed convar falls back to 40.0s.
+    let bad_cv: Map<str, str> = Map.new()
+    bad_cv.insert("mp_c4timer", "not_a_number")
+    assert bloodhound.round_state.RoundStateOptions.from_convars(bad_cv).c4_timer_seconds == 40.0
+}

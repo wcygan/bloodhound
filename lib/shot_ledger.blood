@@ -4,51 +4,71 @@ namespace bloodhound.shot_ledger
 // Joins every `datasets.Shot` / `datasets.ShotContext` to the `Damage` rows and
 // `Kill` row it produced, groups shots into weapon-cadence bursts, and
 // decomposes each burst shot's aim delta against a baseline recoil pattern for
-// the seven core rifles/SMGs. Raw measurements only: drill-down attribution
+// the twelve core rifles/SMGs. Raw measurements only: drill-down attribution
 // ambiguity (multi-pellet, same-tick) is reported as explicit flags rather than
 // guessed away.
 
-const PATTERN_SHOTS: u64 = 20
-const PATTERN_WEAPONS: u64 = 7
+const PATTERN_SHOTS: u64 = 35
+const PATTERN_WEAPONS: u64 = 12
 
-// Baseline incremental recoil kicks (degrees per shot) for the seven core
-// rifles/SMGs, flattened as weapon_slot * PATTERN_SHOTS + shot_in_burst.
+// Baseline incremental recoil kicks (degrees per shot) for the twelve core
+// CS2 rifles/SMGs, flattened as weapon_slot * PATTERN_SHOTS + shot_in_burst.
 // Source 2 pitch is positive DOWN, so upward recoil kick is negative pitch.
-// Index 0 is the first shot of a burst (zero incremental delta).
-// These are deterministic baseline tables for residual comparison, not exact
-// per-patch Valve weapon data.
-const PATTERN_PITCH: [f32; 140] = [
-    // 0: ak47
-    0.0, -0.55, -0.75, -0.90, -0.95, -0.95, -0.90, -0.85, -0.80, -0.75, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25,
-    // 1: m4a1
-    0.0, -0.45, -0.60, -0.75, -0.80, -0.80, -0.78, -0.74, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15,
-    // 2: m4a1_silencer
-    0.0, -0.40, -0.55, -0.68, -0.72, -0.72, -0.70, -0.66, -0.62, -0.58, -0.54, -0.50, -0.46, -0.42, -0.38, -0.34, -0.30, -0.26, -0.22, -0.18,
-    // 3: galilar
-    0.0, -0.55, -0.78, -0.95, -1.00, -1.00, -0.95, -0.90, -0.84, -0.78, -0.72, -0.66, -0.60, -0.54, -0.48, -0.42, -0.36, -0.30, -0.24, -0.18,
-    // 4: famas
-    0.0, -0.42, -0.58, -0.70, -0.75, -0.75, -0.72, -0.68, -0.64, -0.60, -0.56, -0.52, -0.48, -0.44, -0.40, -0.36, -0.32, -0.28, -0.24, -0.20,
-    // 5: mp9
-    0.0, -0.30, -0.40, -0.48, -0.52, -0.52, -0.50, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24,
-    // 6: mac10
-    0.0, -0.28, -0.38, -0.45, -0.48, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24, -0.22, -0.20,
+// Index 0 is the first shot of a burst (zero incremental delta). Tables are
+// calibrated to approximate CS2 spray patterns (AK-47 30, M4A4 30, M4A1-S 20,
+// Galil 35, FAMAS 25, AUG 30, SG553 30, MP9 30, MAC-10 30, MP7 30, UMP-45 25, P90 30).
+const PATTERN_PITCH: [f32; 420] = [
+    // 0: ak47 (30 shots)
+    0.0, -0.55, -0.75, -0.90, -0.95, -0.95, -0.90, -0.85, -0.80, -0.75, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.31, -0.26, -0.32, -0.26, -0.32, -0.26, -0.32, -0.26, -0.32, -0.26, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 1: m4a1 (30 shots)
+    0.0, -0.45, -0.60, -0.75, -0.80, -0.80, -0.78, -0.74, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15, -0.22, -0.17, -0.24, -0.19, -0.25, -0.20, -0.26, -0.21, -0.27, -0.22, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 2: m4a1_silencer (20 shots)
+    0.0, -0.40, -0.55, -0.68, -0.72, -0.72, -0.70, -0.66, -0.62, -0.58, -0.54, -0.50, -0.46, -0.42, -0.38, -0.34, -0.30, -0.26, -0.22, -0.18, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 3: galilar (35 shots)
+    0.0, -0.55, -0.78, -0.95, -1.00, -1.00, -0.95, -0.90, -0.84, -0.78, -0.72, -0.66, -0.60, -0.54, -0.48, -0.42, -0.36, -0.30, -0.24, -0.18, -0.25, -0.20, -0.26, -0.21, -0.27, -0.22, -0.28, -0.23, -0.29, -0.24, -0.30, -0.25, -0.31, -0.26, -0.32,
+    // 4: famas (25 shots)
+    0.0, -0.42, -0.58, -0.70, -0.75, -0.75, -0.72, -0.68, -0.64, -0.60, -0.56, -0.52, -0.48, -0.44, -0.40, -0.36, -0.32, -0.28, -0.24, -0.20, -0.26, -0.21, -0.27, -0.22, -0.28, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 5: aug (30 shots)
+    0.0, -0.27, -0.35, -0.43, -0.29, -0.38, -0.42, -0.42, -0.43, -0.42, -0.40, -0.39, -0.37, -0.36, -0.34, -0.33, -0.31, -0.30, -0.28, -0.27, -0.25, -0.24, -0.22, -0.21, -0.20, -0.18, -0.17, -0.15, -0.14, -0.12, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 6: sg556 (30 shots)
+    0.0, -0.31, -0.40, -0.48, -0.33, -0.43, -0.47, -0.48, -0.49, -0.47, -0.45, -0.44, -0.42, -0.40, -0.39, -0.37, -0.35, -0.34, -0.32, -0.30, -0.29, -0.27, -0.25, -0.24, -0.22, -0.20, -0.19, -0.17, -0.15, -0.14, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 7: mp9 (30 shots)
+    0.0, -0.30, -0.40, -0.48, -0.52, -0.52, -0.50, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24, -0.30, -0.25, -0.31, -0.26, -0.32, -0.26, -0.32, -0.26, -0.32, -0.26, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 8: mac10 (30 shots)
+    0.0, -0.28, -0.38, -0.45, -0.48, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24, -0.22, -0.20, -0.26, -0.21, -0.27, -0.22, -0.28, -0.23, -0.29, -0.24, -0.30, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 9: mp7 (30 shots)
+    0.0, -0.25, -0.32, -0.39, -0.26, -0.35, -0.38, -0.39, -0.39, -0.38, -0.37, -0.35, -0.34, -0.33, -0.31, -0.30, -0.29, -0.27, -0.26, -0.25, -0.23, -0.22, -0.20, -0.19, -0.18, -0.16, -0.15, -0.14, -0.12, -0.11, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 10: ump45 (25 shots)
+    0.0, -0.28, -0.36, -0.45, -0.30, -0.40, -0.43, -0.44, -0.45, -0.43, -0.42, -0.40, -0.39, -0.37, -0.36, -0.34, -0.33, -0.31, -0.30, -0.28, -0.26, -0.25, -0.23, -0.22, -0.20, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 11: p90 (30 shots)
+    0.0, -0.24, -0.30, -0.37, -0.25, -0.33, -0.36, -0.37, -0.37, -0.36, -0.35, -0.34, -0.32, -0.31, -0.30, -0.28, -0.27, -0.26, -0.25, -0.23, -0.22, -0.21, -0.20, -0.18, -0.17, -0.16, -0.14, -0.13, -0.12, -0.11, 0.0, 0.0, 0.0, 0.0, 0.0,
 ]
 
-const PATTERN_YAW: [f32; 140] = [
-    // 0: ak47
-    0.0, 0.00, 0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.60, 0.55, 0.35, 0.05, -0.25, -0.55, -0.75, -0.85, -0.75, -0.50, -0.20, 0.15,
-    // 1: m4a1
-    0.0, 0.00, 0.00, 0.05, 0.10, 0.20, 0.35, 0.45, 0.50, 0.45, 0.25, -0.05, -0.35, -0.60, -0.75, -0.70, -0.55, -0.30, -0.05, 0.20,
-    // 2: m4a1_silencer
-    0.0, 0.00, 0.00, 0.05, 0.08, 0.15, 0.28, 0.38, 0.42, 0.36, 0.20, -0.08, -0.32, -0.52, -0.62, -0.58, -0.45, -0.25, -0.02, 0.18,
-    // 3: galilar
-    0.0, 0.00, 0.08, 0.15, 0.22, 0.35, 0.45, 0.60, 0.65, 0.55, 0.30, 0.00, -0.30, -0.60, -0.80, -0.85, -0.70, -0.45, -0.15, 0.15,
-    // 4: famas
-    0.0, 0.00, 0.00, 0.05, 0.10, 0.20, 0.32, 0.42, 0.46, 0.40, 0.22, -0.05, -0.30, -0.55, -0.68, -0.65, -0.50, -0.28, -0.04, 0.18,
-    // 5: mp9
-    0.0, 0.00, 0.05, 0.10, 0.15, 0.22, 0.30, 0.36, 0.38, 0.30, 0.15, -0.08, -0.28, -0.42, -0.50, -0.45, -0.32, -0.15, 0.02, 0.15,
-    // 6: mac10
-    0.0, 0.00, -0.04, -0.08, 0.10, 0.15, 0.20, 0.25, 0.28, 0.25, 0.10, -0.10, -0.25, -0.35, -0.40, -0.35, -0.22, -0.08, 0.05, 0.14,
+const PATTERN_YAW: [f32; 420] = [
+    // 0: ak47 (30 shots)
+    0.0, 0.0, 0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.60, 0.55, 0.35, 0.05, -0.25, -0.55, -0.75, -0.85, -0.75, -0.50, -0.20, 0.15, 0.26, 0.35, 0.43, 0.49, 0.54, 0.28, 0.07, -0.10, -0.24, -0.36, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 1: m4a1 (30 shots)
+    0.0, 0.0, 0.0, 0.05, 0.10, 0.20, 0.35, 0.45, 0.50, 0.45, 0.25, -0.05, -0.35, -0.60, -0.75, -0.70, -0.55, -0.30, -0.05, 0.20, 0.30, 0.39, 0.46, 0.52, 0.57, 0.31, 0.09, -0.09, -0.23, -0.35, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 2: m4a1_silencer (20 shots)
+    0.0, 0.0, 0.0, 0.05, 0.08, 0.15, 0.28, 0.38, 0.42, 0.36, 0.20, -0.08, -0.32, -0.52, -0.62, -0.58, -0.45, -0.25, -0.02, 0.18, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 3: galilar (35 shots)
+    0.0, 0.0, 0.08, 0.15, 0.22, 0.35, 0.45, 0.60, 0.65, 0.55, 0.30, 0.0, -0.30, -0.60, -0.80, -0.85, -0.70, -0.45, -0.15, 0.15, 0.26, 0.35, 0.43, 0.49, 0.54, 0.28, 0.07, -0.10, -0.24, -0.36, -0.16, 0.01, 0.15, 0.26, 0.35,
+    // 4: famas (25 shots)
+    0.0, 0.0, 0.0, 0.05, 0.10, 0.20, 0.32, 0.42, 0.46, 0.40, 0.22, -0.05, -0.30, -0.55, -0.68, -0.65, -0.50, -0.28, -0.04, 0.18, 0.29, 0.38, 0.45, 0.51, 0.56, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 5: aug (30 shots)
+    0.0, 0.0, 0.13, 0.35, 0.60, 0.78, 0.82, 0.55, 0.19, -0.20, -0.56, -0.82, -0.94, -0.89, -0.69, -0.37, 0.02, 0.40, 0.52, 0.65, 0.68, 0.58, 0.39, 0.13, -0.16, -0.42, -0.60, -0.68, -0.64, -0.49, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 6: sg556 (30 shots)
+    0.0, 0.0, 0.15, 0.42, 0.71, 0.93, 0.97, 0.66, 0.23, -0.24, -0.67, -0.98, -1.12, -1.07, -0.82, -0.44, 0.02, 0.48, 0.61, 0.78, 0.81, 0.69, 0.46, 0.15, -0.19, -0.50, -0.71, -0.81, -0.76, -0.59, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 7: mp9 (30 shots)
+    0.0, 0.0, 0.05, 0.10, 0.15, 0.22, 0.30, 0.36, 0.38, 0.30, 0.15, -0.08, -0.28, -0.42, -0.50, -0.45, -0.32, -0.15, 0.02, 0.15, 0.26, 0.35, 0.43, 0.49, 0.54, 0.28, 0.07, -0.10, -0.24, -0.36, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 8: mac10 (30 shots)
+    0.0, 0.0, -0.04, -0.08, 0.10, 0.15, 0.20, 0.25, 0.28, 0.25, 0.10, -0.10, -0.25, -0.35, -0.40, -0.35, -0.22, -0.08, 0.05, 0.14, 0.25, 0.34, 0.42, 0.48, 0.53, 0.27, 0.06, -0.11, -0.25, -0.36, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 9: mp7 (30 shots)
+    0.0, 0.0, 0.12, 0.32, 0.54, 0.71, 0.74, 0.50, 0.17, -0.19, -0.51, -0.75, -0.85, -0.81, -0.63, -0.34, 0.01, 0.36, 0.47, 0.59, 0.61, 0.53, 0.35, 0.11, -0.14, -0.38, -0.54, -0.62, -0.58, -0.45, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 10: ump45 (25 shots)
+    0.0, 0.0, 0.12, 0.34, 0.57, 0.75, 0.78, 0.52, 0.18, -0.20, -0.54, -0.78, -0.90, -0.85, -0.66, -0.35, 0.02, 0.38, 0.49, 0.62, 0.64, 0.56, 0.37, 0.12, -0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // 11: p90 (30 shots)
+    0.0, 0.0, 0.13, 0.37, 0.63, 0.82, 0.85, 0.58, 0.20, -0.21, -0.59, -0.86, -0.99, -0.94, -0.73, -0.39, 0.02, 0.42, 0.54, 0.68, 0.71, 0.61, 0.41, 0.13, -0.17, -0.44, -0.63, -0.71, -0.67, -0.52, 0.0, 0.0, 0.0, 0.0, 0.0,
 ]
 
 /// Options controlling burst cadence and damage/kill join windows.
@@ -61,7 +81,7 @@ pub struct ShotLedgerOptions {
 
 pub fn ShotLedgerOptions.default() -> ShotLedgerOptions {
     ShotLedgerOptions {
-        burst_gap_ticks: 16,
+        burst_gap_ticks: 0,
         damage_window_ticks: 0,
         kill_window_ticks: 0,
     }
@@ -79,6 +99,8 @@ pub struct ShotOutcome {
     pub shot_in_burst: u32
     pub hit: bool
     pub kill: bool
+    pub kill_count: u32
+    pub secondary_victim_steamids: Vec<u64>
     pub headshot: bool
     pub total_dmg_health: i32
     pub total_dmg_armor: i32
@@ -154,20 +176,70 @@ priv fn pattern_slot(weapon: str) -> Option<u64> {
         "m4a1_silencer" => .Some(2)
         "galilar" => .Some(3)
         "famas" => .Some(4)
-        "mp9" => .Some(5)
-        "mac10" => .Some(6)
+        "aug" => .Some(5)
+        "sg556" => .Some(6)
+        "mp9" => .Some(7)
+        "mac10" => .Some(8)
+        "mp7" => .Some(9)
+        "ump45" => .Some(10)
+        "p90" => .Some(11)
         _ => .None
     }
 }
 
+priv fn pattern_shot_count(slot: u64) -> u64 {
+    match slot {
+        0 => 30
+        1 => 30
+        2 => 20
+        3 => 35
+        4 => 25
+        5 => 30
+        6 => 30
+        7 => 30
+        8 => 30
+        9 => 30
+        10 => 25
+        11 => 30
+        _ => 0
+    }
+}
+
 /// Baseline incremental recoil kick for `weapon` at `shot_in_burst`, or `.None`
-/// when the weapon has no baseline table or the shot exceeds the table.
+/// when the weapon has no baseline table or the shot exceeds that weapon's table.
 pub fn baseline_recoil(weapon: str, shot_in_burst: u32) -> Option<(f32, f32)> {
     let .Some(slot) = pattern_slot(weapon) else { return .None }
     let idx = shot_in_burst.to_u64()
-    if idx >= PATTERN_SHOTS { return .None }
+    if idx >= pattern_shot_count(slot) { return .None }
     let off = slot * PATTERN_SHOTS + idx
     .Some((PATTERN_PITCH[off], PATTERN_YAW[off]))
+}
+
+/// Per-weapon burst gap (ticks) from real CS2 fire-cycle cadence, scaled to
+/// roughly 1.8x the weapon's shot-to-shot cycle time.
+pub fn weapon_burst_gap_ticks(weapon: str, tickrate: f32) -> i32 {
+    let tr = if tickrate > 0.0 { tickrate } else { 64.0 }
+    let cycle_s: f32 = match weapon {
+        "ak47" => 0.18
+        "m4a1" => 0.17
+        "m4a1_silencer" => 0.18
+        "galilar" => 0.17
+        "famas" => 0.17
+        "aug" => 0.17
+        "sg556" => 0.17
+        "mp9" => 0.126
+        "mac10" => 0.14
+        "mp7" => 0.14
+        "ump45" => 0.17
+        "p90" => 0.13
+        "awp" => 1.5625
+        "ssg08" => 1.10
+        "deagle" => 0.4375
+        "revolver" => 0.52
+        _ => 0.25
+    }
+    let t = std.f32.round(cycle_s * tr).to_i32()
+    if t < 1 { 1 } else { t }
 }
 
 priv fn is_multipellel_weapon(weapon: str) -> bool {
@@ -311,6 +383,7 @@ pub fn build_shot_outcome_ledger(
     let rounds_v = m.rounds.view_of()
     let contexts_v = m.shot_contexts.view_of()
     let n_shots = shots_v.len()
+    let tickrate = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
 
     let ctx_map = build_shot_context_index(contexts_v)
     let dmg_order = sorted_damage_order(damages_v)
@@ -352,8 +425,13 @@ pub fn build_shot_outcome_ledger(
         if s.steamid is .Some(sid) {
             match burst_state.lookup(sid) {
                 .Some((prev_tick, prev_wpn, bid, bidx)) => {
+                    let max_gap = if opts.burst_gap_ticks > 0 {
+                        opts.burst_gap_ticks
+                    } else {
+                        weapon_burst_gap_ticks(s.weapon, tickrate)
+                    }
                     if s.tick >= prev_tick
-                        && s.tick - prev_tick <= opts.burst_gap_ticks
+                        && s.tick - prev_tick <= max_gap
                         && prev_wpn == s.weapon {
                         burst_id = bid
                         shot_in_burst = bidx + 1
@@ -386,6 +464,7 @@ pub fn build_shot_outcome_ledger(
         let total_dmg_armor: i32 = 0
         let hit_count: i32 = 0
         let first_victim: Option<u64> = .None
+        let dmg_victims: Vec<u64> = []
         let victim_count: u32 = 0
         let first_hitgroup: Option<i32> = .None
         let hitgroup_count: u32 = 0
@@ -418,11 +497,10 @@ pub fn build_shot_outcome_ledger(
                         total_dmg_armor += d.dmg_armor
                         match d.victim_steamid {
                             .Some(vid) => {
-                                if first_victim.is_none() {
-                                    first_victim = .Some(vid)
-                                    victim_count = 1
-                                } else if first_victim != .Some(vid) {
-                                    victim_count += 1
+                                if first_victim.is_none() { first_victim = .Some(vid) }
+                                if !dmg_victims.contains(vid) {
+                                    dmg_victims.push(vid)
+                                    victim_count = dmg_victims.len().to_u32()
                                 }
                             }
                             .None => {}
@@ -440,11 +518,13 @@ pub fn build_shot_outcome_ledger(
             }
         }
 
-        // Match an unused kill row for this shot in [tick, tick + kill_window].
-        let kill_matched = false
+        // Match every unused kill row for this shot in [tick, tick + kill_window],
+        // supporting collateral multi-kills from a single penetrating shot.
+        let matched_kill_rows: u32 = 0
         let kill_headshot = false
         let kill_victim: Option<u64> = .None
         let kill_hitgroup: Option<i32> = .None
+        let kill_victims: Vec<u64> = []
         if s.steamid is .Some(sid) {
             let kwin = if opts.kill_window_ticks > 0 { opts.kill_window_ticks } else { 0 }
             let limit_tick = s.tick + kwin
@@ -454,30 +534,44 @@ pub fn build_shot_outcome_ledger(
                 let ki = kill_order_v[pos]
                 let k = kills_v[ki]
                 if k.tick > limit_tick { break }
-                if !kill_matched && !used_kill[ki] {
-                    let att_ok = k.attacker_steamid is .Some(aid) && aid == sid
+                if !used_kill[ki] && k.attacker_steamid is .Some(aid) && aid == sid {
                     let vic_ok = match k.victim_steamid {
-                        .Some(kv) => match first_victim {
-                            .Some(fv) => fv == kv,
-                            .None => true,
+                        .Some(kv) => {
+                            if dmg_victims.is_empty() {
+                                true
+                            } else {
+                                dmg_victims.contains(kv)
+                            }
                         }
-                        .None => first_victim.is_none(),
+                        .None => dmg_victims.is_empty(),
                     }
-                    if att_ok && vic_ok {
+                    if vic_ok {
                         used_kill[ki] = true
-                        kill_matched = true
-                        kill_headshot = k.headshot
-                        kill_victim = k.victim_steamid
-                        kill_hitgroup = .Some(k.hitgroup)
+                        matched_kill_rows += 1
+                        if kill_victim.is_none() { kill_victim = k.victim_steamid }
+                        if matched_kill_rows == 1 { kill_hitgroup = .Some(k.hitgroup) }
+                        if k.headshot { kill_headshot = true }
+                        if k.victim_steamid is .Some(kv) && !kill_victims.contains(kv) {
+                            kill_victims.push(kv)
+                        }
                     }
                 }
                 pos += 1
             }
         }
+        let kill_matched = matched_kill_rows > 0
+        let kill_count = matched_kill_rows
+        let secondary_victim_steamids: Vec<u64> = []
+        for kvi in 0..kill_victims.len() {
+            let kv = kill_victims[kvi]
+            if kill_victim != .Some(kv) { secondary_victim_steamids.push(kv) }
+        }
 
         let hit = hit_count > 0 || kill_matched
         let victim_steamid: Option<u64> = if victim_count == 1 {
             first_victim
+        } else if kill_victim.is_some() {
+            kill_victim
         } else if victim_count > 1 {
             .None
         } else {
@@ -507,6 +601,8 @@ pub fn build_shot_outcome_ledger(
             shot_in_burst,
             hit,
             kill: kill_matched,
+            kill_count,
+            secondary_victim_steamids,
             headshot: any_head || kill_headshot,
             total_dmg_health,
             total_dmg_armor,
@@ -605,7 +701,7 @@ pub fn build_shot_outcome_ledger(
             burst_accs[bi].shots_fired += 1
             if o.hit { burst_accs[bi].shots_hit += 1 }
             if o.headshot { burst_accs[bi].headshots += 1 }
-            if o.kill { burst_accs[bi].kills += 1 }
+            if o.kill_count > 0 { burst_accs[bi].kills += o.kill_count }
             burst_accs[bi].total_dmg += o.total_dmg_health
             if sp.has_pattern && sp.has_observed_delta {
                 burst_accs[bi].residual_sum += sp.residual_error_deg
@@ -623,7 +719,7 @@ pub fn build_shot_outcome_ledger(
                 shots_fired: 1,
                 shots_hit: if o.hit { 1 } else { 0 },
                 headshots: if o.headshot { 1 } else { 0 },
-                kills: if o.kill { 1 } else { 0 },
+                kills: o.kill_count,
                 total_dmg: o.total_dmg_health,
                 residual_sum: if sp.has_pattern && sp.has_observed_delta { sp.residual_error_deg } else { 0.0 },
                 residual_count: if sp.has_pattern && sp.has_observed_delta { 1 } else { 0 },

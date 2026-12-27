@@ -51,6 +51,7 @@ pub struct EncounterHierarchyOptions {
     pub exchange_gap_ticks: i32
     pub skirmish_gap_ticks: i32
     pub episode_gap_ticks: i32
+    pub encounter_max_dist: f32
 }
 
 pub fn EncounterHierarchyOptions.default() -> EncounterHierarchyOptions {
@@ -58,6 +59,7 @@ pub fn EncounterHierarchyOptions.default() -> EncounterHierarchyOptions {
         exchange_gap_ticks: 32,
         skirmish_gap_ticks: 128,
         episode_gap_ticks: 512,
+        encounter_max_dist: 1500.0,
     }
 }
 
@@ -92,8 +94,8 @@ pub fn SpotOptions.default() -> SpotOptions {
         crouch_chest_height: 34.0,
         head_height: 64.0,
         crouch_head_height: 46.0,
-        fov_horiz_deg: 90.0,
-        fov_vert_deg: 74.0,
+        fov_horiz_deg: 106.26,
+        fov_vert_deg: 73.74,
         scoped_fov_horiz_deg: 40.0,
         scoped_fov_vert_deg: 30.0,
         smoke_radius: 144.0,
@@ -127,6 +129,7 @@ pub struct SpottedInterval {
     pub min_angle_error_deg: f32
     pub observer_flashed_at_enter: bool
     pub smoke_occluded_at_exit: bool
+    pub pos: [f32; 3]
 }
 
 @derive(Copy)
@@ -145,6 +148,7 @@ pub struct EncounterNode {
     pub round_num: i32
     pub start_tick: i32
     pub end_tick: i32
+    pub center: [f32; 3]
     pub participants: Vec<u64>
     pub interval_count: u32
     pub source_intervals: Vec<u64>
@@ -197,6 +201,10 @@ priv fn head_pos(p: PlayerFrame, opts: SpotOptions) -> [f32; 3] {
     [p.x, p.y, p.z + h]
 }
 
+/// True 3D camera frustum projection in Source 2 right-handed coordinates.
+/// Uses the orthonormal camera basis `(forward, right, up)` so steep pitch
+/// angles (looking up/down from elevation) project accurately onto the camera
+/// plane, and narrows the frustum when `scoped` (`status_bits & (1 << 7)`) is set.
 priv fn in_fov(
     eye: [f32; 3],
     yaw: f32,
@@ -208,20 +216,50 @@ priv fn in_fov(
     let dx = target[0] - eye[0]
     let dy = target[1] - eye[1]
     let dz = target[2] - eye[2]
-    let hdist2 = dx * dx + dy * dy
-    if hdist2 <= F32_EPSILON { return true }
-    let hdist = std.f32.sqrt(hdist2)
+    let len2 = dx * dx + dy * dy + dz * dz
+    if len2 <= F32_EPSILON { return true }
 
-    let target_yaw = (std.f64.atan2(dy.to_f64(), dx.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
-    let dyaw = std.f32.abs(wrap_deg(target_yaw - yaw))
+    let (sp, cp) = std.f64.sin_cos((-pitch * DEG_TO_RAD).to_f64())
+    let (sy, cy) = std.f64.sin_cos((yaw * DEG_TO_RAD).to_f64())
+
+    let fx = (cp * cy).to_f32()
+    let fy = (cp * sy).to_f32()
+    let fz = sp.to_f32()
+
+    let cam_z = dx * fx + dy * fy + dz * fz
+    if cam_z <= F32_EPSILON { return false }
+
+    // Orthonormal right = normalize(forward x world_up) = (sy, -cy, 0)
+    // and up = right x forward = (-sp*cy, -sp*sy, cp).
+    let rx = sy.to_f32()
+    let ry = (-cy).to_f32()
+    let ux = (-sp * cy).to_f32()
+    let uy = (-sp * sy).to_f32()
+    let uz = cp.to_f32()
+
+    let cam_x = dx * rx + dy * ry
+    let cam_y = dx * ux + dy * uy + dz * uz
+
     let half_h = (if scoped { opts.scoped_fov_horiz_deg } else { opts.fov_horiz_deg }) * 0.5
-    if dyaw > half_h { return false }
+    let ok_h = if half_h >= 89.9 {
+        true
+    } else if half_h <= 0.0 {
+        false
+    } else {
+        let (sh, ch) = std.f64.sin_cos((half_h * DEG_TO_RAD).to_f64())
+        std.f32.abs(cam_x) <= cam_z * (sh / ch).to_f32()
+    }
+    if !ok_h { return false }
 
-    let target_elev = (std.f64.atan2(dz.to_f64(), hdist.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
-    let view_elev = -pitch
-    let dpitch = std.f32.abs(wrap_deg(target_elev - view_elev))
     let half_v = (if scoped { opts.scoped_fov_vert_deg } else { opts.fov_vert_deg }) * 0.5
-    dpitch <= half_v
+    if half_v >= 89.9 {
+        true
+    } else if half_v <= 0.0 {
+        false
+    } else {
+        let (sv, cv) = std.f64.sin_cos((half_v * DEG_TO_RAD).to_f64())
+        std.f32.abs(cam_y) <= cam_z * (sv / cv).to_f32()
+    }
 }
 
 priv fn aim_error_deg(eye: [f32; 3], yaw: f32, pitch: f32, target: [f32; 3]) -> f32 {
@@ -326,6 +364,47 @@ priv fn hits_active_smoke(a: [f32; 3], b: [f32; 3], smokes: [ActiveSmoke]) -> bo
     false
 }
 
+@inline(always)
+priv fn hits_scene_obbs(
+    scene: view bloodhound.dynamic_scene.VisibilityScene,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> bool {
+    let d: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    if d[0] == 0.0 && d[1] == 0.0 && d[2] == 0.0 { return false }
+    for i in 0..scene.obbs.len() {
+        let obb = scene.obbs[i]
+        if !obb.solid { continue }
+        let hit = obb.intersect_ray(a, d, 1.0)
+        if hit.hit && hit.t_exit >= 0.0 && hit.t_enter <= 1.0 { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn hits_scene_smokes(
+    scene: view bloodhound.dynamic_scene.VisibilityScene,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> bool {
+    for i in 0..scene.smokes.len() {
+        if scene.smokes[i].ray_marched_cells(a, b).blocked { return true }
+    }
+    false
+}
+
+priv fn scene_has_smoke_entity(
+    scene: view bloodhound.dynamic_scene.VisibilityScene,
+    entity_id: i32,
+) -> bool {
+    if entity_id < 0 { return false }
+    let eid = entity_id.to_u32()
+    for i in 0..scene.smokes.len() {
+        if scene.smokes[i].entity_id == eid { return true }
+    }
+    false
+}
+
 // ── Snapshot frame sample ──
 
 @derive(Copy)
@@ -390,6 +469,10 @@ priv struct PairTrack {
     prev_aim_yaw: f32
     prev_aim_pitch: f32
     has_prev_aim: bool
+    pos_sum_x: f32
+    pos_sum_y: f32
+    pos_sum_z: f32
+    pos_count: u32
 }
 
 priv fn new_pair_track(observer: u64, target: u64) -> PairTrack {
@@ -416,6 +499,10 @@ priv fn new_pair_track(observer: u64, target: u64) -> PairTrack {
         prev_aim_yaw: 0.0,
         prev_aim_pitch: 0.0,
         has_prev_aim: false,
+        pos_sum_x: 0.0,
+        pos_sum_y: 0.0,
+        pos_sum_z: 0.0,
+        pos_count: 0,
     }
 }
 
@@ -475,6 +562,7 @@ priv fn close_track(
         .Some(dt) => .Some(dt - t.enter_tick),
         .None => .None,
     }
+    let pcnt = if t.pos_count > 0 { t.pos_count.to_f32() } else { 1.0 }
     finished.push(RoundInterval {
         interval: SpottedInterval {
             round_num,
@@ -490,6 +578,7 @@ priv fn close_track(
             min_angle_error_deg: t.min_angle_error,
             observer_flashed_at_enter: t.observer_flashed_at_enter,
             smoke_occluded_at_exit,
+            pos: [t.pos_sum_x / pcnt, t.pos_sum_y / pcnt, t.pos_sum_z / pcnt],
         },
         aim: AimExtras {
             time_to_first_damage_ticks: ttfd,
@@ -507,6 +596,7 @@ priv fn update_pair(
     mut finished: Vec<RoundInterval>,
     mut sc: bloodhound.geometry.ShadowCache,
     mesh: bloodhound.geometry.VisibilityMesh,
+    scene_opt: Option<view bloodhound.dynamic_scene.VisibilityScene>,
     obs: PlayerFrame,
     tgt: PlayerFrame,
     tick: i32,
@@ -541,20 +631,33 @@ priv fn update_pair(
     let geom_visible = false
     let smoke_blocked = false
     if !dist_culled {
-        if !mesh.is_occluded_cached(obs_eye, tgt_chest, mut sc) {
+        let chest_geom_occ = (if scene_opt is .Some(scn) { hits_scene_obbs(scn, obs_eye, tgt_chest) } else { false })
+            || mesh.is_occluded_cached(obs_eye, tgt_chest, mut sc)
+        if !chest_geom_occ {
             geom_visible = true
-            if hits_active_smoke(obs_eye, tgt_chest, active_smokes) {
-                if !mesh.is_occluded_cached(obs_eye, tgt_head, mut sc)
-                    && !hits_active_smoke(obs_eye, tgt_head, active_smokes) {
+            let chest_smoke = (if scene_opt is .Some(scn) { hits_scene_smokes(scn, obs_eye, tgt_chest) } else { false })
+                || hits_active_smoke(obs_eye, tgt_chest, active_smokes)
+            if chest_smoke {
+                let head_geom_occ = (if scene_opt is .Some(scn) { hits_scene_obbs(scn, obs_eye, tgt_head) } else { false })
+                    || mesh.is_occluded_cached(obs_eye, tgt_head, mut sc)
+                let head_smoke = (if scene_opt is .Some(scn) { hits_scene_smokes(scn, obs_eye, tgt_head) } else { false })
+                    || hits_active_smoke(obs_eye, tgt_head, active_smokes)
+                if !head_geom_occ && !head_smoke {
                     smoke_blocked = false
                 } else {
                     smoke_blocked = true
                 }
             }
-        } else if !mesh.is_occluded_cached(obs_eye, tgt_head, mut sc) {
-            geom_visible = true
-            if hits_active_smoke(obs_eye, tgt_head, active_smokes) {
-                smoke_blocked = true
+        } else {
+            let head_geom_occ = (if scene_opt is .Some(scn) { hits_scene_obbs(scn, obs_eye, tgt_head) } else { false })
+                || mesh.is_occluded_cached(obs_eye, tgt_head, mut sc)
+            if !head_geom_occ {
+                geom_visible = true
+                let head_smoke = (if scene_opt is .Some(scn) { hits_scene_smokes(scn, obs_eye, tgt_head) } else { false })
+                    || hits_active_smoke(obs_eye, tgt_head, active_smokes)
+                if head_smoke {
+                    smoke_blocked = true
+                }
             }
         }
     }
@@ -571,6 +674,9 @@ priv fn update_pair(
     if visible {
         let ae = aim_error_deg(obs_eye, obs.yaw, obs.pitch, tgt_chest)
         let (yerr, perr) = yaw_pitch_err(obs_eye, obs.yaw, obs.pitch, tgt_chest)
+        let mx = (obs.x + tgt.x) * 0.5
+        let my = (obs.y + tgt.y) * 0.5
+        let mz = (obs.z + tgt.z) * 0.5
         if !tracks[ti].open {
             let reason: SpotTransition = if !tracks[ti].had_state {
                 .RoundStart
@@ -596,6 +702,10 @@ priv fn update_pair(
             tracks[ti].prev_aim_yaw = obs.yaw
             tracks[ti].prev_aim_pitch = obs.pitch
             tracks[ti].has_prev_aim = true
+            tracks[ti].pos_sum_x = mx
+            tracks[ti].pos_sum_y = my
+            tracks[ti].pos_sum_z = mz
+            tracks[ti].pos_count = 1
         } else {
             let prev_tick = tracks[ti].last_visible_tick
             tracks[ti].last_visible_tick = tick
@@ -614,6 +724,10 @@ priv fn update_pair(
             tracks[ti].prev_aim_yaw = obs.yaw
             tracks[ti].prev_aim_pitch = obs.pitch
             tracks[ti].has_prev_aim = true
+            tracks[ti].pos_sum_x += mx
+            tracks[ti].pos_sum_y += my
+            tracks[ti].pos_sum_z += mz
+            tracks[ti].pos_count += 1
         }
     } else if tracks[ti].open {
         let reason: SpotTransition = if dist_culled {
@@ -654,6 +768,7 @@ priv fn analyze_round_spotted(
     damages: [bloodhound.datasets.Damage],
     smokes: [bloodhound.datasets.Smoke],
     mesh: bloodhound.geometry.VisibilityMesh,
+    scene_opt: Option<view bloodhound.dynamic_scene.VisibilityScene>,
     opts: SpotOptions,
 ) -> Vec<RoundInterval> {
     let start_tick = match round.freeze_end_tick {
@@ -666,10 +781,12 @@ priv fn analyze_round_spotted(
 
     let ticks_per_sec = if tickrate > 0.0 { tickrate } else { 64.0 }
 
-    // Smoke windows active anywhere in this round.
+    // Smoke windows active anywhere in this round (skipping entities superseded
+    // by a 32^3 SmokeVoxelVolume in `scene_opt`).
     let round_smokes: Vec<SmokeWindow> = []
     for i in 0..smokes.len() {
         let s = smokes[i]
+        if scene_opt is .Some(scn) && scene_has_smoke_entity(scn, s.entity_id) { continue }
         if s.end_tick >= start_tick && s.start_tick <= end_tick {
             round_smokes.push(SmokeWindow {
                 start_tick: s.start_tick,
@@ -737,7 +854,7 @@ priv fn analyze_round_spotted(
             for ti in 0..t_side.len() {
                 let tgt = t_side[ti]
                 update_pair(
-                    mut tracks, mut pair_map, mut finished, mut sc, mesh,
+                    mut tracks, mut pair_map, mut finished, mut sc, mesh, scene_opt,
                     obs, tgt, tick, round_num, asm, ticks_per_sec, opts, damage_ticks,
                 )
             }
@@ -747,7 +864,7 @@ priv fn analyze_round_spotted(
             for ci in 0..ct.len() {
                 let tgt = ct[ci]
                 update_pair(
-                    mut tracks, mut pair_map, mut finished, mut sc, mesh,
+                    mut tracks, mut pair_map, mut finished, mut sc, mesh, scene_opt,
                     obs, tgt, tick, round_num, asm, ticks_per_sec, opts, damage_ticks,
                 )
             }
@@ -796,10 +913,60 @@ priv struct NodeAcc {
     round_num: i32
     start_tick: i32
     end_tick: i32
+    pos_sum_x: f32
+    pos_sum_y: f32
+    pos_sum_z: f32
+    pos_weight: f32
     participants: Vec<u64>
     interval_count: u32
     source_intervals: Vec<u64>
     child_indices: Vec<u64>
+}
+
+@inline(always)
+priv fn dist2_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline(always)
+priv fn shares_interval_participant(a: SpottedInterval, b: SpottedInterval) -> bool {
+    a.observer_steamid == b.observer_steamid
+        || a.observer_steamid == b.target_steamid
+        || a.target_steamid == b.observer_steamid
+        || a.target_steamid == b.target_steamid
+}
+
+priv fn shares_sorted_participant(a: [u64], b: [u64]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { return true }
+        if a[i] < b[j] { i += 1 } else { j += 1 }
+    }
+    false
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r { r = parent[r] }
+    let cur = x
+    while parent[cur] != r {
+        let nxt = parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    r
+}
+
+priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb {
+        if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+    }
 }
 
 priv fn unique_sorted(parts: [u64]) -> Vec<u64> {
@@ -817,11 +984,13 @@ priv fn unique_sorted(parts: [u64]) -> Vec<u64> {
 
 priv fn acc_to_node(acc: NodeAcc, node_id: u64) -> EncounterNode {
     let parts = unique_sorted(acc.participants.view_of())
+    let w = if acc.pos_weight > 0.0 { acc.pos_weight } else { 1.0 }
     EncounterNode {
         node_id,
         round_num: acc.round_num,
         start_tick: acc.start_tick,
         end_tick: acc.end_tick,
+        center: [acc.pos_sum_x / w, acc.pos_sum_y / w, acc.pos_sum_z / w],
         participants: move parts,
         interval_count: acc.interval_count,
         source_intervals: acc.source_intervals.clone(),
@@ -829,9 +998,15 @@ priv fn acc_to_node(acc: NodeAcc, node_id: u64) -> EncounterNode {
     }
 }
 
-priv fn build_exchanges(intervals: [SpottedInterval], gap: i32) -> Vec<EncounterNode> {
-    let order: Vec<u64> = Vec.with_capacity(intervals.len())
-    for i in 0..intervals.len() { order.push(i) }
+priv fn build_exchanges(
+    intervals: [SpottedInterval],
+    gap: i32,
+    max_dist: f32,
+) -> Vec<EncounterNode> {
+    let n = intervals.len()
+    if n == 0 { return [] }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
     order.sort_by { a, b =>
         let ia = intervals[a]
         let ib = intervals[b]
@@ -847,34 +1022,65 @@ priv fn build_exchanges(intervals: [SpottedInterval], gap: i32) -> Vec<Encounter
         else if ia.target_steamid > ib.target_steamid { Ordering.Greater }
         else { a.cmp(b) }
     }
-    let out: Vec<EncounterNode> = []
+
+    let parent: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { parent.push(i) }
+    let use_dist = max_dist > 0.0
+    let max_d2 = max_dist * max_dist
+
+    for a in 0..n {
+        let ia = intervals[order[a]]
+        for b in (a + 1)..n {
+            let ib = intervals[order[b]]
+            if ib.round_num != ia.round_num { break }
+            if ib.enter_tick > ia.exit_tick + gap { break }
+            let connected = shares_interval_participant(ia, ib)
+                || (use_dist && dist2_3d(ia.pos, ib.pos) <= max_d2)
+            if connected {
+                uf_union(mut parent, a, b)
+            }
+        }
+    }
+
     let accs: Vec<NodeAcc> = []
-    for k in 0..order.len() {
+    let root_to_acc: Map<u64, u64> = Map.new()
+    for k in 0..n {
+        let root = uf_find(mut parent, k)
         let idx = order[k]
         let iv = intervals[idx]
-        if !accs.is_empty() {
-            let last = accs.len() - 1
-            if accs[last].round_num == iv.round_num && iv.enter_tick <= accs[last].end_tick + gap {
-                if iv.exit_tick > accs[last].end_tick { accs[last].end_tick = iv.exit_tick }
-                accs[last].participants.push(iv.observer_steamid)
-                accs[last].participants.push(iv.target_steamid)
-                accs[last].interval_count += 1
-                accs[last].source_intervals.push(idx)
-                continue
-            }
+        if root_to_acc.lookup(root) is .Some(ai) {
+            if iv.enter_tick < accs[ai].start_tick { accs[ai].start_tick = iv.enter_tick }
+            if iv.exit_tick > accs[ai].end_tick { accs[ai].end_tick = iv.exit_tick }
+            accs[ai].pos_sum_x += iv.pos[0]
+            accs[ai].pos_sum_y += iv.pos[1]
+            accs[ai].pos_sum_z += iv.pos[2]
+            accs[ai].pos_weight += 1.0
+            accs[ai].participants.push(iv.observer_steamid)
+            accs[ai].participants.push(iv.target_steamid)
+            accs[ai].interval_count += 1
+            accs[ai].source_intervals.push(idx)
+        } else {
+            let ai = accs.len()
+            root_to_acc.insert(root, ai)
+            let parts: Vec<u64> = [iv.observer_steamid, iv.target_steamid]
+            let src: Vec<u64> = [idx]
+            accs.push(NodeAcc {
+                round_num: iv.round_num,
+                start_tick: iv.enter_tick,
+                end_tick: iv.exit_tick,
+                pos_sum_x: iv.pos[0],
+                pos_sum_y: iv.pos[1],
+                pos_sum_z: iv.pos[2],
+                pos_weight: 1.0,
+                participants: move parts,
+                interval_count: 1,
+                source_intervals: move src,
+                child_indices: [],
+            })
         }
-        let parts: Vec<u64> = [iv.observer_steamid, iv.target_steamid]
-        let src: Vec<u64> = [idx]
-        accs.push(NodeAcc {
-            round_num: iv.round_num,
-            start_tick: iv.enter_tick,
-            end_tick: iv.exit_tick,
-            participants: move parts,
-            interval_count: 1,
-            source_intervals: move src,
-            child_indices: [],
-        })
     }
+
+    let out: Vec<EncounterNode> = Vec.with_capacity(accs.len())
     for i in 0..accs.len() {
         let acc = accs[i]
         out.push(acc_to_node(acc, i))
@@ -882,34 +1088,71 @@ priv fn build_exchanges(intervals: [SpottedInterval], gap: i32) -> Vec<Encounter
     out
 }
 
-priv fn build_upper_level(children: [EncounterNode], gap: i32) -> Vec<EncounterNode> {
+priv fn build_upper_level(
+    children: [EncounterNode],
+    gap: i32,
+    max_dist: f32,
+) -> Vec<EncounterNode> {
+    let n = children.len()
+    if n == 0 { return [] }
+    let parent: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { parent.push(i) }
+    let use_dist = max_dist > 0.0
+    let max_d2 = max_dist * max_dist
+
+    for a in 0..n {
+        let ca = children[a]
+        for b in (a + 1)..n {
+            let cb = children[b]
+            if cb.round_num != ca.round_num { break }
+            if cb.start_tick > ca.end_tick + gap { break }
+            let connected = shares_sorted_participant(ca.participants.view_of(), cb.participants.view_of())
+                || (use_dist && dist2_3d(ca.center, cb.center) <= max_d2)
+            if connected {
+                uf_union(mut parent, a, b)
+            }
+        }
+    }
+
     let accs: Vec<NodeAcc> = []
-    for i in 0..children.len() {
-        let n = children[i]
-        if !accs.is_empty() {
-            let last = accs.len() - 1
-            if accs[last].round_num == n.round_num && n.start_tick <= accs[last].end_tick + gap {
-                if n.end_tick > accs[last].end_tick { accs[last].end_tick = n.end_tick }
-                for p in 0..n.participants.len() { accs[last].participants.push(n.participants[p]) }
-                accs[last].interval_count += n.interval_count
-                accs[last].child_indices.push(n.node_id)
-                continue
-            }
+    let root_to_acc: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let root = uf_find(mut parent, i)
+        let ch = children[i]
+        let w = if ch.interval_count > 0 { ch.interval_count.to_f32() } else { 1.0 }
+        if root_to_acc.lookup(root) is .Some(ai) {
+            if ch.start_tick < accs[ai].start_tick { accs[ai].start_tick = ch.start_tick }
+            if ch.end_tick > accs[ai].end_tick { accs[ai].end_tick = ch.end_tick }
+            accs[ai].pos_sum_x += ch.center[0] * w
+            accs[ai].pos_sum_y += ch.center[1] * w
+            accs[ai].pos_sum_z += ch.center[2] * w
+            accs[ai].pos_weight += w
+            for p in 0..ch.participants.len() { accs[ai].participants.push(ch.participants[p]) }
+            accs[ai].interval_count += ch.interval_count
+            accs[ai].child_indices.push(ch.node_id)
+        } else {
+            let ai = accs.len()
+            root_to_acc.insert(root, ai)
+            let parts: Vec<u64> = []
+            for p in 0..ch.participants.len() { parts.push(ch.participants[p]) }
+            let kids: Vec<u64> = [ch.node_id]
+            accs.push(NodeAcc {
+                round_num: ch.round_num,
+                start_tick: ch.start_tick,
+                end_tick: ch.end_tick,
+                pos_sum_x: ch.center[0] * w,
+                pos_sum_y: ch.center[1] * w,
+                pos_sum_z: ch.center[2] * w,
+                pos_weight: w,
+                participants: move parts,
+                interval_count: ch.interval_count,
+                source_intervals: [],
+                child_indices: move kids,
+            })
         }
-        let parts: Vec<u64> = []
-        for p in 0..n.participants.len() { parts.push(n.participants[p]) }
-        let ch: Vec<u64> = [n.node_id]
-        accs.push(NodeAcc {
-            round_num: n.round_num,
-            start_tick: n.start_tick,
-            end_tick: n.end_tick,
-            participants: move parts,
-            interval_count: n.interval_count,
-            source_intervals: [],
-            child_indices: move ch,
-        })
     }
-    let out: Vec<EncounterNode> = []
+
+    let out: Vec<EncounterNode> = Vec.with_capacity(accs.len())
     for i in 0..accs.len() {
         let acc = accs[i]
         out.push(acc_to_node(acc, i))
@@ -917,14 +1160,15 @@ priv fn build_upper_level(children: [EncounterNode], gap: i32) -> Vec<EncounterN
     out
 }
 
-/// Build the `exchange -> skirmish -> episode` hierarchy from visibility intervals.
+/// Build the `exchange -> skirmish -> episode` hierarchy from visibility intervals,
+/// clustering by temporal gap AND (participant connectivity OR spatial proximity).
 pub fn build_encounter_hierarchy(
     intervals: [SpottedInterval],
     opts: EncounterHierarchyOptions,
 ) -> EncounterHierarchy {
-    let exchanges = build_exchanges(intervals, opts.exchange_gap_ticks)
-    let skirmishes = build_upper_level(exchanges.view_of(), opts.skirmish_gap_ticks)
-    let episodes = build_upper_level(skirmishes.view_of(), opts.episode_gap_ticks)
+    let exchanges = build_exchanges(intervals, opts.exchange_gap_ticks, opts.encounter_max_dist)
+    let skirmishes = build_upper_level(exchanges.view_of(), opts.skirmish_gap_ticks, opts.encounter_max_dist)
+    let episodes = build_upper_level(skirmishes.view_of(), opts.episode_gap_ticks, opts.encounter_max_dist)
     EncounterHierarchy {
         exchanges: move exchanges,
         skirmishes: move skirmishes,
@@ -961,10 +1205,10 @@ priv fn assemble_ledger(per_round: Vec<Vec<RoundInterval>>, opts: SpotOptions) -
     }
 }
 
-/// Serial visibility-interval builder (no task service required).
-pub fn build_spotted_intervals_serial(
+priv fn build_spotted_intervals_serial_impl(
     m: bloodhound.datasets.MatchData,
     mesh: bloodhound.geometry.VisibilityMesh,
+    scene_opt: Option<view bloodhound.dynamic_scene.VisibilityScene>,
     opts: SpotOptions,
 ) -> SpottedLedger {
     let rounds_v = m.rounds.view_of()
@@ -977,17 +1221,16 @@ pub fn build_spotted_intervals_serial(
     let per_round: Vec<Vec<RoundInterval>> = Vec.with_capacity(rounds_v.len())
     for ri in 0..rounds_v.len() {
         per_round.push(analyze_round_spotted(
-            rounds_v[ri], m.tickrate, snap_v, damages_v, smokes_v, mesh, opts,
+            rounds_v[ri], m.tickrate, snap_v, damages_v, smokes_v, mesh, scene_opt, opts,
         ))
     }
     assemble_ledger(per_round, opts)
 }
 
-/// Parallel per-round visibility-interval builder.
-/// Deterministic: single-worker and multi-worker produce identical ledgers.
-pub fn build_spotted_intervals(
+priv fn build_spotted_intervals_par_impl(
     m: bloodhound.datasets.MatchData,
     mesh: bloodhound.geometry.VisibilityMesh,
+    scene_opt: Option<view bloodhound.dynamic_scene.VisibilityScene>,
     opts: SpotOptions,
 ) -> SpottedLedger needs { std.tasks.Tasks } {
     let rounds_v = m.rounds.view_of()
@@ -1002,8 +1245,50 @@ pub fn build_spotted_intervals(
     for ri in 0..rounds_v.len() { round_idxs.push(ri) }
     let per_round = std.tasks.par_map_dynamic(round_idxs.view_of(), 1, { ri =>
         analyze_round_spotted(
-            rounds_v[ri], tickrate, snap_v, damages_v, smokes_v, mesh, opts,
+            rounds_v[ri], tickrate, snap_v, damages_v, smokes_v, mesh, scene_opt, opts,
         )
     })
     assemble_ledger(per_round, opts)
+}
+
+/// Serial visibility-interval builder (no task service required).
+pub fn build_spotted_intervals_serial(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: SpotOptions,
+) -> SpottedLedger {
+    build_spotted_intervals_serial_impl(m, mesh, .None, opts)
+}
+
+/// Parallel per-round visibility-interval builder.
+/// Deterministic: single-worker and multi-worker produce identical ledgers.
+pub fn build_spotted_intervals(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: SpotOptions,
+) -> SpottedLedger needs { std.tasks.Tasks } {
+    build_spotted_intervals_par_impl(m, mesh, .None, opts)
+}
+
+/// Serial visibility-interval builder over a dynamic `VisibilityScene`
+/// (dynamic OBB doors/breakables + 32^3 voxel smoke DDA over the static mesh).
+pub fn build_spotted_intervals_scene_serial(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    opts: SpotOptions,
+) -> SpottedLedger {
+    build_spotted_intervals_serial_impl(m, mesh, .Some(scene), opts)
+}
+
+/// Parallel per-round visibility-interval builder over a dynamic `VisibilityScene`
+/// (dynamic OBB doors/breakables + 32^3 voxel smoke DDA over the static mesh).
+/// Deterministic: single-worker and multi-worker produce identical ledgers.
+pub fn build_spotted_intervals_scene(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    opts: SpotOptions,
+) -> SpottedLedger needs { std.tasks.Tasks } {
+    build_spotted_intervals_par_impl(m, mesh, .Some(scene), opts)
 }

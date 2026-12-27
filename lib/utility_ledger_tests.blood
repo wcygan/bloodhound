@@ -312,7 +312,10 @@ test "utility ledger: HE, fire, followup kills, and fallback joins" {
     m.damages.push(make_dmg(400, 2002, "terrorist", 1001, "counter-terrorist", "molotov", 99))
 
     m.kills.push(make_kill(160, 1003, "counter-terrorist", 3003, "terrorist", false, .None))
+    // Unaffected CT 1003 killed at 180 should NOT count when require_affected_victim = true;
+    // affected CT 1001 killed at 190 SHOULD count for the molotov.
     m.kills.push(make_kill(180, 3003, "terrorist", 1003, "counter-terrorist", false, .None))
+    m.kills.push(make_kill(190, 3003, "terrorist", 1001, "counter-terrorist", false, .None))
     m.kills.push(make_kill(170, 1004, "counter-terrorist", 1005, "counter-terrorist", false, .None))
     m.kills.push(make_kill(500, 1006, "counter-terrorist", 3006, "terrorist", false, .None))
 
@@ -333,6 +336,14 @@ test "utility ledger: HE, fire, followup kills, and fallback joins" {
     assert fire.fire_self_dmg == 4
     assert fire.he_enemy_dmg == 0
     assert fire.followup_kills_within_window == 1
+
+    // Disabling require_affected_victim includes the unaffected victim kill too.
+    let loose_opts = bloodhound.utility_ledger.UtilityLedgerOptions {
+        require_affected_victim: false,
+        ..opts
+    }
+    let loose_led = bloodhound.utility_ledger.build_utility_effect_ledger(m, loose_opts)
+    assert loose_led.throws[1].followup_kills_within_window == 2
 
     // Fallback from blinds + damage when no GrenadeThrow/Grenade exists.
     let m2 = bloodhound.datasets.MatchData.empty()
@@ -378,7 +389,7 @@ test "utility ledger: HE, fire, followup kills, and fallback joins" {
     assert led3.throws[0].enemy_blinds == 1
 }
 
-test "utility ledger: pairwise 10x10 matrix and roster cap" {
+test "utility ledger: dynamic n x n pairwise matrix without 10-player cap" {
     let m = bloodhound.datasets.MatchData.empty()
     for i in 0..12 {
         m.players.push(bloodhound.datasets.Player {
@@ -395,16 +406,20 @@ test "utility ledger: pairwise 10x10 matrix and roster cap" {
     m.damages.push(make_dmg(120, 1000, "counter-terrorist", 1001, "terrorist", "ak47", 20))
 
     let matrix = bloodhound.utility_ledger.build_pairwise_matrix(m)
-    assert matrix.players.len() == 10
+    assert matrix.dim == 12
+    assert matrix.players.len() == 12
+    assert matrix.flash_blind_seconds.len() == 144
     assert matrix.player_slot(1000) == .Some(0)
     assert matrix.player_slot(1001) == .Some(1)
-    assert matrix.player_slot(1010).is_none()
-    assert matrix.player_slot(1011).is_none()
-    let idx = 0u64 * 10 + 1
+    assert matrix.player_slot(1010) == .Some(10)
+    assert matrix.player_slot(1011) == .Some(11)
+    let idx = 0u64 * matrix.dim + 1
     assert approx_eq(matrix.flash_blind_seconds[idx], 1.2, 1e-4)
     assert matrix.flash_assists[idx] == 1
     assert matrix.duel_kills[idx] == 1
     assert matrix.damage_dealt[idx] == 60
+    let sub_idx = 10u64 * matrix.dim + 11
+    assert matrix.duel_kills[sub_idx] == 1
 }
 
 test "utility ledger: area denial dwell, crossings, and nav detour" {
@@ -649,4 +664,175 @@ test "utility ledger: sequences, spatial role distributions, and aggregate" {
     assert agg.pairwise.players.len() == 1
     assert agg.site_timing.anchors.is_empty()
     assert agg.spatial_roles.features.is_empty()
+}
+
+test "utility ledger: elapsed-tick dwell seconds are invariant across 64Hz, 16Hz, and 1Hz" {
+    let nav = grid_nav()
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions {
+        smoke_radius: 40.0,
+        ..bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    }
+    let steps: [i32; 3] = [1, 4, 64]
+    let dwell_secs: Vec<f32> = []
+    for si in 0..3 {
+        let step = steps[si]
+        let m = bloodhound.datasets.MatchData.empty()
+        m.rounds.push(make_round(1, 100, 500))
+        // Smoke active for exactly 256 ticks (4.0 seconds at 64 Hz): [100, 355].
+        m.grenade_throws.push(make_throw(
+            1, 1, 1001, "counter-terrorist", "smoke", 90, .Some(100), .Some(355),
+            150.0, 50.0, 0.0,
+        ))
+        let t: i32 = 100
+        while t <= 355 {
+            push_snap(mut m.snapshots, t, 1001, 3, 50.0, 50.0, 0.0)
+            push_snap(mut m.snapshots, t, 2002, 2, 150.0, 50.0, 0.0)
+            t += step
+        }
+        let eps = bloodhound.utility_ledger.build_area_denial_episodes(m, nav, opts)
+        assert eps.len() == 1
+        assert eps[0].enemy_dwell_ticks == 256
+        dwell_secs.push(eps[0].enemy_dwell_seconds)
+    }
+    assert approx_eq(dwell_secs[0], 4.0, 1e-4)
+    assert approx_eq(dwell_secs[1], dwell_secs[0], 1e-4)
+    assert approx_eq(dwell_secs[2], dwell_secs[0], 1e-4)
+}
+
+test "utility ledger: per-cell molotov uses fire_cell_radius = 45.0 instead of monolithic 150" {
+    let nav = grid_nav()
+    let opts = bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    assert approx_eq(opts.fire_cell_radius, 45.0, 1e-4)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 300))
+    let molly = make_throw(
+        1, 1, 1001, "counter-terrorist", "molotov", 90, .Some(100), .Some(110),
+        150.0, 50.0, 0.0,
+    )
+    // Two disjoint fire cells on area 1 (50,50) and area 3 (250,50), leaving area 2 (150,50) dry.
+    molly.fire_cells.push([50.0, 50.0, 0.0])
+    molly.fire_cells.push([250.0, 50.0, 0.0])
+    m.grenade_throws.push(move molly)
+
+    for tick_u in 100..=104 {
+        let tick = tick_u.to_i32()
+        // Enemy 2002 stands at landing center (150,50) which is >45 units from both fire cells.
+        push_snap(mut m.snapshots, tick, 2002, 2, 150.0, 50.0, 0.0)
+        // Enemy 2003 stands inside cell 0 at (55,50).
+        push_snap(mut m.snapshots, tick, 2003, 2, 55.0, 50.0, 0.0)
+    }
+
+    let eps = bloodhound.utility_ledger.build_area_denial_episodes(m, nav, opts)
+    assert eps.len() == 1
+    let ep = eps[0]
+    assert approx_eq(ep.radius, 45.0, 1e-4)
+    assert ep.covered_areas.contains(1)
+    assert !ep.covered_areas.contains(2)
+    assert ep.covered_areas.contains(3)
+    // Only enemy 2003 (5 ticks) accumulates fire dwell, not enemy 2002 in dry area 2.
+    assert ep.enemy_dwell_ticks == 5
+}
+
+test "utility ledger: site-anchor fallback via MapSpace, round_triggers, and safe callout filtering" {
+    let nav = line5_nav()
+    // 1. Trigger fallback ignores non-site callouts ending in 'a' like "Banana".
+    let m = bloodhound.datasets.MatchData.empty()
+    m.place_names.push("Banana")
+    m.place_names.push("BombsiteA")
+    m.place_names.push("BombsiteB")
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 110, round_num: 1, kind: "place_change", cue_kind: "",
+        steamid: .Some(1001), name: .None, side: .Some("terrorist"),
+        x: -150.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0,
+        nearest_enemy_dist: 0.0, enemy_heard_count: 0,
+    })
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 120, round_num: 1, kind: "place_change", cue_kind: "",
+        steamid: .Some(1001), name: .None, side: .Some("terrorist"),
+        x: 250.0, y: 0.0, z: 0.0, from_place_idx: 0, place_idx: 1,
+        nearest_enemy_dist: 0.0, enemy_heard_count: 0,
+    })
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 130, round_num: 1, kind: "place_change", cue_kind: "",
+        steamid: .Some(1002), name: .None, side: .Some("terrorist"),
+        x: 50.0, y: 0.0, z: 0.0, from_place_idx: 0, place_idx: 2,
+        nearest_enemy_dist: 0.0, enemy_heard_count: 0,
+    })
+    let anchors = bloodhound.utility_ledger.site_anchors_from_match(m, nav)
+    assert anchors.len() == 2
+    assert anchors[0].site == "A" && approx_eq(anchors[0].pos[0], 250.0, 1e-3) && anchors[0].area_id == .Some(5)
+    assert anchors[1].site == "B" && approx_eq(anchors[1].pos[0], 50.0, 1e-3) && anchors[1].area_id == .Some(3)
+
+    // 2. Explicit MapSpace fallback when match has zero bomb plants and zero triggers.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    let .Some(ms) = bloodhound.map_space.MapSpace.for_map("de_mirage") else { assert false; return }
+    let ms_anchors = bloodhound.utility_ledger.site_anchors_with_fallback(m2, .None, .Some(ms))
+    assert ms_anchors.len() == 2
+    assert ms_anchors[0].site == "A"
+    assert ms_anchors[1].site == "B"
+
+    // 3. Automatic MapSpace fallback via m.map_name when no explicit MapSpace is passed.
+    let m3 = bloodhound.datasets.MatchData.empty()
+    m3.map_name = "de_mirage"
+    let auto_anchors = bloodhound.utility_ledger.site_anchors_from_match(m3, nav)
+    assert auto_anchors.len() == 2
+    assert auto_anchors[0].site == "A"
+    assert auto_anchors[1].site == "B"
+}
+
+test "utility ledger: spatial flash occlusion, configurable view lag, and followup_max_dist" {
+    let raw = bloodhound.geometry.Mesh.empty()
+    // Solid vertical wall at x = 50 between victim (0,0,64) and flash (100,0,55).
+    raw.vertices.push([50.0, -100.0, -10.0])
+    raw.vertices.push([50.0, 100.0, -10.0])
+    raw.vertices.push([50.0, 100.0, 150.0])
+    raw.vertices.push([50.0, -100.0, 150.0])
+    raw.triangles.push([0, 1, 2])
+    raw.triangles.push([0, 2, 3])
+    let mesh = bloodhound.geometry.VisibilityMesh.build(raw)
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 400))
+    m.grenade_throws.push(make_throw(
+        1, 1, 1001, "counter-terrorist", "flashbang", 100, .Some(120), .Some(122),
+        100.0, 0.0, 55.0,
+    ))
+    // Victim 2002 snapshot at tick 120 (0 lag, facing flash through wall).
+    push_snap_pose(mut m.snapshots, 120, 2002, 2, 0.0, 0.0, 0.0, 0.0, 0.0)
+    // Victim 2003 snapshot at tick 100 (20-tick lag > default 16).
+    push_snap_pose(mut m.snapshots, 100, 2003, 2, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    m.blinds.push(make_blind(120, 1001, "counter-terrorist", 2002, "terrorist", 2.0))
+    m.blinds.push(make_blind(120, 1001, "counter-terrorist", 2003, "terrorist", 1.5))
+
+    // Near kill (victim 2002 at dist 100 <= 600) vs far kill (victim 2003 at dist 1200 > 600).
+    let k_near = make_kill(140, 1002, "counter-terrorist", 2002, "terrorist", false, .None)
+    k_near.victim_x = .Some(100.0); k_near.victim_y = .Some(100.0); k_near.victim_z = .Some(55.0)
+    let k_far = make_kill(150, 1002, "counter-terrorist", 2003, "terrorist", false, .None)
+    k_far.victim_x = .Some(1300.0); k_far.victim_y = .Some(0.0); k_far.victim_z = .Some(55.0)
+    m.kills.push(move k_near)
+    m.kills.push(move k_far)
+
+    let def_opts = bloodhound.utility_ledger.UtilityLedgerOptions.default()
+    let non_spatial = bloodhound.utility_ledger.build_utility_effect_ledger(m, def_opts)
+    assert non_spatial.throws[0].followup_kills_within_window == 1
+    // Victim 2002 facing without mesh check; victim 2003 exceeds 16-tick lag window.
+    assert non_spatial.throws[0].flash_details[0].has_view_sample
+    assert non_spatial.throws[0].flash_details[0].is_facing_flashbang
+    assert !non_spatial.throws[0].flash_details[1].has_view_sample
+
+    // Spatial mesh rejects facing through the wall.
+    let spatial = bloodhound.utility_ledger.build_utility_effect_ledger_spatial(m, mesh, def_opts)
+    assert spatial.throws[0].flash_details[0].has_view_sample
+    assert !spatial.throws[0].flash_details[0].is_facing_flashbang
+
+    // Increasing view_sample_max_lag_ticks to 24 recovers victim 2003's view sample.
+    let wide_lag = bloodhound.utility_ledger.UtilityLedgerOptions {
+        view_sample_max_lag_ticks: 24,
+        ..def_opts
+    }
+    let led_wide = bloodhound.utility_ledger.build_utility_effect_ledger(m, wide_lag)
+    assert led_wide.throws[0].flash_details[1].has_view_sample
+    assert led_wide.throws[0].flash_details[1].is_facing_flashbang
 }
