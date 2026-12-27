@@ -23,17 +23,63 @@ extern "C" {
 #endif
 
 extern uint32_t bh_abi_version(void);
+extern uint64_t bh_all_pairs_build(uint64_t nav_h);
+extern uint8_t *bh_all_pairs_distances(uint64_t apd_h, uint64_t nav_h, const uint32_t *pairs_u32_ptr, size_t pairs_u32_len, uint64_t *out_len, int32_t *out_status);
+extern uint8_t bh_all_pairs_free(uint64_t handle);
+extern uint8_t *bh_all_pairs_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_alt_build(uint64_t nav_h);
+extern uint8_t bh_alt_free(uint64_t handle);
+extern uint8_t *bh_alt_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_arrow_dataset_stream(const uint8_t *path_ptr, size_t path_len, const uint8_t *dataset_name_ptr, size_t dataset_name_len, int32_t tick_step, uint32_t workers, uint8_t with_inventory, int32_t *out_status);
+extern uint64_t bh_arrow_dataset_stream_bytes(const uint8_t *data_ptr, size_t data_len, const uint8_t *dataset_name_ptr, size_t dataset_name_len, int32_t tick_step, uint32_t workers, uint8_t with_inventory, int32_t *out_status);
+extern uint8_t bh_arrow_stream_free(uint64_t ptr);
 extern uint8_t *bh_batch_parse_ipc(const uint8_t *paths_nl_ptr, size_t paths_nl_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_batch_parse_ipc_cached(uint64_t cache_h, const uint8_t *paths_nl_ptr, size_t paths_nl_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_cache_view_arrow_stream(uint64_t handle, const uint8_t *dataset_name_ptr, size_t dataset_name_len, uint8_t with_inventory, int32_t *out_status);
+extern uint8_t *bh_cache_view_decode_ipc(uint64_t handle, uint32_t ds_flags, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t bh_cache_view_free(uint64_t handle);
+extern uint8_t *bh_cache_view_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_cache_view_open(const uint8_t *path_ptr, size_t path_len);
+extern uint8_t *bh_cache_view_snapshot_json(uint64_t handle, uint64_t index, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_cache_view_sum_positions_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_engagements_ipc(const uint8_t *path_ptr, size_t path_len, uint64_t nav_h, uint64_t mesh_h, uint64_t pvs_h, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_extract_clips_json(const uint8_t *path_ptr, size_t path_len, const uint8_t *specs_json_ptr, size_t specs_json_len, int32_t tick_step, uint64_t *out_len, int32_t *out_status);
 extern void bh_free_buffer(uint8_t *ptr, size_t len);
 extern uint64_t bh_last_error(uint8_t *out_ptr, size_t out_len);
+extern uint8_t *bh_map_control_handle_json(uint64_t nav_h, uint64_t mesh_h, uint64_t pvs_h, uint64_t apd_h, uint32_t mode, const uint8_t *observers_json_ptr, size_t observers_json_len, const uint8_t *occluders_json_ptr, size_t occluders_json_len, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_map_control_json(const uint8_t *nav_path_ptr, size_t nav_path_len, const uint8_t *mesh_path_ptr, size_t mesh_path_len, uint32_t mode, const uint8_t *observers_json_ptr, size_t observers_json_len, const uint8_t *occluders_json_ptr, size_t occluders_json_len, uint64_t *out_len, int32_t *out_status);
+extern uint8_t bh_mesh_free(uint64_t handle);
+extern uint8_t *bh_mesh_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_mesh_handle_occluded_batch(uint64_t mesh_h, const float *segments_xyz_ptr, size_t segments_xyz_len, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_mesh_occluded_batch(const uint8_t *mesh_path_ptr, size_t mesh_path_len, const float *segments_xyz_ptr, size_t segments_xyz_len, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_mesh_open(const uint8_t *path_ptr, size_t path_len);
+extern uint64_t bh_mesh_open_cache(const uint8_t *path_ptr, size_t path_len);
+extern uint8_t bh_mesh_save_cache(uint64_t handle, const uint8_t *path_ptr, size_t path_len);
 extern uint8_t *bh_nav_find_areas(const uint8_t *nav_path_ptr, size_t nav_path_len, const float *coords_xyz_ptr, size_t coords_xyz_len, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_nav_find_path(const uint8_t *nav_path_ptr, size_t nav_path_len, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
+extern uint8_t bh_nav_free(uint64_t handle);
+extern uint8_t *bh_nav_handle_find_areas(uint64_t nav_h, const float *coords_xyz_ptr, size_t coords_xyz_len, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_nav_handle_find_path(uint64_t nav_h, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_nav_handle_find_path_alt(uint64_t nav_h, uint64_t alt_h, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_nav_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_nav_info_json(const uint8_t *nav_path_ptr, size_t nav_path_len, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_nav_open(const uint8_t *path_ptr, size_t path_len);
+extern uint64_t bh_nav_open_cache(const uint8_t *path_ptr, size_t path_len);
+extern uint8_t bh_nav_save_cache(uint64_t handle, const uint8_t *path_ptr, size_t path_len);
 extern uint8_t *bh_parse_info_json(const uint8_t *path_ptr, size_t path_len, uint8_t include_convars, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_parse_match_ipc(const uint8_t *path_ptr, size_t path_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_parse_match_ipc_bytes(const uint8_t *data_ptr, size_t data_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_pvs_build(uint64_t nav_h, uint64_t mesh_h);
+extern uint8_t bh_pvs_free(uint64_t handle);
+extern uint8_t *bh_pvs_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint64_t bh_pvs_open_cache(const uint8_t *path_ptr, size_t path_len);
+extern uint8_t bh_pvs_save_cache(uint64_t handle, const uint8_t *path_ptr, size_t path_len);
+extern uint8_t *bh_read_events_json(const uint8_t *path_ptr, size_t path_len, const uint8_t *filter_csv_ptr, size_t filter_csv_len, uint64_t *out_len, int32_t *out_status);
+extern uint8_t bh_schema_cache_clear(uint64_t handle);
+extern uint8_t bh_schema_cache_free(uint64_t handle);
+extern uint64_t bh_schema_cache_len(uint64_t handle);
+extern uint64_t bh_schema_cache_new(void);
+extern uint8_t *bh_spatial_eval_ipc(const uint8_t *path_ptr, size_t path_len, uint64_t nav_h, uint64_t mesh_h, uint64_t pvs_h, uint64_t apd_h, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

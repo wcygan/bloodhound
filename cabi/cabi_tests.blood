@@ -1,0 +1,317 @@
+namespace cabi
+
+priv fn make_test_wall(x0: f32) -> bloodhound.geometry.Mesh {
+    let verts: Vec<[f32; 3]> = [
+        [x0, -100.0, -100.0],
+        [x0, 100.0, -100.0],
+        [x0, 100.0, 100.0],
+        [x0, -100.0, 100.0],
+    ]
+    let tris: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    bloodhound.geometry.Mesh { vertices: move verts, triangles: move tris }
+}
+
+priv fn make_test_area(id: u32, x: f32, y: f32, z: f32, conns: [u32]) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x, y, z],
+        [x + 50.0, y, z],
+        [x + 50.0, y + 50.0, z],
+        [x, y + 50.0, z],
+    ]
+    let cv: Vec<u32> = []
+    for i in 0..conns.len() { cv.push(conns[i]) }
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, move cv, [], [])
+}
+
+priv fn make_test_nav() -> bloodhound.nav.Nav {
+    let c1: [u32; 1] = [2]
+    let c2: [u32; 2] = [1, 3]
+    let c3: [u32; 1] = [2]
+    let areas: Vec<bloodhound.nav.NavArea> = [
+        make_test_area(1, 0.0, 0.0, 0.0, c1),
+        make_test_area(2, 100.0, 0.0, 0.0, c2),
+        make_test_area(3, 200.0, 0.0, 0.0, c3),
+    ]
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+test "abi version and dataset flag alignment have zero collisions" {
+    assert BH_ABI_VERSION == 2u32
+    assert BH_DS_SNAP_INVENTORY == bloodhound.datasets.DS_SNAP_INVENTORY
+    assert BH_DS_SHOT_CONTEXT == bloodhound.datasets.DS_SHOT_CONTEXT
+    assert BH_DS_SUBTICK == bloodhound.datasets.DS_SUBTICK
+    assert BH_DS_GRENADE_THROWS == bloodhound.datasets.DS_GRENADE_THROWS
+    assert BH_DS_ROUND_TRIGGERS == bloodhound.datasets.DS_ROUND_TRIGGERS
+    assert BH_DS_PLAYER_STATS == (1u32 << 31)
+    assert (BH_DS_PLAYER_STATS & BH_DS_SHOT_CONTEXT) == 0
+    assert (BH_DS_PLAYER_STATS & BH_DS_PARSE_BITS) == 0
+    assert (BH_DS_MECHANICS & BH_DS_PARSE_BITS) == 0
+    assert (BH_DS_ENGAGEMENTS & BH_DS_PARSE_BITS) == 0
+    assert (BH_DS_SPATIAL_EVAL & BH_DS_PARSE_BITS) == 0
+
+    let mech_mask = build_parse_mask(BH_DS_MECHANICS)
+    assert mech_mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
+    let stats_mask = build_parse_mask(BH_DS_PLAYER_STATS)
+    assert stats_mask.has(bloodhound.datasets.DS_KILLS)
+    assert !stats_mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
+
+    let ds_core = datasets_from_flags(bloodhound.datasets.DS_ALL, true)
+    assert ds_core.len() == 15
+
+    let extras = extras_from_flags(BH_DS_SHOT_CONTEXT | BH_DS_GRENADE_THROWS | BH_DS_ROUND_TRIGGERS | BH_DS_MECHANICS)
+    assert extras.len() == 4
+    let names = table_names(ds_core.view_of(), extras.view_of())
+    assert names.len() == 19
+    assert names[15] == "shot_contexts"
+    assert names[16] == "grenade_throws"
+    assert names[17] == "round_triggers"
+    assert names[18] == "mechanics"
+
+    assert parse_mask_for_table_name("shot_contexts", false).is_some()
+    assert parse_mask_for_table_name("grenade_throws", false).is_some()
+    assert parse_mask_for_table_name("round_triggers", false).is_some()
+    assert parse_mask_for_table_name("mechanics", false).is_some()
+    assert parse_mask_for_table_name("unknown_table", false).is_none()
+}
+
+test "spatial handles and query helpers work end-to-end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cabi-spatial")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let nav_path = tmp.join("test.blnav")?
+        let mesh_path = tmp.join("test.blmesh")?
+        let pvs_path = tmp.join("test.blpvs")?
+
+        let nav = make_test_nav()
+        bloodhound.nav.Nav.save_cache(nav, nav_path)?
+        let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall(75.0))
+        bloodhound.geometry.VisibilityMesh.save_cache(vis, mesh_path)?
+
+        let nav_h = match open_nav_handle(nav_path, false) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+        assert nav_h != 0u64
+
+        let mesh_h = match open_mesh_handle(mesh_path, false) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+        assert mesh_h != 0u64
+
+        let pts: [f32; 6] = [25.0, 25.0, 0.0, 225.0, 25.0, 0.0]
+        let areas_res = std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav =>
+            nav_areas_bytes(n, pts)
+        })
+        assert areas_res is .Some(ab) && ab.len() == 8
+
+        let path_res = std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav =>
+            pack_u32_path(n.find_path(1u32, 3u32, weight_from_mode(1u32)))
+        })
+        assert path_res is .Some(pb) && pb.len() == 12
+
+        let alt = match std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav => bloodhound.nav.NavAlt.build(n) }) {
+            .Some(a) => move a
+            .None => bloodhound.nav.NavAlt.build(make_test_nav())
+        }
+        let alt_h = match std.hot.try_box_new_shared(move alt) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+        assert alt_h != 0u64
+
+        let apd = match std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav => bloodhound.nav.AllPairsDist.build(n) }) {
+            .Some(a) => move a
+            .None => bloodhound.nav.AllPairsDist.build(make_test_nav())
+        }
+        let apd_h = match std.hot.try_box_new_shared(move apd) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+        assert apd_h != 0u64
+
+        let pairs: [u32; 4] = [1u32, 3u32, 2u32, 2u32]
+        let dist_res = std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav =>
+            std.hot.try_with_box(apd_h, { a: bloodhound.nav.AllPairsDist =>
+                all_pairs_query_bytes(n, a, pairs)
+            })
+        })
+        match dist_res {
+            .Some(.Some(db)) => assert db.len() == 16
+            _ => assert false
+        }
+
+        let segs: [f32; 12] = [25.0, 25.0, 0.0, 125.0, 25.0, 0.0, 125.0, 25.0, 0.0, 225.0, 25.0, 0.0]
+        let occ_res = std.hot.try_with_box(mesh_h, { m: bloodhound.geometry.VisibilityMesh =>
+            mesh_occ_bytes(m, segs)
+        })
+        assert occ_res is .Some(ob) && ob.len() == 2 && ob[0] == 1u8 && ob[1] == 0u8
+
+        let pvs_opt = std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav =>
+            std.hot.try_with_box(mesh_h, { m: bloodhound.geometry.VisibilityMesh =>
+                bloodhound.map_control.MapControlPvs.build(n, m, bloodhound.map_control.Params.default())
+            })
+        })
+        match move pvs_opt {
+            .Some(.Some(pvs_val)) => {
+                bloodhound.map_control.MapControlPvs.save_cache(pvs_val, pvs_path)?
+                let pvs_reloaded = bloodhound.map_control.MapControlPvs.load_cache(pvs_path)?
+                let pvs_h = match std.hot.try_box_new_shared(move pvs_reloaded) {
+                    .Ok(h) => h
+                    .Err(_) => 0u64
+                }
+                assert pvs_h != 0u64
+
+                let obs_raw = std.bytes.of_str("[{\"x\":25.0,\"y\":25.0,\"z\":0.0,\"team\":\"ct\"}]")
+                let obs = parse_observers_json(obs_raw.view_of())?
+                let occ = parse_occluders_json([])?
+                let mc_opt = std.hot.try_with_box(nav_h, { n: bloodhound.nav.Nav =>
+                    std.hot.try_with_box(mesh_h, { m: bloodhound.geometry.VisibilityMesh =>
+                        std.hot.try_with_box(pvs_h, { pv: bloodhound.map_control.MapControlPvs =>
+                            map_control_pvs_mode(n, m, pv, obs.view_of(), occ.view_of(), 0u32)
+                        })
+                    })
+                })
+                match mc_opt {
+                    .Some(.Some(.Some(mc))) => assert mc.areas.len() == 3
+                    _ => assert false
+                }
+                assert std.hot.try_box_drop<bloodhound.map_control.MapControlPvs>(pvs_h)
+                assert !std.hot.try_box_drop<bloodhound.map_control.MapControlPvs>(pvs_h)
+            }
+            _ => assert false
+        }
+
+        assert std.hot.try_box_drop<bloodhound.nav.AllPairsDist>(apd_h)
+        assert std.hot.try_box_drop<bloodhound.nav.NavAlt>(alt_h)
+        assert std.hot.try_box_drop<bloodhound.geometry.VisibilityMesh>(mesh_h)
+        assert std.hot.try_box_drop<bloodhound.nav.Nav>(nav_h)
+        assert !std.hot.try_box_drop<bloodhound.nav.Nav>(nav_h)
+    }
+}
+
+test "cache view helpers, clip/filter parsers, and arrow stream builder" {
+    provide { std.sys.Host, BhArrow, BhErr } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-cabi-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bhc_path = tmp.join("match.bhc")?
+
+        let m = bloodhound.datasets.MatchData.empty()
+        m.map_name = "de_mirage"
+        m.tickrate = 64.0
+        m.rounds.push(bloodhound.datasets.Round {
+            round_num: 1,
+            start_tick: .Some(100),
+            freeze_end_tick: .Some(200),
+            end_tick: 1200,
+            official_end_tick: .Some(1264),
+            winner: 3,
+            winner_side: "ct",
+            reason: 7,
+            reason_name: "ct_win",
+            is_knife_round: false,
+        })
+        m.players.push(bloodhound.datasets.Player {
+            steamid: .Some(76561198000000001u64),
+            name: .Some("alpha"),
+            side: .Some("ct"),
+            team_clan_name: .Some("TeamA"),
+        })
+        m.snapshots.push(bloodhound.datasets.PlayerTick {
+            tick: 256,
+            steamid: 76561198000000001u64,
+            has_steamid: true,
+            side: 3,
+            has_pos: true,
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+            has_vel: true,
+            vx: 1.0,
+            vy: 2.0,
+            vz: 0.0,
+            velocity: 2.236,
+            pitch: 0.0,
+            yaw: 90.0,
+            health: 100,
+            armor: 100,
+            equipment_value: 4700,
+            equipment_value_round_start: 4700,
+            money: 1200,
+            active_weapon: 1,
+            primary_weapon: 1,
+            secondary_weapon: 2,
+            he_grenades: 1,
+            flashbangs: 2,
+            smoke_grenades: 1,
+            fire_grenades: 0,
+            decoy_grenades: 0,
+            status_bits: 0,
+            flash_duration: 0.0,
+            name_idx: 0,
+            inventory_mask: 0,
+        })
+        bloodhound.cache.save_file(bhc_path, m)?
+
+        let view = bloodhound.cache.CacheView.open(bhc_path)?
+        defer bloodhound.cache.CacheView.close(move view)?
+
+        let info_b = cache_view_info_json(view)
+        let info_s = info_b.to_str()?
+        assert info_s.contains("\"map_name\":\"de_mirage\"")
+        assert info_s.contains("\"rounds\":1")
+
+        let snap_b = match cache_snapshot_json(view, 0u64) {
+            .Ok(b) => move b
+            .Err(_) => std.bytes.Bytes.new()
+        }
+        assert snap_b.to_str()?.contains("\"tick\":256")
+
+        let sum_b = cache_sum_positions_json(view)
+        assert sum_b.to_str()?.contains("\"alive\":1")
+
+        let decoded = match cache_decode_match(view) {
+            .Ok(md) => move md
+            .Err(_) => bloodhound.datasets.MatchData.empty()
+        }
+        assert decoded.rounds.len() == 1
+
+        match batch_for_dataset_name("rounds", decoded, false) {
+            .Ok(rb) => {
+                let stream_ptr = match batch_to_arrow_stream(rb) {
+                    .Ok(p) => p
+                    .Err(_) => 0u64
+                }
+                assert stream_ptr != 0u64
+                BhArrow.destroy(stream_ptr)
+            }
+            .Err(_) => assert false
+        }
+
+        match batch_for_dataset_name("snapshots", decoded, false) {
+            .Ok(snap_rb) => {
+                let snap_ptr = match batch_to_arrow_stream(snap_rb) {
+                    .Ok(p) => p
+                    .Err(_) => 0u64
+                }
+                assert snap_ptr != 0u64
+                BhArrow.destroy(snap_ptr)
+            }
+            .Err(_) => assert false
+        }
+
+        let filter_raw = std.bytes.of_str("player_death, weapon_fire\nbomb_planted")
+        let filters = parse_filter_csv(filter_raw.view_of())
+        assert filters.len() == 3 && filters[0] == "player_death" && filters[2] == "bomb_planted"
+
+        let specs_raw = std.bytes.of_str("[{\"round_num\":2,\"trigger_tick\":500,\"pre_ticks\":64,\"post_ticks\":64,\"label\":\"entry\"}]")
+        let specs = parse_clip_specs(specs_raw.view_of(), "match.dem")?
+        assert specs.len() == 1 && specs[0].demo_path == "match.dem" && specs[0].label == "entry"
+
+        BhErr.clear()
+        assert reject_spatial_flags(BH_DS_ENGAGEMENTS)
+        assert reject_spatial_flags(BH_DS_SPATIAL_EVAL)
+        assert !reject_spatial_flags(BH_DS_SHOT_CONTEXT | BH_DS_MECHANICS)
+    }
+}

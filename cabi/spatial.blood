@@ -325,3 +325,1453 @@ pub fn bh_map_control_json(
         p
     }
 }
+
+// ── Shared handle helpers (std.hot box registry) ─────────────────────────
+
+priv fn str_from_utf8(raw: [u8]) -> Option<str> {
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn open_nav_handle(path_s: str, force_cache: bool) -> Result<u64, str> needs { std.sys.Fs } {
+    let cache = force_cache || path_s.ends_with(".blnav")
+    let nav_res = if cache {
+        try bloodhound.nav.Nav.load_cache(path_s)
+    } else {
+        try bloodhound.nav.Nav.from_file(path_s)
+    }
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(e) => return .Err("failed to load nav: ${e}")
+    }
+    match std.hot.try_box_new_shared(move nav) {
+        .Ok(h) => .Ok(h)
+        .Err(_) => .Err("failed to allocate nav handle")
+    }
+}
+
+priv fn open_mesh_handle(
+    path_s: str,
+    force_cache: bool,
+) -> Result<u64, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let cache = force_cache || path_s.ends_with(".blmesh")
+    let mesh_res = if cache {
+        try bloodhound.geometry.VisibilityMesh.load_cache_par(path_s)
+    } else {
+        try bloodhound.geometry.VisibilityMesh.from_file_par(path_s)
+    }
+    let mesh = match move mesh_res {
+        .Ok(m) => move m
+        .Err(e) => return .Err("failed to load mesh: ${e}")
+    }
+    match std.hot.try_box_new_shared(move mesh) {
+        .Ok(h) => .Ok(h)
+        .Err(_) => .Err("failed to allocate mesh handle")
+    }
+}
+
+@export("bh_nav_open")
+pub fn bh_nav_open(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 nav path")
+                return 0u64
+            }
+        }
+        match open_nav_handle(path_s, false) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_err(msg)
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_nav_open_cache")
+pub fn bh_nav_open_cache(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 nav path")
+                return 0u64
+            }
+        }
+        match open_nav_handle(path_s, true) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_err(msg)
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_nav_save_cache")
+pub fn bh_nav_save_cache(handle: u64, path: [u8]) -> u8 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 nav cache path")
+                return 0u8
+            }
+        }
+        let res = std.hot.try_with_box(handle, { nav: bloodhound.nav.Nav =>
+            try bloodhound.nav.Nav.save_cache(nav, path_s)
+        })
+        match res {
+            .Some(.Ok(_)) => 1u8
+            .Some(.Err(e)) => {
+                set_err("failed to save nav cache: ${e}")
+                0u8
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                0u8
+            }
+        }
+    }
+}
+
+@export("bh_nav_free")
+pub fn bh_nav_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.nav.Nav>(handle) { 1u8 } else { 0u8 }
+}
+
+@export("bh_mesh_open")
+pub fn bh_mesh_open(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 mesh path")
+                return 0u64
+            }
+        }
+        match open_mesh_handle(path_s, false) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_err(msg)
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_mesh_open_cache")
+pub fn bh_mesh_open_cache(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 mesh path")
+                return 0u64
+            }
+        }
+        match open_mesh_handle(path_s, true) {
+            .Ok(h) => h
+            .Err(msg) => {
+                set_err(msg)
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_mesh_save_cache")
+pub fn bh_mesh_save_cache(handle: u64, path: [u8]) -> u8 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 mesh cache path")
+                return 0u8
+            }
+        }
+        let res = std.hot.try_with_box(handle, { mesh: bloodhound.geometry.VisibilityMesh =>
+            try bloodhound.geometry.VisibilityMesh.save_cache(mesh, path_s)
+        })
+        match res {
+            .Some(.Ok(_)) => 1u8
+            .Some(.Err(e)) => {
+                set_err("failed to save mesh cache: ${e}")
+                0u8
+            }
+            .None => {
+                set_err("invalid or busy mesh handle")
+                0u8
+            }
+        }
+    }
+}
+
+@export("bh_mesh_free")
+pub fn bh_mesh_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.geometry.VisibilityMesh>(handle) { 1u8 } else { 0u8 }
+}
+
+@export("bh_pvs_open_cache")
+pub fn bh_pvs_open_cache(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 pvs path")
+                return 0u64
+            }
+        }
+        let pvs_res = try bloodhound.map_control.MapControlPvs.load_cache(path_s)
+        let pvs = match move pvs_res {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_err("failed to load pvs: ${e}")
+                return 0u64
+            }
+        }
+        match std.hot.try_box_new_shared(move pvs) {
+            .Ok(h) => h
+            .Err(_) => {
+                set_err("failed to allocate pvs handle")
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_pvs_build")
+pub fn bh_pvs_build(nav_h: u64, mesh_h: u64) -> u64 {
+    provide { std.tasks.PoolTasks, BhErr } {
+        BhErr.clear()
+        if nav_h == 0 || mesh_h == 0 {
+            set_err("invalid nav or mesh handle")
+            return 0u64
+        }
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                bloodhound.map_control.MapControlPvs.build(nav, mesh, bloodhound.map_control.Params.default())
+            })
+        })
+        match res {
+            .Some(.Some(pvs)) => match std.hot.try_box_new_shared(move pvs) {
+                .Ok(h) => h
+                .Err(_) => {
+                    set_err("failed to allocate pvs handle")
+                    0u64
+                }
+            }
+            _ => {
+                set_err("invalid or busy nav/mesh handle")
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_pvs_save_cache")
+pub fn bh_pvs_save_cache(handle: u64, path: [u8]) -> u8 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 pvs cache path")
+                return 0u8
+            }
+        }
+        let res = std.hot.try_with_box(handle, { pvs: bloodhound.map_control.MapControlPvs =>
+            try bloodhound.map_control.MapControlPvs.save_cache(pvs, path_s)
+        })
+        match res {
+            .Some(.Ok(_)) => 1u8
+            .Some(.Err(e)) => {
+                set_err("failed to save pvs cache: ${e}")
+                0u8
+            }
+            .None => {
+                set_err("invalid or busy pvs handle")
+                0u8
+            }
+        }
+    }
+}
+
+@export("bh_pvs_free")
+pub fn bh_pvs_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.map_control.MapControlPvs>(handle) { 1u8 } else { 0u8 }
+}
+
+@export("bh_alt_build")
+pub fn bh_alt_build(nav_h: u64) -> u64 {
+    provide { std.tasks.PoolTasks, BhErr } {
+        BhErr.clear()
+        if nav_h == 0 {
+            set_err("invalid nav handle")
+            return 0u64
+        }
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            bloodhound.nav.NavAlt.build(nav)
+        })
+        match res {
+            .Some(alt) => match std.hot.try_box_new_shared(move alt) {
+                .Ok(h) => h
+                .Err(_) => {
+                    set_err("failed to allocate alt handle")
+                    0u64
+                }
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_alt_free")
+pub fn bh_alt_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.nav.NavAlt>(handle) { 1u8 } else { 0u8 }
+}
+
+@export("bh_all_pairs_build")
+pub fn bh_all_pairs_build(nav_h: u64) -> u64 {
+    provide { std.tasks.PoolTasks, BhErr } {
+        BhErr.clear()
+        if nav_h == 0 {
+            set_err("invalid nav handle")
+            return 0u64
+        }
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            bloodhound.nav.AllPairsDist.build(nav)
+        })
+        match res {
+            .Some(apd) => match std.hot.try_box_new_shared(move apd) {
+                .Ok(h) => h
+                .Err(_) => {
+                    set_err("failed to allocate all-pairs handle")
+                    0u64
+                }
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_all_pairs_free")
+pub fn bh_all_pairs_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.nav.AllPairsDist>(handle) { 1u8 } else { 0u8 }
+}
+
+priv fn all_pairs_query_bytes(
+    nav: bloodhound.nav.Nav,
+    apd: bloodhound.nav.AllPairsDist,
+    pairs_u32: [u32],
+) -> Vec<u8> {
+    let n_pairs = pairs_u32.len() / 2
+    let n = apd.n
+    let out = std.bytes.Bytes.with_capacity(n_pairs * 8)
+    for i in 0..n_pairs {
+        let src_id = pairs_u32[i * 2]
+        let dst_id = pairs_u32[i * 2 + 1]
+        let dist = match (nav.area_idx(src_id), nav.area_idx(dst_id)) {
+            (.Some(si), .Some(di)) => {
+                let s64 = si.to_u64()
+                let d64 = di.to_u64()
+                if s64 < n && d64 < n {
+                    apd.dist[s64 * n + d64]
+                } else {
+                    std.f64.INFINITY
+                }
+            }
+            _ => std.f64.INFINITY
+        }
+        out.push_u64_le(dist.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("bh_all_pairs_distances")
+pub fn bh_all_pairs_distances(
+    apd_h: u64,
+    nav_h: u64,
+    pairs_u32: [u32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (pairs_u32.len() % 2) != 0 {
+            set_err("pairs_u32 length must be a multiple of 2")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        if apd_h == 0 || nav_h == 0 {
+            set_err("invalid all-pairs or nav handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            std.hot.try_with_box(apd_h, { apd: bloodhound.nav.AllPairsDist =>
+                all_pairs_query_bytes(nav, apd, pairs_u32)
+            })
+        })
+        match res {
+            .Some(.Some(b)) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            _ => {
+                set_err("invalid or busy nav/all-pairs handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_schema_cache_new")
+pub fn bh_schema_cache_new() -> u64 {
+    provide { BhErr } {
+        BhErr.clear()
+        let c = bloodhound.batch.SchemaCache.new()
+        match std.hot.try_box_new_shared(move c) {
+            .Ok(h) => h
+            .Err(_) => {
+                set_err("failed to allocate schema cache handle")
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_schema_cache_free")
+pub fn bh_schema_cache_free(handle: u64) -> u8 {
+    if handle == 0 { return 0u8 }
+    if std.hot.try_box_drop<bloodhound.batch.SchemaCache>(handle) { 1u8 } else { 0u8 }
+}
+
+@export("bh_schema_cache_len")
+pub fn bh_schema_cache_len(handle: u64) -> u64 {
+    match std.hot.try_with_box(handle, { c: bloodhound.batch.SchemaCache =>
+        bloodhound.batch.SchemaCache.len(c)
+    }) {
+        .Some(n) => n
+        .None => 0u64
+    }
+}
+
+@export("bh_schema_cache_clear")
+pub fn bh_schema_cache_clear(handle: u64) -> u8 {
+    match std.hot.try_with_box_mut(handle, { mut c: bloodhound.batch.SchemaCache =>
+        bloodhound.batch.SchemaCache.clear(mut c)
+    }) {
+        .Some(_) => 1u8
+        .None => 0u8
+    }
+}
+
+@export("bh_cache_view_open")
+pub fn bh_cache_view_open(path: [u8]) -> u64 {
+    provide { std.sys.SystemFs, BhErr } {
+        BhErr.clear()
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 cache path")
+                return 0u64
+            }
+        }
+        let view_res = try bloodhound.cache.CacheView.open(path_s)
+        let view = match move view_res {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_err("failed to open cache: ${e}")
+                return 0u64
+            }
+        }
+        match std.hot.try_box_new_shared(move view) {
+            .Ok(h) => h
+            .Err(view) => {
+                if (try bloodhound.cache.CacheView.close(move view)).is_err() {
+                    set_err("failed to allocate cache view handle (and close failed)")
+                } else {
+                    set_err("failed to allocate cache view handle")
+                }
+                0u64
+            }
+        }
+    }
+}
+
+@export("bh_cache_view_free")
+pub fn bh_cache_view_free(handle: u64) -> u8 {
+    provide { std.sys.SystemFs, BhErr } {
+        if handle == 0 { return 0u8 }
+        match std.hot.try_box_into_inner<bloodhound.cache.CacheView>(handle) {
+            .Some(v) => {
+                let close_res = try bloodhound.cache.CacheView.close(move v)
+                match move close_res {
+                    .Ok(_) => 1u8
+                    .Err(e) => {
+                        set_err("cache view close failed: ${e}")
+                        0u8
+                    }
+                }
+            }
+            .None => 0u8
+        }
+    }
+}
+
+priv fn cache_view_info_json(v: bloodhound.cache.CacheView) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"map_name\":")
+    push_json_str(mut b, bloodhound.cache.CacheView.map_name(v))
+    b.push_str(",\"tickrate\":${bloodhound.cache.CacheView.tickrate(v)},\"rounds\":${bloodhound.cache.CacheView.round_count(v)},\"players\":${bloodhound.cache.CacheView.player_count(v)},\"kills\":${bloodhound.cache.CacheView.kill_count(v)},\"damages\":${bloodhound.cache.CacheView.damage_count(v)},\"shots\":${bloodhound.cache.CacheView.shot_count(v)},\"grenades\":${bloodhound.cache.CacheView.grenade_count(v)},\"snapshots\":${bloodhound.cache.CacheView.snapshot_count(v)}}")
+    b
+}
+
+@export("bh_cache_view_info_json")
+pub fn bh_cache_view_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_view_info_json(v)
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy cache view handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn player_tick_json(t: bloodhound.datasets.PlayerTick) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tick\":${t.tick},\"steamid\":${t.steamid},\"has_steamid\":")
+    b.push_str(if t.has_steamid { "true" } else { "false" })
+    b.push_str(",\"side\":${t.side},\"has_pos\":")
+    b.push_str(if t.has_pos { "true" } else { "false" })
+    b.push_str(",\"x\":${t.x},\"y\":${t.y},\"z\":${t.z},\"has_vel\":")
+    b.push_str(if t.has_vel { "true" } else { "false" })
+    b.push_str(",\"vx\":${t.vx},\"vy\":${t.vy},\"vz\":${t.vz},\"velocity\":${t.velocity},\"pitch\":${t.pitch},\"yaw\":${t.yaw},\"health\":${t.health},\"armor\":${t.armor},\"equipment_value\":${t.equipment_value},\"equipment_value_round_start\":${t.equipment_value_round_start},\"money\":${t.money},\"active_weapon\":${t.active_weapon},\"primary_weapon\":${t.primary_weapon},\"secondary_weapon\":${t.secondary_weapon},\"he_grenades\":${t.he_grenades},\"flashbangs\":${t.flashbangs},\"smoke_grenades\":${t.smoke_grenades},\"fire_grenades\":${t.fire_grenades},\"decoy_grenades\":${t.decoy_grenades},\"status_bits\":${t.status_bits},\"flash_duration\":${t.flash_duration},\"name_idx\":${t.name_idx},\"inventory_mask\":${t.inventory_mask}}")
+    b
+}
+
+priv fn cache_snapshot_json(v: bloodhound.cache.CacheView, idx: u64) -> Result<std.bytes.Bytes, str> {
+    let res = try bloodhound.cache.CacheView.snapshot_at(v, idx)
+    match move res {
+        .Ok(t) => .Ok(player_tick_json(t))
+        .Err(e) => .Err("cache snapshot failed: ${e}")
+    }
+}
+
+@export("bh_cache_view_snapshot_json")
+pub fn bh_cache_view_snapshot_json(
+    handle: u64,
+    index: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_snapshot_json(v, index)
+        })
+        match res {
+            .Some(.Ok(b)) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .Some(.Err(msg)) => {
+                set_err(msg)
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+            .None => {
+                set_err("invalid or busy cache view handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn cache_sum_positions_json(v: bloodhound.cache.CacheView) -> std.bytes.Bytes {
+    let (alive, acc) = bloodhound.cache.CacheView.sum_alive_positions(v)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"alive\":${alive},\"pos_sum\":${acc}}")
+    b
+}
+
+@export("bh_cache_view_sum_positions_json")
+pub fn bh_cache_view_sum_positions_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_sum_positions_json(v)
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy cache view handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn cache_decode_match(v: bloodhound.cache.CacheView) -> Result<bloodhound.datasets.MatchData, str> {
+    let res = try bloodhound.cache.CacheView.decode_all(v)
+    match move res {
+        .Ok(m) => .Ok(move m)
+        .Err(e) => .Err("cache decode failed: ${e}")
+    }
+}
+
+@export("bh_cache_view_decode_ipc")
+pub fn bh_cache_view_decode_ipc(
+    handle: u64,
+    ds_flags: u32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhBuf, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if reject_spatial_flags(ds_flags) {
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_decode_match(v)
+        })
+        let m = match res {
+            .Some(.Ok(md)) => move md
+            .Some(.Err(msg)) => {
+                set_err(msg)
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+            .None => {
+                set_err("invalid or busy cache view handle")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+        encode_match_to_malloc(m, ds_flags, w, mut out_len, mut out_status)
+    }
+}
+
+// ── Handle info JSON ─────────────────────────────────────────────────────
+
+@export("bh_nav_handle_info_json")
+pub fn bh_nav_handle_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { nav: bloodhound.nav.Nav =>
+            bloodhound.nav.Nav.area_count(nav)
+        })
+        match res {
+            .Some(n) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"area_count\":${n}}")
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_mesh_handle_info_json")
+pub fn bh_mesh_handle_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { mesh: bloodhound.geometry.VisibilityMesh =>
+            mesh.tri_count
+        })
+        match res {
+            .Some(n) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"tri_count\":${n}}")
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy mesh handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_pvs_handle_info_json")
+pub fn bh_pvs_handle_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { pvs: bloodhound.map_control.MapControlPvs =>
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"area_count\":${pvs.area_count},\"row_words\":${pvs.row_words},\"total_pairs\":${pvs.total_pairs},\"cull_rate\":${bloodhound.map_control.MapControlPvs.cull_rate(pvs)}}")
+            b
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy pvs handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_alt_handle_info_json")
+pub fn bh_alt_handle_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { alt: bloodhound.nav.NavAlt =>
+            alt.n
+        })
+        match res {
+            .Some(n) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"n\":${n}}")
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy alt handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_all_pairs_handle_info_json")
+pub fn bh_all_pairs_handle_info_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let res = std.hot.try_with_box(handle, { apd: bloodhound.nav.AllPairsDist =>
+            apd.n
+        })
+        match res {
+            .Some(n) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"n\":${n}}")
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy all-pairs handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+// ── Fast handle-based spatial queries ────────────────────────────────────
+
+priv fn weight_from_mode(mode: u32) -> bloodhound.nav.PathWeight {
+    if mode == 0 {
+        bloodhound.nav.PathWeight.Hops
+    } else if mode == 1 {
+        bloodhound.nav.PathWeight.Distance
+    } else if mode == 2 {
+        bloodhound.nav.PathWeight.Size
+    } else {
+        bloodhound.nav.PathWeight.TravelTime
+    }
+}
+
+priv fn nav_areas_bytes(nav: bloodhound.nav.Nav, coords_xyz: [f32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n_pts = coords_xyz.len() / 3
+    let pts: Vec<[f32; 3]> = Vec.with_capacity(n_pts)
+    for i in 0..n_pts {
+        pts.push([coords_xyz[i * 3], coords_xyz[i * 3 + 1], coords_xyz[i * 3 + 2]])
+    }
+    let found = nav.find_areas_par(pts.view_of())
+    let out = std.bytes.Bytes.with_capacity(n_pts * 4)
+    for i in 0..found.len() {
+        match found[i] {
+            .Some(id) => out.push_u32_le(id)
+            .None => out.push_u32_le(0xFFFFFFFF)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_u32_path(path: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(path.len() * 4)
+    for i in 0..path.len() { out.push_u32_le(path[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mesh_occ_bytes(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    segments_xyz: [f32],
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n_rays = segments_xyz.len() / 6
+    let starts: Vec<[f32; 3]> = Vec.with_capacity(n_rays)
+    let ends: Vec<[f32; 3]> = Vec.with_capacity(n_rays)
+    let occ: Vec<bool> = Vec.with_capacity(n_rays)
+    for i in 0..n_rays {
+        starts.push([segments_xyz[i * 6], segments_xyz[i * 6 + 1], segments_xyz[i * 6 + 2]])
+        ends.push([segments_xyz[i * 6 + 3], segments_xyz[i * 6 + 4], segments_xyz[i * 6 + 5]])
+        occ.push(false)
+    }
+    mesh.occluded_into_par(starts.view_of(), ends.view_of(), mut occ.items.slice_mut(0, n_rays))
+    let out = std.bytes.Bytes.with_capacity(n_rays)
+    for i in 0..n_rays {
+        out.push_byte(if occ[i] { 1 } else { 0 })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("bh_nav_handle_find_areas")
+pub fn bh_nav_handle_find_areas(
+    nav_h: u64,
+    coords_xyz: [f32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (coords_xyz.len() % 3) != 0 {
+            set_err("coords_xyz length must be a multiple of 3")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            nav_areas_bytes(nav, coords_xyz)
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_nav_handle_find_path")
+pub fn bh_nav_handle_find_path(
+    nav_h: u64,
+    start_area: u32,
+    end_area: u32,
+    weight_mode: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        let weight = weight_from_mode(weight_mode)
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            pack_u32_path(nav.find_path(start_area, end_area, weight))
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy nav handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_nav_handle_find_path_alt")
+pub fn bh_nav_handle_find_path_alt(
+    nav_h: u64,
+    alt_h: u64,
+    start_area: u32,
+    end_area: u32,
+    weight_mode: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if nav_h == 0 || alt_h == 0 {
+            set_err("invalid handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let weight = weight_from_mode(weight_mode)
+        let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+            std.hot.try_with_box(alt_h, { alt: bloodhound.nav.NavAlt =>
+                pack_u32_path(bloodhound.nav.Nav.find_path_alt(nav, alt, start_area, end_area, weight))
+            })
+        })
+        match res {
+            .Some(.Some(b)) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            _ => {
+                set_err("invalid or busy nav/alt handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+@export("bh_mesh_handle_occluded_batch")
+pub fn bh_mesh_handle_occluded_batch(
+    mesh_h: u64,
+    segments_xyz: [f32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if (segments_xyz.len() % 6) != 0 {
+            set_err("segments_xyz length must be a multiple of 6")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+            mesh_occ_bytes(mesh, segments_xyz)
+        })
+        match res {
+            .Some(b) => {
+                let p = alloc_copy(b.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .None => {
+                set_err("invalid or busy mesh handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn map_control_mesh_mode(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    obs: [bloodhound.map_control.Observer],
+    occ: [bloodhound.map_control.Occluder],
+    mode: u32,
+) -> bloodhound.map_control.MapControl {
+    let params = bloodhound.map_control.Params.default()
+    if mode == 1 {
+        bloodhound.map_control.vision_control(nav, mesh, obs, occ, params)
+    } else {
+        bloodhound.map_control.raycast_control(nav, mesh, obs, occ, params)
+    }
+}
+
+priv fn map_control_pvs_mode(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: bloodhound.map_control.MapControlPvs,
+    obs: [bloodhound.map_control.Observer],
+    occ: [bloodhound.map_control.Occluder],
+    mode: u32,
+) -> bloodhound.map_control.MapControl {
+    let params = bloodhound.map_control.Params.default()
+    if mode == 1 {
+        bloodhound.map_control.vision_control_pvs(nav, mesh, pvs, obs, occ, params)
+    } else {
+        bloodhound.map_control.raycast_control_pvs(nav, mesh, pvs, obs, occ, params)
+    }
+}
+
+@export("bh_map_control_handle_json")
+pub fn bh_map_control_handle_json(
+    nav_h: u64,
+    mesh_h: u64,
+    pvs_h: u64,
+    apd_h: u64,
+    mode: u32,
+    observers_json: [u8],
+    occluders_json: [u8],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if nav_h == 0 {
+            set_err("invalid nav handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let obs = match (try parse_observers_json(observers_json)) {
+            .Ok(v) => move v
+            .Err(_) => {
+                set_err("invalid observers_json")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let occ = match (try parse_occluders_json(occluders_json)) {
+            .Ok(v) => move v
+            .Err(_) => {
+                set_err("invalid occluders_json")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let obs_v = obs.view_of()
+        let occ_v = occ.view_of()
+        if mode == 2 {
+            let mc_opt: Option<bloodhound.map_control.MapControl> = if apd_h != 0 {
+                match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                    std.hot.try_with_box(apd_h, { apd: bloodhound.nav.AllPairsDist =>
+                        bloodhound.map_control.reachability_control_all_pairs(nav, apd, obs_v, occ_v, bloodhound.map_control.Params.default())
+                    })
+                }) {
+                    .Some(.Some(mc)) => .Some(move mc)
+                    _ => .None
+                }
+            } else {
+                std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                    bloodhound.map_control.reachability_control(nav, obs_v, occ_v, bloodhound.map_control.Params.default())
+                })
+            }
+            match mc_opt {
+                .Some(mc) => {
+                    let out = map_control_to_json(mc)
+                    let p = alloc_copy(out.view_of(), mut out_len)
+                    if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                    p
+                }
+                .None => {
+                    set_err("invalid or busy nav/all-pairs handle")
+                    out_status = -1
+                    std.ffi.MutPtr.null()
+                }
+            }
+        } else {
+            if mesh_h == 0 {
+                set_err("mesh handle required for raycast/vision map control")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+            let mc_opt: Option<bloodhound.map_control.MapControl> = if pvs_h != 0 {
+                match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                    std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                        std.hot.try_with_box(pvs_h, { pvs: bloodhound.map_control.MapControlPvs =>
+                            map_control_pvs_mode(nav, mesh, pvs, obs_v, occ_v, mode)
+                        })
+                    })
+                }) {
+                    .Some(.Some(.Some(mc))) => .Some(move mc)
+                    _ => .None
+                }
+            } else {
+                match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                    std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                        map_control_mesh_mode(nav, mesh, obs_v, occ_v, mode)
+                    })
+                }) {
+                    .Some(.Some(mc)) => .Some(move mc)
+                    _ => .None
+                }
+            }
+            match mc_opt {
+                .Some(mc) => {
+                    let out = map_control_to_json(mc)
+                    let p = alloc_copy(out.view_of(), mut out_len)
+                    if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                    p
+                }
+                .None => {
+                    set_err("invalid or busy handle")
+                    out_status = -1
+                    std.ffi.MutPtr.null()
+                }
+            }
+        }
+    }
+}
+
+// ── Spatial-backed Layer-2 engagements / spatial_eval ────────────────────
+
+priv fn compute_engagements_pvs(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: Option<view bloodhound.map_control.MapControlPvs>,
+) -> Vec<bloodhound.engagements.Engagement> needs { std.tasks.Tasks } {
+    bloodhound.engagements.analyze_engagements(
+        m, nav, mesh, pvs, .None, .None, bloodhound.engagements.EngagementOptions.default(),
+    )
+}
+
+@export("bh_engagements_ipc")
+pub fn bh_engagements_ipc(
+    path: [u8],
+    nav_h: u64,
+    mesh_h: u64,
+    pvs_h: u64,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if nav_h == 0 || mesh_h == 0 {
+            set_err("invalid nav or mesh handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 demo path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let mask = bloodhound.demo.normalize_mask(bloodhound.datasets.DatasetMask.of(
+            bloodhound.datasets.DS_SNAPSHOTS
+                | bloodhound.datasets.DS_SHOTS
+                | bloodhound.datasets.DS_DAMAGES
+                | bloodhound.datasets.DS_KILLS
+                | bloodhound.datasets.DS_ROUNDS
+                | bloodhound.datasets.DS_SMOKES,
+        ))
+        let step = if tick_step > 0 { tick_step } else { 64 }
+        let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let data = map.view_of()
+        let prep_res = try bloodhound.demo.prepare_demo_par(data)
+        let prep = match move prep_res {
+            .Ok(p) => move p
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("prepare_demo failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let m_res = try bloodhound.demo.parse_match_with_workers(data, prep, mask, .Some(step), Set.new(), 0, 2_147_483_647, w)
+        let m = match move m_res {
+            .Ok(v) => move v
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("parse_match failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        if !close_map_ok(move map) { out_status = -1; return std.ffi.MutPtr.null() }
+        let engs_opt: Option<Vec<bloodhound.engagements.Engagement>> = if pvs_h != 0 {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    std.hot.try_with_box(pvs_h, { pvs: bloodhound.map_control.MapControlPvs =>
+                        compute_engagements_pvs(m, nav, mesh, .Some(pvs))
+                    })
+                })
+            }) {
+                .Some(.Some(.Some(v))) => .Some(move v)
+                _ => .None
+            }
+        } else {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    compute_engagements_pvs(m, nav, mesh, .None)
+                })
+            }) {
+                .Some(.Some(v)) => .Some(move v)
+                _ => .None
+            }
+        }
+        let engs = match engs_opt {
+            .Some(v) => v
+            .None => {
+                set_err("invalid or busy spatial handle")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
+        let arrow_opts = opts.arrow_options()
+        let buf_res = try bloodhound.export.encode_engagements_ipc(engs.view_of(), arrow_opts)
+        match move buf_res {
+            .Ok(buf) => {
+                let p = alloc_copy(buf.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .Err(e) => {
+                set_err("engagements arrow IPC encode failed: ${e}")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn compute_spatial_eval(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: Option<view bloodhound.map_control.MapControlPvs>,
+    apd: Option<view bloodhound.nav.AllPairsDist>,
+) -> Vec<bloodhound.spatial_eval.TickSpatialSummary> needs { std.tasks.Tasks } {
+    let key_ticks = bloodhound.spatial_eval.select_key_ticks(m, bloodhound.spatial_eval.DEFAULT_HEARTBEAT_TICKS)
+    let utils = bloodhound.spatial_eval.utility_volumes_from_match(m)
+    bloodhound.spatial_eval.evaluate_ticks(
+        nav, mesh, pvs, apd, m, utils.view_of(), key_ticks.view_of(),
+        bloodhound.map_control.Params.default(),
+    )
+}
+
+@export("bh_spatial_eval_ipc")
+pub fn bh_spatial_eval_ipc(
+    path: [u8],
+    nav_h: u64,
+    mesh_h: u64,
+    pvs_h: u64,
+    apd_h: u64,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if nav_h == 0 || mesh_h == 0 {
+            set_err("invalid nav or mesh handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match str_from_utf8(path) {
+            .Some(s) => s
+            .None => {
+                set_err("invalid UTF-8 demo path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let mask = bloodhound.demo.normalize_mask(bloodhound.datasets.DatasetMask.of(
+            bloodhound.datasets.DS_SNAPSHOTS
+                | bloodhound.datasets.DS_ROUNDS
+                | bloodhound.datasets.DS_KILLS
+                | bloodhound.datasets.DS_SMOKES
+                | bloodhound.datasets.DS_FIRES
+                | bloodhound.datasets.DS_BOMB,
+        ))
+        let step = if tick_step > 0 { tick_step } else { 64 }
+        let w = if workers == 0 { std.tasks.Tasks.width() } else { workers.to_u64() }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let data = map.view_of()
+        let prep_res = try bloodhound.demo.prepare_demo_par(data)
+        let prep = match move prep_res {
+            .Ok(p) => move p
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("prepare_demo failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let m_res = try bloodhound.demo.parse_match_with_workers(data, prep, mask, .Some(step), Set.new(), 0, 2_147_483_647, w)
+        let m = match move m_res {
+            .Ok(v) => move v
+            .Err(e) => {
+                let _ = close_map_ok(move map)
+                set_err("parse_match failed: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        if !close_map_ok(move map) { out_status = -1; return std.ffi.MutPtr.null() }
+        let ts_opt: Option<Vec<bloodhound.spatial_eval.TickSpatialSummary>> = if pvs_h != 0 && apd_h != 0 {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    std.hot.try_with_box(pvs_h, { pvs: bloodhound.map_control.MapControlPvs =>
+                        std.hot.try_with_box(apd_h, { apd: bloodhound.nav.AllPairsDist =>
+                            compute_spatial_eval(m, nav, mesh, .Some(pvs), .Some(apd))
+                        })
+                    })
+                })
+            }) {
+                .Some(.Some(.Some(.Some(v)))) => .Some(move v)
+                _ => .None
+            }
+        } else if pvs_h != 0 {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    std.hot.try_with_box(pvs_h, { pvs: bloodhound.map_control.MapControlPvs =>
+                        compute_spatial_eval(m, nav, mesh, .Some(pvs), .None)
+                    })
+                })
+            }) {
+                .Some(.Some(.Some(v))) => .Some(move v)
+                _ => .None
+            }
+        } else if apd_h != 0 {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    std.hot.try_with_box(apd_h, { apd: bloodhound.nav.AllPairsDist =>
+                        compute_spatial_eval(m, nav, mesh, .None, .Some(apd))
+                    })
+                })
+            }) {
+                .Some(.Some(.Some(v))) => .Some(move v)
+                _ => .None
+            }
+        } else {
+            match std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+                    compute_spatial_eval(m, nav, mesh, .None, .None)
+                })
+            }) {
+                .Some(.Some(v)) => .Some(move v)
+                _ => .None
+            }
+        }
+        let ts = match ts_opt {
+            .Some(v) => v
+            .None => {
+                set_err("invalid or busy spatial handle")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let opts = bloodhound.export.ExportOptions { format: .Arrow, datasets: [] }
+        let arrow_opts = opts.arrow_options()
+        let buf_res = try bloodhound.export.encode_tick_spatial_ipc(ts.view_of(), arrow_opts)
+        match move buf_res {
+            .Ok(buf) => {
+                let p = alloc_copy(buf.view_of(), mut out_len)
+                if p.is_null() { set_err("allocation failed"); out_status = -2 } else { out_status = 0 }
+                p
+            }
+            .Err(e) => {
+                set_err("tick_spatial arrow IPC encode failed: ${e}")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
