@@ -19,10 +19,13 @@ pub struct ShotMechanics {
     pub speed_at_shot_xy: f32
     pub accurate_speed_threshold: f32
     pub speed_ratio: f32
+    /// Speed-based deceleration estimate, independent of recorded input.
     pub counter_strafed: bool
     pub stop_to_shot_ticks: i32
     pub decel_efficiency: f32
+    /// Signed overlap of opposite keys. Both deltas share a reference, which cancels.
     pub ad_overlap_ms: Option<f32>
+    /// Release to observed click, only for an observed opposite-key pair.
     pub counter_strafe_to_click_ms: Option<f32>
     pub counter_strafe_overshoot_xy: f32
     pub stationary_micro_jitter_xy: f32
@@ -46,6 +49,7 @@ pub struct MechanicsSummary {
     pub mean_decel_efficiency: f32
     pub mean_stop_to_shot_ticks: f32
     pub mean_ad_overlap_ms: Option<f32>
+    /// Mean across observed pairs with a click. Missing timings contribute no samples.
     pub mean_counter_strafe_to_click_ms: Option<f32>
     pub mean_overshoot_xy: f32
     pub mean_micro_jitter_xy: f32
@@ -67,9 +71,11 @@ pub struct SessionComparison {
 }
 
 /// CS2 movement speed threshold (units/sec) at which a weapon retains full standing accuracy.
-/// Approximated as 34% of weapon max move speed (with crouched/scoped adjustments).
+/// Accepts a canonical name or the raw `weapon_` prefix from `weapon_fire`.
+/// Uses the same 34% approximation for standing and crouching, adjusted for scope.
 pub fn accurate_speed_threshold(weapon: str, crouched: bool, scoped: bool) -> f32 {
-    let base_max: f32 = match weapon {
+    let key: view str = if weapon.starts_with("weapon_") { weapon[7..] } else { weapon[..] }
+    let base_max: f32 = match key {
         "ak47" => MAX_SPEED_FALLBACK
         "m4a1" => 225.0
         "m4a1_silencer" => 225.0
@@ -125,15 +131,36 @@ pub fn analyze_shots(shots: [bloodhound.datasets.ShotContext]) -> Vec<ShotMechan
     let out: Vec<ShotMechanics> = Vec.with_capacity(n)
     if n == 0 { return move out }
 
-    // Per-player burst tracking (steamid -> (last_tick, last_weapon, burst_id, burst_index))
-    let burst_state: Map<u64, (i32, str, u32, u32)> = Map.new()
+    // A previous row already owns the weapon string and burst information.
+    let previous: Map<u64, u64> = Map.new()
     let next_burst_id: u32 = 1
 
     for i in 0..n {
         let s = shots[i]
         let crouched = (s.stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
         let scoped = (s.stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
-        let thresh = accurate_speed_threshold(s.weapon, crouched, scoped)
+        let thresh = 0.0f32
+        let burst_id: u32 = 0
+        let burst_index: u32 = 0
+        if s.steamid is .Some(sid) {
+            if previous.lookup(sid) is .Some(j) {
+                let last = out[j]
+                if s.tick >= last.tick && s.tick - last.tick <= BURST_GAP_TICKS && s.weapon == last.weapon {
+                    // Reuse the canonical lookup only when its inputs match.
+                    if (s.stance_bits ^ shots[j].stance_bits) & (bloodhound.datasets.STANCE_SCOPED | bloodhound.datasets.STANCE_CROUCHED) == 0 {
+                        thresh = last.accurate_speed_threshold
+                    }
+                    burst_id = last.burst_id
+                    burst_index = last.burst_index + 1
+                }
+            }
+            if burst_id == 0 {
+                burst_id = next_burst_id
+                next_burst_id += 1
+            }
+            previous.insert(sid, i)
+        }
+        if thresh == 0.0 { thresh = accurate_speed_threshold(s.weapon, crouched, scoped) }
 
         // speed_curve_xy layout: [t-3, t-2, t-1, t, t+1, t+2]
         let sc = s.speed_curve_xy
@@ -191,47 +218,13 @@ pub fn analyze_shots(shots: [bloodhound.datasets.ShotContext]) -> Vec<ShotMechan
         // Subtick A/D overlap and counter-strafe-to-click timing.
         let ad_overlap_ms: Option<f32> = .None
         let counter_strafe_to_click_ms: Option<f32> = .None
-        if s.has_subtick {
-            if s.last_move_release_btn is .Some(rbtn) {
-                if s.last_move_release_dt_ms is .Some(rdt) {
-                    if s.last_move_press_btn is .Some(pbtn) {
-                        if s.last_move_press_dt_ms is .Some(pdt) {
-                            if is_opposite_move(rbtn, pbtn) {
-                                // Positive overlap = opposite key pressed BEFORE previous key was released.
-                                ad_overlap_ms = .Some(pdt - rdt)
-                                counter_strafe_to_click_ms = .Some(rdt)
-                            }
-                        }
-                    }
-                    if counter_strafe_to_click_ms.is_none() {
-                        counter_strafe_to_click_ms = .Some(rdt)
-                    }
-                }
-            }
-        }
-
-        // Group consecutive shots by the same player & weapon within BURST_GAP_TICKS.
-        let burst_id: u32 = 0
-        let burst_index: u32 = 0
-        if s.steamid is .Some(sid) {
-            match burst_state.lookup(sid) {
-                .Some((prev_tick, prev_wpn, bid, bidx)) => {
-                    if s.tick >= prev_tick && s.tick - prev_tick <= BURST_GAP_TICKS && prev_wpn == s.weapon {
-                        burst_id = bid
-                        burst_index = bidx + 1
-                    } else {
-                        burst_id = next_burst_id
-                        next_burst_id += 1
-                        burst_index = 0
-                    }
-                }
-                .None => {
-                    burst_id = next_burst_id
-                    next_burst_id += 1
-                    burst_index = 0
-                }
-            }
-            burst_state.insert(sid, (s.tick, s.weapon.clone(), burst_id, burst_index))
+        if s.has_subtick
+            && s.last_move_release_btn is .Some(rbtn) && s.last_move_release_dt_ms is .Some(rdt)
+            && s.last_move_press_btn is .Some(pbtn) && s.last_move_press_dt_ms is .Some(pdt)
+            && is_opposite_move(rbtn, pbtn) {
+            // Positive when the opposite key was pressed before the release.
+            ad_overlap_ms = .Some(pdt - rdt)
+            if !s.click_when.is_none() { counter_strafe_to_click_ms = .Some(rdt) }
         }
 
         out.push(ShotMechanics {

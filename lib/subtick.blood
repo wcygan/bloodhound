@@ -136,6 +136,22 @@ pub fn SubtickTracker.has_seen_usercmds(tr: SubtickTracker) -> bool {
     tr.seen_any
 }
 
+/// Reference shared by the last movement press and release deltas.
+@derive(Copy, Eq)
+pub enum MovementReference {
+    Click
+    FireTick
+}
+
+/// A click can occur at fraction zero. Only its absence selects the fire tick.
+@budget(max_heap_allocs: 0)
+pub fn MovementReference.from_deltas(
+    click_when: Option<f32>, release_ms: Option<f32>, press_ms: Option<f32>,
+) -> Option<MovementReference> {
+    if release_ms.is_none() && press_ms.is_none() { return .None }
+    if click_when.is_none() { .Some(.FireTick) } else { .Some(.Click) }
+}
+
 @derive(Copy)
 pub struct SubtickShotQuery {
     pub has_subtick: bool
@@ -148,6 +164,12 @@ pub struct SubtickShotQuery {
     pub subtick_pitch: Option<f32>
     pub subtick_yaw: Option<f32>
     pub subtick_aim_vel_deg_s: Option<f32>
+}
+
+/// Identify the reference of the movement deltas, or return None if neither exists.
+@budget(max_heap_allocs: 0)
+pub fn SubtickShotQuery.movement_reference(q: SubtickShotQuery) -> Option<MovementReference> {
+    MovementReference.from_deltas(q.click_when, q.last_move_release_dt_ms, q.last_move_press_dt_ms)
 }
 
 pub fn SubtickShotQuery.none() -> SubtickShotQuery {
@@ -799,6 +821,8 @@ pub fn SubtickTracker.ingest(mut tr: SubtickTracker, payload: [u8], fallback_tic
 }
 
 /// Query subtick shot timing and aim context for `slot` at `fire_tick`.
+/// Movement deltas end at the latest observed primary press or, without one,
+/// at the fire tick. Use `movement_reference()` to distinguish them.
 pub fn SubtickTracker.query_shot(
     tr: SubtickTracker, slot: u32, fire_tick: i32, tick_interval_s: f32,
 ) -> SubtickShotQuery {

@@ -224,3 +224,25 @@ test "subtick decodes real CS2 f6 pb_delta subtick_moves and uses demo fallback 
     assert q.subtick_pitch is .Some(p) && std.f32.abs(p - (-2.0)) < 0.001
     assert q.subtick_yaw is .Some(y) && std.f32.abs(y - 120.0) < 0.001
 }
+
+test "movement reference follows the observed click or the fire tick" {
+    let tr = bloodhound.subtick.SubtickTracker.with_slots()
+    assert tr.query_shot(2, 100, 1.0 / 64.0).movement_reference().is_none()
+    let moves = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_MOVELEFT, pressed: false, when: 0.5 },
+    ]
+    let p0 = build_usercmd(2, 100, 99, moves, 0.0, 0.0, 0.0, false)
+    assert tr.ingest(p0.view_of(), 100)
+    let q = tr.query_shot(2, 101, 1.0 / 64.0)
+    assert q.has_subtick && q.click_when.is_none()
+    assert q.last_move_release_dt_ms == .Some(7.8125)
+    assert q.movement_reference() == .Some(bloodhound.subtick.MovementReference.FireTick)
+    let press = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: true, when: 0.25 },
+    ]
+    let p1 = build_usercmd(2, 101, 100, press, 0.0, 0.0, 0.0, false)
+    assert tr.ingest(p1.view_of(), 101)
+    let observed = tr.query_shot(2, 101, 1.0 / 64.0)
+    assert observed.last_move_release_dt_ms == .Some(11.71875)
+    assert observed.movement_reference() == .Some(bloodhound.subtick.MovementReference.Click)
+}
