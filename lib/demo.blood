@@ -1994,6 +1994,7 @@ priv fn round_num_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> i3
 }
 
 pub struct SegmentOut {
+    has_c4_arming: bool
     first_tick: Option<i32>
     rounds_seg: Vec<RoundBoundary>
     player_obs: Vec<(bloodhound.entity.EntityId, bloodhound.datasets.Player)>
@@ -2053,6 +2054,7 @@ pub struct SegmentOut {
     item_refunds: Vec<bool>
     refund_events: Vec<bloodhound.datasets.RefundEvent>
     flash: FlashEvidence
+    c4_arming: Vec<bloodhound.datasets.C4ArmingRun>
 }
 
 @inline(always)
@@ -2670,6 +2672,7 @@ priv struct SegState {
     want_voice: bool
     want_bullet_events: bool
     want_dynamic_occluders: bool
+    want_c4_arming: bool
     want_smoke_voxels: bool
     want_grenade_physics: bool
     want_inferno_detail: bool
@@ -2767,6 +2770,7 @@ priv struct SegState {
     refund_events: Vec<bloodhound.datasets.RefundEvent>
     known_weapons: Map<u32, (i32, u8)>
     flash: FlashEvidence
+    c4_arming: Vec<bloodhound.datasets.C4ArmingRun>
 }
 
 priv fn visit_ctrl_player(mut s: SegState, ci: u64) {
@@ -3541,6 +3545,52 @@ priv fn emit_tier3_projectiles(mut s: SegState, tick: i32) {
     }
 }
 
+// One pass for tick collection and segment reconciliation. A change of
+// serial starts a new identity, even if the prior slot was still arming.
+priv fn append_c4_run(
+    mut rows: Vec<bloodhound.datasets.C4ArmingRun>, sample: bloodhound.datasets.C4ArmingRun,
+) {
+    let row = sample
+    row.previous = .None
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].entity_id != row.entity_id { continue }
+        let prior = rows[i]
+        if prior.entity_serial != row.entity_serial || prior.end_tick >= row.tick { break }
+        if prior.started_arming == row.started_arming && prior.end_tick == row.tick - 1 {
+            rows[i].end_tick = row.end_tick
+            return
+        }
+        row.previous = .Some(bloodhound.datasets.C4ArmingSample {
+            tick: prior.end_tick, started_arming: prior.started_arming,
+        })
+        break
+    }
+    rows.push(row)
+    // Pool slots can differ after a keyframe. Order simultaneous starts
+    // by entity index, as in the standalone property watcher.
+    let j = rows.len() - 1
+    while j > 0 && rows[j - 1].tick == row.tick && rows[j - 1].entity_id > row.entity_id {
+        rows.swap(j - 1, j)
+        j -= 1
+    }
+}
+
+@inline(never)
+priv fn record_c4_tick(
+    mut rows: Vec<bloodhound.datasets.C4ArmingRun>, tick: i32, weapons: [bloodhound.entity.WeaponState],
+) {
+    for w in weapons {
+        if !w.occupied || !w.active { continue }
+        let .Some(value) = w.started_arming else { continue }
+        append_c4_run(mut rows, bloodhound.datasets.C4ArmingRun {
+            tick, end_tick: tick, entity_id: w.entity_idx, entity_serial: w.serial,
+            started_arming: value, previous: .None,
+        })
+    }
+}
+
 priv fn flush_tick(
     mut s: SegState,
     tick: i32,
@@ -3556,6 +3606,10 @@ priv fn flush_tick(
 
     let take_snapshot = s.want_snaps && tick >= snap_start && tick <= snap_end
         && (snap_all_in_window || sampled_tick(sampled_bits, tick))
+
+    if s.want_c4_arming && tick >= snap_start && tick <= snap_end {
+        record_c4_tick(mut s.c4_arming, tick, s.world.weapons.view_of())
+    }
 
     // 1. Round transitions and economy samples.
     if s.want_rounds && s.world.game_rules.present && (s.world.game_rules_dirty || s.rounds_seg.is_empty()) {
@@ -4679,8 +4733,9 @@ priv fn command_capacity(prep: PreparedDemo, seg: SegmentPlan, tables: SegmentTa
 // Signon can end exactly at the first keyframe. Keep the empty segment
 // in merge and trace order, without building a decoder or entity world.
 @budget(max_heap_allocs: 0)
-priv fn empty_segment(mask: bloodhound.datasets.DatasetMask) -> SegmentOut {
+priv fn empty_segment(mask: bloodhound.datasets.DatasetMask, compiled: bloodhound.entity.CompiledPlan) -> SegmentOut {
     SegmentOut {
+        has_c4_arming: mask.has(bloodhound.datasets.DS_C4_ARMING) && compiled.watches_c4_arming(),
         first_tick: .None, rounds_seg: [], player_obs: [],
         kills: [], damages: [], bomb: [], blinds: [], shots: [], grenades: [],
         fires: [], smokes: [], item_events: [], chat: [],
@@ -4695,7 +4750,7 @@ priv fn empty_segment(mask: bloodhound.datasets.DatasetMask) -> SegmentOut {
         fire_bullets: [], bullet_hits: [], player_pings: [], player_radio: [],
         dynamic_occluders: [], smoke_voxels: [], grenade_physics: [], inferno_detail: [],
         c4_timer_seconds: .None, defuse_events: [], item_entity_ids: [],
-        item_refunds: [], refund_events: [], flash: FlashEvidence.new(mask),
+        item_refunds: [], refund_events: [], flash: FlashEvidence.new(mask), c4_arming: [],
     }
 }
 
@@ -4713,7 +4768,7 @@ pub fn decode_segment_worker(
     snap_reserve: u64,
     last_tick: i32,
 ) -> SegmentOut fails { bloodhound.error.Error } {
-    if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() { return empty_segment(mask) }
+    if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() { return empty_segment(mask, compiled) }
     let tables = segment_tables(prep, seg)
     let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
     let events_reg = prep.events.by_id.view_of()
@@ -4751,6 +4806,7 @@ pub fn decode_segment_worker(
         want_voice: mask.has(bloodhound.datasets.DS_VOICE),
         want_bullet_events: mask.has(bloodhound.datasets.DS_BULLET_EVENTS),
         want_dynamic_occluders: mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS),
+        want_c4_arming: mask.has(bloodhound.datasets.DS_C4_ARMING) && compiled.watches_c4_arming(),
         want_smoke_voxels: mask.has(bloodhound.datasets.DS_SMOKE_VOXELS),
         want_grenade_physics: mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS),
         want_inferno_detail: mask.has(bloodhound.datasets.DS_INFERNO_DETAIL),
@@ -4765,7 +4821,7 @@ pub fn decode_segment_worker(
         player_init: false,
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
-        flash: FlashEvidence.new(mask),
+        flash: FlashEvidence.new(mask), c4_arming: [],
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.new(),
         snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
@@ -5063,6 +5119,8 @@ pub fn decode_segment_worker(
         bomb: move st.bomb,
         blinds: move st.blinds,
         flash: move st.flash,
+        has_c4_arming: st.want_c4_arming,
+        c4_arming: move st.c4_arming,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,
@@ -5375,7 +5433,7 @@ pub fn plan_parse_request(
         cls_mask |= bloodhound.entity.MASK_PROJECTILE
     }
 
-    if selective && cls_mask == 0 {
+    if selective && cls_mask == 0 && !mask.has(bloodhound.datasets.DS_C4_ARMING) {
         return ParseRequestPlan {
             cls_mask: 0, fg: 0, skip_entities: true, sampled_bits: [],
             snap_all: false, snap_reserve: 0, plan: [], limits: [],
@@ -5499,6 +5557,10 @@ pub fn plan_parse_request(
     }
     if mask.has(bloodhound.datasets.DS_INFERNO_DETAIL) {
         fg |= bloodhound.entity.FG_INFERNO_DETAIL
+    }
+
+    if mask.has(bloodhound.datasets.DS_C4_ARMING) {
+        fg |= bloodhound.entity.FG_C4_ARMING
     }
 
     // Dense queries seldom save any work by checking the whole index
@@ -5779,6 +5841,9 @@ pub fn merge_segment_outs(
     let parallel_snaps = !single && max_workers > 1 && tot_snaps >= 65_536 && std.tasks.Tasks.width() > 1
     let snapshot_parts: Vec<bloodhound.datasets.PlayerTickSoA> = Vec.with_capacity(if parallel_snaps { n_plan } else { 0 })
     let out = bloodhound.datasets.MatchData.empty()
+    if mask.has(bloodhound.datasets.DS_C4_ARMING) {
+        out.c4_arming_status = .MissingField
+    }
     if !single {
         out.grenades = Vec.with_capacity(tot_grenades)
         out.shots = Vec.with_capacity(tot_shots)
@@ -5870,6 +5935,15 @@ pub fn merge_segment_outs(
         }
         for i in remap.len()..part.player_names.len() {
             remap.push(intern_player_name(part.player_names[i], mut global_name_map, mut out.player_names))
+        }
+
+        // A cached parse returns the schema to the cache before merging.
+        // Carry field availability from the plan that decoded this part.
+        if part.has_c4_arming {
+            out.c4_arming_status = .Available
+            for run in part.c4_arming {
+                append_c4_run(mut out.c4_arming, run)
+            }
         }
 
         // Merge players
@@ -7374,7 +7448,7 @@ pub fn decode_segment_worker_profiled(
     let allocs_before = std.perf.heap_allocs()
     let bytes_before = std.perf.heap_bytes()
     if seg.pre_tick_offset == seg.end_offset && seg.end_offset <= data.len() {
-        let out = empty_segment(mask)
+        let out = empty_segment(mask, compiled)
         let span = bloodhound.profile.WorkerSpan.zero()
         span.seg_idx = seg.seg_idx.to_u32()
         span.start_ns = t_start
@@ -7422,6 +7496,7 @@ pub fn decode_segment_worker_profiled(
         want_voice: mask.has(bloodhound.datasets.DS_VOICE),
         want_bullet_events: mask.has(bloodhound.datasets.DS_BULLET_EVENTS),
         want_dynamic_occluders: mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS),
+        want_c4_arming: mask.has(bloodhound.datasets.DS_C4_ARMING) && compiled.watches_c4_arming(),
         want_smoke_voxels: mask.has(bloodhound.datasets.DS_SMOKE_VOXELS),
         want_grenade_physics: mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS),
         want_inferno_detail: mask.has(bloodhound.datasets.DS_INFERNO_DETAIL),
@@ -7436,7 +7511,7 @@ pub fn decode_segment_worker_profiled(
         player_init: false,
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
-        flash: FlashEvidence.new(mask),
+        flash: FlashEvidence.new(mask), c4_arming: [],
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.new(),
         snapshot_hint: segment_snapshot_rows(snap_reserve, prep, seg, sampled_bits, snap_start, snap_end),
@@ -7748,6 +7823,8 @@ pub fn decode_segment_worker_profiled(
         bomb: move st.bomb,
         blinds: move st.blinds,
         flash: move st.flash,
+        has_c4_arming: st.want_c4_arming,
+        c4_arming: move st.c4_arming,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,

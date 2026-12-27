@@ -2048,3 +2048,36 @@ test "parser bomb labels retain objective ticks actors and director cuts" {
     let cut = director.cuts[1]
     assert cut.tick == 800 && cut.target_steamid == .Some(105) && cut.reason == "bomb_defuse"
 }
+
+@budget(max_heap_allocs: 0)
+priv fn collect_arming_boundaries(mut rows: Vec<bloodhound.datasets.C4ArmingRun>) {
+    let w = bloodhound.entity.WeaponState.empty()
+    w.entity_idx = 12
+    w.serial = 8
+    w.occupied = true
+    w.active = true
+    record_c4_tick(mut rows, 1, [w])
+    w.started_arming = .Some(true)
+    record_c4_tick(mut rows, 2, [w])
+    record_c4_tick(mut rows, 3, [w])
+    w.serial = 9
+    w.started_arming = .Some(false)
+    record_c4_tick(mut rows, 4, [w])
+    w.active = false
+    record_c4_tick(mut rows, 5, [w])
+    w.active = true
+    w.started_arming = .Some(true)
+    record_c4_tick(mut rows, 6, [w])
+    w.occupied = false
+    record_c4_tick(mut rows, 7, [w])
+}
+
+test "C4 arming treats first true serial reuse and lost coverage as boundaries" {
+    let rows: Vec<bloodhound.datasets.C4ArmingRun> = Vec.with_capacity(3)
+    collect_arming_boundaries(mut rows)
+    assert rows.len() == 3
+    assert rows[0].tick == 2 && rows[0].end_tick == 3 && rows[0].previous.is_none()
+    assert rows[1].tick == 4 && rows[1].entity_serial == 9 && rows[1].previous.is_none()
+    assert rows[2].tick == 6 && rows[2].end_tick == 6 && rows[2].started_arming
+    assert !rows[0].is_transition() && !rows[1].is_transition() && !rows[2].is_transition()
+}
