@@ -13,6 +13,7 @@ pub struct DemoSummary {
     pub keyframe_count: u64
     pub distinct_tick_count: u64
     pub has_schema_changes: bool
+    pub has_subtick_usercmds: bool
     pub rounds: Vec<bloodhound.datasets.Round>
     pub players: Vec<bloodhound.datasets.Player>
     pub convars: Option<Map<str, str>>
@@ -116,6 +117,7 @@ priv fn format_info_text(s: DemoSummary) -> str {
     b.push_str("  keyframes:      ${s.keyframe_count}\n")
     b.push_str("  distinct_ticks: ${s.distinct_tick_count}\n")
     b.push_str("  schema_changes: ${s.has_schema_changes}\n")
+    b.push_str("  subtick_cmds:   ${s.has_subtick_usercmds}\n")
     b.push_str("\nRounds:\n")
     b.push_str("  total:          ${sc.total_rounds}")
     if sc.knife_rounds > 0 { b.push_str(" (${sc.knife_rounds} knife)") }
@@ -173,6 +175,7 @@ priv fn format_info_json(s: DemoSummary) -> str {
     b.push_str("},\"keyframes\":"); b.push_u64(s.keyframe_count)
     b.push_str(",\"distinct_ticks\":"); b.push_u64(s.distinct_tick_count)
     b.push_str(",\"has_schema_changes\":"); push_json_bool(mut b, s.has_schema_changes)
+    b.push_str(",\"has_subtick_usercmds\":"); push_json_bool(mut b, s.has_subtick_usercmds)
     b.push_str(",\"scores\":{")
     b.push_str("\"total_rounds\":"); b.push_u64(sc.total_rounds)
     b.push_str(",\"live_rounds\":"); b.push_u64(sc.live_rounds)
@@ -225,6 +228,59 @@ priv fn format_info_json(s: DemoSummary) -> str {
     std.bytes.Bytes.into_str_lossy(move b)
 }
 
+/// Probe live `DEM_Packet` frames starting at `start_offset` for `svc_UserCmds` (`mt=76`).
+/// Scans at most `max_packets` packets and returns `false` on stripped or malformed demos.
+priv fn probe_subtick_usercmds(data: [u8], start_offset: u64, stop_offset: u64, max_packets: u64) -> bool {
+    let end = if stop_offset > start_offset && stop_offset <= data.len() { stop_offset } else { data.len() }
+    if start_offset >= end { return false }
+    let cur = bloodhound.bits.ByteCursor.new(data[start_offset..end])
+    let cmd_scratch = std.bytes.Bytes.with_capacity(65536)
+    let seen_packets: u64 = 0
+    while cur.remaining() > 0 && seen_packets < max_packets {
+        let hdr_res = try bloodhound.wire.read_cmd_header(mut cur)
+        let hdr = match hdr_res {
+            .Ok(h) => h
+            .Err(_) => return false
+        }
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+        if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
+            if (try cur.skip(hdr.body_size.to_u64())).is_err() { return false }
+            continue
+        }
+        seen_packets += 1
+        let span_res = try cur.read_span(hdr.body_size.to_u64())
+        let (a, b) = match span_res {
+            .Ok(ab) => ab
+            .Err(_) => return false
+        }
+        let raw = data[start_offset + a..start_offset + b]
+        let body: [u8] = if hdr.compressed {
+            let dec_res = try bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)
+            match dec_res {
+                .Ok(ulen) => cmd_scratch.view_of()[0..ulen]
+                .Err(_) => continue
+            }
+        } else {
+            raw
+        }
+        let pdata_res = try bloodhound.wire.decode_packet_data(body)
+        let pdata = match pdata_res {
+            .Ok(pd) => pd
+            .Err(_) => continue
+        }
+        let br = bloodhound.bits.BitCursor.new(pdata)
+        while br.bits_remaining() > 8 {
+            let mt_res = try br.read_ubitvar()
+            let mt = match mt_res { .Ok(v) => v, .Err(_) => break }
+            let sz_res = try br.read_uvarint32()
+            let sz = match sz_res { .Ok(v) => v.to_u64(), .Err(_) => break }
+            if mt == 76u32 { return true }
+            if sz > 0 && (try br.skip_bits(sz << 3)).is_err() { break }
+        }
+    }
+    false
+}
+
 priv fn run_info_data(opts: InfoOpts, data: [u8]) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let prep_res = try bloodhound.demo.prepare_demo_par(data)
     let prep = match move prep_res {
@@ -255,6 +311,7 @@ priv fn run_info_data(opts: InfoOpts, data: [u8]) -> u8 needs { std.sys.Stdio, s
     } else {
         .None
     }
+    let has_subtick = probe_subtick_usercmds(data, prep.signon_end_offset, prep.stop_offset, 128)
     let summary = DemoSummary {
         path: opts.demo_path.clone(),
         size_bytes: data.len(),
@@ -264,6 +321,7 @@ priv fn run_info_data(opts: InfoOpts, data: [u8]) -> u8 needs { std.sys.Stdio, s
         keyframe_count: prep.keyframes.len(),
         distinct_tick_count: prep.distinct_ticks.len(),
         has_schema_changes: prep.has_schema_changes,
+        has_subtick_usercmds: has_subtick,
         rounds: move m.rounds,
         players: move m.players,
         convars: move convars,

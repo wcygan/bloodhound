@@ -41,6 +41,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
             .Info { opts } => run_info(opts)?
             .Spatial { cmd } => run_spatial(cmd)?
             .Batch { opts } => run_batch(opts, def_w)?
+            .Find { opts } => run_find(opts, def_w)?
             .Bench { path, workers, iters, cold } => run_bench(path, workers ?? def_w, iters, cold)?
             .BenchSingle { path, which, workers } => run_bench_single(path, which, workers ?? def_w)?
             .BenchQuery { path, mode, check } => {

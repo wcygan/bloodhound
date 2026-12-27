@@ -1,0 +1,297 @@
+namespace cli
+
+// `bloodhound find <dir-or-demos...> [--event kill|weak-peek|smoke|info] ...`
+// Two-stage moment search returning clip windows and CS2 console commands.
+// Uses Stage-1 batch scan (snapshots OFF for kill/smoke/info) and wires
+// `bloodhound.clips`, `bloodhound.engagements` (weak-peek), and `DS_ROUND_TRIGGERS` (info).
+
+pub struct FindHit {
+    pub demo_path: str
+    pub map_name: str
+    pub event: str
+    pub round_num: i32
+    pub trigger_tick: i32
+    pub start_tick: i32
+    pub end_tick: i32
+    pub duration_sec: f32
+    pub player_steamid: Option<u64>
+    pub player_name: Option<str>
+    pub weapon: Option<str>
+    pub cs2_console_cmd: str
+}
+
+priv fn format_console_cmd(start_tick: i32, focus_steamid: Option<u64>) -> str {
+    bloodhound.clips.format_cs2_console_cmd(start_tick, focus_steamid)
+}
+
+priv fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> i32 {
+    for r in rounds {
+        let start = r.start_tick ?? r.freeze_end_tick ?? 0
+        if tick >= start && tick <= r.end_tick {
+            return r.round_num
+        }
+    }
+    0
+}
+
+priv fn player_matches(filter: Option<str>, steamid: Option<u64>, name: Option<str>) -> bool {
+    let .Some(q) = filter else { return true }
+    if steamid is .Some(sid) {
+        if "${sid}" == q { return true }
+    }
+    if name is .Some(n) {
+        if n == q || n.contains(q) { return true }
+    }
+    false
+}
+
+priv fn weapon_matches(filter: Option<str>, wpn: str) -> bool {
+    let .Some(q) = filter else { return true }
+    wpn == q || wpn.contains(q)
+}
+
+priv fn match_find_hits(demo_path: str, m: bloodhound.datasets.MatchData, opts: FindOpts, mut hits: Vec<FindHit>) {
+    let tr: f64 = if m.tickrate > 0.0 { m.tickrate.to_f64() } else { 64.0 }
+    let pre_ticks = (opts.pre_sec * tr).to_i64().to_i32()
+    let post_ticks = (opts.post_sec * tr).to_i64().to_i32()
+    let dur_sec = (opts.pre_sec + opts.post_sec).to_f32()
+    match opts.event {
+        .Kill => {
+            for k in m.kills {
+                if !weapon_matches(opts.weapon, k.weapon) { continue }
+                if !player_matches(opts.player, k.attacker_steamid, k.attacker_name) { continue }
+                let start_tick = if k.tick > pre_ticks { k.tick - pre_ticks } else { 0 }
+                let end_tick = k.tick + post_ticks
+                hits.push(FindHit {
+                    demo_path: demo_path.clone(),
+                    map_name: m.map_name.clone(),
+                    event: "kill",
+                    round_num: round_for_tick(m.rounds.view_of(), k.tick),
+                    trigger_tick: k.tick,
+                    start_tick,
+                    end_tick,
+                    duration_sec: dur_sec,
+                    player_steamid: k.attacker_steamid,
+                    player_name: k.attacker_name.clone(),
+                    weapon: .Some(k.weapon.clone()),
+                    cs2_console_cmd: format_console_cmd(start_tick, k.attacker_steamid),
+                })
+            }
+        }
+        .Smoke => {
+            if opts.weapon.is_some() { return }
+            for sm in m.smokes {
+                if !player_matches(opts.player, sm.thrower_steamid, sm.thrower_name) { continue }
+                let start_tick = if sm.start_tick > pre_ticks { sm.start_tick - pre_ticks } else { 0 }
+                let end_tick = sm.start_tick + post_ticks
+                hits.push(FindHit {
+                    demo_path: demo_path.clone(),
+                    map_name: m.map_name.clone(),
+                    event: "smoke",
+                    round_num: round_for_tick(m.rounds.view_of(), sm.start_tick),
+                    trigger_tick: sm.start_tick,
+                    start_tick,
+                    end_tick,
+                    duration_sec: dur_sec,
+                    player_steamid: sm.thrower_steamid,
+                    player_name: sm.thrower_name.clone(),
+                    weapon: .Some("smokegrenade"),
+                    cs2_console_cmd: format_console_cmd(start_tick, sm.thrower_steamid),
+                })
+            }
+        }
+        .Info => {
+            if opts.weapon.is_some() { return }
+            for rt in m.round_triggers {
+                if !player_matches(opts.player, rt.steamid, rt.name) { continue }
+                let start_tick = if rt.tick > pre_ticks { rt.tick - pre_ticks } else { 0 }
+                let end_tick = rt.tick + post_ticks
+                let label = if rt.cue_kind.is_empty() { rt.kind.clone() } else { rt.cue_kind.clone() }
+                hits.push(FindHit {
+                    demo_path: demo_path.clone(),
+                    map_name: m.map_name.clone(),
+                    event: label,
+                    round_num: if rt.round_num > 0 { rt.round_num } else { round_for_tick(m.rounds.view_of(), rt.tick) },
+                    trigger_tick: rt.tick,
+                    start_tick,
+                    end_tick,
+                    duration_sec: dur_sec,
+                    player_steamid: rt.steamid,
+                    player_name: rt.name.clone(),
+                    weapon: .None,
+                    cs2_console_cmd: format_console_cmd(start_tick, rt.steamid),
+                })
+            }
+        }
+        .WeakPeek => {}
+    }
+}
+
+priv fn format_find_json(hits: [FindHit]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x5B)
+    for i in 0..hits.len() {
+        if i > 0 { b.push_byte(0x2C) }
+        let h = hits[i]
+        b.push_str("{\"demo_path\":"); push_json_str(mut b, h.demo_path)
+        b.push_str(",\"map_name\":"); push_json_str(mut b, h.map_name)
+        b.push_str(",\"event\":"); push_json_str(mut b, h.event)
+        b.push_str(",\"round_num\":"); b.push_i64(h.round_num.to_i64())
+        b.push_str(",\"trigger_tick\":"); b.push_i64(h.trigger_tick.to_i64())
+        b.push_str(",\"start_tick\":"); b.push_i64(h.start_tick.to_i64())
+        b.push_str(",\"end_tick\":"); b.push_i64(h.end_tick.to_i64())
+        b.push_str(",\"duration_sec\":"); push_json_f32(mut b, h.duration_sec)
+        b.push_str(",\"player_steamid\":"); push_json_opt_u64(mut b, h.player_steamid)
+        b.push_str(",\"player_name\":"); push_json_opt_str(mut b, h.player_name)
+        b.push_str(",\"weapon\":"); push_json_opt_str(mut b, h.weapon)
+        b.push_str(",\"cs2_console_cmd\":"); push_json_str(mut b, h.cs2_console_cmd)
+        b.push_byte(0x7D)
+    }
+    b.push_str("]\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn format_find_tsv(hits: [FindHit]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("demo_path\tmap_name\tevent\tround_num\ttrigger_tick\tstart_tick\tend_tick\tduration_sec\tplayer_steamid\tplayer_name\tweapon\tcs2_console_cmd\n")
+    for h in hits {
+        push_tsv_escaped_str(mut b, h.demo_path); b.push_byte(0x09)
+        push_tsv_escaped_str(mut b, h.map_name); b.push_byte(0x09)
+        push_tsv_escaped_str(mut b, h.event); b.push_byte(0x09)
+        b.push_i64(h.round_num.to_i64()); b.push_byte(0x09)
+        b.push_i64(h.trigger_tick.to_i64()); b.push_byte(0x09)
+        b.push_i64(h.start_tick.to_i64()); b.push_byte(0x09)
+        b.push_i64(h.end_tick.to_i64()); b.push_byte(0x09)
+        push_float(mut b, h.duration_sec); b.push_byte(0x09)
+        if h.player_steamid is .Some(sid) { b.push_u64(sid) }
+        b.push_byte(0x09)
+        push_tsv_escaped_opt_str(mut b, h.player_name); b.push_byte(0x09)
+        push_tsv_escaped_opt_str(mut b, h.weapon); b.push_byte(0x09)
+        push_tsv_escaped_str(mut b, h.cs2_console_cmd); b.push_byte(0x0A)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn run_find(opts: FindOpts, default_workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nav_opt: Option<bloodhound.nav.Nav> = .None
+    let vis_opt: Option<bloodhound.geometry.VisibilityMesh> = .None
+    if opts.event == FindEvent.WeakPeek {
+        let .Some(np) = opts.nav_path else {
+            std.sys.Stdio.eprintln("error: --event weak-peek requires --nav <map.nav> and --mesh <map.mesh>")
+            return 2
+        }
+        let .Some(mp) = opts.mesh_path else {
+            std.sys.Stdio.eprintln("error: --event weak-peek requires --nav <map.nav> and --mesh <map.mesh>")
+            return 2
+        }
+        let nres = try bloodhound.nav.Nav.from_file(np)
+        match move nres {
+            .Ok(n) => { nav_opt = .Some(move n) }
+            .Err(e) => { std.sys.Stdio.eprintln("error: failed loading nav '${np}': ${e}"); return 1 }
+        }
+        let vres = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
+        match move vres {
+            .Ok(v) => { vis_opt = .Some(move v) }
+            .Err(e) => { std.sys.Stdio.eprintln("error: failed loading mesh '${mp}': ${e}"); return 1 }
+        }
+    }
+    let demos_res = discover_batch_demos(opts.inputs.view_of())?
+    let demos = match move demos_res {
+        .Ok(ds) => move ds
+        .Err(msg) => { std.sys.Stdio.eprintln("error: ${msg}"); return 2 }
+    }
+    if demos.is_empty() {
+        std.sys.Stdio.eprintln("error: no .dem files found in provided paths")
+        return 2
+    }
+    let mask_bits: u32 = bloodhound.datasets.DS_ROUNDS
+        | match opts.event {
+            .Kill => bloodhound.datasets.DS_KILLS
+            .Smoke => bloodhound.datasets.DS_SMOKES
+            .WeakPeek => bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_DAMAGES | bloodhound.datasets.DS_SHOTS | bloodhound.datasets.DS_SMOKES | bloodhound.datasets.DS_SNAPSHOTS
+            .Info => bloodhound.datasets.DS_ROUND_TRIGGERS
+        }
+    let cache = bloodhound.batch.SchemaCache.new()
+    let bopts = bloodhound.batch.BatchOptions.default()
+    bopts.mask = bloodhound.datasets.DatasetMask.of(mask_bits)
+    bopts.snap_every = if opts.event == FindEvent.WeakPeek { .Some(4) } else { .None }
+    bopts.window_size = opts.concurrency ?? 4
+    bopts.max_workers = opts.workers ?? default_workers
+
+    let hits: Vec<FindHit> = []
+    let failed: u64 = 0
+    let start: u64 = 0
+    let total = demos.len()
+    while start < total {
+        let end = start + bopts.window_size
+        if end > total { end = total }
+        let window_paths = demos.slice(start, end)
+        let (items, _) = bloodhound.batch.parse_batch(window_paths.view_of(), bopts, mut cache)
+        for item in items {
+            match item.result {
+                .Ok(m) => {
+                    if opts.event == FindEvent.WeakPeek {
+                        if nav_opt is .Some(nav) && vis_opt is .Some(vis) {
+                            let tr: f64 = if m.tickrate > 0.0 { m.tickrate.to_f64() } else { 64.0 }
+                            let pre_ticks = (opts.pre_sec * tr).to_i64().to_i32()
+                            let post_ticks = (opts.post_sec * tr).to_i64().to_i32()
+                            let dur_sec = (opts.pre_sec + opts.post_sec).to_f32()
+                            let engs = bloodhound.engagements.analyze_engagements(
+                                m, nav, vis, .None, .None, .None, bloodhound.engagements.EngagementOptions.default(),
+                            )
+                            for e in engs {
+                                let sid: Option<u64> = if e.a_weak_peek_bits != 0 {
+                                    .Some(e.a_steamid)
+                                } else if e.b_weak_peek_bits != 0 {
+                                    .Some(e.b_steamid)
+                                } else {
+                                    continue
+                                }
+                                let wpn = if e.a_weak_peek_bits != 0 { e.a_weapon.clone() } else { e.b_weapon.clone() }
+                                if !weapon_matches(opts.weapon, wpn) { continue }
+                                if !player_matches(opts.player, sid, .None) { continue }
+                                let st = if e.start_tick > pre_ticks { e.start_tick - pre_ticks } else { 0 }
+                                let et = e.start_tick + post_ticks
+                                hits.push(FindHit {
+                                    demo_path: item.path.clone(),
+                                    map_name: m.map_name.clone(),
+                                    event: "weak-peek",
+                                    round_num: e.round_num,
+                                    trigger_tick: e.start_tick,
+                                    start_tick: st,
+                                    end_tick: et,
+                                    duration_sec: dur_sec,
+                                    player_steamid: sid,
+                                    player_name: .None,
+                                    weapon: .Some(wpn),
+                                    cs2_console_cmd: format_console_cmd(st, sid),
+                                })
+                            }
+                        }
+                    } else {
+                        match_find_hits(item.path, m, opts, mut hits)
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("find error: ${item.path}: ${e}")
+                    failed += 1
+                }
+            }
+        }
+        start = end
+    }
+
+    let text = match opts.format {
+        .Json => format_find_json(hits.view_of())
+        .Tsv => format_find_tsv(hits.view_of())
+    }
+    if opts.out_dir is .Some(od) {
+        std.sys.Fs.make_dir_all(od)?
+        let ext = if opts.format == OutputFormat.Json { "json" } else { "tsv" }
+        let dest = join_path(od, "clips.${ext}")
+        std.sys.write_text(dest, text)?
+    } else {
+        std.sys.Stdio.write_out(text)?
+    }
+    if failed > 0 { 1 } else { 0 }
+}

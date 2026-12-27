@@ -471,3 +471,124 @@ test "write_match exports all 15 datasets in Arrow, CSV, TSV, and JSONL" {
         let _ = try std.r#test.TempDir.close(move tmp)
     }
 }
+
+test "extended Layer-1 and Layer-2 tables round-trip in Arrow IPC, CSV, TSV, and JSONL" {
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+    let places: Vec<str> = ["Spawn", "A Site"]
+
+    let sc: Vec<bloodhound.datasets.ShotContext> = [bloodhound.datasets.ShotContext {
+        tick: 1200, round_num: 2, steamid: .Some(76561198000000001u64),
+        side: .Some("terrorist"), weapon: "ak47",
+        x: .Some(10.0), y: .Some(20.0), z: .Some(64.0),
+        pitch: -1.5, yaw: 45.0, inaccuracy: .Some(0.006), stance_bits: 0,
+        speed_curve_xy: [215.0, 120.0, 40.0, 20.0, 10.0, 0.0],
+        vx: 30.0, vy: 26.0, vz: 0.0,
+        aim_delta_6t_deg: 2.5, aim_delta_16t_deg: 8.0,
+        has_subtick: true, click_when: .Some(0.42), m1_hold_ms: .Some(80.0),
+        last_move_release_btn: .Some(1024u64), last_move_release_dt_ms: .Some(18.0),
+        last_move_press_btn: .Some(512u64), last_move_press_dt_ms: .Some(24.0),
+        subtick_pitch: .Some(-1.4), subtick_yaw: .Some(45.2), subtick_aim_vel_deg_s: .Some(120.0),
+    }]
+    let .Ok(sc_ipc) = try encode_shot_contexts_ipc(sc.view_of(), opts) else { assert(false); return }
+    let .Ok((sc_s, sc_b)) = try arrow.read_file(sc_ipc.view_of()) else { assert(false); return }
+    assert(sc_s == shot_contexts_schema() && sc_b[0u64].num_rows() == 1u64)
+    assert(!encode_shot_contexts_csv(sc.view_of(), true).is_empty())
+    assert(!encode_shot_contexts_tsv(sc.view_of(), true).is_empty())
+    assert(!encode_shot_contexts_jsonl(sc.view_of()).is_empty())
+
+    let gt: Vec<bloodhound.datasets.GrenadeThrow> = [bloodhound.datasets.GrenadeThrow {
+        entity_id: 42, entity_serial: 7u32, round_num: 2,
+        throw_tick: 1500, detonate_tick: .Some(1660), expire_tick: .None,
+        thrower_steamid: .Some(76561198000000001u64), thrower_name: .Some("alice"), thrower_side: .Some("terrorist"),
+        grenade_type: "smokegrenade",
+        throw_x: 1.0, throw_y: 2.0, throw_z: 3.0, pitch: -10.0, yaw: 90.0,
+        throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 100.0, init_vy: 200.0, init_vz: 300.0,
+        release_button: "left", throw_type: "jumpthrow",
+        practice_cmd: "setpos 1 2 3; setang -10 90 0",
+        landing_x: 100.0, landing_y: 200.0, landing_z: 64.0, bounces: 1,
+        release_place_idx: 0u16, landing_place_idx: 1u16,
+        fire_cells: [[10.0, 20.0, 30.0]],
+        subtick_when: .Some(0.25), jump_to_release_ms: .Some(4.0), click_buttons: 1u32,
+    }]
+    let .Ok(gt_ipc) = try encode_grenade_throws_ipc(gt.view_of(), places.view_of(), opts) else { assert(false); return }
+    let .Ok((gt_s, gt_b)) = try arrow.read_file(gt_ipc.view_of()) else { assert(false); return }
+    assert(gt_s == grenade_throws_schema() && gt_b[0u64].num_rows() == 1u64)
+    assert(!encode_grenade_throws_csv(gt.view_of(), places.view_of(), true).is_empty())
+    assert(!encode_grenade_throws_tsv(gt.view_of(), places.view_of(), true).is_empty())
+    assert(!encode_grenade_throws_jsonl(gt.view_of(), places.view_of()).is_empty())
+
+    let rt: Vec<bloodhound.datasets.RoundTrigger> = [bloodhound.datasets.RoundTrigger {
+        tick: 1800, round_num: 2, kind: "info_cue", cue_kind: "footstep",
+        steamid: .Some(76561198000000002u64), name: .Some("bob"), side: .Some("counter-terrorist"),
+        x: 50.0, y: 60.0, z: 70.0, from_place_idx: 0u16, place_idx: 1u16,
+        nearest_enemy_dist: 420.0, enemy_heard_count: 2,
+    }]
+    let .Ok(rt_ipc) = try encode_round_triggers_ipc(rt.view_of(), places.view_of(), opts) else { assert(false); return }
+    let .Ok((rt_s, rt_b)) = try arrow.read_file(rt_ipc.view_of()) else { assert(false); return }
+    assert(rt_s == round_triggers_schema() && rt_b[0u64].num_rows() == 1u64)
+    assert(!encode_round_triggers_csv(rt.view_of(), places.view_of(), true).is_empty())
+    assert(!encode_round_triggers_tsv(rt.view_of(), places.view_of(), true).is_empty())
+    assert(!encode_round_triggers_jsonl(rt.view_of(), places.view_of()).is_empty())
+
+    let mech = bloodhound.mechanics.analyze_shots(sc.view_of())
+    let .Ok(m_ipc) = try encode_mechanics_ipc(mech.view_of(), opts) else { assert(false); return }
+    let .Ok((m_s, m_b)) = try arrow.read_file(m_ipc.view_of()) else { assert(false); return }
+    assert(m_s == mechanics_schema() && m_b[0u64].num_rows() == 1u64)
+    assert(!encode_mechanics_csv(mech.view_of(), true).is_empty())
+    assert(!encode_mechanics_tsv(mech.view_of(), true).is_empty())
+    assert(!encode_mechanics_jsonl(mech.view_of()).is_empty())
+
+    let eng: Vec<bloodhound.engagements.Engagement> = [bloodhound.engagements.Engagement {
+        engagement_id: 1u64, round_num: 2, start_tick: 1200, end_tick: 1220, los_ticks: 20,
+        outcome: "a_kill", winner_steamid: .Some(1u64),
+        a_steamid: 1u64, a_side: "terrorist", a_weapon: "ak47",
+        a_first_spotted_tick: .Some(1200), a_first_shot_tick: .Some(1210), a_first_hit_tick: .Some(1212),
+        a_ttfs_ms: .Some(156.25), a_ttd_ms: .Some(187.5),
+        a_aim_error_spotted_deg: .Some(4.0), a_aim_error_shot_deg: .Some(1.0), a_aim_error_post2_deg: .Some(0.8),
+        a_settle_to_click_ticks: .Some(3), a_v_perp: .Some(120.0), a_v_parallel: .Some(10.0), a_peek_angle_deg: .Some(85.0),
+        a_walking: false, a_crouched: false, a_scoped: false, a_corner_distance_ratio: .Some(0.6), a_weak_peek_bits: 0u8,
+        b_steamid: 2u64, b_side: "counter-terrorist", b_weapon: "m4a1_silencer",
+        b_first_spotted_tick: .Some(1200), b_first_shot_tick: .None, b_first_hit_tick: .None,
+        b_ttfs_ms: .None, b_ttd_ms: .None,
+        b_aim_error_spotted_deg: .Some(6.0), b_aim_error_shot_deg: .None, b_aim_error_post2_deg: .None,
+        b_settle_to_click_ticks: .None, b_v_perp: .Some(0.0), b_v_parallel: .Some(0.0), b_peek_angle_deg: .None,
+        b_walking: false, b_crouched: false, b_scoped: false, b_corner_distance_ratio: .Some(0.4), b_weak_peek_bits: 0u8,
+        through_smoke: false, wallbang: false, a_flashed: false, b_flashed: false, crossfire_count_on_loser: 1u8,
+    }]
+    let .Ok(e_ipc) = try encode_engagements_ipc(eng.view_of(), opts) else { assert(false); return }
+    let .Ok((e_s, e_b)) = try arrow.read_file(e_ipc.view_of()) else { assert(false); return }
+    assert(e_s == engagements_schema() && e_b[0u64].num_rows() == 1u64)
+    assert(!encode_engagements_csv(eng.view_of(), true).is_empty())
+    assert(!encode_engagements_tsv(eng.view_of(), true).is_empty())
+    assert(!encode_engagements_jsonl(eng.view_of()).is_empty())
+
+    let ts: Vec<bloodhound.spatial_eval.TickSpatialSummary> = [bloodhound.spatial_eval.TickSpatialSummary {
+        tick: 1200, round_num: 2, ct_alive: 5u32, t_alive: 5u32, active_smokes: 1u32, active_fires: 0u32,
+        raycast_ct_frac: 0.5, raycast_t_frac: 0.4, raycast_contested_frac: 0.1, raycast_net_control: 0.1,
+        vision_ct_frac: 0.4, vision_t_frac: 0.4, vision_contested_frac: 0.2, vision_net_control: 0.0,
+        reach_ct_frac: 0.5, reach_t_frac: 0.5, reach_contested_frac: 0.0, reach_net_control: 0.0,
+        t_min_travel_a_sec: .Some(4.0), t_min_travel_b_sec: .Some(6.0),
+        ct_min_travel_a_sec: .Some(2.0), ct_min_travel_b_sec: .Some(3.0),
+        t_max_lurk_isolation_u: .Some(800.0), bomb_planted: false, bomb_remaining_sec: .None, ct_best_retake_margin_sec: .None,
+    }]
+    let .Ok(t_ipc) = try encode_tick_spatial_ipc(ts.view_of(), opts) else { assert(false); return }
+    let .Ok((t_s, t_b)) = try arrow.read_file(t_ipc.view_of()) else { assert(false); return }
+    assert(t_s == tick_spatial_schema() && t_b[0u64].num_rows() == 1u64)
+    assert(!encode_tick_spatial_csv(ts.view_of(), true).is_empty())
+    assert(!encode_tick_spatial_tsv(ts.view_of(), true).is_empty())
+    assert(!encode_tick_spatial_jsonl(ts.view_of()).is_empty())
+
+    let li: Vec<bloodhound.spatial_eval.LineupImpact> = [bloodhound.spatial_eval.LineupImpact {
+        eval_tick: 1660, is_smoke: true,
+        base_net_control: 0.1, with_net_control: -0.05, delta_net_control: -0.15,
+        base_ct_fraction: 0.5, with_ct_fraction: 0.4, base_t_fraction: 0.4, with_t_fraction: 0.45,
+        sightlines_cut: 12u32, release_nav_area: .Some(10u32), landing_nav_area: .Some(25u32),
+    }]
+    let .Ok(l_ipc) = try encode_lineup_impact_ipc(li.view_of(), opts) else { assert(false); return }
+    let .Ok((l_s, l_b)) = try arrow.read_file(l_ipc.view_of()) else { assert(false); return }
+    assert(l_s == lineup_impact_schema() && l_b[0u64].num_rows() == 1u64)
+    assert(!encode_lineup_impact_csv(li.view_of(), true).is_empty())
+    assert(!encode_lineup_impact_tsv(li.view_of(), true).is_empty())
+    assert(!encode_lineup_impact_jsonl(li.view_of()).is_empty())
+}

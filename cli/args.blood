@@ -13,6 +13,69 @@ pub enum ExportFormat {
     Bhc
 }
 
+/// Analytics preset for `export` (`parse`) and `batch`.
+@derive(Copy, Eq)
+pub enum Preset {
+    /// Frozen 15-table `awpy 3.7.0` regression schema (`tick_step=64`).
+    Awpy
+    /// Core tables plus `shot_contexts` (64 Hz + subtick) & `grenade_throws` (`tick_step=64`).
+    Mechanics
+    /// `mechanics` plus `round_triggers` (and `engagements`/`tick_spatial` with `--nav`/`--mesh`, `tick_step=64`).
+    Tactical
+}
+
+pub fn Preset.as_str(p: Preset) -> str {
+    match p {
+        .Awpy => "awpy"
+        .Mechanics => "mechanics"
+        .Tactical => "tactical"
+    }
+}
+
+pub fn Preset.default_tick_step(p: Preset) -> i32 {
+    match p {
+        .Awpy => 64
+        .Mechanics => 64
+        .Tactical => 64
+    }
+}
+
+priv fn parse_preset(s: str) -> Result<Preset, str> {
+    match s {
+        "awpy" => .Ok(Preset.Awpy)
+        "mechanics" => .Ok(Preset.Mechanics)
+        "tactical" => .Ok(Preset.Tactical)
+        _ => .Err("unknown preset '${s}' (expected awpy|mechanics|tactical)")
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FindEvent {
+    Kill
+    WeakPeek
+    Smoke
+    Info
+}
+
+pub fn FindEvent.as_str(e: FindEvent) -> str {
+    match e {
+        .Kill => "kill"
+        .WeakPeek => "weak-peek"
+        .Smoke => "smoke"
+        .Info => "info"
+    }
+}
+
+priv fn parse_find_event(s: str) -> Result<FindEvent, str> {
+    match s {
+        "kill" | "kills" => .Ok(FindEvent.Kill)
+        "weak-peek" | "weak_peek" => .Ok(FindEvent.WeakPeek)
+        "smoke" | "smokes" => .Ok(FindEvent.Smoke)
+        "info" | "info-cue" | "info_cue" => .Ok(FindEvent.Info)
+        _ => .Err("unknown event '${s}' (expected kill|weak-peek|smoke|info)")
+    }
+}
+
 pub fn ExportFormat.as_str(f: ExportFormat) -> str {
     match f {
         .Arrow => "arrow"
@@ -164,11 +227,14 @@ pub struct ExportOpts {
     pub demo_path: str
     pub out_dir: str
     pub format: ExportFormat
+    pub preset: Option<Preset>
     pub datasets: DatasetSelection
     pub tick_step: i32
     pub with_inventory: bool
     pub workers: Option<u64>
     pub no_stats: bool
+    pub nav_path: Option<str>
+    pub mesh_path: Option<str>
 }
 
 pub struct InfoOpts {
@@ -181,12 +247,28 @@ pub struct BatchOpts {
     pub inputs: Vec<str>
     pub out_dir: str
     pub format: ExportFormat
+    pub preset: Option<Preset>
     pub datasets: DatasetSelection
     pub tick_step: i32
     pub with_inventory: bool
     pub workers: Option<u64>
     pub concurrency: Option<u64>
     pub no_stats: bool
+}
+
+pub struct FindOpts {
+    pub inputs: Vec<str>
+    pub event: FindEvent
+    pub weapon: Option<str>
+    pub player: Option<str>
+    pub pre_sec: f64
+    pub post_sec: f64
+    pub format: OutputFormat
+    pub out_dir: Option<str>
+    pub workers: Option<u64>
+    pub concurrency: Option<u64>
+    pub nav_path: Option<str>
+    pub mesh_path: Option<str>
 }
 
 pub struct SpatialAreasOpts {
@@ -235,6 +317,7 @@ pub enum CliCommand {
     Info { opts: InfoOpts }
     Spatial { cmd: SpatialCommand }
     Batch { opts: BatchOpts }
+    Find { opts: FindOpts }
     // Legacy benchmark & dump commands (100% backwards-compatible)
     Bench { path: str, workers: Option<u64>, iters: u64, cold: bool }
     BenchSingle { path: str, which: str, workers: Option<u64> }
@@ -269,6 +352,7 @@ Commands:
   info <demo.dem> [--convars] [--json]      Print header, rounds, roster, convars
   spatial <subcommand> [options]            Query nav areas, paths, occlusion, map control
   batch <dir-or-demos...> --out <dir>       Export multiple demos in one run
+  find <dir-or-demos...> [options]          Search demos for clip windows
   help [command]                            Show help for a command
 
 Benchmark / legacy commands:
@@ -294,11 +378,17 @@ Alias: bloodhound parse <demo.dem> --out <dir> [options]
 Options:
   --out <dir>                  Output directory (or .bhc file path with --format bhc)
   --format <fmt>               arrow | tsv | csv | jsonl | bhc (default: tsv)
+  --preset <name>              awpy | mechanics | tactical
   --datasets <list>            all or comma-separated dataset names (default: all)
-  --tick-step <n>              Snapshot tick interval >= 1 (default: 64)
+  --tick-step <n>              Snapshot tick interval >= 1 (default: 64; 4 for mechanics/tactical)
   --with-inventory             Include exact slot-ordered snapshot inventory
   --workers <n>                Worker count >= 1 (default: BLOOD_THREADS / auto)
   --no-stats                   Skip computing player_stats
+
+Presets:
+  awpy       Frozen 15-table awpy 3.7.0 regression schema (tick-step 64)
+  mechanics  Core tables + shot_contexts (64 Hz + subtick) & grenade_throws (tick-step 64; --tick-step 4 for 16 Hz snapshots)
+  tactical   mechanics + round_triggers, plus engagements & tick_spatial with --nav/--mesh (tick-step 64; --tick-step 4 for 16 Hz)
 
 Datasets:
   rounds, players, kills, damages, bomb, blinds, shots, grenades,
@@ -360,12 +450,32 @@ Exports every .dem file in the given paths/directories into <out>/<stem>/.
 Options:
   --out <dir>                  Output directory (required)
   --format <fmt>               arrow | tsv | csv | jsonl | bhc (default: tsv)
+  --preset <name>              awpy | mechanics | tactical
   --datasets <list>            all or comma-separated dataset names (default: all)
-  --tick-step <n>              Snapshot tick interval >= 1 (default: 64)
+  --tick-step <n>              Snapshot tick interval >= 1 (default: 64; 4 for mechanics/tactical)
   --with-inventory             Include exact slot-ordered snapshot inventory
   --workers <n>                Worker threads >= 1 (default: BLOOD_THREADS / auto)
   --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
   --no-stats                   Skip computing player_stats
+"""
+        )
+        "find" => .Ok(
+"""
+Usage: bloodhound find <dir-or-demos...> [options]
+
+Searches one or more demos for matching moments and outputs clip windows
+with copy-paste CS2 console commands (demo_gototick / spec_player).
+
+Options:
+  --event <kind>               kill | weak-peek | smoke | info (default: kill)
+  --weapon <name>              Filter matching events by weapon name
+  --player <name-or-id>        Filter matching events by player name or SteamID
+  --pre-sec <f>                Seconds before trigger tick >= 0 (default: 5.0)
+  --post-sec <f>               Seconds after trigger tick >= 0 (default: 2.0)
+  --format json|tsv            Output format (default: json)
+  --out <dir>                  Optional output directory for extracted clips
+  --workers <n>                Worker threads >= 1 (default: BLOOD_THREADS / auto)
+  --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
 """
         )
         "bench" | "bench-cold" => .Ok("Usage: bloodhound bench <demo.dem> [workers] [iters]\n       bloodhound bench-cold <demo.dem> [workers]\n")
@@ -577,11 +687,15 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
     let demo_path: Option<str> = .None
     let out_dir: Option<str> = .None
     let format = ExportFormat.Tsv
+    let preset: Option<Preset> = .None
     let datasets = DatasetSelection.all()
     let tick_step: i32 = 64
+    let explicit_tick_step = false
     let with_inventory = false
     let workers: Option<u64> = .None
     let no_stats = false
+    let nav_path: Option<str> = .None
+    let mesh_path: Option<str> = .None
 
     let i: u64 = 1
     while i < args.len() {
@@ -599,6 +713,13 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
                 .Err(msg) => return .Err(cli_err(msg))
             }
             i = next
+        } else if a == "--preset" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_preset(v) {
+                .Ok(p) => { preset = .Some(p) }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
         } else if a == "--datasets" {
             let (v, next) = require_value(args, i, a)?
             match parse_dataset_list(v) {
@@ -609,6 +730,7 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
         } else if a == "--tick-step" {
             let (v, next) = require_value(args, i, a)?
             tick_step = parse_pos_i32(v, a)?
+            explicit_tick_step = true
             i = next
         } else if a == "--with-inventory" {
             with_inventory = true
@@ -620,6 +742,14 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
         } else if a == "--no-stats" {
             no_stats = true
             i += 1
+        } else if a == "--nav" {
+            let (v, next) = require_value(args, i, a)?
+            nav_path = .Some(v.clone())
+            i = next
+        } else if a == "--mesh" {
+            let (v, next) = require_value(args, i, a)?
+            mesh_path = .Some(v.clone())
+            i = next
         } else if a.starts_with("-") {
             return .Err(cli_err("unknown flag '${a}' for export"))
         } else if demo_path.is_none() {
@@ -631,6 +761,11 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
     }
     let .Some(dp) = demo_path else { return .Err(cli_err("export requires <demo.dem>")) }
     let .Some(od) = out_dir else { return .Err(cli_err("export requires --out <dir>")) }
+    if !explicit_tick_step {
+        if preset is .Some(p) {
+            tick_step = p.default_tick_step()
+        }
+    }
     if no_stats {
         datasets.include_stats = false
         datasets.bits &= ~SEL_PLAYER_STATS
@@ -640,11 +775,14 @@ priv fn parse_export_args(args: [str]) -> Result<CliCommand, CliError> {
             demo_path: dp,
             out_dir: od,
             format,
+            preset,
             datasets,
             tick_step,
             with_inventory,
             workers,
             no_stats,
+            nav_path,
+            mesh_path,
         }
     })
 }
@@ -682,8 +820,10 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
     let inputs: Vec<str> = []
     let out_dir: Option<str> = .None
     let format = ExportFormat.Tsv
+    let preset: Option<Preset> = .None
     let datasets = DatasetSelection.all()
     let tick_step: i32 = 64
+    let explicit_tick_step = false
     let with_inventory = false
     let workers: Option<u64> = .None
     let concurrency: Option<u64> = .None
@@ -705,6 +845,13 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
                 .Err(msg) => return .Err(cli_err(msg))
             }
             i = next
+        } else if a == "--preset" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_preset(v) {
+                .Ok(p) => { preset = .Some(p) }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
         } else if a == "--datasets" {
             let (v, next) = require_value(args, i, a)?
             match parse_dataset_list(v) {
@@ -715,6 +862,7 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
         } else if a == "--tick-step" {
             let (v, next) = require_value(args, i, a)?
             tick_step = parse_pos_i32(v, a)?
+            explicit_tick_step = true
             i = next
         } else if a == "--with-inventory" {
             with_inventory = true
@@ -741,6 +889,11 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
         return .Err(cli_err("batch requires at least one demo file or directory"))
     }
     let .Some(od) = out_dir else { return .Err(cli_err("batch requires --out <dir>")) }
+    if !explicit_tick_step {
+        if preset is .Some(p) {
+            tick_step = p.default_tick_step()
+        }
+    }
     if no_stats {
         datasets.include_stats = false
         datasets.bits &= ~SEL_PLAYER_STATS
@@ -750,12 +903,126 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
             inputs: move inputs,
             out_dir: od,
             format,
+            preset,
             datasets,
             tick_step,
             with_inventory,
             workers,
             concurrency,
             no_stats,
+        }
+    })
+}
+
+priv fn parse_find_args(args: [str]) -> Result<CliCommand, CliError> {
+    let inputs: Vec<str> = []
+    let event = FindEvent.Kill
+    let weapon: Option<str> = .None
+    let player: Option<str> = .None
+    let pre_sec: f64 = 5.0
+    let post_sec: f64 = 2.0
+    let format = OutputFormat.Json
+    let out_dir: Option<str> = .None
+    let workers: Option<u64> = .None
+    let concurrency: Option<u64> = .None
+    let nav_path: Option<str> = .None
+    let mesh_path: Option<str> = .None
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help { topic: .Some("find") })
+        } else if a == "--event" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_find_event(v) {
+                .Ok(ev) => { event = ev }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--weapon" {
+            let (v, next) = require_value(args, i, a)?
+            let trimmed = v.trim()
+            if trimmed.is_empty() {
+                return .Err(cli_err("--weapon must not be empty"))
+            }
+            weapon = .Some(trimmed)
+            i = next
+        } else if a == "--player" {
+            let (v, next) = require_value(args, i, a)?
+            let trimmed = v.trim()
+            if trimmed.is_empty() {
+                return .Err(cli_err("--player must not be empty"))
+            }
+            player = .Some(trimmed)
+            i = next
+        } else if a == "--pre-sec" {
+            let (v, next) = require_value(args, i, a)?
+            let val = parse_f64_val(v, a)?
+            if !is_finite_f32(val.to_f32()) || val < 0.0 {
+                return .Err(cli_err("--pre-sec must be finite and >= 0"))
+            }
+            pre_sec = val
+            i = next
+        } else if a == "--post-sec" {
+            let (v, next) = require_value(args, i, a)?
+            let val = parse_f64_val(v, a)?
+            if !is_finite_f32(val.to_f32()) || val < 0.0 {
+                return .Err(cli_err("--post-sec must be finite and >= 0"))
+            }
+            post_sec = val
+            i = next
+        } else if a == "--format" || a == "-f" {
+            let (v, next) = require_value(args, i, a)?
+            match parse_output_format(v) {
+                .Ok(fmt) => { format = fmt }
+                .Err(msg) => return .Err(cli_err(msg))
+            }
+            i = next
+        } else if a == "--out" || a == "-o" {
+            let (v, next) = require_value(args, i, a)?
+            out_dir = .Some(v.clone())
+            i = next
+        } else if a == "--workers" || a == "-w" {
+            let (v, next) = require_value(args, i, a)?
+            workers = .Some(parse_pos_u64(v, a)?)
+            i = next
+        } else if a == "--concurrency" || a == "-j" {
+            let (v, next) = require_value(args, i, a)?
+            concurrency = .Some(parse_pos_u64(v, a)?)
+            i = next
+        } else if a == "--nav" {
+            let (v, next) = require_value(args, i, a)?
+            nav_path = .Some(v.clone())
+            i = next
+        } else if a == "--mesh" {
+            let (v, next) = require_value(args, i, a)?
+            mesh_path = .Some(v.clone())
+            i = next
+        } else if a.starts_with("-") {
+            return .Err(cli_err("unknown flag '${a}' for find"))
+        } else {
+            inputs.push(a.clone())
+            i += 1
+        }
+    }
+    if inputs.is_empty() {
+        return .Err(cli_err("find requires at least one demo file or directory"))
+    }
+    .Ok(CliCommand.Find {
+        opts: FindOpts {
+            inputs: move inputs,
+            event,
+            weapon,
+            player,
+            pre_sec,
+            post_sec,
+            format,
+            out_dir,
+            workers,
+            concurrency,
+            nav_path,
+            mesh_path,
         }
     })
 }
@@ -1058,6 +1325,7 @@ priv fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
         "info" => return parse_info_args(args)
         "spatial" => return parse_spatial_args(args)
         "batch" => return parse_batch_args(args)
+        "find" => return parse_find_args(args)
         _ => {}
     }
 

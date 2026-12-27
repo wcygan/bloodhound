@@ -2,8 +2,15 @@ namespace cli
 
 // User-facing `export` (alias: `parse`) and `batch` command runners.
 
-priv fn build_export_mask(sel: DatasetSelection, with_inventory: bool) -> bloodhound.datasets.DatasetMask {
+priv fn build_export_mask(sel: DatasetSelection, with_inventory: bool, preset: Option<Preset>) -> bloodhound.datasets.DatasetMask {
     let bits = sel.to_parse_mask().bits
+    if preset is .Some(p) {
+        match p {
+            .Awpy => { bits |= bloodhound.datasets.DS_ALL }
+            .Mechanics => { bits |= bloodhound.datasets.DS_PRESET_MECHANICS }
+            .Tactical => { bits |= bloodhound.datasets.DS_PRESET_TACTICAL }
+        }
+    }
     if with_inventory && sel.has(SEL_SNAPSHOTS) {
         bits |= bloodhound.datasets.DS_SNAP_INVENTORY
     }
@@ -149,6 +156,83 @@ priv fn compute_stats_if_needed(
     }
 }
 
+priv fn write_preset_ext_tables(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    format: ExportFormat,
+    preset: Option<Preset>,
+    nav_path: Option<str>,
+    mesh_path: Option<str>,
+) -> Result<u64, str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if format == ExportFormat.Bhc { return .Ok(0) }
+    let .Some(p) = preset else { return .Ok(0) }
+    if p == Preset.Awpy { return .Ok(0) }
+    let exp_fmt = match format {
+        .Arrow => bloodhound.export.ExportFormat.Arrow
+        .Csv => bloodhound.export.ExportFormat.Csv
+        .Tsv => bloodhound.export.ExportFormat.Tsv
+        .Jsonl => bloodhound.export.ExportFormat.Jsonl
+        .Bhc => return .Ok(0)
+    }
+    let aopts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+    let written: u64 = 0
+
+    let r1 = try bloodhound.export.write_shot_contexts(out_dir, m.shot_contexts.view_of(), exp_fmt, aopts, true)
+    match r1 {
+        .Ok(_) => { written += 1 }
+        .Err(bloodhound.export.ExportError.Io { err }) => fail err
+        .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("shot_contexts arrow export failed: ${err}")
+    }
+    let r2 = try bloodhound.export.write_grenade_throws(out_dir, m.grenade_throws.view_of(), m.place_names.view_of(), exp_fmt, aopts, true)
+    match r2 {
+        .Ok(_) => { written += 1 }
+        .Err(bloodhound.export.ExportError.Io { err }) => fail err
+        .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("grenade_throws arrow export failed: ${err}")
+    }
+    if p == Preset.Tactical {
+        let r3 = try bloodhound.export.write_round_triggers(out_dir, m.round_triggers.view_of(), m.place_names.view_of(), exp_fmt, aopts, true)
+        match r3 {
+            .Ok(_) => { written += 1 }
+            .Err(bloodhound.export.ExportError.Io { err }) => fail err
+            .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("round_triggers arrow export failed: ${err}")
+        }
+        if nav_path is .Some(np) && mesh_path is .Some(mp) {
+            let nav_res = try bloodhound.nav.Nav.from_file(np)
+            let nav = match move nav_res {
+                .Ok(n) => move n
+                .Err(e) => return .Err("failed loading nav '${np}': ${e}")
+            }
+            let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
+            let vis = match move vis_res {
+                .Ok(v) => move v
+                .Err(e) => return .Err("failed loading mesh '${mp}': ${e}")
+            }
+            let eng = bloodhound.engagements.analyze_engagements(
+                m, nav, vis, .None, .None, .None, bloodhound.engagements.EngagementOptions.default(),
+            )
+            let r4 = try bloodhound.export.write_engagements(out_dir, eng.view_of(), exp_fmt, aopts, true)
+            match r4 {
+                .Ok(_) => { written += 1 }
+                .Err(bloodhound.export.ExportError.Io { err }) => fail err
+                .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("engagements arrow export failed: ${err}")
+            }
+            let key_ticks = bloodhound.spatial_eval.select_key_ticks(m, bloodhound.spatial_eval.DEFAULT_HEARTBEAT_TICKS)
+            let utils = bloodhound.spatial_eval.utility_volumes_from_match(m)
+            let ts = bloodhound.spatial_eval.evaluate_ticks(
+                nav, vis, .None, .None, m, utils.view_of(), key_ticks.view_of(),
+                bloodhound.map_control.Params.default(),
+            )
+            let r5 = try bloodhound.export.write_tick_spatial(out_dir, ts.view_of(), exp_fmt, aopts, true)
+            match r5 {
+                .Ok(_) => { written += 1 }
+                .Err(bloodhound.export.ExportError.Io { err }) => fail err
+                .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("tick_spatial arrow export failed: ${err}")
+            }
+        }
+    }
+    .Ok(written)
+}
+
 priv fn export_one_data(
     data: [u8],
     out_dir: str,
@@ -158,9 +242,12 @@ priv fn export_one_data(
     with_inventory: bool,
     workers: u64,
     no_stats: bool,
+    preset: Option<Preset>,
+    nav_path: Option<str>,
+    mesh_path: Option<str>,
 ) -> Result<(u64, u64), str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let eff_sel = DatasetSelection { bits: sel.bits, include_stats: sel.include_stats && !no_stats }
-    let mask = build_export_mask(eff_sel, with_inventory)
+    let mask = build_export_mask(eff_sel, with_inventory, preset)
     let prep_res = try bloodhound.demo.prepare_demo_par(data)
     let prep = match move prep_res {
         .Ok(p) => move p
@@ -177,7 +264,12 @@ priv fn export_one_data(
     let st = compute_stats_if_needed(m, eff_sel)
     let res = write_selected_tables_par(out_dir, m, st.view_of(), eff_sel, format, with_inventory)?
     match res {
-        .Ok(_) => .Ok((eff_sel.count(), m.snapshots.len()))
+        .Ok(_) => {}
+        .Err(msg) => return .Err(msg)
+    }
+    let ext_res = write_preset_ext_tables(out_dir, m, format, preset, nav_path, mesh_path)?
+    match ext_res {
+        .Ok(n_ext) => .Ok((eff_sel.count() + n_ext, m.snapshots.len()))
         .Err(msg) => .Err(msg)
     }
 }
@@ -223,6 +315,7 @@ priv fn run_export(opts: ExportOpts, default_workers: u64) -> u8 needs { std.sys
     let res = try export_one_data(
         map.view_of(), target_out, opts.format, opts.datasets,
         opts.tick_step, opts.with_inventory, workers, opts.no_stats,
+        opts.preset, opts.nav_path, opts.mesh_path,
     )
     if !close_demo(move map) { return 1 }
     let t1 = std.perf.now_ns()
@@ -330,7 +423,7 @@ priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.S
     let scheduled_ds = if selected_ds.is_empty() { [] } else { bloodhound.export.schedule_datasets_lpt(selected_ds.view_of()) }
     let cache = bloodhound.batch.SchemaCache.new()
     let bopts = bloodhound.batch.BatchOptions.default()
-    bopts.mask = build_export_mask(eff_sel, opts.with_inventory)
+    bopts.mask = build_export_mask(eff_sel, opts.with_inventory, opts.preset)
     bopts.snap_every = if eff_sel.has(SEL_SNAPSHOTS) { .Some(opts.tick_step) } else { .None }
     bopts.window_size = if concurrency == 0 { 1 } else { concurrency }
     bopts.max_workers = workers

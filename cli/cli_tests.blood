@@ -87,6 +87,7 @@ test "parse_args handles help and version flags" {
     assert command_help("info").is_ok()
     assert command_help("spatial").is_ok()
     assert command_help("batch").is_ok()
+    assert command_help("find").is_ok()
     assert command_help("no-such-cmd").is_err()
 }
 
@@ -284,17 +285,20 @@ test "info formatter emits readable text and escaped JSON" {
         keyframe_count: 12,
         distinct_tick_count: 7000,
         has_schema_changes: false,
+        has_subtick_usercmds: true,
         rounds: move m.rounds,
         players: move m.players,
         convars: .Some(move cv),
     }
     let text = format_info_text(summary)
     assert text.contains("map:            de_mirage")
+    assert text.contains("subtick_cmds:   true")
     assert text.contains("CT 1 - 1 T")
     assert text.contains("mp_maxrounds = 24")
 
     let json = format_info_json(summary)
     assert json.contains("\"map_name\":\"de_mirage\"")
+    assert json.contains("\"has_subtick_usercmds\":true")
     assert json.contains("\"server_name\":\"Valve \\\"Test\\\"\"")
     assert json.contains("\"ct\":1,\"t\":1")
     assert json.contains("\"sv_cheats\":\"0\"")
@@ -360,10 +364,20 @@ test "export writes escaped TSV, CSV, JSONL, Arrow, and BHC round-trip under Mem
 
 test "build_export_mask sets DS_SNAP_INVENTORY only when snapshots and with_inventory are enabled" {
     let sel_snaps = DatasetSelection { bits: SEL_SNAPSHOTS, include_stats: false }
-    assert build_export_mask(sel_snaps, true).has(bloodhound.datasets.DS_SNAP_INVENTORY)
-    assert !build_export_mask(sel_snaps, false).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+    assert build_export_mask(sel_snaps, true, .None).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+    assert !build_export_mask(sel_snaps, false, .None).has(bloodhound.datasets.DS_SNAP_INVENTORY)
     let sel_rounds = DatasetSelection { bits: SEL_ROUNDS, include_stats: false }
-    assert !build_export_mask(sel_rounds, true).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+    assert !build_export_mask(sel_rounds, true, .None).has(bloodhound.datasets.DS_SNAP_INVENTORY)
+
+    let mech_mask = build_export_mask(sel_rounds, false, .Some(Preset.Mechanics))
+    assert mech_mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
+    assert mech_mask.has(bloodhound.datasets.DS_SUBTICK)
+    assert mech_mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
+    assert !mech_mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
+
+    let tact_mask = build_export_mask(sel_rounds, false, .Some(Preset.Tactical))
+    assert tact_mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
+    assert tact_mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
 }
 
 test "spatial formatters emit valid JSON and TSV" {
@@ -440,4 +454,171 @@ test "parallel export matches sequential output byte-for-byte under MemFs" {
         let .Ok(par_bytes) = b_par else { assert false; return }
         assert seq_bytes == par_bytes
     }
+}
+
+test "parse_args validates --preset awpy|mechanics|tactical on export and batch" {
+    let .Ok(.Export { opts: o_awpy }) = parse_args(["export", "m.dem", "--out", "d", "--preset", "awpy"]) else {
+        assert false; return
+    }
+    assert o_awpy.preset == .Some(Preset.Awpy) && o_awpy.tick_step == 64
+
+    let .Ok(.Export { opts: o_mech }) = parse_args(["export", "m.dem", "--out", "d", "--preset", "mechanics"]) else {
+        assert false; return
+    }
+    assert o_mech.preset == .Some(Preset.Mechanics) && o_mech.tick_step == 64
+
+    let .Ok(.Export { opts: o_tac }) = parse_args(["parse", "m.dem", "--out", "d", "--preset", "tactical"]) else {
+        assert false; return
+    }
+    assert o_tac.preset == .Some(Preset.Tactical) && o_tac.tick_step == 64
+
+    // Explicit --tick-step overrides preset default.
+    let .Ok(.Export { opts: o_ovr }) = parse_args([
+        "export", "m.dem", "--out", "d", "--preset", "mechanics", "--tick-step", "1",
+    ]) else { assert false; return }
+    assert o_ovr.preset == .Some(Preset.Mechanics) && o_ovr.tick_step == 1
+
+    // Batch supports presets too.
+    let .Ok(.Batch { opts: b_mech }) = parse_args(["batch", "dir1", "--out", "d", "--preset", "mechanics"]) else {
+        assert false; return
+    }
+    assert b_mech.preset == .Some(Preset.Mechanics) && b_mech.tick_step == 64
+
+    // Unknown preset fails with exit code 2.
+    let .Err(e1) = parse_args(["export", "m.dem", "--out", "d", "--preset", "bogus"]) else {
+        assert false; return
+    }
+    assert e1.exit_code == 2
+    let .Err(e2) = parse_args(["batch", "dir1", "--out", "d", "--preset", "pro"]) else {
+        assert false; return
+    }
+    assert e2.exit_code == 2
+}
+
+test "parse_args validates find subcommand and formatting helpers" {
+    let .Ok(.Find { opts }) = parse_args([
+        "find", "demos", "a.dem", "--event", "weak-peek",
+        "--weapon", "ak47", "--player", "Alice",
+        "--pre-sec", "3.5", "--post-sec", "1.5",
+        "--format", "tsv", "--out", "clips_out",
+        "--workers", "4", "--concurrency", "2",
+    ]) else { assert false; return }
+    assert opts.inputs.len() == 2
+    assert opts.event == FindEvent.WeakPeek
+    assert opts.weapon == .Some("ak47")
+    assert opts.player == .Some("Alice")
+    assert opts.pre_sec == 3.5 && opts.post_sec == 1.5
+    assert opts.format == OutputFormat.Tsv
+    assert opts.out_dir == .Some("clips_out")
+    assert opts.workers == .Some(4) && opts.concurrency == .Some(2)
+
+    let bad_find: [Vec<str>; 6] = [
+        ["find"],
+        ["find", "a.dem", "--event", "clutch"],
+        ["find", "a.dem", "--pre-sec", "-1"],
+        ["find", "a.dem", "--post-sec", "-0.5"],
+        ["find", "a.dem", "--format", "csv"],
+        ["find", "a.dem", "--bogus"],
+    ]
+    for argv in bad_find {
+        let .Err(e) = parse_args(argv.view_of()) else { assert false; return }
+        assert e.exit_code == 2
+    }
+
+    assert format_console_cmd(1000, .Some(76561198000000001)) == "demo_gototick 1000; spec_player 76561198000000001"
+    assert format_console_cmd(-5, .None) == "demo_gototick 0"
+
+    let m = make_sample_match()
+    m.kills.push(bloodhound.datasets.Kill {
+        tick: 500,
+        attacker_entity_id: .Some(1),
+        attacker_entity_serial: .Some(1),
+        attacker_steamid: .Some(76561198000000001),
+        attacker_name: .Some("Alice"),
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .Some(2),
+        victim_entity_serial: .Some(2),
+        victim_steamid: .Some(76561198000000002),
+        victim_name: .Some("Bob"),
+        victim_side: .Some("terrorist"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47",
+        headshot: true, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    })
+    let fopts = FindOpts {
+        inputs: [],
+        event: FindEvent.Kill,
+        weapon: .Some("ak47"),
+        player: .Some("Alice"),
+        pre_sec: 5.0,
+        post_sec: 2.0,
+        format: OutputFormat.Json,
+        out_dir: .None,
+        workers: .None,
+        concurrency: .None,
+        nav_path: .None,
+        mesh_path: .None,
+    }
+    let hits: Vec<FindHit> = []
+    match_find_hits("sample.dem", m, fopts, mut hits)
+    assert hits.len() == 1
+    assert hits[0].start_tick == 180 && hits[0].end_tick == 628 && hits[0].round_num == 1
+    let j = format_find_json(hits.view_of())
+    assert j.contains("\"cs2_console_cmd\":\"demo_gototick 180; spec_player 76561198000000001\"")
+    let t = format_find_tsv(hits.view_of())
+    assert t.starts_with("demo_path\tmap_name\tevent\t") && t.contains("\t180\t628\t")
+}
+
+test "probe_subtick_usercmds handles empty input safely" {
+    let empty: [u8; 0] = []
+    assert !probe_subtick_usercmds(empty, 0, 0, 64)
+}
+
+test "parse_args accepts --nav and --mesh on export and find" {
+    let .Ok(CliCommand.Export { opts }) = parse_args(["export", "match.dem", "--out", "/tmp/out", "--preset", "tactical", "--nav", "a.nav", "--mesh", "a.mesh"]) else { assert false; return }
+    assert opts.preset == .Some(Preset.Tactical)
+    assert opts.nav_path == .Some("a.nav")
+    assert opts.mesh_path == .Some("a.mesh")
+
+    let .Ok(CliCommand.Find { opts: fopts }) = parse_args(["find", "match.dem", "--event", "weak-peek", "--nav", "a.nav", "--mesh", "a.mesh"]) else { assert false; return }
+    assert fopts.event == FindEvent.WeakPeek
+    assert fopts.nav_path == .Some("a.nav")
+    assert fopts.mesh_path == .Some("a.mesh")
+}
+
+test "match_find_hits emits info trigger rows" {
+    let m = make_sample_match()
+    m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+        tick: 500, round_num: 1, kind: "info_cue", cue_kind: "footstep",
+        steamid: .Some(76561198000000001u64), name: .Some("Alice"), side: .Some("counter-terrorist"),
+        x: 0.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0xFFFF,
+        nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+    })
+    let fopts = FindOpts {
+        inputs: [],
+        event: FindEvent.Info,
+        weapon: .None,
+        player: .Some("Alice"),
+        pre_sec: 2.0,
+        post_sec: 1.0,
+        format: OutputFormat.Json,
+        out_dir: .None,
+        workers: .None,
+        concurrency: .None,
+        nav_path: .None,
+        mesh_path: .None,
+    }
+    let hits: Vec<FindHit> = []
+    match_find_hits("sample.dem", m, fopts, mut hits)
+    assert hits.len() == 1
+    assert hits[0].event == "footstep"
+    assert hits[0].round_num == 1
+    assert hits[0].cs2_console_cmd.contains("demo_gototick")
 }

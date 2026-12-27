@@ -1,0 +1,1514 @@
+/// Extended Layer-1 & Layer-2 columnar (Arrow IPC) and text (CSV, TSV, JSONL) exporters.
+///
+/// The canonical 15 awpy 3.7.0 datasets in `arrow.blood`, `text.blood`, and `mod.blood`
+/// remain untouched for 100% backwards compatibility.
+namespace bloodhound.export
+
+priv fn ext_push_opt_i32(mut b: arrow.Int32Builder, v: Option<i32>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+priv fn ext_push_opt_u8(mut b: arrow.UInt8Builder, v: Option<u8>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+priv fn ext_push_opt_u64(mut b: arrow.UInt64Builder, v: Option<u64>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+priv fn ext_push_opt_f32(mut b: arrow.Float32Builder, v: Option<f32>) {
+    match v {
+        .Some(x) => b.append(x)
+        .None => b.append_null()
+    }
+}
+
+priv fn ext_push_opt_str(mut b: arrow.StringBuilder, v: Option<str>) fails { arrow.Error } {
+    match v {
+        .Some(x) => b.append(x)?
+        .None => b.append_null()
+    }
+}
+
+priv fn ext_resolve_place(place_names: [str], idx: u16) -> Option<str> {
+    if idx == 0xFFFF || idx.to_u64() >= place_names.len() {
+        .None
+    } else {
+        .Some(place_names[idx.to_u64()].clone())
+    }
+}
+
+priv fn ext_write_file_bytes(out_dir: str, filename: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let path = std.path.join(out_dir, filename)
+    let (tmp, fd) = open_unique_tmp(out_dir, filename)?
+    let wr = try std.sys.Fs.write_all(fd, data.view_of())
+    let cr = try std.sys.Fs.close(move fd)
+    if wr.is_err() || cr.is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        wr?
+        cr?
+    }
+    let rr = try std.sys.Fs.rename(tmp, path)
+    if rr.is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        rr?
+    }
+}
+
+priv fn ext_write_text_file(out_dir: str, stem: str, fmt: ExportFormat, data: Vec<u8>) needs { std.sys.Fs } fails { ExportError } {
+    let filename = "${stem}.${fmt.extension()}"
+    try {
+        ext_write_file_bytes(out_dir, filename, data)?
+    } catch {
+        e => fail ExportError.Io { err: e }
+    }
+}
+
+priv fn ext_csv_or_tsv_str(mut b: std.bytes.Bytes, s: str, is_csv: bool) {
+    if is_csv { csv_escape_into(mut b, s) } else { tsv_escape_into(mut b, s) }
+}
+
+priv fn ext_delim(is_csv: bool) -> u8 {
+    if is_csv { ',' } else { '\t' }
+}
+
+priv fn ext_push_opt_str_text(mut b: std.bytes.Bytes, v: Option<str>, is_csv: bool) {
+    if v is .Some(s) {
+        ext_csv_or_tsv_str(mut b, s, is_csv)
+    }
+}
+
+priv fn ext_push_opt_str_json(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut b, s)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn ext_push_opt_f32_text(mut b: std.bytes.Bytes, v: Option<f32>) {
+    if v is .Some(x) { push_f32_text(mut b, x) }
+}
+
+priv fn ext_push_opt_f32_json(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => push_f32_json(mut b, x)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn ext_push_opt_i32_text(mut b: std.bytes.Bytes, v: Option<i32>) {
+    if v is .Some(x) { b.push_i64(x.to_i64()) }
+}
+
+priv fn ext_push_opt_i32_json(mut b: std.bytes.Bytes, v: Option<i32>) {
+    match v {
+        .Some(x) => b.push_i64(x.to_i64())
+        .None => b.push_str("null")
+    }
+}
+
+priv fn ext_push_opt_u64_text(mut b: std.bytes.Bytes, v: Option<u64>) {
+    if v is .Some(x) { b.push_u64(x) }
+}
+
+priv fn ext_push_opt_u64_json(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(x) => b.push_u64(x)
+        .None => b.push_str("null")
+    }
+}
+
+// ===========================================================================
+// 1. shot_contexts
+// ===========================================================================
+
+pub fn shot_contexts_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("round_num", false),
+        f_u64("steamid", true),
+        f_utf8("side", true),
+        f_utf8("weapon", false),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+        f_f32("pitch", false),
+        f_f32("yaw", false),
+        f_f32("inaccuracy", true),
+        arrow.Field.new("stance_bits", arrow.DataType.UInt8, false),
+        f_f32("speed_t2", false),
+        f_f32("speed_t1", false),
+        f_f32("speed_t0", false),
+        f_f32("speed_p1", false),
+        f_f32("speed_p2", false),
+        f_f32("speed_p3", false),
+        f_f32("vx", false),
+        f_f32("vy", false),
+        f_f32("vz", false),
+        f_f32("aim_delta_6t_deg", false),
+        f_f32("aim_delta_16t_deg", false),
+        f_bool("has_subtick", false),
+        f_f32("click_when", true),
+        f_f32("m1_hold_ms", true),
+        f_u64("last_move_release_btn", true),
+        f_f32("last_move_release_dt_ms", true),
+        f_u64("last_move_press_btn", true),
+        f_f32("last_move_press_dt_ms", true),
+        f_f32("subtick_pitch", true),
+        f_f32("subtick_yaw", true),
+        f_f32("subtick_aim_vel_deg_s", true),
+    ])
+}
+
+pub fn shot_contexts_batch(rows: [bloodhound.datasets.ShotContext]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_round = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_wpn = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_pitch = arrow.Float32Builder.with_capacity(n)
+    let c_yaw = arrow.Float32Builder.with_capacity(n)
+    let c_inacc = arrow.Float32Builder.with_capacity(n)
+    let c_stance = arrow.UInt8Builder.with_capacity(n)
+    let c_s0 = arrow.Float32Builder.with_capacity(n)
+    let c_s1 = arrow.Float32Builder.with_capacity(n)
+    let c_s2 = arrow.Float32Builder.with_capacity(n)
+    let c_s3 = arrow.Float32Builder.with_capacity(n)
+    let c_s4 = arrow.Float32Builder.with_capacity(n)
+    let c_s5 = arrow.Float32Builder.with_capacity(n)
+    let c_vx = arrow.Float32Builder.with_capacity(n)
+    let c_vy = arrow.Float32Builder.with_capacity(n)
+    let c_vz = arrow.Float32Builder.with_capacity(n)
+    let c_a6 = arrow.Float32Builder.with_capacity(n)
+    let c_a16 = arrow.Float32Builder.with_capacity(n)
+    let c_has_st = arrow.BooleanBuilder.with_capacity(n)
+    let c_cw = arrow.Float32Builder.with_capacity(n)
+    let c_m1h = arrow.Float32Builder.with_capacity(n)
+    let c_lrb = arrow.UInt64Builder.with_capacity(n)
+    let c_lrd = arrow.Float32Builder.with_capacity(n)
+    let c_lpb = arrow.UInt64Builder.with_capacity(n)
+    let c_lpd = arrow.Float32Builder.with_capacity(n)
+    let c_sp = arrow.Float32Builder.with_capacity(n)
+    let c_sy = arrow.Float32Builder.with_capacity(n)
+    let c_sav = arrow.Float32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick)
+        c_round.append(r.round_num)
+        ext_push_opt_u64(mut c_sid, r.steamid)
+        ext_push_opt_str(mut c_side, r.side)?
+        c_wpn.append(r.weapon)?
+        ext_push_opt_f32(mut c_x, r.x)
+        ext_push_opt_f32(mut c_y, r.y)
+        ext_push_opt_f32(mut c_z, r.z)
+        c_pitch.append(r.pitch)
+        c_yaw.append(r.yaw)
+        ext_push_opt_f32(mut c_inacc, r.inaccuracy)
+        c_stance.append(r.stance_bits)
+        c_s0.append(r.speed_curve_xy[0])
+        c_s1.append(r.speed_curve_xy[1])
+        c_s2.append(r.speed_curve_xy[2])
+        c_s3.append(r.speed_curve_xy[3])
+        c_s4.append(r.speed_curve_xy[4])
+        c_s5.append(r.speed_curve_xy[5])
+        c_vx.append(r.vx)
+        c_vy.append(r.vy)
+        c_vz.append(r.vz)
+        c_a6.append(r.aim_delta_6t_deg)
+        c_a16.append(r.aim_delta_16t_deg)
+        c_has_st.append(r.has_subtick)
+        ext_push_opt_f32(mut c_cw, r.click_when)
+        ext_push_opt_f32(mut c_m1h, r.m1_hold_ms)
+        ext_push_opt_u64(mut c_lrb, r.last_move_release_btn)
+        ext_push_opt_f32(mut c_lrd, r.last_move_release_dt_ms)
+        ext_push_opt_u64(mut c_lpb, r.last_move_press_btn)
+        ext_push_opt_f32(mut c_lpd, r.last_move_press_dt_ms)
+        ext_push_opt_f32(mut c_sp, r.subtick_pitch)
+        ext_push_opt_f32(mut c_sy, r.subtick_yaw)
+        ext_push_opt_f32(mut c_sav, r.subtick_aim_vel_deg_s)
+    }
+    arrow.RecordBatch.new(shot_contexts_schema(), [
+        c_tick.finish(), c_round.finish(), c_sid.finish(), c_side.finish(), c_wpn.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(), c_pitch.finish(), c_yaw.finish(),
+        c_inacc.finish(), c_stance.finish(),
+        c_s0.finish(), c_s1.finish(), c_s2.finish(), c_s3.finish(), c_s4.finish(), c_s5.finish(),
+        c_vx.finish(), c_vy.finish(), c_vz.finish(), c_a6.finish(), c_a16.finish(),
+        c_has_st.finish(), c_cw.finish(), c_m1h.finish(),
+        c_lrb.finish(), c_lrd.finish(), c_lpb.finish(), c_lpd.finish(),
+        c_sp.finish(), c_sy.finish(), c_sav.finish(),
+    ])?
+}
+
+pub fn encode_shot_contexts_ipc(rows: [bloodhound.datasets.ShotContext], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(shot_contexts_batch(rows)?, opts)?
+}
+
+priv fn encode_shot_contexts_delim(rows: [bloodhound.datasets.ShotContext], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 140u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "tick,round_num,steamid,side,weapon,x,y,z,pitch,yaw,inaccuracy,stance_bits,speed_t2,speed_t1,speed_t0,speed_p1,speed_p2,speed_p3,vx,vy,vz,aim_delta_6t_deg,aim_delta_16t_deg,has_subtick,click_when,m1_hold_ms,last_move_release_btn,last_move_release_dt_ms,last_move_press_btn,last_move_press_dt_ms,subtick_pitch,subtick_yaw,subtick_aim_vel_deg_s\n"
+        if is_csv {
+            b.push_str(hdr)
+        } else {
+            for i in 0u64..hdr.len() {
+                let c = hdr.byte(i)
+                b.push_byte(if c == ',' { '\t' } else { c })
+            }
+        }
+    }
+    for r in rows {
+        b.push_i64(r.tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.steamid); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.side, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.weapon, is_csv); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.x); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.y); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.z); b.push_byte(d)
+        push_f32_text(mut b, r.pitch); b.push_byte(d)
+        push_f32_text(mut b, r.yaw); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.inaccuracy); b.push_byte(d)
+        b.push_u64(r.stance_bits.to_u64()); b.push_byte(d)
+        for k in 0u64..6u64 {
+            push_f32_text(mut b, r.speed_curve_xy[k]); b.push_byte(d)
+        }
+        push_f32_text(mut b, r.vx); b.push_byte(d)
+        push_f32_text(mut b, r.vy); b.push_byte(d)
+        push_f32_text(mut b, r.vz); b.push_byte(d)
+        push_f32_text(mut b, r.aim_delta_6t_deg); b.push_byte(d)
+        push_f32_text(mut b, r.aim_delta_16t_deg); b.push_byte(d)
+        push_bool(mut b, r.has_subtick); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.click_when); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.m1_hold_ms); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.last_move_release_btn); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.last_move_release_dt_ms); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.last_move_press_btn); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.last_move_press_dt_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.subtick_pitch); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.subtick_yaw); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.subtick_aim_vel_deg_s)
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_shot_contexts_csv(rows: [bloodhound.datasets.ShotContext], include_header: bool) -> Vec<u8> {
+    encode_shot_contexts_delim(rows, true, include_header)
+}
+
+pub fn encode_shot_contexts_tsv(rows: [bloodhound.datasets.ShotContext], include_header: bool) -> Vec<u8> {
+    encode_shot_contexts_delim(rows, false, include_header)
+}
+
+pub fn encode_shot_contexts_jsonl(rows: [bloodhound.datasets.ShotContext]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 260u64)
+    for r in rows {
+        b.push_str("{\"tick\":"); b.push_i64(r.tick.to_i64())
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"steamid\":"); ext_push_opt_u64_json(mut b, r.steamid)
+        b.push_str(",\"side\":"); ext_push_opt_str_json(mut b, r.side)
+        b.push_str(",\"weapon\":"); std.json.push_str(mut b, r.weapon)
+        b.push_str(",\"x\":"); ext_push_opt_f32_json(mut b, r.x)
+        b.push_str(",\"y\":"); ext_push_opt_f32_json(mut b, r.y)
+        b.push_str(",\"z\":"); ext_push_opt_f32_json(mut b, r.z)
+        b.push_str(",\"pitch\":"); push_f32_json(mut b, r.pitch)
+        b.push_str(",\"yaw\":"); push_f32_json(mut b, r.yaw)
+        b.push_str(",\"inaccuracy\":"); ext_push_opt_f32_json(mut b, r.inaccuracy)
+        b.push_str(",\"stance_bits\":"); b.push_u64(r.stance_bits.to_u64())
+        b.push_str(",\"speed_curve_xy\":[")
+        for k in 0u64..6u64 {
+            if k > 0u64 { b.push_byte(',') }
+            push_f32_json(mut b, r.speed_curve_xy[k])
+        }
+        b.push_str("],\"vx\":"); push_f32_json(mut b, r.vx)
+        b.push_str(",\"vy\":"); push_f32_json(mut b, r.vy)
+        b.push_str(",\"vz\":"); push_f32_json(mut b, r.vz)
+        b.push_str(",\"aim_delta_6t_deg\":"); push_f32_json(mut b, r.aim_delta_6t_deg)
+        b.push_str(",\"aim_delta_16t_deg\":"); push_f32_json(mut b, r.aim_delta_16t_deg)
+        b.push_str(",\"has_subtick\":"); push_bool(mut b, r.has_subtick)
+        b.push_str(",\"click_when\":"); ext_push_opt_f32_json(mut b, r.click_when)
+        b.push_str(",\"m1_hold_ms\":"); ext_push_opt_f32_json(mut b, r.m1_hold_ms)
+        b.push_str(",\"last_move_release_btn\":"); ext_push_opt_u64_json(mut b, r.last_move_release_btn)
+        b.push_str(",\"last_move_release_dt_ms\":"); ext_push_opt_f32_json(mut b, r.last_move_release_dt_ms)
+        b.push_str(",\"last_move_press_btn\":"); ext_push_opt_u64_json(mut b, r.last_move_press_btn)
+        b.push_str(",\"last_move_press_dt_ms\":"); ext_push_opt_f32_json(mut b, r.last_move_press_dt_ms)
+        b.push_str(",\"subtick_pitch\":"); ext_push_opt_f32_json(mut b, r.subtick_pitch)
+        b.push_str(",\"subtick_yaw\":"); ext_push_opt_f32_json(mut b, r.subtick_yaw)
+        b.push_str(",\"subtick_aim_vel_deg_s\":"); ext_push_opt_f32_json(mut b, r.subtick_aim_vel_deg_s)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_shot_contexts(out_dir: str, rows: [bloodhound.datasets.ShotContext], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_shot_contexts_ipc(rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_shot_contexts_csv(rows, include_header)
+        .Tsv => encode_shot_contexts_tsv(rows, include_header)
+        .Jsonl => encode_shot_contexts_jsonl(rows)
+    }
+    ext_write_text_file(out_dir, "shot_contexts", fmt, data)?
+}
+
+// ===========================================================================
+// 2. grenade_throws
+// ===========================================================================
+
+pub fn grenade_throws_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("entity_id", false),
+        f_u32("entity_serial", false),
+        f_i32("round_num", false),
+        f_i32("throw_tick", false),
+        f_i32("detonate_tick", true),
+        f_i32("expire_tick", true),
+        f_u64("thrower_steamid", true),
+        f_utf8("thrower_name", true),
+        f_utf8("thrower_side", true),
+        f_utf8("grenade_type", false),
+        f_f32("throw_x", false),
+        f_f32("throw_y", false),
+        f_f32("throw_z", false),
+        f_f32("pitch", false),
+        f_f32("yaw", false),
+        f_f32("throw_vx", false),
+        f_f32("throw_vy", false),
+        f_f32("throw_vz", false),
+        f_f32("init_vx", false),
+        f_f32("init_vy", false),
+        f_f32("init_vz", false),
+        f_utf8("release_button", false),
+        f_utf8("throw_type", false),
+        f_utf8("practice_cmd", false),
+        f_f32("landing_x", false),
+        f_f32("landing_y", false),
+        f_f32("landing_z", false),
+        f_i32("bounces", false),
+        f_utf8("release_place", true),
+        f_utf8("landing_place", true),
+        f_i32("fire_cell_count", false),
+        f_f32("subtick_when", true),
+        f_f32("jump_to_release_ms", true),
+        f_u32("click_buttons", false),
+    ])
+}
+
+pub fn grenade_throws_batch(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_eid = arrow.Int32Builder.with_capacity(n)
+    let c_es = arrow.UInt32Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_tt = arrow.Int32Builder.with_capacity(n)
+    let c_dt = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_gt = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_tx = arrow.Float32Builder.with_capacity(n)
+    let c_ty = arrow.Float32Builder.with_capacity(n)
+    let c_tz = arrow.Float32Builder.with_capacity(n)
+    let c_p = arrow.Float32Builder.with_capacity(n)
+    let c_yw = arrow.Float32Builder.with_capacity(n)
+    let c_tvx = arrow.Float32Builder.with_capacity(n)
+    let c_tvy = arrow.Float32Builder.with_capacity(n)
+    let c_tvz = arrow.Float32Builder.with_capacity(n)
+    let c_ivx = arrow.Float32Builder.with_capacity(n)
+    let c_ivy = arrow.Float32Builder.with_capacity(n)
+    let c_ivz = arrow.Float32Builder.with_capacity(n)
+    let c_rb = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_ttyp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_cmd = arrow.StringBuilder.with_capacity(n, n * 48u64)
+    let c_lx = arrow.Float32Builder.with_capacity(n)
+    let c_ly = arrow.Float32Builder.with_capacity(n)
+    let c_lz = arrow.Float32Builder.with_capacity(n)
+    let c_bn = arrow.Int32Builder.with_capacity(n)
+    let c_rp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_lp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_fc = arrow.Int32Builder.with_capacity(n)
+    let c_sw = arrow.Float32Builder.with_capacity(n)
+    let c_jr = arrow.Float32Builder.with_capacity(n)
+    let c_cb = arrow.UInt32Builder.with_capacity(n)
+    for r in rows {
+        c_eid.append(r.entity_id)
+        c_es.append(r.entity_serial)
+        c_rn.append(r.round_num)
+        c_tt.append(r.throw_tick)
+        ext_push_opt_i32(mut c_dt, r.detonate_tick)
+        ext_push_opt_i32(mut c_et, r.expire_tick)
+        ext_push_opt_u64(mut c_sid, r.thrower_steamid)
+        ext_push_opt_str(mut c_name, r.thrower_name)?
+        ext_push_opt_str(mut c_side, r.thrower_side)?
+        c_gt.append(r.grenade_type)?
+        c_tx.append(r.throw_x); c_ty.append(r.throw_y); c_tz.append(r.throw_z)
+        c_p.append(r.pitch); c_yw.append(r.yaw)
+        c_tvx.append(r.throw_vx); c_tvy.append(r.throw_vy); c_tvz.append(r.throw_vz)
+        c_ivx.append(r.init_vx); c_ivy.append(r.init_vy); c_ivz.append(r.init_vz)
+        c_rb.append(r.release_button)?
+        c_ttyp.append(r.throw_type)?
+        c_cmd.append(r.practice_cmd)?
+        c_lx.append(r.landing_x); c_ly.append(r.landing_y); c_lz.append(r.landing_z)
+        c_bn.append(r.bounces)
+        ext_push_opt_str(mut c_rp, ext_resolve_place(place_names, r.release_place_idx))?
+        ext_push_opt_str(mut c_lp, ext_resolve_place(place_names, r.landing_place_idx))?
+        c_fc.append(r.fire_cells.len().to_i32())
+        ext_push_opt_f32(mut c_sw, r.subtick_when)
+        ext_push_opt_f32(mut c_jr, r.jump_to_release_ms)
+        c_cb.append(r.click_buttons)
+    }
+    arrow.RecordBatch.new(grenade_throws_schema(), [
+        c_eid.finish(), c_es.finish(), c_rn.finish(), c_tt.finish(), c_dt.finish(), c_et.finish(),
+        c_sid.finish(), c_name.finish(), c_side.finish(), c_gt.finish(),
+        c_tx.finish(), c_ty.finish(), c_tz.finish(), c_p.finish(), c_yw.finish(),
+        c_tvx.finish(), c_tvy.finish(), c_tvz.finish(), c_ivx.finish(), c_ivy.finish(), c_ivz.finish(),
+        c_rb.finish(), c_ttyp.finish(), c_cmd.finish(),
+        c_lx.finish(), c_ly.finish(), c_lz.finish(), c_bn.finish(),
+        c_rp.finish(), c_lp.finish(), c_fc.finish(),
+        c_sw.finish(), c_jr.finish(), c_cb.finish(),
+    ])?
+}
+
+pub fn encode_grenade_throws_ipc(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(grenade_throws_batch(rows, place_names)?, opts)?
+}
+
+priv fn encode_grenade_throws_delim(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 200u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "entity_id,entity_serial,round_num,throw_tick,detonate_tick,expire_tick,thrower_steamid,thrower_name,thrower_side,grenade_type,throw_x,throw_y,throw_z,pitch,yaw,throw_vx,throw_vy,throw_vz,init_vx,init_vy,init_vz,release_button,throw_type,practice_cmd,landing_x,landing_y,landing_z,bounces,release_place,landing_place,fire_cell_count,subtick_when,jump_to_release_ms,click_buttons\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_i64(r.entity_id.to_i64()); b.push_byte(d)
+        b.push_u64(r.entity_serial.to_u64()); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        b.push_i64(r.throw_tick.to_i64()); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.detonate_tick); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.expire_tick); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.thrower_steamid); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.thrower_name, is_csv); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.thrower_side, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.grenade_type, is_csv); b.push_byte(d)
+        push_f32_text(mut b, r.throw_x); b.push_byte(d)
+        push_f32_text(mut b, r.throw_y); b.push_byte(d)
+        push_f32_text(mut b, r.throw_z); b.push_byte(d)
+        push_f32_text(mut b, r.pitch); b.push_byte(d)
+        push_f32_text(mut b, r.yaw); b.push_byte(d)
+        push_f32_text(mut b, r.throw_vx); b.push_byte(d)
+        push_f32_text(mut b, r.throw_vy); b.push_byte(d)
+        push_f32_text(mut b, r.throw_vz); b.push_byte(d)
+        push_f32_text(mut b, r.init_vx); b.push_byte(d)
+        push_f32_text(mut b, r.init_vy); b.push_byte(d)
+        push_f32_text(mut b, r.init_vz); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.release_button, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.throw_type, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.practice_cmd, is_csv); b.push_byte(d)
+        push_f32_text(mut b, r.landing_x); b.push_byte(d)
+        push_f32_text(mut b, r.landing_y); b.push_byte(d)
+        push_f32_text(mut b, r.landing_z); b.push_byte(d)
+        b.push_i64(r.bounces.to_i64()); b.push_byte(d)
+        ext_push_opt_str_text(mut b, ext_resolve_place(place_names, r.release_place_idx), is_csv); b.push_byte(d)
+        ext_push_opt_str_text(mut b, ext_resolve_place(place_names, r.landing_place_idx), is_csv); b.push_byte(d)
+        b.push_u64(r.fire_cells.len()); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.subtick_when); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.jump_to_release_ms); b.push_byte(d)
+        b.push_u64(r.click_buttons.to_u64())
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_grenade_throws_csv(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str], include_header: bool) -> Vec<u8> {
+    encode_grenade_throws_delim(rows, place_names, true, include_header)
+}
+
+pub fn encode_grenade_throws_tsv(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str], include_header: bool) -> Vec<u8> {
+    encode_grenade_throws_delim(rows, place_names, false, include_header)
+}
+
+pub fn encode_grenade_throws_jsonl(rows: [bloodhound.datasets.GrenadeThrow], place_names: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 320u64)
+    for r in rows {
+        b.push_str("{\"entity_id\":"); b.push_i64(r.entity_id.to_i64())
+        b.push_str(",\"entity_serial\":"); b.push_u64(r.entity_serial.to_u64())
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"throw_tick\":"); b.push_i64(r.throw_tick.to_i64())
+        b.push_str(",\"detonate_tick\":"); ext_push_opt_i32_json(mut b, r.detonate_tick)
+        b.push_str(",\"expire_tick\":"); ext_push_opt_i32_json(mut b, r.expire_tick)
+        b.push_str(",\"thrower_steamid\":"); ext_push_opt_u64_json(mut b, r.thrower_steamid)
+        b.push_str(",\"thrower_name\":"); ext_push_opt_str_json(mut b, r.thrower_name)
+        b.push_str(",\"thrower_side\":"); ext_push_opt_str_json(mut b, r.thrower_side)
+        b.push_str(",\"grenade_type\":"); std.json.push_str(mut b, r.grenade_type)
+        b.push_str(",\"throw_x\":"); push_f32_json(mut b, r.throw_x)
+        b.push_str(",\"throw_y\":"); push_f32_json(mut b, r.throw_y)
+        b.push_str(",\"throw_z\":"); push_f32_json(mut b, r.throw_z)
+        b.push_str(",\"pitch\":"); push_f32_json(mut b, r.pitch)
+        b.push_str(",\"yaw\":"); push_f32_json(mut b, r.yaw)
+        b.push_str(",\"throw_vx\":"); push_f32_json(mut b, r.throw_vx)
+        b.push_str(",\"throw_vy\":"); push_f32_json(mut b, r.throw_vy)
+        b.push_str(",\"throw_vz\":"); push_f32_json(mut b, r.throw_vz)
+        b.push_str(",\"init_vx\":"); push_f32_json(mut b, r.init_vx)
+        b.push_str(",\"init_vy\":"); push_f32_json(mut b, r.init_vy)
+        b.push_str(",\"init_vz\":"); push_f32_json(mut b, r.init_vz)
+        b.push_str(",\"release_button\":"); std.json.push_str(mut b, r.release_button)
+        b.push_str(",\"throw_type\":"); std.json.push_str(mut b, r.throw_type)
+        b.push_str(",\"practice_cmd\":"); std.json.push_str(mut b, r.practice_cmd)
+        b.push_str(",\"landing_x\":"); push_f32_json(mut b, r.landing_x)
+        b.push_str(",\"landing_y\":"); push_f32_json(mut b, r.landing_y)
+        b.push_str(",\"landing_z\":"); push_f32_json(mut b, r.landing_z)
+        b.push_str(",\"bounces\":"); b.push_i64(r.bounces.to_i64())
+        b.push_str(",\"release_place\":"); ext_push_opt_str_json(mut b, ext_resolve_place(place_names, r.release_place_idx))
+        b.push_str(",\"landing_place\":"); ext_push_opt_str_json(mut b, ext_resolve_place(place_names, r.landing_place_idx))
+        b.push_str(",\"fire_cell_count\":"); b.push_u64(r.fire_cells.len())
+        b.push_str(",\"subtick_when\":"); ext_push_opt_f32_json(mut b, r.subtick_when)
+        b.push_str(",\"jump_to_release_ms\":"); ext_push_opt_f32_json(mut b, r.jump_to_release_ms)
+        b.push_str(",\"click_buttons\":"); b.push_u64(r.click_buttons.to_u64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_grenade_throws(out_dir: str, rows: [bloodhound.datasets.GrenadeThrow], place_names: [str], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_grenade_throws_ipc(rows, place_names, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_grenade_throws_csv(rows, place_names, include_header)
+        .Tsv => encode_grenade_throws_tsv(rows, place_names, include_header)
+        .Jsonl => encode_grenade_throws_jsonl(rows, place_names)
+    }
+    ext_write_text_file(out_dir, "grenade_throws", fmt, data)?
+}
+
+// ===========================================================================
+// 3. round_triggers
+// ===========================================================================
+
+pub fn round_triggers_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("round_num", false),
+        f_utf8("kind", false),
+        f_utf8("cue_kind", false),
+        f_u64("steamid", true),
+        f_utf8("name", true),
+        f_utf8("side", true),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
+        f_utf8("from_place", true),
+        f_utf8("place", true),
+        f_f32("nearest_enemy_dist", false),
+        f_i32("enemy_heard_count", false),
+    ])
+}
+
+pub fn round_triggers_batch(rows: [bloodhound.datasets.RoundTrigger], place_names: [str]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_kind = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_ck = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_name = arrow.StringBuilder.with_capacity(n, n * 16u64)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_fp = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_p = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_ned = arrow.Float32Builder.with_capacity(n)
+    let c_ehc = arrow.Int32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_rn.append(r.round_num)
+        c_kind.append(r.kind)?; c_ck.append(r.cue_kind)?
+        ext_push_opt_u64(mut c_sid, r.steamid)
+        ext_push_opt_str(mut c_name, r.name)?
+        ext_push_opt_str(mut c_side, r.side)?
+        c_x.append(r.x); c_y.append(r.y); c_z.append(r.z)
+        ext_push_opt_str(mut c_fp, ext_resolve_place(place_names, r.from_place_idx))?
+        ext_push_opt_str(mut c_p, ext_resolve_place(place_names, r.place_idx))?
+        c_ned.append(r.nearest_enemy_dist); c_ehc.append(r.enemy_heard_count)
+    }
+    arrow.RecordBatch.new(round_triggers_schema(), [
+        c_tick.finish(), c_rn.finish(), c_kind.finish(), c_ck.finish(),
+        c_sid.finish(), c_name.finish(), c_side.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
+        c_fp.finish(), c_p.finish(), c_ned.finish(), c_ehc.finish(),
+    ])?
+}
+
+pub fn encode_round_triggers_ipc(rows: [bloodhound.datasets.RoundTrigger], place_names: [str], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(round_triggers_batch(rows, place_names)?, opts)?
+}
+
+priv fn encode_round_triggers_delim(rows: [bloodhound.datasets.RoundTrigger], place_names: [str], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 110u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "tick,round_num,kind,cue_kind,steamid,name,side,x,y,z,from_place,place,nearest_enemy_dist,enemy_heard_count\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_i64(r.tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.kind, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.cue_kind, is_csv); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.steamid); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.name, is_csv); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.side, is_csv); b.push_byte(d)
+        push_f32_text(mut b, r.x); b.push_byte(d)
+        push_f32_text(mut b, r.y); b.push_byte(d)
+        push_f32_text(mut b, r.z); b.push_byte(d)
+        ext_push_opt_str_text(mut b, ext_resolve_place(place_names, r.from_place_idx), is_csv); b.push_byte(d)
+        ext_push_opt_str_text(mut b, ext_resolve_place(place_names, r.place_idx), is_csv); b.push_byte(d)
+        push_f32_text(mut b, r.nearest_enemy_dist); b.push_byte(d)
+        b.push_i64(r.enemy_heard_count.to_i64())
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_round_triggers_csv(rows: [bloodhound.datasets.RoundTrigger], place_names: [str], include_header: bool) -> Vec<u8> {
+    encode_round_triggers_delim(rows, place_names, true, include_header)
+}
+
+pub fn encode_round_triggers_tsv(rows: [bloodhound.datasets.RoundTrigger], place_names: [str], include_header: bool) -> Vec<u8> {
+    encode_round_triggers_delim(rows, place_names, false, include_header)
+}
+
+pub fn encode_round_triggers_jsonl(rows: [bloodhound.datasets.RoundTrigger], place_names: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 190u64)
+    for r in rows {
+        b.push_str("{\"tick\":"); b.push_i64(r.tick.to_i64())
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"kind\":"); std.json.push_str(mut b, r.kind)
+        b.push_str(",\"cue_kind\":"); std.json.push_str(mut b, r.cue_kind)
+        b.push_str(",\"steamid\":"); ext_push_opt_u64_json(mut b, r.steamid)
+        b.push_str(",\"name\":"); ext_push_opt_str_json(mut b, r.name)
+        b.push_str(",\"side\":"); ext_push_opt_str_json(mut b, r.side)
+        b.push_str(",\"x\":"); push_f32_json(mut b, r.x)
+        b.push_str(",\"y\":"); push_f32_json(mut b, r.y)
+        b.push_str(",\"z\":"); push_f32_json(mut b, r.z)
+        b.push_str(",\"from_place\":"); ext_push_opt_str_json(mut b, ext_resolve_place(place_names, r.from_place_idx))
+        b.push_str(",\"place\":"); ext_push_opt_str_json(mut b, ext_resolve_place(place_names, r.place_idx))
+        b.push_str(",\"nearest_enemy_dist\":"); push_f32_json(mut b, r.nearest_enemy_dist)
+        b.push_str(",\"enemy_heard_count\":"); b.push_i64(r.enemy_heard_count.to_i64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_round_triggers(out_dir: str, rows: [bloodhound.datasets.RoundTrigger], place_names: [str], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_round_triggers_ipc(rows, place_names, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_round_triggers_csv(rows, place_names, include_header)
+        .Tsv => encode_round_triggers_tsv(rows, place_names, include_header)
+        .Jsonl => encode_round_triggers_jsonl(rows, place_names)
+    }
+    ext_write_text_file(out_dir, "round_triggers", fmt, data)?
+}
+
+// ===========================================================================
+// 4. mechanics (ShotMechanics)
+// ===========================================================================
+
+pub fn mechanics_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("round_num", false),
+        f_u64("steamid", true),
+        f_utf8("side", true),
+        f_utf8("weapon", false),
+        f_f32("speed_at_shot_xy", false),
+        f_f32("accurate_speed_threshold", false),
+        f_f32("speed_ratio", false),
+        f_bool("counter_strafed", false),
+        f_i32("stop_to_shot_ticks", false),
+        f_f32("decel_efficiency", false),
+        f_f32("ad_overlap_ms", true),
+        f_f32("counter_strafe_to_click_ms", true),
+        f_f32("counter_strafe_overshoot_xy", false),
+        f_f32("stationary_micro_jitter_xy", false),
+        f_u32("burst_id", false),
+        f_u32("burst_index", false),
+        f_f32("aim_delta_6t_deg", false),
+        f_f32("aim_delta_16t_deg", false),
+        f_f32("subtick_aim_vel_deg_s", true),
+        f_bool("has_subtick", false),
+    ])
+}
+
+pub fn mechanics_batch(rows: [bloodhound.mechanics.ShotMechanics]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_sid = arrow.UInt64Builder.with_capacity(n)
+    let c_side = arrow.StringBuilder.with_capacity(n, n * 8u64)
+    let c_wpn = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_spd = arrow.Float32Builder.with_capacity(n)
+    let c_thr = arrow.Float32Builder.with_capacity(n)
+    let c_rat = arrow.Float32Builder.with_capacity(n)
+    let c_cs = arrow.BooleanBuilder.with_capacity(n)
+    let c_sts = arrow.Int32Builder.with_capacity(n)
+    let c_de = arrow.Float32Builder.with_capacity(n)
+    let c_ado = arrow.Float32Builder.with_capacity(n)
+    let c_csc = arrow.Float32Builder.with_capacity(n)
+    let c_ov = arrow.Float32Builder.with_capacity(n)
+    let c_mj = arrow.Float32Builder.with_capacity(n)
+    let c_bid = arrow.UInt32Builder.with_capacity(n)
+    let c_bix = arrow.UInt32Builder.with_capacity(n)
+    let c_a6 = arrow.Float32Builder.with_capacity(n)
+    let c_a16 = arrow.Float32Builder.with_capacity(n)
+    let c_sav = arrow.Float32Builder.with_capacity(n)
+    let c_hs = arrow.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_rn.append(r.round_num)
+        ext_push_opt_u64(mut c_sid, r.steamid)
+        ext_push_opt_str(mut c_side, r.side)?
+        c_wpn.append(r.weapon)?
+        c_spd.append(r.speed_at_shot_xy); c_thr.append(r.accurate_speed_threshold); c_rat.append(r.speed_ratio)
+        c_cs.append(r.counter_strafed); c_sts.append(r.stop_to_shot_ticks); c_de.append(r.decel_efficiency)
+        ext_push_opt_f32(mut c_ado, r.ad_overlap_ms)
+        ext_push_opt_f32(mut c_csc, r.counter_strafe_to_click_ms)
+        c_ov.append(r.counter_strafe_overshoot_xy); c_mj.append(r.stationary_micro_jitter_xy)
+        c_bid.append(r.burst_id); c_bix.append(r.burst_index)
+        c_a6.append(r.aim_delta_6t_deg); c_a16.append(r.aim_delta_16t_deg)
+        ext_push_opt_f32(mut c_sav, r.subtick_aim_vel_deg_s)
+        c_hs.append(r.has_subtick)
+    }
+    arrow.RecordBatch.new(mechanics_schema(), [
+        c_tick.finish(), c_rn.finish(), c_sid.finish(), c_side.finish(), c_wpn.finish(),
+        c_spd.finish(), c_thr.finish(), c_rat.finish(), c_cs.finish(), c_sts.finish(),
+        c_de.finish(), c_ado.finish(), c_csc.finish(), c_ov.finish(), c_mj.finish(),
+        c_bid.finish(), c_bix.finish(), c_a6.finish(), c_a16.finish(), c_sav.finish(), c_hs.finish(),
+    ])?
+}
+
+pub fn encode_mechanics_ipc(rows: [bloodhound.mechanics.ShotMechanics], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(mechanics_batch(rows)?, opts)?
+}
+
+priv fn encode_mechanics_delim(rows: [bloodhound.mechanics.ShotMechanics], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 140u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "tick,round_num,steamid,side,weapon,speed_at_shot_xy,accurate_speed_threshold,speed_ratio,counter_strafed,stop_to_shot_ticks,decel_efficiency,ad_overlap_ms,counter_strafe_to_click_ms,counter_strafe_overshoot_xy,stationary_micro_jitter_xy,burst_id,burst_index,aim_delta_6t_deg,aim_delta_16t_deg,subtick_aim_vel_deg_s,has_subtick\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_i64(r.tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.steamid); b.push_byte(d)
+        ext_push_opt_str_text(mut b, r.side, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.weapon, is_csv); b.push_byte(d)
+        push_f32_text(mut b, r.speed_at_shot_xy); b.push_byte(d)
+        push_f32_text(mut b, r.accurate_speed_threshold); b.push_byte(d)
+        push_f32_text(mut b, r.speed_ratio); b.push_byte(d)
+        push_bool(mut b, r.counter_strafed); b.push_byte(d)
+        b.push_i64(r.stop_to_shot_ticks.to_i64()); b.push_byte(d)
+        push_f32_text(mut b, r.decel_efficiency); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.ad_overlap_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.counter_strafe_to_click_ms); b.push_byte(d)
+        push_f32_text(mut b, r.counter_strafe_overshoot_xy); b.push_byte(d)
+        push_f32_text(mut b, r.stationary_micro_jitter_xy); b.push_byte(d)
+        b.push_u64(r.burst_id.to_u64()); b.push_byte(d)
+        b.push_u64(r.burst_index.to_u64()); b.push_byte(d)
+        push_f32_text(mut b, r.aim_delta_6t_deg); b.push_byte(d)
+        push_f32_text(mut b, r.aim_delta_16t_deg); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.subtick_aim_vel_deg_s); b.push_byte(d)
+        push_bool(mut b, r.has_subtick)
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_mechanics_csv(rows: [bloodhound.mechanics.ShotMechanics], include_header: bool) -> Vec<u8> {
+    encode_mechanics_delim(rows, true, include_header)
+}
+
+pub fn encode_mechanics_tsv(rows: [bloodhound.mechanics.ShotMechanics], include_header: bool) -> Vec<u8> {
+    encode_mechanics_delim(rows, false, include_header)
+}
+
+pub fn encode_mechanics_jsonl(rows: [bloodhound.mechanics.ShotMechanics]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 260u64)
+    for r in rows {
+        b.push_str("{\"tick\":"); b.push_i64(r.tick.to_i64())
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"steamid\":"); ext_push_opt_u64_json(mut b, r.steamid)
+        b.push_str(",\"side\":"); ext_push_opt_str_json(mut b, r.side)
+        b.push_str(",\"weapon\":"); std.json.push_str(mut b, r.weapon)
+        b.push_str(",\"speed_at_shot_xy\":"); push_f32_json(mut b, r.speed_at_shot_xy)
+        b.push_str(",\"accurate_speed_threshold\":"); push_f32_json(mut b, r.accurate_speed_threshold)
+        b.push_str(",\"speed_ratio\":"); push_f32_json(mut b, r.speed_ratio)
+        b.push_str(",\"counter_strafed\":"); push_bool(mut b, r.counter_strafed)
+        b.push_str(",\"stop_to_shot_ticks\":"); b.push_i64(r.stop_to_shot_ticks.to_i64())
+        b.push_str(",\"decel_efficiency\":"); push_f32_json(mut b, r.decel_efficiency)
+        b.push_str(",\"ad_overlap_ms\":"); ext_push_opt_f32_json(mut b, r.ad_overlap_ms)
+        b.push_str(",\"counter_strafe_to_click_ms\":"); ext_push_opt_f32_json(mut b, r.counter_strafe_to_click_ms)
+        b.push_str(",\"counter_strafe_overshoot_xy\":"); push_f32_json(mut b, r.counter_strafe_overshoot_xy)
+        b.push_str(",\"stationary_micro_jitter_xy\":"); push_f32_json(mut b, r.stationary_micro_jitter_xy)
+        b.push_str(",\"burst_id\":"); b.push_u64(r.burst_id.to_u64())
+        b.push_str(",\"burst_index\":"); b.push_u64(r.burst_index.to_u64())
+        b.push_str(",\"aim_delta_6t_deg\":"); push_f32_json(mut b, r.aim_delta_6t_deg)
+        b.push_str(",\"aim_delta_16t_deg\":"); push_f32_json(mut b, r.aim_delta_16t_deg)
+        b.push_str(",\"subtick_aim_vel_deg_s\":"); ext_push_opt_f32_json(mut b, r.subtick_aim_vel_deg_s)
+        b.push_str(",\"has_subtick\":"); push_bool(mut b, r.has_subtick)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_mechanics(out_dir: str, rows: [bloodhound.mechanics.ShotMechanics], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_mechanics_ipc(rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_mechanics_csv(rows, include_header)
+        .Tsv => encode_mechanics_tsv(rows, include_header)
+        .Jsonl => encode_mechanics_jsonl(rows)
+    }
+    ext_write_text_file(out_dir, "mechanics", fmt, data)?
+}
+
+// ===========================================================================
+// 5. engagements
+// ===========================================================================
+
+pub fn engagements_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_u64("engagement_id", false),
+        f_i32("round_num", false),
+        f_i32("start_tick", false),
+        f_i32("end_tick", false),
+        f_i32("los_ticks", false),
+        f_utf8("outcome", false),
+        f_u64("winner_steamid", true),
+        f_u64("a_steamid", false),
+        f_utf8("a_side", false),
+        f_utf8("a_weapon", false),
+        f_i32("a_first_spotted_tick", true),
+        f_i32("a_first_shot_tick", true),
+        f_i32("a_first_hit_tick", true),
+        f_f32("a_ttfs_ms", true),
+        f_f32("a_ttd_ms", true),
+        f_f32("a_aim_error_spotted_deg", true),
+        f_f32("a_aim_error_shot_deg", true),
+        f_f32("a_aim_error_post2_deg", true),
+        f_i32("a_settle_to_click_ticks", true),
+        f_f32("a_v_perp", true),
+        f_f32("a_v_parallel", true),
+        f_f32("a_peek_angle_deg", true),
+        f_bool("a_walking", false),
+        f_bool("a_crouched", false),
+        f_bool("a_scoped", false),
+        f_f32("a_corner_distance_ratio", true),
+        arrow.Field.new("a_weak_peek_bits", arrow.DataType.UInt8, false),
+        f_u64("b_steamid", false),
+        f_utf8("b_side", false),
+        f_utf8("b_weapon", false),
+        f_i32("b_first_spotted_tick", true),
+        f_i32("b_first_shot_tick", true),
+        f_i32("b_first_hit_tick", true),
+        f_f32("b_ttfs_ms", true),
+        f_f32("b_ttd_ms", true),
+        f_f32("b_aim_error_spotted_deg", true),
+        f_f32("b_aim_error_shot_deg", true),
+        f_f32("b_aim_error_post2_deg", true),
+        f_i32("b_settle_to_click_ticks", true),
+        f_f32("b_v_perp", true),
+        f_f32("b_v_parallel", true),
+        f_f32("b_peek_angle_deg", true),
+        f_bool("b_walking", false),
+        f_bool("b_crouched", false),
+        f_bool("b_scoped", false),
+        f_f32("b_corner_distance_ratio", true),
+        arrow.Field.new("b_weak_peek_bits", arrow.DataType.UInt8, false),
+        f_bool("through_smoke", false),
+        f_bool("wallbang", false),
+        f_bool("a_flashed", false),
+        f_bool("b_flashed", false),
+        arrow.Field.new("crossfire_count_on_loser", arrow.DataType.UInt8, false),
+    ])
+}
+
+pub fn engagements_batch(rows: [bloodhound.engagements.Engagement]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_id = arrow.UInt64Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_st = arrow.Int32Builder.with_capacity(n)
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_lt = arrow.Int32Builder.with_capacity(n)
+    let c_oc = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let c_ws = arrow.UInt64Builder.with_capacity(n)
+
+    let a_sid = arrow.UInt64Builder.with_capacity(n)
+    let a_side = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let a_wpn = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let a_fsp = arrow.Int32Builder.with_capacity(n)
+    let a_fsh = arrow.Int32Builder.with_capacity(n)
+    let a_fht = arrow.Int32Builder.with_capacity(n)
+    let a_ttfs = arrow.Float32Builder.with_capacity(n)
+    let a_ttd = arrow.Float32Builder.with_capacity(n)
+    let a_aes = arrow.Float32Builder.with_capacity(n)
+    let a_aesh = arrow.Float32Builder.with_capacity(n)
+    let a_aep2 = arrow.Float32Builder.with_capacity(n)
+    let a_stc = arrow.Int32Builder.with_capacity(n)
+    let a_vp = arrow.Float32Builder.with_capacity(n)
+    let a_vpar = arrow.Float32Builder.with_capacity(n)
+    let a_pa = arrow.Float32Builder.with_capacity(n)
+    let a_wk = arrow.BooleanBuilder.with_capacity(n)
+    let a_cr = arrow.BooleanBuilder.with_capacity(n)
+    let a_sc = arrow.BooleanBuilder.with_capacity(n)
+    let a_cdr = arrow.Float32Builder.with_capacity(n)
+    let a_wp = arrow.UInt8Builder.with_capacity(n)
+
+    let b_sid = arrow.UInt64Builder.with_capacity(n)
+    let b_side = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let b_wpn = arrow.StringBuilder.with_capacity(n, n * 12u64)
+    let b_fsp = arrow.Int32Builder.with_capacity(n)
+    let b_fsh = arrow.Int32Builder.with_capacity(n)
+    let b_fht = arrow.Int32Builder.with_capacity(n)
+    let b_ttfs = arrow.Float32Builder.with_capacity(n)
+    let b_ttd = arrow.Float32Builder.with_capacity(n)
+    let b_aes = arrow.Float32Builder.with_capacity(n)
+    let b_aesh = arrow.Float32Builder.with_capacity(n)
+    let b_aep2 = arrow.Float32Builder.with_capacity(n)
+    let b_stc = arrow.Int32Builder.with_capacity(n)
+    let b_vp = arrow.Float32Builder.with_capacity(n)
+    let b_vpar = arrow.Float32Builder.with_capacity(n)
+    let b_pa = arrow.Float32Builder.with_capacity(n)
+    let b_wk = arrow.BooleanBuilder.with_capacity(n)
+    let b_cr = arrow.BooleanBuilder.with_capacity(n)
+    let b_sc = arrow.BooleanBuilder.with_capacity(n)
+    let b_cdr = arrow.Float32Builder.with_capacity(n)
+    let b_wp = arrow.UInt8Builder.with_capacity(n)
+
+    let c_ts = arrow.BooleanBuilder.with_capacity(n)
+    let c_wb = arrow.BooleanBuilder.with_capacity(n)
+    let c_af = arrow.BooleanBuilder.with_capacity(n)
+    let c_bf = arrow.BooleanBuilder.with_capacity(n)
+    let c_cf = arrow.UInt8Builder.with_capacity(n)
+
+    for r in rows {
+        c_id.append(r.engagement_id); c_rn.append(r.round_num)
+        c_st.append(r.start_tick); c_et.append(r.end_tick); c_lt.append(r.los_ticks)
+        c_oc.append(r.outcome)?; ext_push_opt_u64(mut c_ws, r.winner_steamid)
+
+        a_sid.append(r.a_steamid); a_side.append(r.a_side)?; a_wpn.append(r.a_weapon)?
+        ext_push_opt_i32(mut a_fsp, r.a_first_spotted_tick)
+        ext_push_opt_i32(mut a_fsh, r.a_first_shot_tick)
+        ext_push_opt_i32(mut a_fht, r.a_first_hit_tick)
+        ext_push_opt_f32(mut a_ttfs, r.a_ttfs_ms)
+        ext_push_opt_f32(mut a_ttd, r.a_ttd_ms)
+        ext_push_opt_f32(mut a_aes, r.a_aim_error_spotted_deg)
+        ext_push_opt_f32(mut a_aesh, r.a_aim_error_shot_deg)
+        ext_push_opt_f32(mut a_aep2, r.a_aim_error_post2_deg)
+        ext_push_opt_i32(mut a_stc, r.a_settle_to_click_ticks)
+        ext_push_opt_f32(mut a_vp, r.a_v_perp)
+        ext_push_opt_f32(mut a_vpar, r.a_v_parallel)
+        ext_push_opt_f32(mut a_pa, r.a_peek_angle_deg)
+        a_wk.append(r.a_walking); a_cr.append(r.a_crouched); a_sc.append(r.a_scoped)
+        ext_push_opt_f32(mut a_cdr, r.a_corner_distance_ratio)
+        a_wp.append(r.a_weak_peek_bits)
+
+        b_sid.append(r.b_steamid); b_side.append(r.b_side)?; b_wpn.append(r.b_weapon)?
+        ext_push_opt_i32(mut b_fsp, r.b_first_spotted_tick)
+        ext_push_opt_i32(mut b_fsh, r.b_first_shot_tick)
+        ext_push_opt_i32(mut b_fht, r.b_first_hit_tick)
+        ext_push_opt_f32(mut b_ttfs, r.b_ttfs_ms)
+        ext_push_opt_f32(mut b_ttd, r.b_ttd_ms)
+        ext_push_opt_f32(mut b_aes, r.b_aim_error_spotted_deg)
+        ext_push_opt_f32(mut b_aesh, r.b_aim_error_shot_deg)
+        ext_push_opt_f32(mut b_aep2, r.b_aim_error_post2_deg)
+        ext_push_opt_i32(mut b_stc, r.b_settle_to_click_ticks)
+        ext_push_opt_f32(mut b_vp, r.b_v_perp)
+        ext_push_opt_f32(mut b_vpar, r.b_v_parallel)
+        ext_push_opt_f32(mut b_pa, r.b_peek_angle_deg)
+        b_wk.append(r.b_walking); b_cr.append(r.b_crouched); b_sc.append(r.b_scoped)
+        ext_push_opt_f32(mut b_cdr, r.b_corner_distance_ratio)
+        b_wp.append(r.b_weak_peek_bits)
+
+        c_ts.append(r.through_smoke); c_wb.append(r.wallbang)
+        c_af.append(r.a_flashed); c_bf.append(r.b_flashed); c_cf.append(r.crossfire_count_on_loser)
+    }
+
+    arrow.RecordBatch.new(engagements_schema(), [
+        c_id.finish(), c_rn.finish(), c_st.finish(), c_et.finish(), c_lt.finish(), c_oc.finish(), c_ws.finish(),
+        a_sid.finish(), a_side.finish(), a_wpn.finish(),
+        a_fsp.finish(), a_fsh.finish(), a_fht.finish(), a_ttfs.finish(), a_ttd.finish(),
+        a_aes.finish(), a_aesh.finish(), a_aep2.finish(), a_stc.finish(),
+        a_vp.finish(), a_vpar.finish(), a_pa.finish(),
+        a_wk.finish(), a_cr.finish(), a_sc.finish(), a_cdr.finish(), a_wp.finish(),
+        b_sid.finish(), b_side.finish(), b_wpn.finish(),
+        b_fsp.finish(), b_fsh.finish(), b_fht.finish(), b_ttfs.finish(), b_ttd.finish(),
+        b_aes.finish(), b_aesh.finish(), b_aep2.finish(), b_stc.finish(),
+        b_vp.finish(), b_vpar.finish(), b_pa.finish(),
+        b_wk.finish(), b_cr.finish(), b_sc.finish(), b_cdr.finish(), b_wp.finish(),
+        c_ts.finish(), c_wb.finish(), c_af.finish(), c_bf.finish(), c_cf.finish(),
+    ])?
+}
+
+pub fn encode_engagements_ipc(rows: [bloodhound.engagements.Engagement], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(engagements_batch(rows)?, opts)?
+}
+
+priv fn encode_engagements_delim(rows: [bloodhound.engagements.Engagement], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 240u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "engagement_id,round_num,start_tick,end_tick,los_ticks,outcome,winner_steamid,a_steamid,a_side,a_weapon,a_first_spotted_tick,a_first_shot_tick,a_first_hit_tick,a_ttfs_ms,a_ttd_ms,a_aim_error_spotted_deg,a_aim_error_shot_deg,a_aim_error_post2_deg,a_settle_to_click_ticks,a_v_perp,a_v_parallel,a_peek_angle_deg,a_walking,a_crouched,a_scoped,a_corner_distance_ratio,a_weak_peek_bits,b_steamid,b_side,b_weapon,b_first_spotted_tick,b_first_shot_tick,b_first_hit_tick,b_ttfs_ms,b_ttd_ms,b_aim_error_spotted_deg,b_aim_error_shot_deg,b_aim_error_post2_deg,b_settle_to_click_ticks,b_v_perp,b_v_parallel,b_peek_angle_deg,b_walking,b_crouched,b_scoped,b_corner_distance_ratio,b_weak_peek_bits,through_smoke,wallbang,a_flashed,b_flashed,crossfire_count_on_loser\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_u64(r.engagement_id); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        b.push_i64(r.start_tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.end_tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.los_ticks.to_i64()); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.outcome, is_csv); b.push_byte(d)
+        ext_push_opt_u64_text(mut b, r.winner_steamid); b.push_byte(d)
+        b.push_u64(r.a_steamid); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.a_side, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.a_weapon, is_csv); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.a_first_spotted_tick); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.a_first_shot_tick); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.a_first_hit_tick); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_ttfs_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_ttd_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_aim_error_spotted_deg); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_aim_error_shot_deg); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_aim_error_post2_deg); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.a_settle_to_click_ticks); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_v_perp); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_v_parallel); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_peek_angle_deg); b.push_byte(d)
+        push_bool(mut b, r.a_walking); b.push_byte(d)
+        push_bool(mut b, r.a_crouched); b.push_byte(d)
+        push_bool(mut b, r.a_scoped); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.a_corner_distance_ratio); b.push_byte(d)
+        b.push_u64(r.a_weak_peek_bits.to_u64()); b.push_byte(d)
+        b.push_u64(r.b_steamid); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.b_side, is_csv); b.push_byte(d)
+        ext_csv_or_tsv_str(mut b, r.b_weapon, is_csv); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.b_first_spotted_tick); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.b_first_shot_tick); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.b_first_hit_tick); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_ttfs_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_ttd_ms); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_aim_error_spotted_deg); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_aim_error_shot_deg); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_aim_error_post2_deg); b.push_byte(d)
+        ext_push_opt_i32_text(mut b, r.b_settle_to_click_ticks); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_v_perp); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_v_parallel); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_peek_angle_deg); b.push_byte(d)
+        push_bool(mut b, r.b_walking); b.push_byte(d)
+        push_bool(mut b, r.b_crouched); b.push_byte(d)
+        push_bool(mut b, r.b_scoped); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.b_corner_distance_ratio); b.push_byte(d)
+        b.push_u64(r.b_weak_peek_bits.to_u64()); b.push_byte(d)
+        push_bool(mut b, r.through_smoke); b.push_byte(d)
+        push_bool(mut b, r.wallbang); b.push_byte(d)
+        push_bool(mut b, r.a_flashed); b.push_byte(d)
+        push_bool(mut b, r.b_flashed); b.push_byte(d)
+        b.push_u64(r.crossfire_count_on_loser.to_u64())
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_engagements_csv(rows: [bloodhound.engagements.Engagement], include_header: bool) -> Vec<u8> {
+    encode_engagements_delim(rows, true, include_header)
+}
+
+pub fn encode_engagements_tsv(rows: [bloodhound.engagements.Engagement], include_header: bool) -> Vec<u8> {
+    encode_engagements_delim(rows, false, include_header)
+}
+
+pub fn encode_engagements_jsonl(rows: [bloodhound.engagements.Engagement]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 480u64)
+    for r in rows {
+        b.push_str("{\"engagement_id\":"); b.push_u64(r.engagement_id)
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"start_tick\":"); b.push_i64(r.start_tick.to_i64())
+        b.push_str(",\"end_tick\":"); b.push_i64(r.end_tick.to_i64())
+        b.push_str(",\"los_ticks\":"); b.push_i64(r.los_ticks.to_i64())
+        b.push_str(",\"outcome\":"); std.json.push_str(mut b, r.outcome)
+        b.push_str(",\"winner_steamid\":"); ext_push_opt_u64_json(mut b, r.winner_steamid)
+        b.push_str(",\"a_steamid\":"); b.push_u64(r.a_steamid)
+        b.push_str(",\"a_side\":"); std.json.push_str(mut b, r.a_side)
+        b.push_str(",\"a_weapon\":"); std.json.push_str(mut b, r.a_weapon)
+        b.push_str(",\"a_first_spotted_tick\":"); ext_push_opt_i32_json(mut b, r.a_first_spotted_tick)
+        b.push_str(",\"a_first_shot_tick\":"); ext_push_opt_i32_json(mut b, r.a_first_shot_tick)
+        b.push_str(",\"a_first_hit_tick\":"); ext_push_opt_i32_json(mut b, r.a_first_hit_tick)
+        b.push_str(",\"a_ttfs_ms\":"); ext_push_opt_f32_json(mut b, r.a_ttfs_ms)
+        b.push_str(",\"a_ttd_ms\":"); ext_push_opt_f32_json(mut b, r.a_ttd_ms)
+        b.push_str(",\"a_aim_error_spotted_deg\":"); ext_push_opt_f32_json(mut b, r.a_aim_error_spotted_deg)
+        b.push_str(",\"a_aim_error_shot_deg\":"); ext_push_opt_f32_json(mut b, r.a_aim_error_shot_deg)
+        b.push_str(",\"a_aim_error_post2_deg\":"); ext_push_opt_f32_json(mut b, r.a_aim_error_post2_deg)
+        b.push_str(",\"a_settle_to_click_ticks\":"); ext_push_opt_i32_json(mut b, r.a_settle_to_click_ticks)
+        b.push_str(",\"a_v_perp\":"); ext_push_opt_f32_json(mut b, r.a_v_perp)
+        b.push_str(",\"a_v_parallel\":"); ext_push_opt_f32_json(mut b, r.a_v_parallel)
+        b.push_str(",\"a_peek_angle_deg\":"); ext_push_opt_f32_json(mut b, r.a_peek_angle_deg)
+        b.push_str(",\"a_walking\":"); push_bool(mut b, r.a_walking)
+        b.push_str(",\"a_crouched\":"); push_bool(mut b, r.a_crouched)
+        b.push_str(",\"a_scoped\":"); push_bool(mut b, r.a_scoped)
+        b.push_str(",\"a_corner_distance_ratio\":"); ext_push_opt_f32_json(mut b, r.a_corner_distance_ratio)
+        b.push_str(",\"a_weak_peek_bits\":"); b.push_u64(r.a_weak_peek_bits.to_u64())
+        b.push_str(",\"b_steamid\":"); b.push_u64(r.b_steamid)
+        b.push_str(",\"b_side\":"); std.json.push_str(mut b, r.b_side)
+        b.push_str(",\"b_weapon\":"); std.json.push_str(mut b, r.b_weapon)
+        b.push_str(",\"b_first_spotted_tick\":"); ext_push_opt_i32_json(mut b, r.b_first_spotted_tick)
+        b.push_str(",\"b_first_shot_tick\":"); ext_push_opt_i32_json(mut b, r.b_first_shot_tick)
+        b.push_str(",\"b_first_hit_tick\":"); ext_push_opt_i32_json(mut b, r.b_first_hit_tick)
+        b.push_str(",\"b_ttfs_ms\":"); ext_push_opt_f32_json(mut b, r.b_ttfs_ms)
+        b.push_str(",\"b_ttd_ms\":"); ext_push_opt_f32_json(mut b, r.b_ttd_ms)
+        b.push_str(",\"b_aim_error_spotted_deg\":"); ext_push_opt_f32_json(mut b, r.b_aim_error_spotted_deg)
+        b.push_str(",\"b_aim_error_shot_deg\":"); ext_push_opt_f32_json(mut b, r.b_aim_error_shot_deg)
+        b.push_str(",\"b_aim_error_post2_deg\":"); ext_push_opt_f32_json(mut b, r.b_aim_error_post2_deg)
+        b.push_str(",\"b_settle_to_click_ticks\":"); ext_push_opt_i32_json(mut b, r.b_settle_to_click_ticks)
+        b.push_str(",\"b_v_perp\":"); ext_push_opt_f32_json(mut b, r.b_v_perp)
+        b.push_str(",\"b_v_parallel\":"); ext_push_opt_f32_json(mut b, r.b_v_parallel)
+        b.push_str(",\"b_peek_angle_deg\":"); ext_push_opt_f32_json(mut b, r.b_peek_angle_deg)
+        b.push_str(",\"b_walking\":"); push_bool(mut b, r.b_walking)
+        b.push_str(",\"b_crouched\":"); push_bool(mut b, r.b_crouched)
+        b.push_str(",\"b_scoped\":"); push_bool(mut b, r.b_scoped)
+        b.push_str(",\"b_corner_distance_ratio\":"); ext_push_opt_f32_json(mut b, r.b_corner_distance_ratio)
+        b.push_str(",\"b_weak_peek_bits\":"); b.push_u64(r.b_weak_peek_bits.to_u64())
+        b.push_str(",\"through_smoke\":"); push_bool(mut b, r.through_smoke)
+        b.push_str(",\"wallbang\":"); push_bool(mut b, r.wallbang)
+        b.push_str(",\"a_flashed\":"); push_bool(mut b, r.a_flashed)
+        b.push_str(",\"b_flashed\":"); push_bool(mut b, r.b_flashed)
+        b.push_str(",\"crossfire_count_on_loser\":"); b.push_u64(r.crossfire_count_on_loser.to_u64())
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_engagements(out_dir: str, rows: [bloodhound.engagements.Engagement], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_engagements_ipc(rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_engagements_csv(rows, include_header)
+        .Tsv => encode_engagements_tsv(rows, include_header)
+        .Jsonl => encode_engagements_jsonl(rows)
+    }
+    ext_write_text_file(out_dir, "engagements", fmt, data)?
+}
+
+// ===========================================================================
+// 6. tick_spatial (TickSpatialSummary)
+// ===========================================================================
+
+pub fn tick_spatial_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("tick", false),
+        f_i32("round_num", false),
+        f_u32("ct_alive", false),
+        f_u32("t_alive", false),
+        f_u32("active_smokes", false),
+        f_u32("active_fires", false),
+        f_f32("raycast_ct_frac", false),
+        f_f32("raycast_t_frac", false),
+        f_f32("raycast_contested_frac", false),
+        f_f32("raycast_net_control", false),
+        f_f32("vision_ct_frac", false),
+        f_f32("vision_t_frac", false),
+        f_f32("vision_contested_frac", false),
+        f_f32("vision_net_control", false),
+        f_f32("reach_ct_frac", false),
+        f_f32("reach_t_frac", false),
+        f_f32("reach_contested_frac", false),
+        f_f32("reach_net_control", false),
+        f_f32("t_min_travel_a_sec", true),
+        f_f32("t_min_travel_b_sec", true),
+        f_f32("ct_min_travel_a_sec", true),
+        f_f32("ct_min_travel_b_sec", true),
+        f_f32("t_max_lurk_isolation_u", true),
+        f_bool("bomb_planted", false),
+        f_f32("bomb_remaining_sec", true),
+        f_f32("ct_best_retake_margin_sec", true),
+    ])
+}
+
+pub fn tick_spatial_batch(rows: [bloodhound.spatial_eval.TickSpatialSummary]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_tick = arrow.Int32Builder.with_capacity(n)
+    let c_rn = arrow.Int32Builder.with_capacity(n)
+    let c_ct = arrow.UInt32Builder.with_capacity(n)
+    let c_t = arrow.UInt32Builder.with_capacity(n)
+    let c_sm = arrow.UInt32Builder.with_capacity(n)
+    let c_fr = arrow.UInt32Builder.with_capacity(n)
+    let c_rc = arrow.Float32Builder.with_capacity(n)
+    let c_rt = arrow.Float32Builder.with_capacity(n)
+    let c_rcon = arrow.Float32Builder.with_capacity(n)
+    let c_rnet = arrow.Float32Builder.with_capacity(n)
+    let c_vc = arrow.Float32Builder.with_capacity(n)
+    let c_vt = arrow.Float32Builder.with_capacity(n)
+    let c_vcon = arrow.Float32Builder.with_capacity(n)
+    let c_vnet = arrow.Float32Builder.with_capacity(n)
+    let c_ec = arrow.Float32Builder.with_capacity(n)
+    let c_et = arrow.Float32Builder.with_capacity(n)
+    let c_econ = arrow.Float32Builder.with_capacity(n)
+    let c_enet = arrow.Float32Builder.with_capacity(n)
+    let c_tta = arrow.Float32Builder.with_capacity(n)
+    let c_ttb = arrow.Float32Builder.with_capacity(n)
+    let c_cta = arrow.Float32Builder.with_capacity(n)
+    let c_ctb = arrow.Float32Builder.with_capacity(n)
+    let c_li = arrow.Float32Builder.with_capacity(n)
+    let c_bp = arrow.BooleanBuilder.with_capacity(n)
+    let c_br = arrow.Float32Builder.with_capacity(n)
+    let c_rm = arrow.Float32Builder.with_capacity(n)
+    for r in rows {
+        c_tick.append(r.tick); c_rn.append(r.round_num)
+        c_ct.append(r.ct_alive); c_t.append(r.t_alive)
+        c_sm.append(r.active_smokes); c_fr.append(r.active_fires)
+        c_rc.append(r.raycast_ct_frac); c_rt.append(r.raycast_t_frac)
+        c_rcon.append(r.raycast_contested_frac); c_rnet.append(r.raycast_net_control)
+        c_vc.append(r.vision_ct_frac); c_vt.append(r.vision_t_frac)
+        c_vcon.append(r.vision_contested_frac); c_vnet.append(r.vision_net_control)
+        c_ec.append(r.reach_ct_frac); c_et.append(r.reach_t_frac)
+        c_econ.append(r.reach_contested_frac); c_enet.append(r.reach_net_control)
+        ext_push_opt_f32(mut c_tta, r.t_min_travel_a_sec)
+        ext_push_opt_f32(mut c_ttb, r.t_min_travel_b_sec)
+        ext_push_opt_f32(mut c_cta, r.ct_min_travel_a_sec)
+        ext_push_opt_f32(mut c_ctb, r.ct_min_travel_b_sec)
+        ext_push_opt_f32(mut c_li, r.t_max_lurk_isolation_u)
+        c_bp.append(r.bomb_planted)
+        ext_push_opt_f32(mut c_br, r.bomb_remaining_sec)
+        ext_push_opt_f32(mut c_rm, r.ct_best_retake_margin_sec)
+    }
+    arrow.RecordBatch.new(tick_spatial_schema(), [
+        c_tick.finish(), c_rn.finish(), c_ct.finish(), c_t.finish(), c_sm.finish(), c_fr.finish(),
+        c_rc.finish(), c_rt.finish(), c_rcon.finish(), c_rnet.finish(),
+        c_vc.finish(), c_vt.finish(), c_vcon.finish(), c_vnet.finish(),
+        c_ec.finish(), c_et.finish(), c_econ.finish(), c_enet.finish(),
+        c_tta.finish(), c_ttb.finish(), c_cta.finish(), c_ctb.finish(),
+        c_li.finish(), c_bp.finish(), c_br.finish(), c_rm.finish(),
+    ])?
+}
+
+pub fn encode_tick_spatial_ipc(rows: [bloodhound.spatial_eval.TickSpatialSummary], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(tick_spatial_batch(rows)?, opts)?
+}
+
+priv fn encode_tick_spatial_delim(rows: [bloodhound.spatial_eval.TickSpatialSummary], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 180u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "tick,round_num,ct_alive,t_alive,active_smokes,active_fires,raycast_ct_frac,raycast_t_frac,raycast_contested_frac,raycast_net_control,vision_ct_frac,vision_t_frac,vision_contested_frac,vision_net_control,reach_ct_frac,reach_t_frac,reach_contested_frac,reach_net_control,t_min_travel_a_sec,t_min_travel_b_sec,ct_min_travel_a_sec,ct_min_travel_b_sec,t_max_lurk_isolation_u,bomb_planted,bomb_remaining_sec,ct_best_retake_margin_sec\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_i64(r.tick.to_i64()); b.push_byte(d)
+        b.push_i64(r.round_num.to_i64()); b.push_byte(d)
+        b.push_u64(r.ct_alive.to_u64()); b.push_byte(d)
+        b.push_u64(r.t_alive.to_u64()); b.push_byte(d)
+        b.push_u64(r.active_smokes.to_u64()); b.push_byte(d)
+        b.push_u64(r.active_fires.to_u64()); b.push_byte(d)
+        push_f32_text(mut b, r.raycast_ct_frac); b.push_byte(d)
+        push_f32_text(mut b, r.raycast_t_frac); b.push_byte(d)
+        push_f32_text(mut b, r.raycast_contested_frac); b.push_byte(d)
+        push_f32_text(mut b, r.raycast_net_control); b.push_byte(d)
+        push_f32_text(mut b, r.vision_ct_frac); b.push_byte(d)
+        push_f32_text(mut b, r.vision_t_frac); b.push_byte(d)
+        push_f32_text(mut b, r.vision_contested_frac); b.push_byte(d)
+        push_f32_text(mut b, r.vision_net_control); b.push_byte(d)
+        push_f32_text(mut b, r.reach_ct_frac); b.push_byte(d)
+        push_f32_text(mut b, r.reach_t_frac); b.push_byte(d)
+        push_f32_text(mut b, r.reach_contested_frac); b.push_byte(d)
+        push_f32_text(mut b, r.reach_net_control); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.t_min_travel_a_sec); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.t_min_travel_b_sec); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.ct_min_travel_a_sec); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.ct_min_travel_b_sec); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.t_max_lurk_isolation_u); b.push_byte(d)
+        push_bool(mut b, r.bomb_planted); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.bomb_remaining_sec); b.push_byte(d)
+        ext_push_opt_f32_text(mut b, r.ct_best_retake_margin_sec)
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_tick_spatial_csv(rows: [bloodhound.spatial_eval.TickSpatialSummary], include_header: bool) -> Vec<u8> {
+    encode_tick_spatial_delim(rows, true, include_header)
+}
+
+pub fn encode_tick_spatial_tsv(rows: [bloodhound.spatial_eval.TickSpatialSummary], include_header: bool) -> Vec<u8> {
+    encode_tick_spatial_delim(rows, false, include_header)
+}
+
+pub fn encode_tick_spatial_jsonl(rows: [bloodhound.spatial_eval.TickSpatialSummary]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 340u64)
+    for r in rows {
+        b.push_str("{\"tick\":"); b.push_i64(r.tick.to_i64())
+        b.push_str(",\"round_num\":"); b.push_i64(r.round_num.to_i64())
+        b.push_str(",\"ct_alive\":"); b.push_u64(r.ct_alive.to_u64())
+        b.push_str(",\"t_alive\":"); b.push_u64(r.t_alive.to_u64())
+        b.push_str(",\"active_smokes\":"); b.push_u64(r.active_smokes.to_u64())
+        b.push_str(",\"active_fires\":"); b.push_u64(r.active_fires.to_u64())
+        b.push_str(",\"raycast_ct_frac\":"); push_f32_json(mut b, r.raycast_ct_frac)
+        b.push_str(",\"raycast_t_frac\":"); push_f32_json(mut b, r.raycast_t_frac)
+        b.push_str(",\"raycast_contested_frac\":"); push_f32_json(mut b, r.raycast_contested_frac)
+        b.push_str(",\"raycast_net_control\":"); push_f32_json(mut b, r.raycast_net_control)
+        b.push_str(",\"vision_ct_frac\":"); push_f32_json(mut b, r.vision_ct_frac)
+        b.push_str(",\"vision_t_frac\":"); push_f32_json(mut b, r.vision_t_frac)
+        b.push_str(",\"vision_contested_frac\":"); push_f32_json(mut b, r.vision_contested_frac)
+        b.push_str(",\"vision_net_control\":"); push_f32_json(mut b, r.vision_net_control)
+        b.push_str(",\"reach_ct_frac\":"); push_f32_json(mut b, r.reach_ct_frac)
+        b.push_str(",\"reach_t_frac\":"); push_f32_json(mut b, r.reach_t_frac)
+        b.push_str(",\"reach_contested_frac\":"); push_f32_json(mut b, r.reach_contested_frac)
+        b.push_str(",\"reach_net_control\":"); push_f32_json(mut b, r.reach_net_control)
+        b.push_str(",\"t_min_travel_a_sec\":"); ext_push_opt_f32_json(mut b, r.t_min_travel_a_sec)
+        b.push_str(",\"t_min_travel_b_sec\":"); ext_push_opt_f32_json(mut b, r.t_min_travel_b_sec)
+        b.push_str(",\"ct_min_travel_a_sec\":"); ext_push_opt_f32_json(mut b, r.ct_min_travel_a_sec)
+        b.push_str(",\"ct_min_travel_b_sec\":"); ext_push_opt_f32_json(mut b, r.ct_min_travel_b_sec)
+        b.push_str(",\"t_max_lurk_isolation_u\":"); ext_push_opt_f32_json(mut b, r.t_max_lurk_isolation_u)
+        b.push_str(",\"bomb_planted\":"); push_bool(mut b, r.bomb_planted)
+        b.push_str(",\"bomb_remaining_sec\":"); ext_push_opt_f32_json(mut b, r.bomb_remaining_sec)
+        b.push_str(",\"ct_best_retake_margin_sec\":"); ext_push_opt_f32_json(mut b, r.ct_best_retake_margin_sec)
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_tick_spatial(out_dir: str, rows: [bloodhound.spatial_eval.TickSpatialSummary], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_tick_spatial_ipc(rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_tick_spatial_csv(rows, include_header)
+        .Tsv => encode_tick_spatial_tsv(rows, include_header)
+        .Jsonl => encode_tick_spatial_jsonl(rows)
+    }
+    ext_write_text_file(out_dir, "tick_spatial", fmt, data)?
+}
+
+// ===========================================================================
+// 7. lineup_impact (LineupImpact)
+// ===========================================================================
+
+pub fn lineup_impact_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        f_i32("eval_tick", false),
+        f_bool("is_smoke", false),
+        f_f32("base_net_control", false),
+        f_f32("with_net_control", false),
+        f_f32("delta_net_control", false),
+        f_f32("base_ct_fraction", false),
+        f_f32("with_ct_fraction", false),
+        f_f32("base_t_fraction", false),
+        f_f32("with_t_fraction", false),
+        f_u32("sightlines_cut", false),
+        f_u32("release_nav_area", true),
+        f_u32("landing_nav_area", true),
+    ])
+}
+
+pub fn lineup_impact_batch(rows: [bloodhound.spatial_eval.LineupImpact]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = rows.len()
+    let c_et = arrow.Int32Builder.with_capacity(n)
+    let c_sm = arrow.BooleanBuilder.with_capacity(n)
+    let c_bn = arrow.Float32Builder.with_capacity(n)
+    let c_wn = arrow.Float32Builder.with_capacity(n)
+    let c_dn = arrow.Float32Builder.with_capacity(n)
+    let c_bc = arrow.Float32Builder.with_capacity(n)
+    let c_wc = arrow.Float32Builder.with_capacity(n)
+    let c_bt = arrow.Float32Builder.with_capacity(n)
+    let c_wt = arrow.Float32Builder.with_capacity(n)
+    let c_sc = arrow.UInt32Builder.with_capacity(n)
+    let c_ra = arrow.UInt32Builder.with_capacity(n)
+    let c_la = arrow.UInt32Builder.with_capacity(n)
+    for r in rows {
+        c_et.append(r.eval_tick); c_sm.append(r.is_smoke)
+        c_bn.append(r.base_net_control); c_wn.append(r.with_net_control); c_dn.append(r.delta_net_control)
+        c_bc.append(r.base_ct_fraction); c_wc.append(r.with_ct_fraction)
+        c_bt.append(r.base_t_fraction); c_wt.append(r.with_t_fraction)
+        c_sc.append(r.sightlines_cut)
+        push_opt_u32(mut c_ra, r.release_nav_area)
+        push_opt_u32(mut c_la, r.landing_nav_area)
+    }
+    arrow.RecordBatch.new(lineup_impact_schema(), [
+        c_et.finish(), c_sm.finish(), c_bn.finish(), c_wn.finish(), c_dn.finish(),
+        c_bc.finish(), c_wc.finish(), c_bt.finish(), c_wt.finish(),
+        c_sc.finish(), c_ra.finish(), c_la.finish(),
+    ])?
+}
+
+pub fn encode_lineup_impact_ipc(rows: [bloodhound.spatial_eval.LineupImpact], opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    batch_to_ipc_file(lineup_impact_batch(rows)?, opts)?
+}
+
+priv fn encode_lineup_impact_delim(rows: [bloodhound.spatial_eval.LineupImpact], is_csv: bool, include_header: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 110u64)
+    let d = ext_delim(is_csv)
+    if include_header {
+        let hdr = "eval_tick,is_smoke,base_net_control,with_net_control,delta_net_control,base_ct_fraction,with_ct_fraction,base_t_fraction,with_t_fraction,sightlines_cut,release_nav_area,landing_nav_area\n"
+        if is_csv { b.push_str(hdr) } else { for i in 0u64..hdr.len() { let c = hdr.byte(i); b.push_byte(if c == ',' { '\t' } else { c }) } }
+    }
+    for r in rows {
+        b.push_i64(r.eval_tick.to_i64()); b.push_byte(d)
+        push_bool(mut b, r.is_smoke); b.push_byte(d)
+        push_f32_text(mut b, r.base_net_control); b.push_byte(d)
+        push_f32_text(mut b, r.with_net_control); b.push_byte(d)
+        push_f32_text(mut b, r.delta_net_control); b.push_byte(d)
+        push_f32_text(mut b, r.base_ct_fraction); b.push_byte(d)
+        push_f32_text(mut b, r.with_ct_fraction); b.push_byte(d)
+        push_f32_text(mut b, r.base_t_fraction); b.push_byte(d)
+        push_f32_text(mut b, r.with_t_fraction); b.push_byte(d)
+        b.push_u64(r.sightlines_cut.to_u64()); b.push_byte(d)
+        if r.release_nav_area is .Some(x) { b.push_u64(x.to_u64()) }; b.push_byte(d)
+        if r.landing_nav_area is .Some(x) { b.push_u64(x.to_u64()) }
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_lineup_impact_csv(rows: [bloodhound.spatial_eval.LineupImpact], include_header: bool) -> Vec<u8> {
+    encode_lineup_impact_delim(rows, true, include_header)
+}
+
+pub fn encode_lineup_impact_tsv(rows: [bloodhound.spatial_eval.LineupImpact], include_header: bool) -> Vec<u8> {
+    encode_lineup_impact_delim(rows, false, include_header)
+}
+
+pub fn encode_lineup_impact_jsonl(rows: [bloodhound.spatial_eval.LineupImpact]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 190u64)
+    for r in rows {
+        b.push_str("{\"eval_tick\":"); b.push_i64(r.eval_tick.to_i64())
+        b.push_str(",\"is_smoke\":"); push_bool(mut b, r.is_smoke)
+        b.push_str(",\"base_net_control\":"); push_f32_json(mut b, r.base_net_control)
+        b.push_str(",\"with_net_control\":"); push_f32_json(mut b, r.with_net_control)
+        b.push_str(",\"delta_net_control\":"); push_f32_json(mut b, r.delta_net_control)
+        b.push_str(",\"base_ct_fraction\":"); push_f32_json(mut b, r.base_ct_fraction)
+        b.push_str(",\"with_ct_fraction\":"); push_f32_json(mut b, r.with_ct_fraction)
+        b.push_str(",\"base_t_fraction\":"); push_f32_json(mut b, r.base_t_fraction)
+        b.push_str(",\"with_t_fraction\":"); push_f32_json(mut b, r.with_t_fraction)
+        b.push_str(",\"sightlines_cut\":"); b.push_u64(r.sightlines_cut.to_u64())
+        b.push_str(",\"release_nav_area\":"); if r.release_nav_area is .Some(x) { b.push_u64(x.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"landing_nav_area\":"); if r.landing_nav_area is .Some(x) { b.push_u64(x.to_u64()) } else { b.push_str("null") }
+        b.push_str("}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_lineup_impact(out_dir: str, rows: [bloodhound.spatial_eval.LineupImpact], fmt: ExportFormat, opts: arrow.IpcWriteOptions, include_header: bool) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_lineup_impact_ipc(rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_lineup_impact_csv(rows, include_header)
+        .Tsv => encode_lineup_impact_tsv(rows, include_header)
+        .Jsonl => encode_lineup_impact_jsonl(rows)
+    }
+    ext_write_text_file(out_dir, "lineup_impact", fmt, data)?
+}
