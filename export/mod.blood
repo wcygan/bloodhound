@@ -61,6 +61,59 @@ pub fn all_datasets() -> [Dataset; 15] {
     ]
 }
 
+/// One of the extended (non-awpy) Layer-1/Layer-2 tables exported alongside the
+/// frozen 15 canonical datasets.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtDataset {
+    ShotContexts
+    GrenadeThrows
+    RoundTriggers
+    Mechanics
+    Engagements
+    TickSpatial
+    LineupImpact
+}
+
+/// All 7 extended tables in canonical order (kept separate from `all_datasets()`).
+pub fn all_ext_datasets() -> [ExtDataset; 7] {
+    [
+        .ShotContexts,
+        .GrenadeThrows,
+        .RoundTriggers,
+        .Mechanics,
+        .Engagements,
+        .TickSpatial,
+        .LineupImpact,
+    ]
+}
+
+/// Canonical filename stem for an extended table.
+pub fn ExtDataset.name(d: ExtDataset) -> str {
+    match d {
+        .ShotContexts => "shot_contexts"
+        .GrenadeThrows => "grenade_throws"
+        .RoundTriggers => "round_triggers"
+        .Mechanics => "mechanics"
+        .Engagements => "engagements"
+        .TickSpatial => "tick_spatial"
+        .LineupImpact => "lineup_impact"
+    }
+}
+
+/// Parse an extended table name (case-sensitive).
+pub fn ExtDataset.from_name(s: str) -> Option<ExtDataset> {
+    match s {
+        "shot_contexts" => .Some(.ShotContexts)
+        "grenade_throws" => .Some(.GrenadeThrows)
+        "round_triggers" => .Some(.RoundTriggers)
+        "mechanics" => .Some(.Mechanics)
+        "engagements" => .Some(.Engagements)
+        "tick_spatial" => .Some(.TickSpatial)
+        "lineup_impact" => .Some(.LineupImpact)
+        _ => .None
+    }
+}
+
 /// Canonical dataset name matching awpy 3.7.0 table names and output filenames.
 pub fn Dataset.name(d: Dataset) -> str {
     match d {

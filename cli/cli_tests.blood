@@ -565,6 +565,9 @@ test "parse_args validates find subcommand and formatting helpers" {
         concurrency: .None,
         nav_path: .None,
         mesh_path: .None,
+        clips: false,
+        pad_pre_ticks: 0,
+        pad_post_ticks: 0,
     }
     let hits: Vec<FindHit> = []
     match_find_hits("sample.dem", m, fopts, mut hits)
@@ -614,6 +617,9 @@ test "match_find_hits emits info trigger rows" {
         concurrency: .None,
         nav_path: .None,
         mesh_path: .None,
+        clips: false,
+        pad_pre_ticks: 0,
+        pad_post_ticks: 0,
     }
     let hits: Vec<FindHit> = []
     match_find_hits("sample.dem", m, fopts, mut hits)
@@ -621,4 +627,171 @@ test "match_find_hits emits info trigger rows" {
     assert hits[0].event == "footstep"
     assert hits[0].round_num == 1
     assert hits[0].cs2_console_cmd.contains("demo_gototick")
+}
+
+priv fn make_sample_clip() -> bloodhound.clips.ClipResult {
+    let m = make_sample_match()
+    bloodhound.clips.ClipResult {
+        demo_path: "sample.dem",
+        map_name: "de_mirage",
+        round_num: 1,
+        start_tick: 180,
+        trigger_tick: 500,
+        end_tick: 628,
+        duration_sec: 7.0,
+        focus_steamid: .Some(76561198000000001u64),
+        label: "kill",
+        cs2_console_cmd: format_console_cmd(180, .Some(76561198000000001u64)),
+        snapshots: move m.snapshots,
+        kills: move m.kills,
+        damages: move m.damages,
+        shots: move m.shots,
+        bomb: move m.bomb,
+    }
+}
+
+test "find clips flags build ClipSpecs and format ClipResult output" {
+    let .Ok(.Find { opts }) = parse_args([
+        "find", "a.dem", "--clips", "--out", "clip_dir",
+        "--pre-sec", "2.0", "--post-sec", "1.0",
+        "--pad-pre", "8", "--pad-post", "4",
+    ]) else {
+        assert false; return
+    }
+    assert opts.clips && opts.out_dir == .Some("clip_dir")
+    assert opts.pad_pre_ticks == 8 && opts.pad_post_ticks == 4
+
+    let bad_find: [Vec<str>; 5] = [
+        ["find", "a.dem", "--clips"],
+        ["find", "a.dem", "--pad-pre", "4"],
+        ["find", "a.dem", "--pad-post", "4"],
+        ["find", "a.dem", "--out", "d", "--clips", "--pad-pre", "-1"],
+        ["find", "a.dem", "--out", "d", "--clips", "--pad-post", "x"],
+    ]
+    for argv in bad_find {
+        let .Err(e) = parse_args(argv.view_of()) else { assert false; return }
+        assert e.exit_code == 2
+    }
+
+    let m = make_sample_match()
+    m.kills.push(bloodhound.datasets.Kill {
+        tick: 500,
+        attacker_entity_id: .Some(1),
+        attacker_entity_serial: .Some(1),
+        attacker_steamid: .Some(76561198000000001u64),
+        attacker_name: .Some("Alice"),
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .Some(2),
+        victim_entity_serial: .Some(2),
+        victim_steamid: .Some(76561198000000002u64),
+        victim_name: .Some("Bob"),
+        victim_side: .Some("terrorist"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: true, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false,
+        hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    })
+    let hits: Vec<FindHit> = []
+    match_find_hits("sample.dem", m, opts, mut hits)
+    assert hits.len() == 1
+    let specs = clip_specs_for_hits("sample.dem", m.tickrate.to_f64(), opts, hits.view_of())
+    assert specs.len() == 1
+    assert specs[0].trigger_tick == 500 && specs[0].round_num == 1
+    assert specs[0].pre_ticks == 136 && specs[0].post_ticks == 68
+    assert specs[0].focus_steamid == .Some(76561198000000001u64)
+    assert specs[0].label == "kill"
+    assert clip_specs_for_hits("other.dem", m.tickrate.to_f64(), opts, hits.view_of()).is_empty()
+
+    let clip = make_sample_clip()
+    let text = format_clip_result_json(clip)
+    assert text.contains("\"trigger_tick\":500")
+    assert text.contains("\"snapshots\":1")
+    assert text.contains("\"label\":\"kill\"")
+    assert text.contains("\"cs2_console_cmd\":\"demo_gototick 180; spec_player 76561198000000001\"")
+
+    provide { std.sys.MemFs } {
+        let clips: Vec<bloodhound.clips.ClipResult> = []
+        clips.push(make_sample_clip())
+        let n = write_clip_outputs("/clips_out", clips.view_of())?
+        assert n == 1
+        let out_text = std.sys.Fs.read_text("/clips_out/clip_0.json")?
+        assert out_text.contains("\"label\":\"kill\"")
+        assert out_text.contains("\"snapshots\":1")
+    }
+}
+
+test "preset extended table writer emits mechanics and tactical tables" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = make_sample_match()
+        m.place_names.push("A Site")
+        m.shot_contexts.push(bloodhound.datasets.ShotContext {
+            tick: 128, round_num: 1, steamid: .Some(76561198000000001u64),
+            side: .Some("counter-terrorist"), weapon: "ak47",
+            x: .Some(10.5), y: .Some(-20.25), z: .Some(30.0),
+            pitch: 1.5, yaw: 90.0, inaccuracy: .Some(0.006), stance_bits: 0,
+            speed_curve_xy: [100.0, 80.0, 40.0, 0.0, 0.0, 0.0],
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            aim_delta_6t_deg: 0.0, aim_delta_16t_deg: 0.0,
+            has_subtick: false, click_when: .None, m1_hold_ms: .None,
+            last_move_release_btn: .None, last_move_release_dt_ms: .None,
+            last_move_press_btn: .None, last_move_press_dt_ms: .None,
+            subtick_pitch: .None, subtick_yaw: .None, subtick_aim_vel_deg_s: .None,
+        })
+        m.round_triggers.push(bloodhound.datasets.RoundTrigger {
+            tick: 500, round_num: 1, kind: "info_cue", cue_kind: "footstep",
+            steamid: .Some(76561198000000001u64), name: .Some("Alice"), side: .Some("counter-terrorist"),
+            x: 0.0, y: 0.0, z: 0.0, from_place_idx: 0xFFFF, place_idx: 0xFFFF,
+            nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+        })
+
+        let .Ok(n_mech) = write_preset_ext_tables(
+            "/mech_out", m, ExportFormat.Tsv, .Some(Preset.Mechanics), .None, .None,
+        )? else { assert false; return }
+        assert n_mech == 3
+        assert std.sys.Fs.exists("/mech_out/shot_contexts.tsv")?
+        assert std.sys.Fs.exists("/mech_out/grenade_throws.tsv")?
+        assert std.sys.Fs.exists("/mech_out/mechanics.tsv")?
+        let mech_tsv = std.sys.Fs.read_text("/mech_out/mechanics.tsv")?
+        assert mech_tsv.contains("speed_at_shot_xy")
+        assert mech_tsv.contains("ak47")
+
+        let .Ok(n_tac) = write_preset_ext_tables(
+            "/tac_out", m, ExportFormat.Tsv, .Some(Preset.Tactical), .None, .None,
+        )? else { assert false; return }
+        assert n_tac == 4
+        assert std.sys.Fs.exists("/tac_out/shot_contexts.tsv")?
+        assert std.sys.Fs.exists("/tac_out/grenade_throws.tsv")?
+        assert std.sys.Fs.exists("/tac_out/round_triggers.tsv")?
+        assert std.sys.Fs.exists("/tac_out/mechanics.tsv")?
+        let rt_tsv = std.sys.Fs.read_text("/tac_out/round_triggers.tsv")?
+        assert rt_tsv.contains("footstep")
+
+        let .Ok(n_awpy) = write_preset_ext_tables(
+            "/awpy_out", m, ExportFormat.Tsv, .Some(Preset.Awpy), .None, .None,
+        )? else { assert false; return }
+        assert n_awpy == 0
+
+        // BHC is written through the v3 cache encoder and needs no side files.
+        let .Ok(n_bhc) = write_preset_ext_tables(
+            "/unused", m, ExportFormat.Bhc, .Some(Preset.Tactical), .None, .None,
+        )? else { assert false; return }
+        assert n_bhc == 0
+    }
+}
+
+test "parse_args accepts --nav/--mesh on batch" {
+    let .Ok(.Batch { opts }) = parse_args([
+        "batch", "a.dem", "--out", "out", "--preset", "tactical",
+        "--nav", "a.nav", "--mesh", "a.mesh",
+    ]) else {
+        assert false; return
+    }
+    assert opts.preset == .Some(Preset.Tactical)
+    assert opts.nav_path == .Some("a.nav")
+    assert opts.mesh_path == .Some("a.mesh")
 }

@@ -156,6 +156,122 @@ priv fn compute_stats_if_needed(
     }
 }
 
+priv fn write_ext_one(
+    out_dir: str,
+    d: bloodhound.export.ExtDataset,
+    rows: bloodhound.export.ExtRows,
+    exp_fmt: bloodhound.export.ExportFormat,
+    aopts: arrow.IpcWriteOptions,
+) -> Result<u64, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res = try bloodhound.export.write_ext_dataset(out_dir, d, rows, exp_fmt, aopts, true)
+    match res {
+        .Ok(_) => .Ok(1)
+        .Err(bloodhound.export.ExportError.Io { err }) => fail err
+        .Err(bloodhound.export.ExportError.Arrow { err }) => .Err("${d.name()} arrow export failed: ${err}")
+    }
+}
+
+priv fn write_preset_ext_tables_core(
+    out_dir: str,
+    m: bloodhound.datasets.MatchData,
+    exp_fmt: bloodhound.export.ExportFormat,
+    preset: Preset,
+    nav_opt: Option<bloodhound.nav.Nav>,
+    vis_opt: Option<bloodhound.geometry.VisibilityMesh>,
+) -> Result<u64, str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if preset == Preset.Awpy { return .Ok(0) }
+    let aopts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
+    let written: u64 = 0
+
+    let sc_rows = bloodhound.export.ExtRows {
+        shot_contexts: m.shot_contexts.view_of(),
+        place_names: [], grenade_throws: [], round_triggers: [],
+        mechanics: [], engagements: [], tick_spatial: [], lineup_impact: [],
+    }
+    let r1 = write_ext_one(out_dir, .ShotContexts, sc_rows, exp_fmt, aopts)?
+    match r1 {
+        .Ok(n) => { written += n }
+        .Err(msg) => return .Err(msg)
+    }
+    let gt_rows = bloodhound.export.ExtRows {
+        shot_contexts: [],
+        place_names: m.place_names.view_of(),
+        grenade_throws: m.grenade_throws.view_of(),
+        round_triggers: [], mechanics: [], engagements: [], tick_spatial: [], lineup_impact: [],
+    }
+    let r2 = write_ext_one(out_dir, .GrenadeThrows, gt_rows, exp_fmt, aopts)?
+    match r2 {
+        .Ok(n) => { written += n }
+        .Err(msg) => return .Err(msg)
+    }
+    let mechs = bloodhound.export.mechanics_from_match(m)
+    let mech_rows = bloodhound.export.ExtRows {
+        shot_contexts: [], place_names: [], grenade_throws: [], round_triggers: [],
+        mechanics: mechs.view_of(),
+        engagements: [], tick_spatial: [], lineup_impact: [],
+    }
+    let r3 = write_ext_one(out_dir, .Mechanics, mech_rows, exp_fmt, aopts)?
+    match r3 {
+        .Ok(n) => { written += n }
+        .Err(msg) => return .Err(msg)
+    }
+    if preset == Preset.Tactical {
+        let rt_rows = bloodhound.export.ExtRows {
+            shot_contexts: [], place_names: m.place_names.view_of(), grenade_throws: [],
+            round_triggers: m.round_triggers.view_of(),
+            mechanics: [], engagements: [], tick_spatial: [], lineup_impact: [],
+        }
+        let r4 = write_ext_one(out_dir, .RoundTriggers, rt_rows, exp_fmt, aopts)?
+        match r4 {
+            .Ok(n) => { written += n }
+            .Err(msg) => return .Err(msg)
+        }
+        if nav_opt is .Some(nav) && vis_opt is .Some(vis) {
+            let eng = bloodhound.engagements.analyze_engagements(
+                m, nav, vis, .None, .None, .None, bloodhound.engagements.EngagementOptions.default(),
+            )
+            let eng_rows = bloodhound.export.ExtRows {
+                shot_contexts: [], place_names: [], grenade_throws: [], round_triggers: [],
+                mechanics: [], engagements: eng.view_of(), tick_spatial: [], lineup_impact: [],
+            }
+            let r5 = write_ext_one(out_dir, .Engagements, eng_rows, exp_fmt, aopts)?
+            match r5 {
+                .Ok(n) => { written += n }
+                .Err(msg) => return .Err(msg)
+            }
+            let key_ticks = bloodhound.spatial_eval.select_key_ticks(m, bloodhound.spatial_eval.DEFAULT_HEARTBEAT_TICKS)
+            let utils = bloodhound.spatial_eval.utility_volumes_from_match(m)
+            let ts = bloodhound.spatial_eval.evaluate_ticks(
+                nav, vis, .None, .None, m, utils.view_of(), key_ticks.view_of(),
+                bloodhound.map_control.Params.default(),
+            )
+            let ts_rows = bloodhound.export.ExtRows {
+                shot_contexts: [], place_names: [], grenade_throws: [], round_triggers: [],
+                mechanics: [], engagements: [], tick_spatial: ts.view_of(), lineup_impact: [],
+            }
+            let r6 = write_ext_one(out_dir, .TickSpatial, ts_rows, exp_fmt, aopts)?
+            match r6 {
+                .Ok(n) => { written += n }
+                .Err(msg) => return .Err(msg)
+            }
+            let lineups = bloodhound.export.lineup_impacts_from_match(m, nav, vis)
+            if !lineups.is_empty() {
+                let lineup_rows = bloodhound.export.ExtRows {
+                    shot_contexts: [], place_names: [], grenade_throws: [], round_triggers: [],
+                    mechanics: [], engagements: [], tick_spatial: [],
+                    lineup_impact: lineups.view_of(),
+                }
+                let r7 = write_ext_one(out_dir, .LineupImpact, lineup_rows, exp_fmt, aopts)?
+                match r7 {
+                    .Ok(n) => { written += n }
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+        }
+    }
+    .Ok(written)
+}
+
 priv fn write_preset_ext_tables(
     out_dir: str,
     m: bloodhound.datasets.MatchData,
@@ -174,63 +290,21 @@ priv fn write_preset_ext_tables(
         .Jsonl => bloodhound.export.ExportFormat.Jsonl
         .Bhc => return .Ok(0)
     }
-    let aopts = arrow.IpcWriteOptions { alignment: 8u64, compression: .None }
-    let written: u64 = 0
-
-    let r1 = try bloodhound.export.write_shot_contexts(out_dir, m.shot_contexts.view_of(), exp_fmt, aopts, true)
-    match r1 {
-        .Ok(_) => { written += 1 }
-        .Err(bloodhound.export.ExportError.Io { err }) => fail err
-        .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("shot_contexts arrow export failed: ${err}")
-    }
-    let r2 = try bloodhound.export.write_grenade_throws(out_dir, m.grenade_throws.view_of(), m.place_names.view_of(), exp_fmt, aopts, true)
-    match r2 {
-        .Ok(_) => { written += 1 }
-        .Err(bloodhound.export.ExportError.Io { err }) => fail err
-        .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("grenade_throws arrow export failed: ${err}")
-    }
-    if p == Preset.Tactical {
-        let r3 = try bloodhound.export.write_round_triggers(out_dir, m.round_triggers.view_of(), m.place_names.view_of(), exp_fmt, aopts, true)
-        match r3 {
-            .Ok(_) => { written += 1 }
-            .Err(bloodhound.export.ExportError.Io { err }) => fail err
-            .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("round_triggers arrow export failed: ${err}")
+    let nav_opt: Option<bloodhound.nav.Nav> = .None
+    let vis_opt: Option<bloodhound.geometry.VisibilityMesh> = .None
+    if p == Preset.Tactical && nav_path is .Some(np) && mesh_path is .Some(mp) {
+        let nav_res = try bloodhound.nav.Nav.from_file(np)
+        match move nav_res {
+            .Ok(n) => { nav_opt = .Some(move n) }
+            .Err(e) => return .Err("failed loading nav '${np}': ${e}")
         }
-        if nav_path is .Some(np) && mesh_path is .Some(mp) {
-            let nav_res = try bloodhound.nav.Nav.from_file(np)
-            let nav = match move nav_res {
-                .Ok(n) => move n
-                .Err(e) => return .Err("failed loading nav '${np}': ${e}")
-            }
-            let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
-            let vis = match move vis_res {
-                .Ok(v) => move v
-                .Err(e) => return .Err("failed loading mesh '${mp}': ${e}")
-            }
-            let eng = bloodhound.engagements.analyze_engagements(
-                m, nav, vis, .None, .None, .None, bloodhound.engagements.EngagementOptions.default(),
-            )
-            let r4 = try bloodhound.export.write_engagements(out_dir, eng.view_of(), exp_fmt, aopts, true)
-            match r4 {
-                .Ok(_) => { written += 1 }
-                .Err(bloodhound.export.ExportError.Io { err }) => fail err
-                .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("engagements arrow export failed: ${err}")
-            }
-            let key_ticks = bloodhound.spatial_eval.select_key_ticks(m, bloodhound.spatial_eval.DEFAULT_HEARTBEAT_TICKS)
-            let utils = bloodhound.spatial_eval.utility_volumes_from_match(m)
-            let ts = bloodhound.spatial_eval.evaluate_ticks(
-                nav, vis, .None, .None, m, utils.view_of(), key_ticks.view_of(),
-                bloodhound.map_control.Params.default(),
-            )
-            let r5 = try bloodhound.export.write_tick_spatial(out_dir, ts.view_of(), exp_fmt, aopts, true)
-            match r5 {
-                .Ok(_) => { written += 1 }
-                .Err(bloodhound.export.ExportError.Io { err }) => fail err
-                .Err(bloodhound.export.ExportError.Arrow { err }) => return .Err("tick_spatial arrow export failed: ${err}")
-            }
+        let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
+        match move vis_res {
+            .Ok(v) => { vis_opt = .Some(move v) }
+            .Err(e) => return .Err("failed loading mesh '${mp}': ${e}")
         }
     }
-    .Ok(written)
+    write_preset_ext_tables_core(out_dir, m, exp_fmt, p, nav_opt, vis_opt)?
 }
 
 priv fn export_one_data(
@@ -437,6 +511,29 @@ priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.S
     }
     let arrow_opts = bloodhound.export.ExportOptions { format: .Arrow }.arrow_options()
 
+    let nav_opt: Option<bloodhound.nav.Nav> = .None
+    let vis_opt: Option<bloodhound.geometry.VisibilityMesh> = .None
+    if opts.preset is .Some(p) && p == Preset.Tactical
+        && opts.nav_path is .Some(np) && opts.mesh_path is .Some(mp)
+    {
+        let nav_res = try bloodhound.nav.Nav.from_file(np)
+        match move nav_res {
+            .Ok(n) => { nav_opt = .Some(move n) }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: failed loading nav '${np}': ${e}")
+                return 1
+            }
+        }
+        let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mp)
+        match move vis_res {
+            .Ok(v) => { vis_opt = .Some(move v) }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: failed loading mesh '${mp}': ${e}")
+                return 1
+            }
+        }
+    }
+
     let used_stems: Map<str, u64> = Map.new()
     let succeeded: u64 = 0
     let failed: u64 = 0
@@ -472,7 +569,7 @@ priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.S
         }
 
         if exp_fmt_opt is .Some(exp_fmt) {
-            if !scheduled_ds.is_empty() && !ok_indices.is_empty() {
+            if !ok_indices.is_empty() {
                 // Step 2: create per-demo output directories once upfront.
                 let ready_indices: Vec<u64> = Vec.with_capacity(ok_indices.len())
                 for idx in ok_indices {
@@ -485,73 +582,96 @@ priv fn run_batch(opts: BatchOpts, default_workers: u64) -> u8 needs { std.sys.S
                     }
                 }
 
-                // Step 3: compute PlayerStats in parallel across all ready demos in this window.
-                let stats_par = std.tasks.par_map_dynamic(ready_indices.view_of(), 1u64, { idx =>
-                    match items[idx].result {
-                        .Ok(m) => compute_stats_if_needed(m, eff_sel)
-                        .Err(_) => []
+                if !scheduled_ds.is_empty() && !ready_indices.is_empty() {
+                    // Step 3: compute PlayerStats in parallel across all ready demos in this window.
+                    let stats_par = std.tasks.par_map_dynamic(ready_indices.view_of(), 1u64, { idx =>
+                        match items[idx].result {
+                            .Ok(m) => compute_stats_if_needed(m, eff_sel)
+                            .Err(_) => []
+                        }
+                    })
+                    let stats_by_item: Vec<Vec<bloodhound.stats.PlayerStats>> = Vec.with_capacity(wn)
+                    for _ in 0u64..wn { stats_by_item.push([]) }
+                    let sk = ready_indices.len()
+                    while sk > 0u64 {
+                        sk -= 1u64
+                        let popped = try stats_par.pop()
+                        if popped is .Ok(sv) {
+                            stats_by_item[ready_indices[sk]] = move sv
+                        }
                     }
-                })
-                let stats_by_item: Vec<Vec<bloodhound.stats.PlayerStats>> = Vec.with_capacity(wn)
-                for _ in 0u64..wn { stats_by_item.push([]) }
-                let sk = ready_indices.len()
-                while sk > 0u64 {
-                    sk -= 1u64
-                    let popped = try stats_par.pop()
-                    if popped is .Ok(sv) {
-                        stats_by_item[ready_indices[sk]] = move sv
+
+                    // Step 4: encode and write ALL (demo, dataset) files in ONE LPT parallel wave.
+                    let jobs: Vec<BatchDatasetJob> = Vec.with_capacity(ready_indices.len() * scheduled_ds.len())
+                    for idx in ready_indices {
+                        if items[idx].result is .Ok(m) {
+                            for d in scheduled_ds {
+                                jobs.push(BatchDatasetJob {
+                                    item_idx: idx,
+                                    dataset: d,
+                                    est_rows: export_dataset_row_est(d, m),
+                                })
+                            }
+                        }
+                    }
+                    jobs.sort_by({ a, b =>
+                        if a.est_rows > b.est_rows { Ordering.Less }
+                        else if a.est_rows < b.est_rows { Ordering.Greater }
+                        else { Ordering.Equal }
+                    })
+                    let job_res = std.tasks.par_map_dynamic(jobs.view_of(), 1u64, { job =>
+                        match items[job.item_idx].result {
+                            .Err(_) => std.Result<(), bloodhound.export.ExportError>.Ok { value: () }
+                            .Ok(m) => {
+                                let inv: [str] = []
+                                try bloodhound.export.write_dataset_direct_opt(
+                                    targets[job.item_idx],
+                                    job.dataset,
+                                    m,
+                                    stats_by_item[job.item_idx].view_of(),
+                                    inv,
+                                    opts.with_inventory,
+                                    exp_fmt,
+                                    arrow_opts,
+                                    true,
+                                )
+                            }
+                        }
+                    })
+                    for k in 0u64..jobs.len() {
+                        let idx = jobs[k].item_idx
+                        if !item_failed[idx] {
+                            match job_res[k] {
+                                .Ok(_) => {}
+                                .Err(bloodhound.export.ExportError.Io { err }) => {
+                                    item_failed[idx] = true
+                                    item_err_msg[idx] = "${err}"
+                                }
+                                .Err(bloodhound.export.ExportError.Arrow { err }) => {
+                                    item_failed[idx] = true
+                                    item_err_msg[idx] = "arrow export failed: ${err}"
+                                }
+                            }
+                        }
                     }
                 }
 
-                // Step 4: encode and write ALL (demo, dataset) files in ONE LPT parallel wave.
-                let jobs: Vec<BatchDatasetJob> = Vec.with_capacity(ready_indices.len() * scheduled_ds.len())
-                for idx in ready_indices {
-                    if items[idx].result is .Ok(m) {
-                        for d in scheduled_ds {
-                            jobs.push(BatchDatasetJob {
-                                item_idx: idx,
-                                dataset: d,
-                                est_rows: export_dataset_row_est(d, m),
-                            })
-                        }
-                    }
-                }
-                jobs.sort_by({ a, b =>
-                    if a.est_rows > b.est_rows { Ordering.Less }
-                    else if a.est_rows < b.est_rows { Ordering.Greater }
-                    else { Ordering.Equal }
-                })
-                let job_res = std.tasks.par_map_dynamic(jobs.view_of(), 1u64, { job =>
-                    match items[job.item_idx].result {
-                        .Err(_) => std.Result<(), bloodhound.export.ExportError>.Ok { value: () }
-                        .Ok(m) => {
-                            let inv: [str] = []
-                            try bloodhound.export.write_dataset_direct_opt(
-                                targets[job.item_idx],
-                                job.dataset,
-                                m,
-                                stats_by_item[job.item_idx].view_of(),
-                                inv,
-                                opts.with_inventory,
-                                exp_fmt,
-                                arrow_opts,
-                                true,
-                            )
-                        }
-                    }
-                })
-                for k in 0u64..jobs.len() {
-                    let idx = jobs[k].item_idx
-                    if !item_failed[idx] {
-                        match job_res[k] {
-                            .Ok(_) => {}
-                            .Err(bloodhound.export.ExportError.Io { err }) => {
-                                item_failed[idx] = true
-                                item_err_msg[idx] = "${err}"
+                // Step 4b: write the extended preset tables for each ready demo.
+                if opts.preset is .Some(p) && p != Preset.Awpy && !ready_indices.is_empty() {
+                    for idx in ready_indices {
+                        if item_failed[idx] { continue }
+                        if items[idx].result is .Ok(m) {
+                            let res = try {
+                                write_preset_ext_tables_core(targets[idx], m, exp_fmt, p, nav_opt, vis_opt)?
+                            } catch {
+                                e => .Err("${e}")
                             }
-                            .Err(bloodhound.export.ExportError.Arrow { err }) => {
-                                item_failed[idx] = true
-                                item_err_msg[idx] = "arrow export failed: ${err}"
+                            match res {
+                                .Ok(_) => {}
+                                .Err(msg) => {
+                                    item_failed[idx] = true
+                                    item_err_msg[idx] = msg
+                                }
                             }
                         }
                     }

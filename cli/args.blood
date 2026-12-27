@@ -254,6 +254,8 @@ pub struct BatchOpts {
     pub workers: Option<u64>
     pub concurrency: Option<u64>
     pub no_stats: bool
+    pub nav_path: Option<str>
+    pub mesh_path: Option<str>
 }
 
 pub struct FindOpts {
@@ -269,6 +271,9 @@ pub struct FindOpts {
     pub concurrency: Option<u64>
     pub nav_path: Option<str>
     pub mesh_path: Option<str>
+    pub clips: bool
+    pub pad_pre_ticks: i32
+    pub pad_post_ticks: i32
 }
 
 pub struct SpatialAreasOpts {
@@ -457,6 +462,8 @@ Options:
   --workers <n>                Worker threads >= 1 (default: BLOOD_THREADS / auto)
   --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
   --no-stats                   Skip computing player_stats
+  --nav <map.nav>              With --preset tactical: engagements/tick_spatial/lineup_impact
+  --mesh <map.mesh>            With --preset tactical: engagements/tick_spatial/lineup_impact
 """
         )
         "find" => .Ok(
@@ -474,6 +481,9 @@ Options:
   --post-sec <f>               Seconds after trigger tick >= 0 (default: 2.0)
   --format json|tsv            Output format (default: json)
   --out <dir>                  Optional output directory for extracted clips
+  --clips                      Extract dense ClipResult windows for matching hits (requires --out)
+  --pad-pre <ticks>            Extra ticks before each clip window >= 0 (default: 0)
+  --pad-post <ticks>           Extra ticks after each clip window >= 0 (default: 0)
   --workers <n>                Worker threads >= 1 (default: BLOOD_THREADS / auto)
   --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
 """
@@ -508,6 +518,17 @@ priv fn parse_pos_i32(raw: str, flag: str) -> Result<i32, CliError> {
     }
     if val <= 0 || val > std.i32.MAX.to_i64() {
         return .Err(cli_err("${flag} must be between 1 and ${std.i32.MAX}"))
+    }
+    .Ok(val.to_i32())
+}
+
+priv fn parse_nonneg_i32(raw: str, flag: str) -> Result<i32, CliError> {
+    let val = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => return .Err(cli_err("invalid integer for ${flag}: '${raw}'"))
+        std.Overflow { .. } => return .Err(cli_err("integer out of range for ${flag}: '${raw}'"))
+    }
+    if val < 0 || val > std.i32.MAX.to_i64() {
+        return .Err(cli_err("${flag} must be between 0 and ${std.i32.MAX}"))
     }
     .Ok(val.to_i32())
 }
@@ -828,6 +849,8 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
     let workers: Option<u64> = .None
     let concurrency: Option<u64> = .None
     let no_stats = false
+    let nav_path: Option<str> = .None
+    let mesh_path: Option<str> = .None
 
     let i: u64 = 1
     while i < args.len() {
@@ -878,6 +901,14 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
         } else if a == "--no-stats" {
             no_stats = true
             i += 1
+        } else if a == "--nav" {
+            let (v, next) = require_value(args, i, a)?
+            nav_path = .Some(v.clone())
+            i = next
+        } else if a == "--mesh" {
+            let (v, next) = require_value(args, i, a)?
+            mesh_path = .Some(v.clone())
+            i = next
         } else if a.starts_with("-") {
             return .Err(cli_err("unknown flag '${a}' for batch"))
         } else {
@@ -910,6 +941,8 @@ priv fn parse_batch_args(args: [str]) -> Result<CliCommand, CliError> {
             workers,
             concurrency,
             no_stats,
+            nav_path,
+            mesh_path,
         }
     })
 }
@@ -927,6 +960,9 @@ priv fn parse_find_args(args: [str]) -> Result<CliCommand, CliError> {
     let concurrency: Option<u64> = .None
     let nav_path: Option<str> = .None
     let mesh_path: Option<str> = .None
+    let clips = false
+    let pad_pre_ticks: i32 = 0
+    let pad_post_ticks: i32 = 0
 
     let i: u64 = 1
     while i < args.len() {
@@ -999,6 +1035,17 @@ priv fn parse_find_args(args: [str]) -> Result<CliCommand, CliError> {
             let (v, next) = require_value(args, i, a)?
             mesh_path = .Some(v.clone())
             i = next
+        } else if a == "--clips" {
+            clips = true
+            i += 1
+        } else if a == "--pad-pre" {
+            let (v, next) = require_value(args, i, a)?
+            pad_pre_ticks = parse_nonneg_i32(v, a)?
+            i = next
+        } else if a == "--pad-post" {
+            let (v, next) = require_value(args, i, a)?
+            pad_post_ticks = parse_nonneg_i32(v, a)?
+            i = next
         } else if a.starts_with("-") {
             return .Err(cli_err("unknown flag '${a}' for find"))
         } else {
@@ -1008,6 +1055,12 @@ priv fn parse_find_args(args: [str]) -> Result<CliCommand, CliError> {
     }
     if inputs.is_empty() {
         return .Err(cli_err("find requires at least one demo file or directory"))
+    }
+    if clips && out_dir.is_none() {
+        return .Err(cli_err("--clips requires --out <dir>"))
+    }
+    if !clips && (pad_pre_ticks > 0 || pad_post_ticks > 0) {
+        return .Err(cli_err("--pad-pre/--pad-post require --clips"))
     }
     .Ok(CliCommand.Find {
         opts: FindOpts {
@@ -1023,6 +1076,9 @@ priv fn parse_find_args(args: [str]) -> Result<CliCommand, CliError> {
             concurrency,
             nav_path,
             mesh_path,
+            clips,
+            pad_pre_ticks,
+            pad_post_ticks,
         }
     })
 }

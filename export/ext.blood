@@ -1512,3 +1512,137 @@ pub fn write_lineup_impact(out_dir: str, rows: [bloodhound.spatial_eval.LineupIm
     }
     ext_write_text_file(out_dir, "lineup_impact", fmt, data)?
 }
+
+// ===========================================================================
+// 8. Extended table dispatch helpers
+// ===========================================================================
+
+/// Borrowed row slices for every extended table. Empty slices mean "no rows";
+/// `place_names` resolves place indices for `GrenadeThrows` and `RoundTriggers`.
+pub struct ExtRows {
+    pub shot_contexts: [bloodhound.datasets.ShotContext]
+    pub place_names: [str]
+    pub grenade_throws: [bloodhound.datasets.GrenadeThrow]
+    pub round_triggers: [bloodhound.datasets.RoundTrigger]
+    pub mechanics: [bloodhound.mechanics.ShotMechanics]
+    pub engagements: [bloodhound.engagements.Engagement]
+    pub tick_spatial: [bloodhound.spatial_eval.TickSpatialSummary]
+    pub lineup_impact: [bloodhound.spatial_eval.LineupImpact]
+}
+
+
+
+/// Derive per-shot mechanics rows from a match's Layer-1 shot contexts.
+pub fn mechanics_from_match(m: bloodhound.datasets.MatchData) -> Vec<bloodhound.mechanics.ShotMechanics> {
+    bloodhound.mechanics.analyze_shots(m.shot_contexts.view_of())
+}
+
+priv fn nearest_snapshot_tick(snaps: bloodhound.datasets.PlayerTickSoAView, tick: i32) -> i32 {
+    let best = snaps.tick[0]
+    let d0 = snaps.tick[0].to_i64() - tick.to_i64()
+    let best_d = if d0 < 0 { -d0 } else { d0 }
+    for i in 1..snaps.tick.len() {
+        let d = snaps.tick[i].to_i64() - tick.to_i64()
+        let ad = if d < 0 { -d } else { d }
+        if ad < best_d { best = snaps.tick[i]; best_d = ad }
+    }
+    best
+}
+
+/// Counterfactual smoke/fire lineup impact for every placed utility throw in
+/// `m` that has finite landing coordinates. Each throw is evaluated at the
+/// nearest sampled snapshot tick to its detonation tick.
+pub fn lineup_impacts_from_match(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    vis: bloodhound.geometry.VisibilityMesh,
+) -> Vec<bloodhound.spatial_eval.LineupImpact> {
+    let out: Vec<bloodhound.spatial_eval.LineupImpact> = []
+    if m.grenade_throws.is_empty() || m.snapshots.len() == 0 { return move out }
+    let snaps = m.snapshots.view_of()
+    let params = bloodhound.map_control.Params.default()
+    for i in 0..m.grenade_throws.len() {
+        let g = m.grenade_throws[i]
+        let is_smoke = g.grenade_type == "smokegrenade" || g.grenade_type == "smoke"
+        let is_fire = g.grenade_type == "molotov" || g.grenade_type == "incendiary"
+            || g.grenade_type == "molotovgrenade" || g.grenade_type == "incendiarygrenade"
+        if !is_smoke && !is_fire { continue }
+        let landing = [g.landing_x, g.landing_y, g.landing_z]
+        if !std.f32.is_finite(landing[0]) || !std.f32.is_finite(landing[1]) || !std.f32.is_finite(landing[2]) { continue }
+        let eval_tick = match g.detonate_tick {
+            .Some(t) => t
+            .None => g.throw_tick
+        }
+        let snap_tick = nearest_snapshot_tick(snaps, eval_tick)
+        out.push(bloodhound.spatial_eval.evaluate_lineup_impact(
+            nav, vis, .None, m, snap_tick, landing, [], is_smoke, params,
+        ))
+    }
+    out
+}
+
+pub fn encode_ext_dataset_ipc(d: ExtDataset, rows: ExtRows, opts: arrow.IpcWriteOptions) -> Vec<u8> fails { arrow.Error } {
+    match d {
+        .ShotContexts => encode_shot_contexts_ipc(rows.shot_contexts, opts)?
+        .GrenadeThrows => encode_grenade_throws_ipc(rows.grenade_throws, rows.place_names, opts)?
+        .RoundTriggers => encode_round_triggers_ipc(rows.round_triggers, rows.place_names, opts)?
+        .Mechanics => encode_mechanics_ipc(rows.mechanics, opts)?
+        .Engagements => encode_engagements_ipc(rows.engagements, opts)?
+        .TickSpatial => encode_tick_spatial_ipc(rows.tick_spatial, opts)?
+        .LineupImpact => encode_lineup_impact_ipc(rows.lineup_impact, opts)?
+    }
+}
+
+pub fn encode_ext_dataset_csv(d: ExtDataset, rows: ExtRows, include_header: bool) -> Vec<u8> {
+    match d {
+        .ShotContexts => encode_shot_contexts_csv(rows.shot_contexts, include_header)
+        .GrenadeThrows => encode_grenade_throws_csv(rows.grenade_throws, rows.place_names, include_header)
+        .RoundTriggers => encode_round_triggers_csv(rows.round_triggers, rows.place_names, include_header)
+        .Mechanics => encode_mechanics_csv(rows.mechanics, include_header)
+        .Engagements => encode_engagements_csv(rows.engagements, include_header)
+        .TickSpatial => encode_tick_spatial_csv(rows.tick_spatial, include_header)
+        .LineupImpact => encode_lineup_impact_csv(rows.lineup_impact, include_header)
+    }
+}
+
+pub fn encode_ext_dataset_tsv(d: ExtDataset, rows: ExtRows, include_header: bool) -> Vec<u8> {
+    match d {
+        .ShotContexts => encode_shot_contexts_tsv(rows.shot_contexts, include_header)
+        .GrenadeThrows => encode_grenade_throws_tsv(rows.grenade_throws, rows.place_names, include_header)
+        .RoundTriggers => encode_round_triggers_tsv(rows.round_triggers, rows.place_names, include_header)
+        .Mechanics => encode_mechanics_tsv(rows.mechanics, include_header)
+        .Engagements => encode_engagements_tsv(rows.engagements, include_header)
+        .TickSpatial => encode_tick_spatial_tsv(rows.tick_spatial, include_header)
+        .LineupImpact => encode_lineup_impact_tsv(rows.lineup_impact, include_header)
+    }
+}
+
+pub fn encode_ext_dataset_jsonl(d: ExtDataset, rows: ExtRows) -> Vec<u8> {
+    match d {
+        .ShotContexts => encode_shot_contexts_jsonl(rows.shot_contexts)
+        .GrenadeThrows => encode_grenade_throws_jsonl(rows.grenade_throws, rows.place_names)
+        .RoundTriggers => encode_round_triggers_jsonl(rows.round_triggers, rows.place_names)
+        .Mechanics => encode_mechanics_jsonl(rows.mechanics)
+        .Engagements => encode_engagements_jsonl(rows.engagements)
+        .TickSpatial => encode_tick_spatial_jsonl(rows.tick_spatial)
+        .LineupImpact => encode_lineup_impact_jsonl(rows.lineup_impact)
+    }
+}
+
+/// Dispatch write of one extended table to `<out_dir>/<name>.<ext>`.
+pub fn write_ext_dataset(
+    out_dir: str,
+    d: ExtDataset,
+    rows: ExtRows,
+    fmt: ExportFormat,
+    opts: arrow.IpcWriteOptions,
+    include_header: bool,
+) needs { std.sys.Fs } fails { ExportError } {
+    let data = match fmt {
+        .Arrow => try { encode_ext_dataset_ipc(d, rows, opts)? } catch { e => fail ExportError.Arrow { err: e } }
+        .Csv => encode_ext_dataset_csv(d, rows, include_header)
+        .Tsv => encode_ext_dataset_tsv(d, rows, include_header)
+        .Jsonl => encode_ext_dataset_jsonl(d, rows)
+    }
+    ext_write_text_file(out_dir, d.name(), fmt, data)?
+}

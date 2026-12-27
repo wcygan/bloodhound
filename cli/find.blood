@@ -172,6 +172,79 @@ priv fn format_find_tsv(hits: [FindHit]) -> str {
     std.bytes.Bytes.into_str_lossy(move b)
 }
 
+priv fn clip_pre_ticks(opts: FindOpts, tr: f64) -> i32 {
+    let base = (opts.pre_sec * tr).to_i64().to_i32()
+    let total = base + opts.pad_pre_ticks
+    if total < 0 { 0 } else { total }
+}
+
+priv fn clip_post_ticks(opts: FindOpts, tr: f64) -> i32 {
+    let base = (opts.post_sec * tr).to_i64().to_i32()
+    let total = base + opts.pad_post_ticks
+    if total < 0 { 0 } else { total }
+}
+
+priv fn clip_specs_for_hits(
+    demo_path: str,
+    tr: f64,
+    opts: FindOpts,
+    hits: [FindHit],
+) -> Vec<bloodhound.clips.ClipSpec> {
+    let pre = clip_pre_ticks(opts, tr)
+    let post = clip_post_ticks(opts, tr)
+    let out: Vec<bloodhound.clips.ClipSpec> = []
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.demo_path != demo_path { continue }
+        out.push(bloodhound.clips.ClipSpec {
+            demo_path: h.demo_path.clone(),
+            round_num: h.round_num,
+            trigger_tick: h.trigger_tick,
+            pre_ticks: pre,
+            post_ticks: post,
+            focus_steamid: h.player_steamid,
+            label: h.event.clone(),
+        })
+    }
+    out
+}
+
+priv fn format_clip_result_json(clip: bloodhound.clips.ClipResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"demo_path\":"); push_json_str(mut b, clip.demo_path)
+    b.push_str(",\"map_name\":"); push_json_str(mut b, clip.map_name)
+    b.push_str(",\"round_num\":"); b.push_i64(clip.round_num.to_i64())
+    b.push_str(",\"start_tick\":"); b.push_i64(clip.start_tick.to_i64())
+    b.push_str(",\"trigger_tick\":"); b.push_i64(clip.trigger_tick.to_i64())
+    b.push_str(",\"end_tick\":"); b.push_i64(clip.end_tick.to_i64())
+    b.push_str(",\"duration_sec\":"); push_json_f32(mut b, clip.duration_sec)
+    b.push_str(",\"focus_steamid\":"); push_json_opt_u64(mut b, clip.focus_steamid)
+    b.push_str(",\"label\":"); push_json_str(mut b, clip.label)
+    b.push_str(",\"cs2_console_cmd\":"); push_json_str(mut b, clip.cs2_console_cmd)
+    b.push_str(",\"snapshots\":"); b.push_u64(clip.snapshots.len())
+    b.push_str(",\"kills\":"); b.push_u64(clip.kills.len())
+    b.push_str(",\"damages\":"); b.push_u64(clip.damages.len())
+    b.push_str(",\"shots\":"); b.push_u64(clip.shots.len())
+    b.push_str(",\"bomb\":"); b.push_u64(clip.bomb.len())
+    b.push_str("}\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn write_clip_outputs(
+    out_dir: str,
+    clips: [bloodhound.clips.ClipResult],
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let n: u64 = 0
+    for i in 0..clips.len() {
+        let text = format_clip_result_json(clips[i])
+        let dest = join_path(out_dir, "clip_${i}.json")
+        std.sys.write_text(dest, text)?
+        n += 1
+    }
+    n
+}
+
 priv fn run_find(opts: FindOpts, default_workers: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let nav_opt: Option<bloodhound.nav.Nav> = .None
     let vis_opt: Option<bloodhound.geometry.VisibilityMesh> = .None
@@ -219,6 +292,7 @@ priv fn run_find(opts: FindOpts, default_workers: u64) -> u8 needs { std.sys.Std
     bopts.max_workers = opts.workers ?? default_workers
 
     let hits: Vec<FindHit> = []
+    let clips: Vec<bloodhound.clips.ClipResult> = []
     let failed: u64 = 0
     let start: u64 = 0
     let total = demos.len()
@@ -271,6 +345,22 @@ priv fn run_find(opts: FindOpts, default_workers: u64) -> u8 needs { std.sys.Std
                     } else {
                         match_find_hits(item.path, m, opts, mut hits)
                     }
+                    if opts.clips {
+                        let tr: f64 = if m.tickrate > 0.0 { m.tickrate.to_f64() } else { 64.0 }
+                        let specs = clip_specs_for_hits(item.path, tr, opts, hits.view_of())
+                        if !specs.is_empty() {
+                            let clip_res = try bloodhound.clips.extract_clips_from_file(item.path, specs.view_of(), 1)
+                            match clip_res {
+                                .Ok(batch) => {
+                                    for c in move batch { clips.push(move c) }
+                                }
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("clip error: ${item.path}: ${e}")
+                                    failed += 1
+                                }
+                            }
+                        }
+                    }
                 }
                 .Err(e) => {
                     std.sys.Stdio.eprintln("find error: ${item.path}: ${e}")
@@ -290,6 +380,10 @@ priv fn run_find(opts: FindOpts, default_workers: u64) -> u8 needs { std.sys.Std
         let ext = if opts.format == OutputFormat.Json { "json" } else { "tsv" }
         let dest = join_path(od, "clips.${ext}")
         std.sys.write_text(dest, text)?
+        if opts.clips {
+            let n = write_clip_outputs(od, clips.view_of())?
+            std.sys.Stdio.write_out("extracted ${n} clip(s) to ${od}\n")?
+        }
     } else {
         std.sys.Stdio.write_out(text)?
     }

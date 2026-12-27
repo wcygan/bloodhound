@@ -1,13 +1,26 @@
 namespace bloodhound.cache
 
-// The BHND v2 directory indexes 15 sections. Snapshots have a fixed stride
-// for random access through CacheView. Other records use variable-length
-// strings and one-byte option tags.
+// The BHND directory indexes 15 canonical sections (identical in v2 and v3).
+// Snapshots have a fixed stride for random access through CacheView. Other
+// records use variable-length strings and one-byte option tags. v3 appends an
+// extensible TLV directory for opt-in tables, so v2 files keep decoding.
 
 const CACHE_MAGIC: [u8; 4] = b"BHND"
-const CACHE_VERSION: u32 = 2
+const CACHE_VERSION_V2: u32 = 2
+const CACHE_VERSION: u32 = 3
 const HEADER_BYTES: u64 = 264
+const EXT_HEADER_BYTES: u64 = 16
+const V3_HEADER_BYTES: u64 = HEADER_BYTES + EXT_HEADER_BYTES
+const EXT_ENTRY_BYTES: u64 = 24
 pub const SNAP_RECORD_BYTES: u64 = 112
+
+// Extension tag ids stored in the v3 TLV directory after the canonical sections.
+pub const EXT_TAG_PLACE_NAMES: u32 = 1
+pub const EXT_TAG_SNAPSHOT_INVENTORY: u32 = 2
+pub const EXT_TAG_SHOT_CONTEXTS: u32 = 3
+pub const EXT_TAG_GRENADE_THROWS: u32 = 4
+pub const EXT_TAG_ROUND_TRIGGERS: u32 = 5
+const MAX_EXT_SECTIONS: u64 = 5
 
 // A block of 128 packed records occupies 14 KiB.
 const SNAP_BLOCK_ROWS: u64 = 128
@@ -15,6 +28,11 @@ const SNAP_BLOCK_ROWS: u64 = 128
 // tick, three option tags, grenade_type length, and a fixed numeric tail.
 const GRENADE_TAIL_BYTES: u64 = 28
 const GRENADE_MIN_BYTES: u64 = 4 + 3 + 4 + GRENADE_TAIL_BYTES
+
+// Minimum encoded row sizes for the v3 extension tables.
+const SHOT_CONTEXT_MIN_BYTES: u64 = 81
+const GRENADE_THROW_MIN_BYTES: u64 = 111
+const ROUND_TRIGGER_MIN_BYTES: u64 = 43
 
 const SEC_ROUNDS: u64 = 0
 const SEC_PLAYERS: u64 = 1
@@ -41,6 +59,7 @@ const MIN_ROW_BYTES: [u64; 14] = [
 ]
 
 priv fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }
+priv fn put_u16(mut b: std.bytes.Bytes, v: u16) { b.push_u16_le(v) }
 priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
 priv fn put_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.to_u32()) }
 priv fn put_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
@@ -105,6 +124,11 @@ priv fn CacheReader.section(data: [u8], dir: CacheDir, section: u64) -> CacheRea
     CacheReader { data: data[dir.sec_off[section]..dir.sec_off[section + 1]], pos: 0 }
 }
 
+// Bound a v3 extension reader to its TLV payload.
+priv fn CacheReader.ext(data: [u8], off: u64, len: u64) -> CacheReader {
+    CacheReader { data: data[off..off + len], pos: 0 }
+}
+
 @inline(always)
 priv fn CacheReader.need(r: CacheReader, n: u64) fails { bloodhound.error.Error } {
     if r.pos + n > r.data.len() { fail bloodhound.error.parse_err("cache: truncated") }
@@ -118,6 +142,11 @@ priv fn CacheReader.u8(mut r: CacheReader) -> u8 fails { bloodhound.error.Error 
 @inline(always)
 priv fn CacheReader.bool(mut r: CacheReader) -> bool fails { bloodhound.error.Error } {
     r.u8()? != 0
+}
+
+@inline(always)
+priv fn CacheReader.u16(mut r: CacheReader) -> u16 fails { bloodhound.error.Error } {
+    r.need(2)?; let v = std.bytes.load_u16_le(r.data, r.pos); r.pos += 2; v
 }
 
 @inline(always)
@@ -287,14 +316,17 @@ priv fn read_snapshots(data: [u8], n: u64) -> bloodhound.datasets.PlayerTickSoA 
     out
 }
 
-/// Parsed O(1) section directory of a `.bhc` v2 file.
+/// Parsed O(1) section directory of a `.bhc` v2 or v3 file.
 @derive(Copy)
 pub struct CacheDir {
+    pub version: u32
     pub tickrate: f32
     pub map_name_off: u64
     pub map_name_len: u64
     pub sec_off: [u64; 15]
     pub sec_cnt: [u32; 15]
+    pub ext_dir_off: u64
+    pub ext_count: u32
 }
 
 pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
@@ -307,13 +339,17 @@ pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
         }
     }
     let ver = std.bytes.load_u32_le(data, 4)
-    if ver != CACHE_VERSION {
+    if ver != CACHE_VERSION && ver != CACHE_VERSION_V2 {
         fail bloodhound.error.parse_err("cache: unsupported version ${ver}")
+    }
+    let header_bytes = if ver == CACHE_VERSION { V3_HEADER_BYTES } else { HEADER_BYTES }
+    if data.len() < header_bytes {
+        fail bloodhound.error.parse_err("cache: truncated header")
     }
     let tickrate = std.f32.from_bits(std.bytes.load_u32_le(data, 8))
     let map_name_len = std.bytes.load_u32_le(data, 12).to_u64()
     let map_name_off = std.bytes.load_u64_le(data, 16)
-    if map_name_off < HEADER_BYTES || map_name_off > data.len() || map_name_len > data.len() - map_name_off {
+    if map_name_off < header_bytes || map_name_off > data.len() || map_name_len > data.len() - map_name_off {
         fail bloodhound.error.parse_err("cache: map name out of range")
     }
     let sec_off: [u64; 15] = [0; 15]
@@ -338,12 +374,58 @@ pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
     if sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES > data.len() - sec_off[SEC_SNAPS] {
         fail bloodhound.error.parse_err("cache: snapshots section truncated")
     }
-    CacheDir { tickrate, map_name_off, map_name_len, sec_off, sec_cnt }
+    let ext_dir_off: u64 = 0
+    let ext_count: u32 = 0
+    if ver == CACHE_VERSION {
+        ext_dir_off = std.bytes.load_u64_le(data, HEADER_BYTES)
+        ext_count = std.bytes.load_u32_le(data, HEADER_BYTES + 8)
+        if ext_count > 0 {
+            let count64 = ext_count.to_u64()
+            if ext_dir_off > data.len() || count64 * EXT_ENTRY_BYTES > data.len() - ext_dir_off {
+                fail bloodhound.error.parse_err("cache: extension directory out of range")
+            }
+            let canonical_end = sec_off[SEC_SNAPS] + sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES
+            let previous_end = canonical_end
+            for e in 0..count64 {
+                let ent = ext_dir_off + e * EXT_ENTRY_BYTES
+                let tag = std.bytes.load_u32_le(data, ent)
+                if tag == 0 {
+                    fail bloodhound.error.parse_err("cache: invalid extension tag")
+                }
+                for p in 0..e {
+                    if std.bytes.load_u32_le(data, ext_dir_off + p * EXT_ENTRY_BYTES) == tag {
+                        fail bloodhound.error.parse_err("cache: duplicate extension tag")
+                    }
+                }
+                let off = std.bytes.load_u64_le(data, ent + 8)
+                let len = std.bytes.load_u64_le(data, ent + 16)
+                if off < previous_end || off > data.len() || len > data.len() - off {
+                    fail bloodhound.error.parse_err("cache: extension section out of range")
+                }
+                let end = off + len
+                if end > ext_dir_off {
+                    fail bloodhound.error.parse_err("cache: extension section overlaps directory")
+                }
+                previous_end = end
+            }
+        }
+    }
+    CacheDir { version: ver, tickrate, map_name_off, map_name_len, sec_off, sec_cnt, ext_dir_off, ext_count }
 }
 
-/// Zero-copy mmap view over a `.bhc` v2 cache file.
-/// Opening reads only the 264-byte header. Numeric snapshot columns can be
-/// queried directly via `snapshot_at(i)` without cloning any strings.
+priv fn find_ext(data: [u8], dir: CacheDir, tag: u32) -> Option<(u64, u64)> {
+    for e in 0..dir.ext_count.to_u64() {
+        let ent = dir.ext_dir_off + e * EXT_ENTRY_BYTES
+        if std.bytes.load_u32_le(data, ent) == tag {
+            return .Some((std.bytes.load_u64_le(data, ent + 8), std.bytes.load_u64_le(data, ent + 16)))
+        }
+    }
+    .None
+}
+
+/// Zero-copy mmap view over a `.bhc` v2 or v3 cache file.
+/// Opening reads only the header and section directory. Numeric snapshot
+/// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
 pub linear struct CacheView {
     map: std.ReadMap
     pub dir: CacheDir
@@ -374,6 +456,12 @@ pub fn CacheView.map_name(v: CacheView) -> str {
 }
 
 pub fn CacheView.tickrate(v: CacheView) -> f32 { v.dir.tickrate }
+pub fn CacheView.version(v: CacheView) -> u32 { v.dir.version }
+
+/// True when a v3 cache carries the tagged extension payload for `tag`.
+pub fn CacheView.has_extension(v: CacheView, tag: u32) -> bool {
+    find_ext(v.map.view_of(), v.dir, tag).is_some()
+}
 pub fn CacheView.round_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_ROUNDS].to_u64() }
 pub fn CacheView.player_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_PLAYERS].to_u64() }
 pub fn CacheView.kill_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_KILLS].to_u64() }
@@ -548,19 +636,293 @@ priv fn write_snapshots(mut bytes: [u8], snaps: bloodhound.datasets.PlayerTickSo
     }
 }
 
-/// Encode `MatchData` into a compact binary `.bhc` v2 buffer with O(1) section directory.
+// --- BHND v3 tagged extension sections ---
+
+priv fn write_str_table(mut b: std.bytes.Bytes, rows: [str]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() { put_str(mut b, rows[i]) }
+}
+
+priv fn read_str_table(data: [u8], off: u64, len: u64) -> Vec<str> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > r.data.len() / 4 { fail bloodhound.error.parse_err("cache: place names truncated") }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.str()?) }
+    out
+}
+
+priv struct SnapshotInventory {
+    dict: Vec<str>
+    idx: Vec<u32>
+}
+
+priv fn write_snapshot_inventory(mut b: std.bytes.Bytes, dict: [str], idx: [u32]) {
+    put_u32(mut b, dict.len().to_u32())
+    for i in 0..dict.len() { put_str(mut b, dict[i]) }
+    put_u32(mut b, idx.len().to_u32())
+    for i in 0..idx.len() { put_u32(mut b, idx[i]) }
+}
+
+priv fn read_snapshot_inventory(data: [u8], off: u64, len: u64) -> SnapshotInventory fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let nd = r.u32()?.to_u64()
+    if nd > r.data.len() / 4 { fail bloodhound.error.parse_err("cache: inventory dictionary truncated") }
+    let dict: Vec<str> = Vec.with_capacity(nd)
+    for _ in 0..nd { dict.push(r.str()?) }
+    let ni = r.u32()?.to_u64()
+    if ni > (r.data.len() - r.pos) / 4 { fail bloodhound.error.parse_err("cache: inventory indices truncated") }
+    let idx: Vec<u32> = Vec.with_capacity(ni)
+    for _ in 0..ni { idx.push(r.u32()?) }
+    SnapshotInventory { dict, idx }
+}
+
+priv fn write_shot_contexts(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.ShotContext]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let s = rows[i]
+        put_i32(mut b, s.tick)
+        put_i32(mut b, s.round_num)
+        put_opt_u64(mut b, s.steamid)
+        put_opt_str(mut b, s.side)
+        put_str(mut b, s.weapon)
+        put_opt_f32(mut b, s.x)
+        put_opt_f32(mut b, s.y)
+        put_opt_f32(mut b, s.z)
+        put_f32(mut b, s.pitch)
+        put_f32(mut b, s.yaw)
+        put_opt_f32(mut b, s.inaccuracy)
+        b.push_byte(s.stance_bits)
+        for k in 0..6 { put_f32(mut b, s.speed_curve_xy[k]) }
+        put_f32(mut b, s.vx)
+        put_f32(mut b, s.vy)
+        put_f32(mut b, s.vz)
+        put_f32(mut b, s.aim_delta_6t_deg)
+        put_f32(mut b, s.aim_delta_16t_deg)
+        put_bool(mut b, s.has_subtick)
+        put_opt_f32(mut b, s.click_when)
+        put_opt_f32(mut b, s.m1_hold_ms)
+        put_opt_u64(mut b, s.last_move_release_btn)
+        put_opt_f32(mut b, s.last_move_release_dt_ms)
+        put_opt_u64(mut b, s.last_move_press_btn)
+        put_opt_f32(mut b, s.last_move_press_dt_ms)
+        put_opt_f32(mut b, s.subtick_pitch)
+        put_opt_f32(mut b, s.subtick_yaw)
+        put_opt_f32(mut b, s.subtick_aim_vel_deg_s)
+    }
+}
+
+priv fn read_shot_contexts(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.ShotContext> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > r.data.len() / SHOT_CONTEXT_MIN_BYTES { fail bloodhound.error.parse_err("cache: shot contexts truncated") }
+    let out: Vec<bloodhound.datasets.ShotContext> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let round_num = r.i32()?
+        let steamid = r.opt_u64()?
+        let side = r.opt_str()?
+        let weapon = r.str()?
+        let x = r.opt_f32()?
+        let y = r.opt_f32()?
+        let z = r.opt_f32()?
+        let pitch = r.f32()?
+        let yaw = r.f32()?
+        let inaccuracy = r.opt_f32()?
+        let stance_bits = r.u8()?
+        let speed_curve_xy: [f32; 6] = [0.0; 6]
+        for k in 0..6 { speed_curve_xy[k] = r.f32()? }
+        let vx = r.f32()?
+        let vy = r.f32()?
+        let vz = r.f32()?
+        let aim_delta_6t_deg = r.f32()?
+        let aim_delta_16t_deg = r.f32()?
+        let has_subtick = r.bool()?
+        let click_when = r.opt_f32()?
+        let m1_hold_ms = r.opt_f32()?
+        let last_move_release_btn = r.opt_u64()?
+        let last_move_release_dt_ms = r.opt_f32()?
+        let last_move_press_btn = r.opt_u64()?
+        let last_move_press_dt_ms = r.opt_f32()?
+        let subtick_pitch = r.opt_f32()?
+        let subtick_yaw = r.opt_f32()?
+        let subtick_aim_vel_deg_s = r.opt_f32()?
+        out.push(bloodhound.datasets.ShotContext {
+            tick, round_num, steamid, side, weapon,
+            x, y, z, pitch, yaw, inaccuracy, stance_bits,
+            speed_curve_xy, vx, vy, vz,
+            aim_delta_6t_deg, aim_delta_16t_deg, has_subtick,
+            click_when, m1_hold_ms,
+            last_move_release_btn, last_move_release_dt_ms,
+            last_move_press_btn, last_move_press_dt_ms,
+            subtick_pitch, subtick_yaw, subtick_aim_vel_deg_s,
+        })
+    }
+    out
+}
+
+priv fn write_grenade_throws(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.GrenadeThrow]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let g = rows[i]
+        put_i32(mut b, g.entity_id)
+        put_u32(mut b, g.entity_serial)
+        put_i32(mut b, g.round_num)
+        put_i32(mut b, g.throw_tick)
+        put_opt_i32(mut b, g.detonate_tick)
+        put_opt_i32(mut b, g.expire_tick)
+        put_opt_u64(mut b, g.thrower_steamid)
+        put_opt_str(mut b, g.thrower_name)
+        put_opt_str(mut b, g.thrower_side)
+        put_str(mut b, g.grenade_type)
+        put_f32(mut b, g.throw_x); put_f32(mut b, g.throw_y); put_f32(mut b, g.throw_z)
+        put_f32(mut b, g.pitch); put_f32(mut b, g.yaw)
+        put_f32(mut b, g.throw_vx); put_f32(mut b, g.throw_vy); put_f32(mut b, g.throw_vz)
+        put_f32(mut b, g.init_vx); put_f32(mut b, g.init_vy); put_f32(mut b, g.init_vz)
+        put_str(mut b, g.release_button)
+        put_str(mut b, g.throw_type)
+        put_str(mut b, g.practice_cmd)
+        put_f32(mut b, g.landing_x); put_f32(mut b, g.landing_y); put_f32(mut b, g.landing_z)
+        put_i32(mut b, g.bounces)
+        put_u16(mut b, g.release_place_idx)
+        put_u16(mut b, g.landing_place_idx)
+        put_u32(mut b, g.fire_cells.len().to_u32())
+        for k in 0..g.fire_cells.len() {
+            let c = g.fire_cells[k]
+            put_f32(mut b, c[0]); put_f32(mut b, c[1]); put_f32(mut b, c[2])
+        }
+        put_opt_f32(mut b, g.subtick_when)
+        put_opt_f32(mut b, g.jump_to_release_ms)
+        put_u32(mut b, g.click_buttons)
+    }
+}
+
+priv fn read_grenade_throws(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.GrenadeThrow> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > r.data.len() / GRENADE_THROW_MIN_BYTES { fail bloodhound.error.parse_err("cache: grenade throws truncated") }
+    let out: Vec<bloodhound.datasets.GrenadeThrow> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let entity_id = r.i32()?
+        let entity_serial = r.u32()?
+        let round_num = r.i32()?
+        let throw_tick = r.i32()?
+        let detonate_tick = r.opt_i32()?
+        let expire_tick = r.opt_i32()?
+        let thrower_steamid = r.opt_u64()?
+        let thrower_name = r.opt_str()?
+        let thrower_side = r.opt_str()?
+        let grenade_type = r.str()?
+        let throw_x = r.f32()?; let throw_y = r.f32()?; let throw_z = r.f32()?
+        let pitch = r.f32()?; let yaw = r.f32()?
+        let throw_vx = r.f32()?; let throw_vy = r.f32()?; let throw_vz = r.f32()?
+        let init_vx = r.f32()?; let init_vy = r.f32()?; let init_vz = r.f32()?
+        let release_button = r.str()?
+        let throw_type = r.str()?
+        let practice_cmd = r.str()?
+        let landing_x = r.f32()?; let landing_y = r.f32()?; let landing_z = r.f32()?
+        let bounces = r.i32()?
+        let release_place_idx = r.u16()?
+        let landing_place_idx = r.u16()?
+        let nfc = r.u32()?.to_u64()
+        if nfc > (r.data.len() - r.pos) / 12 { fail bloodhound.error.parse_err("cache: grenade fire cells truncated") }
+        let fire_cells: Vec<[f32; 3]> = Vec.with_capacity(nfc)
+        for _ in 0..nfc {
+            let cx = r.f32()?
+            let cy = r.f32()?
+            let cz = r.f32()?
+            fire_cells.push([cx, cy, cz])
+        }
+        let subtick_when = r.opt_f32()?
+        let jump_to_release_ms = r.opt_f32()?
+        let click_buttons = r.u32()?
+        out.push(bloodhound.datasets.GrenadeThrow {
+            entity_id, entity_serial, round_num, throw_tick,
+            detonate_tick, expire_tick, thrower_steamid, thrower_name, thrower_side,
+            grenade_type, throw_x, throw_y, throw_z, pitch, yaw,
+            throw_vx, throw_vy, throw_vz, init_vx, init_vy, init_vz,
+            release_button, throw_type, practice_cmd,
+            landing_x, landing_y, landing_z, bounces,
+            release_place_idx, landing_place_idx, fire_cells,
+            subtick_when, jump_to_release_ms, click_buttons,
+        })
+    }
+    out
+}
+
+priv fn write_round_triggers(mut b: std.bytes.Bytes, rows: [bloodhound.datasets.RoundTrigger]) {
+    put_u32(mut b, rows.len().to_u32())
+    for i in 0..rows.len() {
+        let t = rows[i]
+        put_i32(mut b, t.tick)
+        put_i32(mut b, t.round_num)
+        put_str(mut b, t.kind)
+        put_str(mut b, t.cue_kind)
+        put_opt_u64(mut b, t.steamid)
+        put_opt_str(mut b, t.name)
+        put_opt_str(mut b, t.side)
+        put_f32(mut b, t.x); put_f32(mut b, t.y); put_f32(mut b, t.z)
+        put_u16(mut b, t.from_place_idx)
+        put_u16(mut b, t.place_idx)
+        put_f32(mut b, t.nearest_enemy_dist)
+        put_i32(mut b, t.enemy_heard_count)
+    }
+}
+
+priv fn read_round_triggers(data: [u8], off: u64, len: u64) -> Vec<bloodhound.datasets.RoundTrigger> fails { bloodhound.error.Error } {
+    let r = CacheReader.ext(data, off, len)
+    let n = r.u32()?.to_u64()
+    if n > r.data.len() / ROUND_TRIGGER_MIN_BYTES { fail bloodhound.error.parse_err("cache: round triggers truncated") }
+    let out: Vec<bloodhound.datasets.RoundTrigger> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tick = r.i32()?
+        let round_num = r.i32()?
+        let kind = r.str()?
+        let cue_kind = r.str()?
+        let steamid = r.opt_u64()?
+        let name = r.opt_str()?
+        let side = r.opt_str()?
+        let x = r.f32()?; let y = r.f32()?; let z = r.f32()?
+        let from_place_idx = r.u16()?
+        let place_idx = r.u16()?
+        let nearest_enemy_dist = r.f32()?
+        let enemy_heard_count = r.i32()?
+        out.push(bloodhound.datasets.RoundTrigger {
+            tick, round_num, kind, cue_kind, steamid, name, side,
+            x, y, z, from_place_idx, place_idx, nearest_enemy_dist, enemy_heard_count,
+        })
+    }
+    out
+}
+
+priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.place_names.len() { n += 8 + m.place_names[i].len() }
+    for i in 0..m.snapshots.inv_dict.len() { n += 8 + m.snapshots.inv_dict[i].len() }
+    n += m.snapshots.inv_idx.len() * 4
+    n += m.shot_contexts.len() * 128
+    n += m.grenade_throws.len() * 192
+    for i in 0..m.grenade_throws.len() { n += m.grenade_throws[i].fire_cells.len() * 12 }
+    n += m.round_triggers.len() * 96
+    n
+}
+
+/// Encode `MatchData` into a compact binary `.bhc` v3 buffer with O(1) section
+/// directory and an optional TLV extension directory for opt-in tables.
 pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     // Size the two largest sections exactly. Use a capacity hint for
     // the other rows and let the buffer grow for longer strings.
     let grenade_size = grenade_bytes(m.grenades.view_of())
     let snap_size = m.snapshots.len() * SNAP_RECORD_BYTES
-    let capacity = HEADER_BYTES + m.map_name.len() + 7 + grenade_size + snap_size
+    let ext_hint = ext_capacity_estimate(m)
+    let ext_dir_hint = if ext_hint > 0 { MAX_EXT_SECTIONS * EXT_ENTRY_BYTES } else { 0 }
+    let capacity = V3_HEADER_BYTES + m.map_name.len() + 7 + grenade_size + snap_size + ext_hint + ext_dir_hint
         + (m.shots.len() + m.item_events.len()) * 128
         + (m.kills.len() + m.damages.len() + m.blinds.len()) * 224
         + (m.players.len() + m.rounds.len() + m.bomb.len() + m.fires.len()
             + m.smokes.len() + m.chat.len() + m.round_economy.len() + m.player_names.len()) * 96
     let b = std.bytes.Bytes.with_capacity(capacity)
-    b.resize(HEADER_BYTES, 0)
+    b.resize(V3_HEADER_BYTES, 0)
 
     let sec_off: [u64; 15] = [0; 15]
     let sec_cnt: [u32; 15] = [0; 15]
@@ -738,8 +1100,64 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
     write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
 
+    // Optional v3 tagged extension sections, appended in tag order.
+    let ext_tags: [u32; 5] = [0; 5]
+    let ext_offs: [u64; 5] = [0; 5]
+    let ext_lens: [u64; 5] = [0; 5]
+    let ext_n: u64 = 0
+    if !m.place_names.is_empty() {
+        let off = b.len()
+        write_str_table(mut b, m.place_names.view_of())
+        ext_tags[ext_n] = EXT_TAG_PLACE_NAMES
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.snapshots.inv_dict.is_empty() || !m.snapshots.inv_idx.is_empty() {
+        let off = b.len()
+        write_snapshot_inventory(mut b, m.snapshots.inv_dict.view_of(), m.snapshots.inv_idx.view_of())
+        ext_tags[ext_n] = EXT_TAG_SNAPSHOT_INVENTORY
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.shot_contexts.is_empty() {
+        let off = b.len()
+        write_shot_contexts(mut b, m.shot_contexts.view_of())
+        ext_tags[ext_n] = EXT_TAG_SHOT_CONTEXTS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.grenade_throws.is_empty() {
+        let off = b.len()
+        write_grenade_throws(mut b, m.grenade_throws.view_of())
+        ext_tags[ext_n] = EXT_TAG_GRENADE_THROWS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    if !m.round_triggers.is_empty() {
+        let off = b.len()
+        write_round_triggers(mut b, m.round_triggers.view_of())
+        ext_tags[ext_n] = EXT_TAG_ROUND_TRIGGERS
+        ext_offs[ext_n] = off
+        ext_lens[ext_n] = b.len() - off
+        ext_n += 1
+    }
+    let ext_dir_off: u64 = 0
+    if ext_n > 0 {
+        ext_dir_off = b.len()
+        for i in 0..ext_n {
+            put_u32(mut b, ext_tags[i])
+            put_u32(mut b, 0)
+            put_u64(mut b, ext_offs[i])
+            put_u64(mut b, ext_lens[i])
+        }
+    }
+
     // Patch the directory after all sections have been written.
-    let hdr = b.slice_mut(0, HEADER_BYTES)
+    let hdr = b.slice_mut(0, V3_HEADER_BYTES)
     for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
     std.bytes.store_u32_le_slice(mut hdr, 4, CACHE_VERSION)
     std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(m.tickrate))
@@ -751,6 +1169,9 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
         std.bytes.store_u32_le_slice(mut hdr, h + 8, sec_cnt[s])
         std.bytes.store_u32_le_slice(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
     }
+    std.bytes.store_u64_le_slice(mut hdr, HEADER_BYTES, ext_dir_off)
+    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 8, ext_n.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 12, 0)
 
     std.bytes.Bytes.into_vec(move b)
 }
@@ -783,7 +1204,7 @@ priv fn read_grenades(data: [u8], dir: CacheDir) -> Vec<bloodhound.datasets.Gren
     rows
 }
 
-/// Decode a `.bhc` v2 binary buffer into full `MatchData`.
+/// Decode a `.bhc` v2 or v3 binary buffer into full `MatchData`.
 pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     let dir = parse_dir(data)?
     let out = bloodhound.datasets.MatchData.empty()
@@ -949,6 +1370,26 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
     let snap_base = dir.sec_off[SEC_SNAPS]
     let nsnap = dir.sec_cnt[SEC_SNAPS].to_u64()
     out.snapshots = read_snapshots(data[snap_base..snap_base + nsnap * SNAP_RECORD_BYTES], nsnap)
+
+    if dir.ext_count > 0 {
+        if find_ext(data, dir, EXT_TAG_PLACE_NAMES) is .Some((off, len)) {
+            out.place_names = read_str_table(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_SNAPSHOT_INVENTORY) is .Some((off, len)) {
+            let inv = read_snapshot_inventory(data, off, len)?
+            out.snapshots.inv_dict = inv.dict
+            out.snapshots.inv_idx = inv.idx
+        }
+        if find_ext(data, dir, EXT_TAG_SHOT_CONTEXTS) is .Some((off, len)) {
+            out.shot_contexts = read_shot_contexts(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_GRENADE_THROWS) is .Some((off, len)) {
+            out.grenade_throws = read_grenade_throws(data, off, len)?
+        }
+        if find_ext(data, dir, EXT_TAG_ROUND_TRIGGERS) is .Some((off, len)) {
+            out.round_triggers = read_round_triggers(data, off, len)?
+        }
+    }
 
     out
 }
