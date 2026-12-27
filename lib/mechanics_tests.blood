@@ -107,3 +107,69 @@ test "summarize_player_mechanics and compare_sessions compute A/B deltas" {
     assert cmp.delta_mean_speed_ratio < 0.0
     assert cmp.delta_mean_decel_efficiency > 0.0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn event_threshold_matches(raw: str, name: str) -> bool {
+    for crouched in [false, true] {
+        for scoped in [false, true] {
+            if bloodhound.mechanics.accurate_speed_threshold(raw, crouched, scoped)
+                != bloodhound.mechanics.accurate_speed_threshold(name, crouched, scoped) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "movement thresholds accept weapon_fire names without changing the fallback" {
+    assert event_threshold_matches("weapon_m4a1", "m4a1")
+    assert event_threshold_matches("weapon_m4a1_silencer", "m4a1_silencer")
+    assert event_threshold_matches("weapon_awp", "awp")
+    assert event_threshold_matches("weapon_aug", "aug")
+    assert event_threshold_matches("weapon_sg556", "sg556")
+    assert event_threshold_matches("weapon_usp_silencer", "usp_silencer")
+    assert event_threshold_matches("weapon_unknown", "unknown")
+    assert event_threshold_matches("weapon_", "")
+    assert event_threshold_matches("weapon_weapon_m4a1", "unknown")
+    assert bloodhound.mechanics.accurate_speed_threshold("weapon_awp", false, true) == 100.0 * 0.34
+    assert bloodhound.mechanics.accurate_speed_threshold("weapon_awp", false, false) == 200.0 * 0.34
+
+    let curve = [200.0f32, 160.0, 120.0, 75.0, 70.0, 60.0]
+    let events = [
+        mk_shot(128, 1, "weapon_m4a1", curve, false, .None, .None, .None, .None),
+        mk_shot(128, 2, "m4a1", curve, false, .None, .None, .None, .None),
+        mk_shot(128, 3, "weapon_unknown", curve, false, .None, .None, .None, .None),
+    ]
+    let rows = bloodhound.mechanics.analyze_shots(events)
+    assert rows[0].weapon == "weapon_m4a1" && rows[1].weapon == "m4a1"
+    assert rows[0].accurate_speed_threshold == 76.5 && rows[0].speed_ratio == rows[1].speed_ratio
+    assert rows[0].stop_to_shot_ticks == 0 && rows[1].stop_to_shot_ticks == 0
+    assert rows[2].stop_to_shot_ticks == -1 && rows[2].weapon == "weapon_unknown"
+}
+
+test "weapon_fire burst lookup follows each player and the current stance" {
+    let speed = [130.0f32, 125.0, 95.0, 50.0, 45.0, 40.0]
+    let first = mk_shot(10, 1, "weapon_awp", speed, false, .None, .None, .None, .None)
+    let other = mk_shot(12, 2, "weapon_m4a1", speed, false, .None, .None, .None, .None)
+    let scope = first.clone()
+    scope.tick = 26
+    scope.stance_bits = bloodhound.datasets.STANCE_SCOPED
+    let same = scope.clone()
+    same.tick = 27
+    let switched = other.clone()
+    switched.steamid = .Some(1)
+    switched.tick = 28
+    let missing = first.clone()
+    missing.steamid = .None
+    let rollback = first.clone()
+    rollback.tick = 9
+    let rows = bloodhound.mechanics.analyze_shots([first, other, scope, same, switched, missing, rollback])
+    assert rows[0].burst_id == 1 && rows[1].burst_id == 2
+    assert rows[2].burst_id == 1 && rows[2].burst_index == 1
+    assert rows[3].burst_id == 1 && rows[3].burst_index == 2
+    assert rows[0].accurate_speed_threshold == 68.0 && rows[2].accurate_speed_threshold == 34.0
+    assert rows[3].accurate_speed_threshold == 34.0
+    assert rows[4].burst_id == 3 && rows[4].accurate_speed_threshold == 76.5
+    assert rows[5].burst_id == 0 && rows[5].accurate_speed_threshold == 68.0
+    assert rows[6].burst_id == 4 && rows[6].burst_index == 0
+}
