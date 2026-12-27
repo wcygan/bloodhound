@@ -1,0 +1,370 @@
+namespace bloodhound.spotted_tests
+
+// Synthetic scene tests for the Layer-2 general observer -> target spotted ledger.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_round(round_num: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(freeze_end),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "elimination",
+        is_knife_round: false,
+    }
+}
+
+priv fn push_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32, y: f32, z: f32,
+    yaw: f32, pitch: f32,
+    flash_dur: f32,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick, steamid, has_steamid: true, side,
+        has_pos: true, x, y, z,
+        has_vel: true, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch, yaw,
+        health: 100, armor: 100,
+        equipment_value: 4000, equipment_value_round_start: 4000, money: 1000,
+        active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: flash_dur,
+        name_idx: 0xFFFF, inventory_mask: 0,
+    })
+}
+
+priv fn add_wall_x(mut mesh: bloodhound.geometry.Mesh, x: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
+    let base = mesh.vertices.len().to_u32()
+    mesh.vertices.push([x, y0, z0])
+    mesh.vertices.push([x, y1, z0])
+    mesh.vertices.push([x, y1, z1])
+    mesh.vertices.push([x, y0, z1])
+    mesh.triangles.push([base, base + 1, base + 2])
+    mesh.triangles.push([base, base + 2, base + 3])
+}
+
+priv fn make_damage(tick: i32, att: u64, vic: u64, dmg: i32) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: .Some(att), attacker_name: .None, attacker_side: .None,
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(vic), victim_name: .None, victim_side: .None,
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "ak47", dmg_health: dmg, dmg_armor: 0,
+        hitgroup: 2, hitgroup_name: "chest",
+        health_pre: 100, health_post: 100 - dmg, armor_pre: 0, armor_post: 0,
+    }
+}
+
+priv fn make_interval(
+    round_num: i32,
+    obs: u64,
+    tgt: u64,
+    enter_tick: i32,
+    exit_tick: i32,
+) -> bloodhound.spotted.SpottedInterval {
+    bloodhound.spotted.SpottedInterval {
+        round_num,
+        observer_steamid: obs,
+        target_steamid: tgt,
+        enter_tick,
+        exit_tick,
+        duration_ticks: exit_tick - enter_tick + 1,
+        enter_reason: bloodhound.spotted.SpotTransition.RoundStart,
+        exit_reason: bloodhound.spotted.SpotTransition.RoundEnd,
+        min_dist: 100.0,
+        initial_angle_error_deg: 0.0,
+        min_angle_error_deg: 0.0,
+        observer_flashed_at_enter: false,
+        smoke_occluded_at_exit: false,
+    }
+}
+
+test "spotted: mutual intervals with round start/end and angle errors" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 109))
+    for tick_u in 100..=109 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+    }
+    let opts = bloodhound.spotted.SpotOptions.default()
+    let led = bloodhound.spotted.build_spotted_intervals_serial(m, mesh, opts)
+    assert led.intervals.len() == 2
+    assert led.aim.len() == 2
+    assert led.aim[0].interval_idx == 0
+    assert led.aim[1].interval_idx == 1
+
+    let ct = led.intervals[0]
+    assert ct.observer_steamid == 1001
+    assert ct.target_steamid == 2002
+    assert ct.enter_tick == 100
+    assert ct.exit_tick == 109
+    assert ct.duration_ticks == 10
+    assert ct.enter_reason == .RoundStart
+    assert ct.exit_reason == .RoundEnd
+    assert approx_eq(ct.min_dist, 400.0, 0.01)
+    let want_ang = (std.f64.atan2(18.0, 400.0) * 180.0 / 3.14159265358979323846).to_f32()
+    assert approx_eq(ct.initial_angle_error_deg, want_ang, 0.05)
+    assert approx_eq(ct.min_angle_error_deg, want_ang, 0.05)
+    assert !ct.observer_flashed_at_enter
+    assert !ct.smoke_occluded_at_exit
+}
+
+test "spotted: wall occlusion opens and closes intervals" {
+    let raw = bloodhound.geometry.Mesh.empty()
+    add_wall_x(mut raw, 200.0, -200.0, 0.0, -10.0, 120.0)
+    let mesh = bloodhound.geometry.VisibilityMesh.build(raw)
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 120))
+    for tick_u in 100..=120 {
+        let tick = tick_u.to_i32()
+        let ty: f32 = if tick < 106 || tick > 112 { -50.0 } else { 30.0 }
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, ty, 0.0, 180.0, 0.0, 0.0)
+    }
+    let led = bloodhound.spotted.build_spotted_intervals_serial(
+        m, mesh, bloodhound.spotted.SpotOptions.default(),
+    )
+    assert led.intervals.len() == 2
+    for i in 0..led.intervals.len() {
+        let iv = led.intervals[i]
+        assert iv.enter_tick == 106
+        assert iv.exit_tick == 112
+        assert iv.duration_ticks == 7
+        assert iv.enter_reason == .LosOpened
+        assert iv.exit_reason == .LosClosed
+        assert !iv.smoke_occluded_at_exit
+    }
+}
+
+test "spotted: smoke occlusion transitions" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 120))
+    for tick_u in 100..=120 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+    }
+    m.smokes.push(bloodhound.datasets.Smoke {
+        start_tick: 105, end_tick: 115,
+        thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        entity_id: 1, entity_serial: 1,
+        x: 200.0, y: 0.0, z: 55.0,
+    })
+    let opts = bloodhound.spotted.SpotOptions {
+        smoke_bloom_ticks: 0,
+        smoke_fade_ticks: 0,
+        ..bloodhound.spotted.SpotOptions.default()
+    }
+    let led = bloodhound.spotted.build_spotted_intervals_serial(m, mesh, opts)
+    // Two directed pairs, each split into before/after smoke = 4 intervals.
+    assert led.intervals.len() == 4
+    let before: Vec<bloodhound.spotted.SpottedInterval> = []
+    let after: Vec<bloodhound.spotted.SpottedInterval> = []
+    for i in 0..led.intervals.len() {
+        let iv = led.intervals[i]
+        if iv.observer_steamid != 1001 { continue }
+        if iv.enter_tick == 100 { before.push(iv) } else { after.push(iv) }
+    }
+    assert before.len() == 1
+    assert after.len() == 1
+    let b = before[0]
+    assert b.exit_tick == 104
+    assert b.exit_reason == .SmokeOccluded
+    assert b.smoke_occluded_at_exit
+    let a = after[0]
+    assert a.enter_tick == 116
+    assert a.enter_reason == .SmokeCleared
+    assert a.exit_reason == .RoundEnd
+    assert a.exit_tick == 120
+}
+
+test "spotted: FOV gating transitions" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 115))
+    for tick_u in 100..=115 {
+        let tick = tick_u.to_i32()
+        let ct_yaw: f32 = if tick < 105 || tick >= 110 { 180.0 } else { 0.0 }
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, ct_yaw, 0.0, 0.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+    }
+    let led = bloodhound.spotted.build_spotted_intervals_serial(
+        m, mesh, bloodhound.spotted.SpotOptions.default(),
+    )
+    assert led.intervals.len() == 2
+    let found_ct = false
+    let found_t = false
+    for i in 0..led.intervals.len() {
+        let iv = led.intervals[i]
+        if iv.observer_steamid == 1001 {
+            found_ct = true
+            assert iv.enter_tick == 105
+            assert iv.exit_tick == 109
+            assert iv.enter_reason == .FovEntered
+            assert iv.exit_reason == .FovLost
+        } else {
+            found_t = true
+            assert iv.enter_tick == 100
+            assert iv.exit_tick == 115
+            assert iv.enter_reason == .RoundStart
+            assert iv.exit_reason == .RoundEnd
+        }
+    }
+    assert found_ct
+    assert found_t
+}
+
+test "spotted: flash at enter, aim acquisition, and death closures" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 115))
+    for tick_u in 100..=106 {
+        let tick = tick_u.to_i32()
+        let ct_yaw: f32 = if tick == 100 { 10.0 } else { 0.0 }
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, ct_yaw, 0.0, 1.0)
+        push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+    }
+    for tick_u in 107..=115 {
+        let tick = tick_u.to_i32()
+        push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    }
+    m.damages.push(make_damage(103, 1001, 2002, 30))
+    let opts = bloodhound.spotted.SpotOptions {
+        crosshair_tol_deg: 3.0,
+        ..bloodhound.spotted.SpotOptions.default()
+    }
+    let led = bloodhound.spotted.build_spotted_intervals_serial(m, mesh, opts)
+    assert led.intervals.len() == 2
+
+    let ct_idx: u64 = 0
+    let t_idx: u64 = 0
+    for i in 0..led.intervals.len() {
+        if led.intervals[i].observer_steamid == 1001 { ct_idx = i } else { t_idx = i }
+    }
+    let ct = led.intervals[ct_idx]
+    assert ct.enter_tick == 100
+    assert ct.exit_tick == 106
+    assert ct.duration_ticks == 7
+    assert ct.exit_reason == .TargetDied
+    assert ct.observer_flashed_at_enter
+    let aim = led.aim[ct_idx]
+    assert aim.interval_idx == ct_idx
+    assert approx_eq(aim.initial_yaw_err_deg, -10.0, 0.05)
+    let want_pitch = (std.f64.atan2(18.0, 400.0) * 180.0 / 3.14159265358979323846).to_f32()
+    assert approx_eq(aim.initial_pitch_err_deg, want_pitch, 0.05)
+    assert aim.time_to_crosshair_on_target_ticks == .Some(1)
+    assert aim.time_to_first_damage_ticks == .Some(3)
+    assert approx_eq(aim.peak_aim_vel_deg_s, 640.0, 1.0)
+
+    let tv = led.intervals[t_idx]
+    assert tv.observer_steamid == 2002
+    assert tv.exit_reason == .ObserverDied
+    assert tv.exit_tick == 106
+}
+
+test "spotted: encounter hierarchy multi-scale grouping" {
+    let intervals: [bloodhound.spotted.SpottedInterval; 4] = [
+        make_interval(1, 1, 2, 100, 104),
+        make_interval(1, 1, 2, 110, 114),
+        make_interval(1, 3, 2, 150, 154),
+        make_interval(1, 1, 4, 400, 404),
+    ]
+    let opts = bloodhound.spotted.EncounterHierarchyOptions.default()
+    let h = bloodhound.spotted.build_encounter_hierarchy(intervals, opts)
+    assert h.exchanges.len() == 3
+    assert h.skirmishes.len() == 2
+    assert h.episodes.len() == 1
+
+    assert h.exchanges[0].interval_count == 2
+    assert h.exchanges[0].source_intervals.len() == 2
+    assert h.exchanges[0].source_intervals[0] == 0
+    assert h.exchanges[0].source_intervals[1] == 1
+    assert h.exchanges[0].participants.len() == 2
+    assert h.exchanges[0].participants[0] == 1
+    assert h.exchanges[0].participants[1] == 2
+    assert h.exchanges[1].source_intervals[0] == 2
+    assert h.exchanges[2].source_intervals[0] == 3
+
+    let sk0 = h.skirmishes[0]
+    assert sk0.interval_count == 3
+    assert sk0.child_indices.len() == 2
+    assert sk0.child_indices[0] == 0
+    assert sk0.child_indices[1] == 1
+    assert sk0.participants.len() == 3
+    assert sk0.participants[0] == 1
+    assert sk0.participants[1] == 2
+    assert sk0.participants[2] == 3
+
+    let ep0 = h.episodes[0]
+    assert ep0.interval_count == 4
+    assert ep0.child_indices.len() == 2
+    assert ep0.participants.len() == 4
+
+    let zero = bloodhound.spotted.EncounterHierarchyOptions {
+        exchange_gap_ticks: 0,
+        skirmish_gap_ticks: 0,
+        episode_gap_ticks: 0,
+    }
+    let h0 = bloodhound.spotted.build_encounter_hierarchy(intervals, zero)
+    assert h0.exchanges.len() == 4
+    assert h0.skirmishes.len() == 4
+    assert h0.episodes.len() == 4
+}
+
+test "spotted: parallel equals serial and same-side pairs are excluded" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let m = bloodhound.datasets.MatchData.empty()
+    for r_u in 1..=2 {
+        let r = r_u.to_i32()
+        let base = r * 100
+        m.rounds.push(make_round(r, base, base + 10))
+        for k_u in 0..=10 {
+            let tick = base + k_u.to_i32()
+            push_snap(mut m.snapshots, tick, 1001, 3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            push_snap(mut m.snapshots, tick, 1002, 3, 0.0, 50.0, 0.0, 0.0, 0.0, 0.0)
+            push_snap(mut m.snapshots, tick, 2002, 2, 400.0, 0.0, 0.0, 180.0, 0.0, 0.0)
+        }
+    }
+    let opts = bloodhound.spotted.SpotOptions.default()
+    let serial = bloodhound.spotted.build_spotted_intervals_serial(m, mesh, opts)
+    let det = provide { std.tasks.Tasks.Deterministic } {
+        bloodhound.spotted.build_spotted_intervals(m, mesh, opts)
+    }
+    let par = provide { std.tasks.PoolTasks } {
+        bloodhound.spotted.build_spotted_intervals(m, mesh, opts)
+    }
+    assert serial.intervals.len() == 8
+    assert det.intervals.len() == serial.intervals.len()
+    assert par.intervals.len() == serial.intervals.len()
+    for i in 0..serial.intervals.len() {
+        let a = serial.intervals[i]
+        let b = det.intervals[i]
+        let c = par.intervals[i]
+        assert a.observer_steamid == b.observer_steamid && a.observer_steamid == c.observer_steamid
+        assert a.target_steamid == b.target_steamid && a.target_steamid == c.target_steamid
+        assert a.enter_tick == b.enter_tick && a.enter_tick == c.enter_tick
+        assert a.exit_tick == b.exit_tick && a.exit_tick == c.exit_tick
+        assert a.enter_reason == b.enter_reason && a.enter_reason == c.enter_reason
+        assert a.exit_reason == b.exit_reason && a.exit_reason == c.exit_reason
+        assert serial.aim[i].time_to_crosshair_on_target_ticks == par.aim[i].time_to_crosshair_on_target_ticks
+    }
+    assert serial.hierarchy.exchanges.len() == par.hierarchy.exchanges.len()
+    assert serial.hierarchy.episodes.len() == par.hierarchy.episodes.len()
+}

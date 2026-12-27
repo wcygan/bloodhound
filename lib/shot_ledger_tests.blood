@@ -1,0 +1,398 @@
+namespace bloodhound.shot_ledger_tests
+
+// Deterministic unit tests for the Layer-2 shot outcome ledger.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_round(round_num: i32, freeze_end: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(freeze_end),
+        freeze_end_tick: .Some(freeze_end),
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "elimination",
+        is_knife_round: false,
+    }
+}
+
+priv fn make_shot(
+    tick: i32,
+    steamid: u64,
+    weapon: str,
+    pitch: Option<f32>,
+    yaw: Option<f32>,
+) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick,
+        entity_id: .None,
+        entity_serial: .None,
+        steamid: .Some(steamid),
+        name: .None,
+        side: .None,
+        x: .None,
+        y: .None,
+        z: .None,
+        pitch,
+        yaw,
+        weapon: weapon.clone(),
+        scoped: .Some(false),
+        inaccuracy: .None,
+        num_bullets_remaining: .None,
+    }
+}
+
+priv fn make_ctx(
+    tick: i32,
+    round_num: i32,
+    steamid: u64,
+    weapon: str,
+    pitch: f32,
+    yaw: f32,
+) -> bloodhound.datasets.ShotContext {
+    bloodhound.datasets.ShotContext {
+        tick,
+        round_num,
+        steamid: .Some(steamid),
+        side: .Some("counter-terrorist"),
+        weapon: weapon.clone(),
+        x: .Some(0.0),
+        y: .Some(0.0),
+        z: .Some(0.0),
+        pitch,
+        yaw,
+        inaccuracy: .Some(0.01),
+        stance_bits: 0,
+        speed_curve_xy: [0.0; 6],
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        aim_delta_6t_deg: 0.0,
+        aim_delta_16t_deg: 0.0,
+        has_subtick: false,
+        click_when: .None,
+        m1_hold_ms: .None,
+        last_move_release_btn: .None,
+        last_move_release_dt_ms: .None,
+        last_move_press_btn: .None,
+        last_move_press_dt_ms: .None,
+        subtick_pitch: .None,
+        subtick_yaw: .None,
+        subtick_aim_vel_deg_s: .None,
+    }
+}
+
+priv fn make_damage(
+    tick: i32,
+    att: u64,
+    vic: u64,
+    weapon: str,
+    dmg_h: i32,
+    dmg_a: i32,
+    hitgroup: i32,
+) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None,
+        attacker_entity_serial: .None,
+        attacker_steamid: .Some(att),
+        attacker_name: .None,
+        attacker_side: .None,
+        attacker_x: .None,
+        attacker_y: .None,
+        attacker_z: .None,
+        victim_entity_id: .None,
+        victim_entity_serial: .None,
+        victim_steamid: .Some(vic),
+        victim_name: .None,
+        victim_side: .None,
+        victim_x: .None,
+        victim_y: .None,
+        victim_z: .None,
+        weapon: weapon.clone(),
+        dmg_health: dmg_h,
+        dmg_armor: dmg_a,
+        hitgroup,
+        hitgroup_name: "chest",
+        health_pre: 100,
+        health_post: 100 - dmg_h,
+        armor_pre: 100,
+        armor_post: 100 - dmg_a,
+    }
+}
+
+priv fn make_kill(
+    tick: i32,
+    att: u64,
+    vic: u64,
+    weapon: str,
+    headshot: bool,
+    hitgroup: i32,
+) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None,
+        attacker_entity_serial: .None,
+        attacker_steamid: .Some(att),
+        attacker_name: .None,
+        attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None,
+        attacker_y: .None,
+        attacker_z: .None,
+        victim_entity_id: .None,
+        victim_entity_serial: .None,
+        victim_steamid: .Some(vic),
+        victim_name: .None,
+        victim_side: .Some("terrorist"),
+        victim_x: .None,
+        victim_y: .None,
+        victim_z: .None,
+        assister_entity_id: .None,
+        assister_entity_serial: .None,
+        assister_steamid: .None,
+        assister_name: .None,
+        assister_side: .None,
+        assister_x: .None,
+        assister_y: .None,
+        assister_z: .None,
+        weapon: weapon.clone(),
+        headshot,
+        assist_flash: false,
+        dominated: 0,
+        noscope: false,
+        penetrated: 0,
+        revenge: 0,
+        thrusmoke: false,
+        hitgroup,
+        hitgroup_name: "head",
+        is_trade: false,
+        traded_death_tick: .None,
+        traded_steamid: .None,
+        victim_traded: false,
+    }
+}
+
+test "shot ledger: joins damage, kill, burst cadence, contexts, and rounds" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 300))
+    m.shots.push(make_shot(100, 111, "ak47", .Some(0.0), .Some(0.0)))
+    m.shots.push(make_shot(105, 111, "ak47", .Some(0.2), .Some(0.0)))
+    m.shots.push(make_shot(200, 111, "ak47", .Some(0.2), .Some(0.0)))
+    m.shot_contexts.push(make_ctx(100, 1, 111, "ak47", 0.0, 0.0))
+    m.shot_contexts.push(make_ctx(105, 1, 111, "ak47", 0.2, 0.0))
+    m.damages.push(make_damage(100, 111, 222, "ak47", 27, 13, 1))
+    m.kills.push(make_kill(100, 111, 222, "ak47", true, 1))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert led.shots.len() == 3
+    assert led.bursts.len() == 2
+    assert led.spray.len() == 3
+
+    let o0 = led.shots[0]
+    assert o0.shot_idx == 0
+    assert o0.context_idx == .Some(0)
+    assert o0.round_num == 1
+    assert o0.tick == 100
+    assert o0.shooter_steamid == .Some(111)
+    assert o0.weapon == "ak47"
+    assert o0.hit
+    assert o0.kill
+    assert o0.headshot
+    assert o0.total_dmg_health == 27
+    assert o0.total_dmg_armor == 13
+    assert o0.hit_count == 1
+    assert o0.victim_steamid == .Some(222)
+    assert o0.hitgroup == .Some(1)
+    assert !o0.ambiguous_multi_pellet
+    assert !o0.same_tick_ambiguous
+
+    let o1 = led.shots[1]
+    assert o1.context_idx == .Some(1)
+    assert !o1.hit
+    assert !o1.kill
+    assert o1.burst_id == o0.burst_id
+    assert o1.shot_in_burst == 1
+
+    let o2 = led.shots[2]
+    assert o2.burst_id != o0.burst_id
+    assert o2.shot_in_burst == 0
+    assert o2.round_num == 1
+
+    let b0 = led.bursts[0]
+    assert b0.shots_fired == 2
+    assert b0.shots_hit == 1
+    assert b0.headshots == 1
+    assert b0.kills == 1
+    assert b0.total_dmg == 27
+    assert b0.start_tick == 100
+    assert b0.end_tick == 105
+    let b1 = led.bursts[1]
+    assert b1.shots_fired == 1
+    assert b1.start_tick == 200
+}
+
+test "shot ledger: multi-pellet ambiguity and hitgroup aggregation" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200))
+    m.shots.push(make_shot(100, 111, "nova", .Some(0.0), .Some(0.0)))
+    m.damages.push(make_damage(100, 111, 222, "nova", 10, 0, 1))
+    m.damages.push(make_damage(100, 111, 222, "nova", 12, 0, 2))
+    m.damages.push(make_damage(100, 111, 222, "nova", 8, 0, 2))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    let o = led.shots[0]
+    assert o.hit
+    assert !o.kill
+    assert o.headshot
+    assert o.hit_count == 3
+    assert o.total_dmg_health == 30
+    assert o.ambiguous_multi_pellet
+    assert !o.same_tick_ambiguous
+    assert o.victim_steamid == .Some(222)
+    assert o.hitgroup == .None
+}
+
+test "shot ledger: same-tick shot ambiguity, utility damage filter, and windows" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200))
+    m.shots.push(make_shot(100, 111, "ak47", .Some(0.0), .Some(0.0)))
+    m.shots.push(make_shot(100, 111, "ak47", .Some(0.0), .Some(0.0)))
+    m.damages.push(make_damage(100, 111, 222, "ak47", 50, 0, 2))
+    m.damages.push(make_damage(100, 111, 222, "hegrenade", 99, 0, 2))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert led.shots.len() == 2
+    assert led.shots[0].hit
+    assert led.shots[0].total_dmg_health == 50
+    assert led.shots[0].same_tick_ambiguous
+    assert !led.shots[1].hit
+    assert led.shots[1].same_tick_ambiguous
+
+    // Window matching: damage lands 2 ticks after the shot.
+    let m2 = bloodhound.datasets.MatchData.empty()
+    m2.rounds.push(make_round(1, 100, 200))
+    m2.shots.push(make_shot(100, 111, "ak47", .Some(0.0), .Some(0.0)))
+    m2.damages.push(make_damage(102, 111, 222, "ak47", 30, 0, 2))
+
+    let exact = bloodhound.shot_ledger.build_shot_outcome_ledger(m2, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert !exact.shots[0].hit
+    let opts = bloodhound.shot_ledger.ShotLedgerOptions { damage_window_ticks: 2, ..bloodhound.shot_ledger.ShotLedgerOptions.default() }
+    let windowed = bloodhound.shot_ledger.build_shot_outcome_ledger(m2, opts)
+    assert windowed.shots[0].hit
+    assert windowed.shots[0].total_dmg_health == 30
+}
+
+test "shot ledger: spray decomposition residual against AK baseline" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200))
+    m.shots.push(make_shot(100, 111, "ak47", .Some(0.0), .Some(0.0)))
+    m.shots.push(make_shot(101, 111, "ak47", .Some(0.55), .Some(0.0)))
+    m.shots.push(make_shot(102, 111, "ak47", .Some(0.55), .Some(0.0)))
+    m.shot_contexts.push(make_ctx(100, 1, 111, "ak47", 0.0, 0.0))
+    m.shot_contexts.push(make_ctx(101, 1, 111, "ak47", 0.55, 0.0))
+    m.shot_contexts.push(make_ctx(102, 1, 111, "ak47", 0.55, 0.0))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    let s0 = led.spray[0]
+    assert s0.has_pattern
+    assert !s0.has_observed_delta
+    assert s0.expected_recoil_pitch == 0.0
+    assert s0.residual_error_deg == 0.0
+
+    let s1 = led.spray[1]
+    assert s1.has_pattern
+    assert s1.has_observed_delta
+    assert approx_eq(s1.expected_recoil_pitch, -0.55, 1e-4)
+    assert approx_eq(s1.expected_recoil_yaw, 0.0, 1e-4)
+    assert approx_eq(s1.player_comp_pitch, 0.55, 1e-4)
+    assert approx_eq(s1.player_comp_yaw, 0.0, 1e-4)
+    // Perfect counter-pull: observed (0.55) + expected (-0.55) = 0.
+    assert approx_eq(s1.residual_error_deg, 0.0, 1e-3)
+
+    let s2 = led.spray[2]
+    assert s2.has_pattern
+    assert s2.has_observed_delta
+    assert approx_eq(s2.expected_recoil_pitch, -0.75, 1e-4)
+    assert approx_eq(s2.expected_recoil_yaw, 0.05, 1e-4)
+    assert approx_eq(s2.player_comp_pitch, 0.0, 1e-4)
+    let want_res = std.f32.sqrt(0.75 * 0.75 + 0.05 * 0.05)
+    assert approx_eq(s2.residual_error_deg, want_res, 1e-3)
+
+    let b = led.bursts[0]
+    assert approx_eq(b.mean_recoil_residual_deg, (0.0 + want_res) / 2.0, 1e-3)
+}
+
+test "shot ledger: no-pattern weapon and yaw wrap" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200))
+    m.shots.push(make_shot(100, 111, "awp", .Some(0.0), .Some(179.0)))
+    m.shots.push(make_shot(101, 111, "awp", .Some(0.0), .Some(-179.0)))
+    m.shot_contexts.push(make_ctx(100, 1, 111, "awp", 0.0, 179.0))
+    m.shot_contexts.push(make_ctx(101, 1, 111, "awp", 0.0, -179.0))
+    m.shots.push(make_shot(300, 112, "m4a1", .Some(0.0), .Some(179.0)))
+    m.shots.push(make_shot(301, 112, "m4a1", .Some(0.0), .Some(-179.0)))
+    m.shot_contexts.push(make_ctx(300, 1, 112, "m4a1", 0.0, 179.0))
+    m.shot_contexts.push(make_ctx(301, 1, 112, "m4a1", 0.0, -179.0))
+
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    let awp = led.spray[1]
+    assert !awp.has_pattern
+    assert awp.has_observed_delta
+    assert awp.expected_recoil_pitch == 0.0
+    assert awp.player_comp_yaw > 0.0
+    assert approx_eq(awp.player_comp_yaw, 2.0, 1e-3)
+    assert awp.residual_error_deg == 0.0
+
+    let m4 = led.spray[3]
+    assert m4.has_pattern
+    assert approx_eq(m4.expected_recoil_pitch, -0.45, 1e-4)
+    assert approx_eq(m4.player_comp_yaw, 2.0, 1e-3)
+    let want = std.f32.sqrt((-0.45) * (-0.45) + 2.0 * 2.0)
+    assert approx_eq(m4.residual_error_deg, want, 1e-2)
+}
+
+test "shot ledger: burst gap option splits or joins bursts" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 300))
+    m.shots.push(make_shot(100, 111, "ak47", .None, .None))
+    m.shots.push(make_shot(120, 111, "ak47", .None, .None))
+
+    let split = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert split.bursts.len() == 2
+    let joined = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions { burst_gap_ticks: 20, ..bloodhound.shot_ledger.ShotLedgerOptions.default() })
+    assert joined.bursts.len() == 1
+    assert joined.shots[1].shot_in_burst == 1
+}
+
+test "shot ledger: empty match and kill-only shot" {
+    let empty = bloodhound.shot_ledger.build_shot_outcome_ledger(bloodhound.datasets.MatchData.empty(), bloodhound.shot_ledger.ShotLedgerOptions.default())
+    assert empty.shots.is_empty()
+    assert empty.bursts.is_empty()
+    assert empty.spray.is_empty()
+
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 200))
+    m.shots.push(make_shot(100, 111, "ak47", .None, .None))
+    m.kills.push(make_kill(100, 111, 333, "ak47", true, 1))
+    let led = bloodhound.shot_ledger.build_shot_outcome_ledger(m, bloodhound.shot_ledger.ShotLedgerOptions.default())
+    let o = led.shots[0]
+    assert o.hit
+    assert o.kill
+    assert o.headshot
+    assert o.victim_steamid == .Some(333)
+    assert o.hitgroup == .Some(1)
+    assert o.hit_count == 0
+}
+
+test "shot ledger: baseline_recoil table lookup bounds" {
+    assert bloodhound.shot_ledger.baseline_recoil("ak47", 0) is .Some((p, y)) && p == 0.0 && y == 0.0
+    assert bloodhound.shot_ledger.baseline_recoil("mp9", 1) is .Some((p, _)) && p < 0.0
+    assert bloodhound.shot_ledger.baseline_recoil("awp", 1).is_none()
+    assert bloodhound.shot_ledger.baseline_recoil("ak47", 20).is_none()
+    assert bloodhound.shot_ledger.baseline_recoil("mac10", 19).is_some()
+}

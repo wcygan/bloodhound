@@ -1,0 +1,1833 @@
+namespace bloodhound.utility_ledger
+
+// Layer-2 utility effect, area-denial, site-timing, sequence, and spatial-role
+// ledgers. Raw deterministic measurements only: explicit source provenance,
+// facing/flash geometry, nav path-detour costs, and side-specific distributions
+// with zero hard-coded role labels.
+
+const MATRIX_DIM: u64 = 10
+const MATRIX_CELLS: u64 = 100
+const VIEW_SAMPLE_MAX_LAG_TICKS: i32 = 64
+const SITE_Z_TOL: f32 = 256.0
+
+/// Provenance of a utility throw record when Layer-1 `GrenadeThrow` data is absent.
+@derive(Copy, Eq)
+pub enum UtilitySource {
+    GrenadeThrow
+    Grenade
+    Blind
+    Damage
+}
+
+pub fn UtilitySource.as_str(s: UtilitySource) -> str {
+    match s {
+        .GrenadeThrow => "grenade_throw"
+        .Grenade => "grenade"
+        .Blind => "blind"
+        .Damage => "damage"
+    }
+}
+
+/// Options controlling utility matching windows, radii, and role sampling.
+@derive(Copy)
+pub struct UtilityLedgerOptions {
+    pub blind_match_window_ticks: i32
+    pub he_match_window_ticks: i32
+    pub fire_duration_ticks: i32
+    pub smoke_duration_ticks: i32
+    pub followup_window_ticks: i32
+    pub facing_tol_deg: f32
+    pub eye_height: f32
+    pub crouch_eye_height: f32
+    pub smoke_radius: f32
+    pub fire_radius: f32
+    pub site_radius: f32
+}
+
+pub fn UtilityLedgerOptions.default() -> UtilityLedgerOptions {
+    UtilityLedgerOptions {
+        blind_match_window_ticks: 16,
+        he_match_window_ticks: 16,
+        fire_duration_ticks: 448,
+        smoke_duration_ticks: 1152,
+        followup_window_ticks: 320,
+        facing_tol_deg: 90.0,
+        eye_height: 64.0,
+        crouch_eye_height: 46.0,
+        smoke_radius: 144.0,
+        fire_radius: 150.0,
+        site_radius: 350.0,
+    }
+}
+
+/// Per-victim flash detail joined to a throwing flashbang.
+pub struct FlashEffectDetail {
+    pub victim_steamid: u64
+    pub victim_side: Option<str>
+    pub tick: i32
+    pub duration_s: f32
+    pub distance: f32
+    pub facing_angle_deg: f32
+    pub is_facing_flashbang: bool
+    pub has_view_sample: bool
+    pub self_blind: bool
+    pub team_blind: bool
+    pub enemy_blind: bool
+}
+
+/// One throw record joined to every affected player.
+pub struct UtilityThrowEffect {
+    pub throw_idx: u64
+    pub source: UtilitySource
+    pub source_index: u64
+    pub round_num: i32
+    pub thrower_steamid: Option<u64>
+    pub thrower_side: Option<str>
+    pub grenade_type: str
+    pub throw_tick: i32
+    pub detonate_tick: Option<i32>
+    pub expire_tick: Option<i32>
+    pub landing_x: f32
+    pub landing_y: f32
+    pub landing_z: f32
+    pub self_blinds: u32
+    pub team_blinds: u32
+    pub enemy_blinds: u32
+    pub enemy_blind_duration_s: f32
+    pub team_blind_duration_s: f32
+    pub self_blind_duration_s: f32
+    pub he_enemy_dmg: i32
+    pub he_team_dmg: i32
+    pub he_self_dmg: i32
+    pub fire_enemy_dmg: i32
+    pub fire_team_dmg: i32
+    pub fire_self_dmg: i32
+    pub followup_kills_within_window: u32
+    pub flash_details: Vec<FlashEffectDetail>
+}
+
+pub struct UtilityEffectLedger {
+    pub throws: Vec<UtilityThrowEffect>
+    pub unmatched_blinds: u32
+}
+
+/// Compact 10x10 player-pair matrix (row-major `attacker * 10 + victim`).
+pub struct PairwiseMatrix {
+    pub players: Vec<u64>
+    pub flash_blind_seconds: [f32; 100]
+    pub flash_assists: [u32; 100]
+    pub duel_kills: [u32; 100]
+    pub damage_dealt: [i32; 100]
+}
+
+pub fn PairwiseMatrix.player_slot(matrix: PairwiseMatrix, steamid: u64) -> Option<u64> {
+    for i in 0..matrix.players.len() {
+        if matrix.players[i] == steamid { return .Some(i) }
+    }
+    .None
+}
+
+/// Smoke/fire nav-area denial episode with dwell, crossings, and path detour.
+pub struct AreaDenialEpisode {
+    pub episode_id: u64
+    pub round_num: i32
+    pub kind: str
+    pub thrower_steamid: Option<u64>
+    pub thrower_side: Option<str>
+    pub start_tick: i32
+    pub end_tick: i32
+    pub center: [f32; 3]
+    pub radius: f32
+    pub covered_areas: Vec<u32>
+    pub enemy_dwell_ticks: i32
+    pub ally_dwell_ticks: i32
+    pub enemy_dwell_seconds: f32
+    pub ally_dwell_seconds: f32
+    pub enemy_crossings: u32
+    pub ally_crossings: u32
+    pub baseline_travel_s: Option<f32>
+    pub denied_travel_s: Option<f32>
+    pub detour_cost_s: Option<f32>
+    pub sample_source_area: Option<u32>
+    pub sample_target_area: Option<u32>
+}
+
+pub struct SiteAnchor {
+    pub site: str
+    pub pos: [f32; 3]
+    pub area_id: Option<u32>
+}
+
+pub struct SiteArrival {
+    pub round_num: i32
+    pub site: str
+    pub steamid: u64
+    pub side: Option<str>
+    pub spawn_area_id: Option<u32>
+    pub site_area_id: Option<u32>
+    pub arrival_tick: i32,
+    pub entry_rank: u32,
+    pub actual_travel_s: f32,
+    pub ideal_travel_s: Option<f32>,
+    pub excess_s: Option<f32>,
+}
+
+pub struct RotationEpisode {
+    pub round_num: i32
+    pub steamid: u64
+    pub side: Option<str>,
+    pub from_site: str,
+    pub to_site: str,
+    pub depart_tick: i32,
+    pub arrive_tick: i32,
+    pub duration_s: f32,
+    pub ideal_travel_s: Option<f32>,
+    pub excess_s: Option<f32>,
+}
+
+pub struct SiteTimingTrajectory {
+    pub anchors: Vec<SiteAnchor>,
+    pub arrivals: Vec<SiteArrival>,
+    pub rotations: Vec<RotationEpisode>,
+}
+
+pub struct UtilitySequenceEntry {
+    pub time_since_freeze_s: f32
+    pub grenade_type: str
+    pub landing_place_idx: u16
+    pub landing_place: Option<str>
+    pub landing_area_id: Option<u32>
+    pub thrower_steamid: Option<u64>
+    pub throw_tick: i32
+}
+
+pub struct UtilitySequence {
+    pub round_num: i32
+    pub side: str
+    pub entries: Vec<UtilitySequenceEntry>
+    pub fingerprint: str
+}
+
+pub struct SpatialRoleFeatures {
+    pub steamid: u64
+    pub side: str
+    pub rounds_observed: u32
+    pub mean_survival_fraction: f32
+    pub mean_nearest_teammate_spacing: f32
+    pub mean_centroid_offset: f32
+    pub site_dwell_fraction_a: f32
+    pub site_dwell_fraction_b: f32
+    pub opening_duel_share: f32
+    pub opening_duel_rounds: u32
+    pub samples: u32
+}
+
+pub struct SpatialRoleFeatureLedger {
+    pub features: Vec<SpatialRoleFeatures>
+}
+
+pub struct UtilityLedger {
+    pub effects: UtilityEffectLedger
+    pub pairwise: PairwiseMatrix
+    pub denial: Vec<AreaDenialEpisode>
+    pub site_timing: SiteTimingTrajectory
+    pub sequences: Vec<UtilitySequence>
+    pub spatial_roles: SpatialRoleFeatureLedger
+}
+
+// ── Shared helpers ──
+
+@inline(always)
+priv fn contains_u32(xs: [u32], v: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn side_code(s: str) -> u8 {
+    if s == "terrorist" { 2 }
+    else if s == "counter-terrorist" { 3 }
+    else { 0 }
+}
+
+@inline(always)
+priv fn side_str(code: u8) -> str {
+    if code == 2 { "terrorist" }
+    else if code == 3 { "counter-terrorist" }
+    else { "" }
+}
+
+priv fn round_num_at(rounds: [bloodhound.datasets.Round], tick: i32) -> i32 {
+    if rounds.is_empty() { return 0 }
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let start = r.live_start()
+        if tick >= start && tick <= r.end_tick { return r.round_num }
+    }
+    let best_i: u64 = 0
+    let best_d: i64 = std.i64.MAX
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let d: i64 = if tick < r.live_start() {
+            r.live_start().to_i64() - tick.to_i64()
+        } else {
+            tick.to_i64() - r.end_tick.to_i64()
+        }
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    rounds[best_i].round_num
+}
+
+priv fn round_live_start_for(rounds: [bloodhound.datasets.Round], round_num: i32) -> i32 {
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        if r.round_num == round_num {
+            return match r.freeze_end_tick {
+                .Some(t) => t,
+                .None => r.live_start(),
+            }
+        }
+    }
+    0
+}
+
+priv fn lower_bound_snap(ticks: [i32], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = ticks.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ticks[mid] < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn build_side_timeline(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+) -> Map<u64, Vec<(i32, u8)>> {
+    let timeline: Map<u64, Vec<(i32, u8)>> = Map.new()
+    for r in 0..snap_v.tick.len() {
+        if !snap_v.has_steamid[r] { continue }
+        let side = snap_v.side[r]
+        if side != 2 && side != 3 { continue }
+        let sid = snap_v.steamid[r]
+        let tick = snap_v.tick[r]
+        let push = if timeline.get_view(sid) is .Some(v) {
+            v.is_empty() || v[v.len() - 1].1 != side
+        } else {
+            true
+        }
+        if push {
+            timeline.push_entry(sid, (tick, side))
+        }
+    }
+    timeline
+}
+
+priv fn side_at(timeline: Map<u64, Vec<(i32, u8)>>, steamid: u64, tick: i32) -> u8 {
+    if timeline.get_view(steamid) is .Some(v) {
+        let n = v.len()
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if v[mid].0 <= tick { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { return v[lo - 1].1 }
+        if n > 0 { return v[0].1 }
+    }
+    0
+}
+
+priv fn resolve_side_code(
+    event_side: Option<str>,
+    timeline: Map<u64, Vec<(i32, u8)>>,
+    steamid: u64,
+    tick: i32,
+) -> u8 {
+    match event_side {
+        .Some(s) => {
+            let c = side_code(s)
+            if c != 0 { c } else { side_at(timeline, steamid, tick) }
+        }
+        .None => side_at(timeline, steamid, tick),
+    }
+}
+
+priv fn build_player_rows(snap_v: bloodhound.datasets.PlayerTickSoAView) -> Map<u64, Vec<u64>> {
+    let rows: Map<u64, Vec<u64>> = Map.new()
+    for r in 0..snap_v.tick.len() {
+        if snap_v.has_steamid[r] && snap_v.has_pos[r] {
+            rows.push_entry(snap_v.steamid[r], r)
+        }
+    }
+    rows
+}
+
+priv fn latest_row_at_or_before(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    rows: Map<u64, Vec<u64>>,
+    steamid: u64,
+    tick: i32,
+) -> Option<u64> {
+    if rows.get_view(steamid) is .Some(v) {
+        let n = v.len()
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let r = v[mid]
+            if snap_v.tick[r] <= tick { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 {
+            let r = v[lo - 1]
+            if tick - snap_v.tick[r] <= VIEW_SAMPLE_MAX_LAG_TICKS {
+                return .Some(r)
+            }
+        }
+    }
+    .None
+}
+
+// ── Throw records ──
+
+priv struct ThrowRec {
+    source: UtilitySource
+    source_index: u64
+    round_num: i32
+    throw_tick: i32
+    detonate_tick: Option<i32>
+    expire_tick: Option<i32>
+    thrower_steamid: Option<u64>
+    thrower_side: Option<str>
+    grenade_type: str
+    landing_x: f32
+    landing_y: f32
+    landing_z: f32
+    has_landing: bool
+}
+
+priv fn effective_detonate(t: ThrowRec) -> i32 {
+    match t.detonate_tick {
+        .Some(x) => x,
+        .None => t.throw_tick,
+    }
+}
+
+priv fn is_fire_type(gt: str) -> bool {
+    gt.contains("molotov") || gt.contains("incendiary") || gt.contains("inferno")
+}
+
+priv fn is_smoke_type(gt: str) -> bool {
+    gt.contains("smoke")
+}
+
+priv fn effective_expire(t: ThrowRec, opts: UtilityLedgerOptions) -> i32 {
+    match t.expire_tick {
+        .Some(e) => e,
+        .None => {
+            let det = effective_detonate(t)
+            if is_smoke_type(t.grenade_type) { det + opts.smoke_duration_ticks }
+            else { det + opts.fire_duration_ticks }
+        }
+    }
+}
+
+priv fn collect_throws(
+    m: bloodhound.datasets.MatchData,
+    opts: UtilityLedgerOptions,
+) -> Vec<ThrowRec> {
+    let out: Vec<ThrowRec> = []
+    let rounds_v = m.rounds.view_of()
+
+    if !m.grenade_throws.is_empty() {
+        for i in 0..m.grenade_throws.len() {
+            let gt = m.grenade_throws[i]
+            let rn = if gt.round_num > 0 { gt.round_num } else { round_num_at(rounds_v, gt.throw_tick) }
+            out.push(ThrowRec {
+                source: .GrenadeThrow,
+                source_index: i,
+                round_num: rn,
+                throw_tick: gt.throw_tick,
+                detonate_tick: gt.detonate_tick,
+                expire_tick: gt.expire_tick,
+                thrower_steamid: gt.thrower_steamid,
+                thrower_side: gt.thrower_side.clone(),
+                grenade_type: gt.grenade_type.clone(),
+                landing_x: gt.landing_x,
+                landing_y: gt.landing_y,
+                landing_z: gt.landing_z,
+                has_landing: true,
+            })
+        }
+    } else if !m.grenades.is_empty() {
+        // Group per-entity trajectory rows by (entity, serial, start_tick).
+        let index: Map<(i32, u32, i32), u64> = Map.new()
+        for i in 0..m.grenades.len() {
+            let g = m.grenades[i]
+            let key = (g.entity_id, g.entity_serial, g.start_tick)
+            if index.lookup(key) is .Some(ti) {
+                out[ti].detonate_tick = .Some(g.tick)
+                out[ti].expire_tick = .Some(g.tick)
+                out[ti].landing_x = g.x
+                out[ti].landing_y = g.y
+                out[ti].landing_z = g.z
+            } else {
+                let ti = out.len()
+                index.insert(key, ti)
+                out.push(ThrowRec {
+                    source: .Grenade,
+                    source_index: i,
+                    round_num: round_num_at(rounds_v, g.tick),
+                    throw_tick: g.start_tick,
+                    detonate_tick: .Some(g.tick),
+                    expire_tick: .Some(g.tick),
+                    thrower_steamid: g.thrower_steamid,
+                    thrower_side: g.thrower_side.clone(),
+                    grenade_type: g.grenade_type.clone(),
+                    landing_x: g.x,
+                    landing_y: g.y,
+                    landing_z: g.z,
+                    has_landing: true,
+                })
+            }
+        }
+    }
+
+    if out.is_empty() {
+        // Fallback: synthesize flash throws from blinds grouped by (attacker, tick).
+        let blind_index: Map<(u64, i32), u64> = Map.new()
+        for i in 0..m.blinds.len() {
+            let b = m.blinds[i]
+            let .Some(att) = b.attacker_steamid else { continue }
+            let key = (att, b.tick)
+            if blind_index.lookup(key).is_some() { continue }
+            let ti = out.len()
+            blind_index.insert(key, ti)
+            let lx = b.attacker_x ?? 0.0
+            let ly = b.attacker_y ?? 0.0
+            let lz = b.attacker_z ?? 0.0
+            out.push(ThrowRec {
+                source: .Blind,
+                source_index: i,
+                round_num: round_num_at(rounds_v, b.tick),
+                throw_tick: b.tick,
+                detonate_tick: .Some(b.tick),
+                expire_tick: .None,
+                thrower_steamid: .Some(att),
+                thrower_side: b.attacker_side.clone(),
+                grenade_type: "flashbang",
+                landing_x: lx,
+                landing_y: ly,
+                landing_z: lz,
+                has_landing: b.attacker_x.is_some(),
+            })
+        }
+        // Fallback: synthesize HE/fire throws from utility damage rows.
+        let dmg_index: Map<(u64, i32, str), u64> = Map.new()
+        for i in 0..m.damages.len() {
+            let d = m.damages[i]
+            let .Some(att) = d.attacker_steamid else { continue }
+            let gt: str = if d.weapon.contains("hegrenade") {
+                "he"
+            } else if is_fire_type(d.weapon) {
+                "molotov"
+            } else {
+                continue
+            }
+            let rn = round_num_at(rounds_v, d.tick)
+            let key = (att, rn, gt.clone())
+            if dmg_index.lookup(key).is_some() { continue }
+            let ti = out.len()
+            dmg_index.insert(key, ti)
+            out.push(ThrowRec {
+                source: .Damage,
+                source_index: i,
+                round_num: rn,
+                throw_tick: d.tick,
+                detonate_tick: .Some(d.tick),
+                expire_tick: .None,
+                thrower_steamid: .Some(att),
+                thrower_side: d.attacker_side.clone(),
+                grenade_type: gt.clone(),
+                landing_x: 0.0,
+                landing_y: 0.0,
+                landing_z: 0.0,
+                has_landing: false,
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else if a.throw_tick < b.throw_tick { Ordering.Less }
+        else if a.throw_tick > b.throw_tick { Ordering.Greater }
+        else if a.source_index < b.source_index { Ordering.Less }
+        else if a.source_index > b.source_index { Ordering.Greater }
+        else { a.grenade_type.cmp(b.grenade_type) }
+    }
+    let _ = opts
+    out
+}
+
+// ── UtilityEffectLedger ──
+
+/// Stable join from `GrenadeThrow` (or `Grenade`/`Blind`/`Damage`) to every
+/// affected player's flash, HE, fire, and follow-up-kill outcomes.
+pub fn build_utility_effect_ledger(
+    m: bloodhound.datasets.MatchData,
+    opts: UtilityLedgerOptions,
+) -> UtilityEffectLedger {
+    let throws = collect_throws(m, opts)
+    let rounds_v = m.rounds.view_of()
+    let snap_v = m.snapshots.view_of()
+    let timeline = build_side_timeline(snap_v)
+    let rows_by_player = build_player_rows(snap_v)
+
+    let effects: Vec<UtilityThrowEffect> = Vec.with_capacity(throws.len())
+    for i in 0..throws.len() {
+        let t = throws[i]
+        let rn = if t.round_num > 0 { t.round_num } else { round_num_at(rounds_v, t.throw_tick) }
+        effects.push(UtilityThrowEffect {
+            throw_idx: i,
+            source: t.source,
+            source_index: t.source_index,
+            round_num: rn,
+            thrower_steamid: t.thrower_steamid,
+            thrower_side: t.thrower_side.clone(),
+            grenade_type: t.grenade_type.clone(),
+            throw_tick: t.throw_tick,
+            detonate_tick: t.detonate_tick,
+            expire_tick: t.expire_tick,
+            landing_x: t.landing_x,
+            landing_y: t.landing_y,
+            landing_z: t.landing_z,
+            self_blinds: 0,
+            team_blinds: 0,
+            enemy_blinds: 0,
+            enemy_blind_duration_s: 0.0,
+            team_blind_duration_s: 0.0,
+            self_blind_duration_s: 0.0,
+            he_enemy_dmg: 0,
+            he_team_dmg: 0,
+            he_self_dmg: 0,
+            fire_enemy_dmg: 0,
+            fire_team_dmg: 0,
+            fire_self_dmg: 0,
+            followup_kills_within_window: 0,
+            flash_details: [],
+        })
+    }
+
+    // 1. Attribute blinds to the closest flashbang throw by the same attacker.
+    let unmatched_blinds: u32 = 0
+    for bi in 0..m.blinds.len() {
+        let b = m.blinds[bi]
+        let (.Some(att), .Some(vic)) = (b.attacker_steamid, b.victim_steamid) else { continue }
+        if b.duration <= 0.0 { continue }
+
+        let best_ti: Option<u64> = .None
+        let best_dt: i32 = std.i32.MAX
+        for ti in 0..throws.len() {
+            let t = throws[ti]
+            if !t.grenade_type.contains("flash") { continue }
+            if t.thrower_steamid != .Some(att) { continue }
+            let det = effective_detonate(t)
+            let dt = if b.tick >= det { b.tick - det } else { det - b.tick }
+            if dt <= opts.blind_match_window_ticks && dt < best_dt {
+                best_dt = dt
+                best_ti = .Some(ti)
+            }
+        }
+        let .Some(ti) = best_ti else {
+            unmatched_blinds += 1
+            continue
+        }
+        let t = throws[ti]
+
+        let thrower_side_code = resolve_side_code(t.thrower_side, timeline, att, t.throw_tick)
+        let victim_side_code = resolve_side_code(b.victim_side, timeline, vic, b.tick)
+        let is_self = vic == att
+        let is_team = !is_self && thrower_side_code != 0 && victim_side_code != 0 && thrower_side_code == victim_side_code
+        let is_enemy = !is_self && !is_team && thrower_side_code != 0 && victim_side_code != 0 && thrower_side_code != victim_side_code
+
+        let dur = b.duration
+        if is_self {
+            effects[ti].self_blinds += 1
+            effects[ti].self_blind_duration_s += dur
+        } else if is_team {
+            effects[ti].team_blinds += 1
+            effects[ti].team_blind_duration_s += dur
+        } else if is_enemy {
+            effects[ti].enemy_blinds += 1
+            effects[ti].enemy_blind_duration_s += dur
+        }
+
+        // Facing geometry from victim view pose vs flash landing position.
+        let fx = if t.has_landing { t.landing_x } else { b.attacker_x ?? 0.0 }
+        let fy = if t.has_landing { t.landing_y } else { b.attacker_y ?? 0.0 }
+        let fz = if t.has_landing { t.landing_z } else { b.attacker_z ?? 0.0 }
+        let flash_pos: [f32; 3] = [fx, fy, fz]
+
+        let has_view = false
+        let facing_angle: f32 = 0.0
+        let distance: f32 = 0.0
+        if latest_row_at_or_before(snap_v, rows_by_player, vic, b.tick) is .Some(row) {
+            has_view = true
+            let crouched = (snap_v.status_bits[row] & (1 << 3)) != 0
+            let eh = if crouched { opts.crouch_eye_height } else { opts.eye_height }
+            let eye: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row] + eh]
+            facing_angle = bloodhound.engagements.aim_error_deg(
+                eye, snap_v.yaw[row], snap_v.pitch[row], flash_pos,
+            )
+            let dx = flash_pos[0] - eye[0]
+            let dy = flash_pos[1] - eye[1]
+            let dz = flash_pos[2] - eye[2]
+            distance = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        }
+        let facing = has_view && facing_angle <= opts.facing_tol_deg
+
+        effects[ti].flash_details.push(FlashEffectDetail {
+            victim_steamid: vic,
+            victim_side: b.victim_side.clone(),
+            tick: b.tick,
+            duration_s: dur,
+            distance,
+            facing_angle_deg: facing_angle,
+            is_facing_flashbang: facing,
+            has_view_sample: has_view,
+            self_blind: is_self,
+            team_blind: is_team,
+            enemy_blind: is_enemy,
+        })
+    }
+
+    // 2. Attribute HE and fire damage to matching throws.
+    for di in 0..m.damages.len() {
+        let d = m.damages[di]
+        let (.Some(att), .Some(vic)) = (d.attacker_steamid, d.victim_steamid) else { continue }
+        let is_he = d.weapon.contains("hegrenade")
+        let is_fire = is_fire_type(d.weapon)
+        if !is_he && !is_fire { continue }
+        let dmg = if d.dmg_health > 0 { d.dmg_health } else { 0 }
+        if dmg == 0 { continue }
+
+        let best_ti: Option<u64> = .None
+        let best_score: i32 = std.i32.MAX
+        for ti in 0..throws.len() {
+            let t = throws[ti]
+            if t.thrower_steamid != .Some(att) { continue }
+            if is_he {
+                if !(t.grenade_type == "he" || t.grenade_type == "hegrenade") { continue }
+                let det = effective_detonate(t)
+                let dt = if d.tick >= det { d.tick - det } else { det - d.tick }
+                if dt <= opts.he_match_window_ticks && dt < best_score {
+                    best_score = dt
+                    best_ti = .Some(ti)
+                }
+            } else {
+                if !is_fire_type(t.grenade_type) { continue }
+                let det = effective_detonate(t)
+                let exp = effective_expire(t, opts)
+                if d.tick >= det && d.tick <= exp {
+                    let score = d.tick - det
+                    if score < best_score {
+                        best_score = score
+                        best_ti = .Some(ti)
+                    }
+                }
+            }
+        }
+        let .Some(ti) = best_ti else { continue }
+        let t = throws[ti]
+
+        let thrower_side_code = resolve_side_code(t.thrower_side, timeline, att, t.throw_tick)
+        let victim_side_code = resolve_side_code(d.victim_side, timeline, vic, d.tick)
+        let is_self = vic == att
+        let is_team = !is_self && thrower_side_code != 0 && victim_side_code != 0 && thrower_side_code == victim_side_code
+        let is_enemy = !is_self && !is_team && thrower_side_code != 0 && victim_side_code != 0 && thrower_side_code != victim_side_code
+
+        if is_he {
+            if is_self { effects[ti].he_self_dmg += dmg }
+            else if is_team { effects[ti].he_team_dmg += dmg }
+            else if is_enemy { effects[ti].he_enemy_dmg += dmg }
+        } else {
+            if is_self { effects[ti].fire_self_dmg += dmg }
+            else if is_team { effects[ti].fire_team_dmg += dmg }
+            else if is_enemy { effects[ti].fire_enemy_dmg += dmg }
+        }
+    }
+
+    // 3. Follow-up kills by the thrower's team within the configured window.
+    for ti in 0..throws.len() {
+        let t = throws[ti]
+        let .Some(thrower) = t.thrower_steamid else { continue }
+        let thrower_side = resolve_side_code(t.thrower_side, timeline, thrower, t.throw_tick)
+        if thrower_side == 0 { continue }
+        let start = effective_detonate(t)
+        let end = start + opts.followup_window_ticks
+        let kills: u32 = 0
+        for ki in 0..m.kills.len() {
+            let k = m.kills[ki]
+            if k.tick < start || k.tick > end { continue }
+            let .Some(killer) = k.attacker_steamid else { continue }
+            let .Some(victim) = k.victim_steamid else { continue }
+            if killer == victim { continue }
+            let ka = resolve_side_code(k.attacker_side, timeline, killer, k.tick)
+            let kv = resolve_side_code(k.victim_side, timeline, victim, k.tick)
+            if ka == thrower_side && kv != 0 && kv != thrower_side {
+                kills += 1
+            }
+        }
+        effects[ti].followup_kills_within_window = kills
+    }
+
+    UtilityEffectLedger {
+        throws: move effects,
+        unmatched_blinds,
+    }
+}
+
+// ── PairwiseMatrix ──
+
+priv fn roster_add(mut roster: Vec<u64>, sid: u64) {
+    if roster.len() >= MATRIX_DIM { return }
+    if roster.contains(sid) { return }
+    roster.push(sid)
+}
+
+/// Build compact 10x10 player-pair matrices from blinds, kills, and damages.
+pub fn build_pairwise_matrix(m: bloodhound.datasets.MatchData) -> PairwiseMatrix {
+    let roster: Vec<u64> = []
+    for i in 0..m.players.len() {
+        if m.players[i].steamid is .Some(sid) { roster_add(mut roster, sid) }
+    }
+    let snap_v = m.snapshots.view_of()
+    for r in 0..snap_v.tick.len() {
+        if snap_v.has_steamid[r] { roster_add(mut roster, snap_v.steamid[r]) }
+    }
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        if k.attacker_steamid is .Some(sid) { roster_add(mut roster, sid) }
+        if k.victim_steamid is .Some(sid) { roster_add(mut roster, sid) }
+        if k.assister_steamid is .Some(sid) { roster_add(mut roster, sid) }
+    }
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        if d.attacker_steamid is .Some(sid) { roster_add(mut roster, sid) }
+        if d.victim_steamid is .Some(sid) { roster_add(mut roster, sid) }
+    }
+    for i in 0..m.blinds.len() {
+        let b = m.blinds[i]
+        if b.attacker_steamid is .Some(sid) { roster_add(mut roster, sid) }
+        if b.victim_steamid is .Some(sid) { roster_add(mut roster, sid) }
+    }
+    let max_n = roster.len()
+    let slot: Map<u64, u64> = Map.new()
+    for i in 0..max_n { slot.insert(roster[i], i) }
+
+    let blind_seconds: [f32; 100] = [0.0; 100]
+    let flash_assists: [u32; 100] = [0; 100]
+    let duel_kills: [u32; 100] = [0; 100]
+    let damage_dealt: [i32; 100] = [0; 100]
+
+    for i in 0..m.blinds.len() {
+        let b = m.blinds[i]
+        if b.attacker_steamid is .Some(att) && b.victim_steamid is .Some(vic) {
+            if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
+                let idx = a * MATRIX_DIM + v
+                blind_seconds[idx] += b.duration
+            }
+        }
+    }
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        if k.assist_flash && k.assister_steamid is .Some(asid) && k.victim_steamid is .Some(vic) {
+            if slot.lookup(asid) is .Some(a) && slot.lookup(vic) is .Some(v) {
+                let idx = a * MATRIX_DIM + v
+                flash_assists[idx] += 1
+            }
+        }
+        if k.attacker_steamid is .Some(att) && k.victim_steamid is .Some(vic) && att != vic {
+            if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
+                let idx = a * MATRIX_DIM + v
+                duel_kills[idx] += 1
+            }
+        }
+    }
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        if d.attacker_steamid is .Some(att) && d.victim_steamid is .Some(vic) && att != vic {
+            if slot.lookup(att) is .Some(a) && slot.lookup(vic) is .Some(v) {
+                let idx = a * MATRIX_DIM + v
+                if d.dmg_health > 0 { damage_dealt[idx] += d.dmg_health }
+            }
+        }
+    }
+
+    PairwiseMatrix {
+        players: move roster,
+        flash_blind_seconds: blind_seconds,
+        flash_assists,
+        duel_kills,
+        damage_dealt,
+    }
+}
+
+// ── AreaDenialEpisode ──
+
+priv struct DenialRec {
+    round_num: i32
+    kind: str
+    thrower_steamid: Option<u64>
+    thrower_side: Option<str>
+    start_tick: i32
+    end_tick: i32
+    center: [f32; 3]
+    radius: f32
+    fire_cells: Vec<[f32; 3]>
+}
+
+priv fn sphere_hits_area(center: [f32; 3], radius: f32, area: bloodhound.nav.NavArea) -> bool {
+    let qx = std.f32.max(area.min_x, std.f32.min(area.max_x, center[0]))
+    let qy = std.f32.max(area.min_y, std.f32.min(area.max_y, center[1]))
+    let qz = std.f32.max(area.min_z, std.f32.min(area.max_z, center[2]))
+    let dx = center[0] - qx
+    let dy = center[1] - qy
+    let dz = center[2] - qz
+    dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+priv fn region_hits_area(rec: DenialRec, area: bloodhound.nav.NavArea) -> bool {
+    if sphere_hits_area(rec.center, rec.radius, area) { return true }
+    for i in 0..rec.fire_cells.len() {
+        if sphere_hits_area(rec.fire_cells[i], rec.radius, area) { return true }
+    }
+    false
+}
+
+priv fn pos_in_denial(
+    pos: [f32; 3],
+    nav: bloodhound.nav.Nav,
+    covered: [u32],
+    rec: DenialRec,
+) -> bool {
+    if nav.find_area_idx(pos) is .Some(ai) {
+        let aid = nav.areas[ai.to_u64()].area_id
+        if contains_u32(covered, aid) { return true }
+    }
+    let dx = pos[0] - rec.center[0]
+    let dy = pos[1] - rec.center[1]
+    let dz = pos[2] - rec.center[2]
+    if dx * dx + dy * dy + dz * dz <= rec.radius * rec.radius { return true }
+    for i in 0..rec.fire_cells.len() {
+        let c = rec.fire_cells[i]
+        let fx = pos[0] - c[0]
+        let fy = pos[1] - c[1]
+        let fz = pos[2] - c[2]
+        if fx * fx + fy * fy + fz * fz <= rec.radius * rec.radius { return true }
+    }
+    false
+}
+
+priv fn collect_denial_recs(
+    m: bloodhound.datasets.MatchData,
+    opts: UtilityLedgerOptions,
+) -> Vec<DenialRec> {
+    let out: Vec<DenialRec> = []
+    let rounds_v = m.rounds.view_of()
+    if !m.grenade_throws.is_empty() {
+        for i in 0..m.grenade_throws.len() {
+            let gt = m.grenade_throws[i]
+            let kind: str = if is_smoke_type(gt.grenade_type) {
+                "smoke"
+            } else if is_fire_type(gt.grenade_type) {
+                "fire"
+            } else {
+                continue
+            }
+            let det = gt.detonate_tick ?? gt.throw_tick
+            let exp_opt = gt.expire_tick
+            let end_tick = match exp_opt {
+                .Some(e) => e,
+                .None => if kind == "smoke" { det + opts.smoke_duration_ticks } else { det + opts.fire_duration_ticks },
+            }
+            let rad = if kind == "smoke" { opts.smoke_radius } else { opts.fire_radius }
+            let cells: Vec<[f32; 3]> = []
+            if kind == "fire" {
+                for c in 0..gt.fire_cells.len() { cells.push(gt.fire_cells[c]) }
+            }
+            let rn = if gt.round_num > 0 { gt.round_num } else { round_num_at(rounds_v, gt.throw_tick) }
+            out.push(DenialRec {
+                round_num: rn,
+                kind: kind.clone(),
+                thrower_steamid: gt.thrower_steamid,
+                thrower_side: gt.thrower_side.clone(),
+                start_tick: det,
+                end_tick,
+                center: [gt.landing_x, gt.landing_y, gt.landing_z],
+                radius: rad,
+                fire_cells: move cells,
+            })
+        }
+    } else {
+        for i in 0..m.smokes.len() {
+            let s = m.smokes[i]
+            out.push(DenialRec {
+                round_num: round_num_at(rounds_v, s.start_tick),
+                kind: "smoke",
+                thrower_steamid: s.thrower_steamid,
+                thrower_side: s.thrower_side.clone(),
+                start_tick: s.start_tick,
+                end_tick: s.end_tick,
+                center: [s.x, s.y, s.z],
+                radius: opts.smoke_radius,
+                fire_cells: [],
+            })
+        }
+        for i in 0..m.fires.len() {
+            let f = m.fires[i]
+            out.push(DenialRec {
+                round_num: round_num_at(rounds_v, f.start_tick),
+                kind: "fire",
+                thrower_steamid: f.thrower_steamid,
+                thrower_side: f.thrower_side.clone(),
+                start_tick: f.start_tick,
+                end_tick: f.end_tick,
+                center: [f.x, f.y, f.z],
+                radius: opts.fire_radius,
+                fire_cells: [],
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else if a.start_tick < b.start_tick { Ordering.Less }
+        else if a.start_tick > b.start_tick { Ordering.Greater }
+        else if a.center[0] < b.center[0] { Ordering.Less }
+        else if a.center[0] > b.center[0] { Ordering.Greater }
+        else if a.center[1] < b.center[1] { Ordering.Less }
+        else if a.center[1] > b.center[1] { Ordering.Greater }
+        else { a.center[2].cmp(b.center[2]) }
+    }
+    out
+}
+
+priv fn compute_detour(
+    nav: bloodhound.nav.Nav,
+    rec: DenialRec,
+    covered: [u32],
+    mut sc_base: bloodhound.nav.DijkstraScratch,
+    mut sc_denied: bloodhound.nav.DijkstraScratch,
+) -> (Option<u32>, Option<u32>, Option<f32>, Option<f32>, Option<f32>) {
+    let outside: Vec<u32> = []
+    for ci in 0..covered.len() {
+        let nbrs = nav.neighbors(covered[ci])
+        for ni in 0..nbrs.len() {
+            let nid = nbrs[ni]
+            if !contains_u32(covered, nid) && !outside.contains(nid) {
+                outside.push(nid)
+            }
+        }
+    }
+    if outside.len() < 2 { return (.None, .None, .None, .None, .None) }
+    outside.sort()
+
+    // Pick the pair of outside neighbor areas most opposite around the smoke center.
+    let best_i: u64 = 0
+    let best_j: u64 = 1
+    let best_dot: f32 = std.f32.INFINITY
+    for i in 0..outside.len() {
+        let .Some(ai) = nav.area_idx(outside[i]) else { continue }
+        let ca = nav.areas[ai.to_u64()].centroid
+        let dax = ca[0] - rec.center[0]
+        let day = ca[1] - rec.center[1]
+        let la = std.f32.sqrt(dax * dax + day * day)
+        let (ax, ay): (f32, f32) = if la > 1e-5 { (dax / la, day / la) } else { (1.0, 0.0) }
+        for j in (i + 1)..outside.len() {
+            let .Some(bi) = nav.area_idx(outside[j]) else { continue }
+            let cb = nav.areas[bi.to_u64()].centroid
+            let dbx = cb[0] - rec.center[0]
+            let dby = cb[1] - rec.center[1]
+            let lb = std.f32.sqrt(dbx * dbx + dby * dby)
+            let (bx, by): (f32, f32) = if lb > 1e-5 { (dbx / lb, dby / lb) } else { (1.0, 0.0) }
+            let dot = ax * bx + ay * by
+            if dot < best_dot {
+                best_dot = dot
+                best_i = i
+                best_j = j
+            }
+        }
+    }
+    let src_id = outside[best_i]
+    let dst_id = outside[best_j]
+    let .Some(src_idx) = nav.area_idx(src_id) else { return (.None, .None, .None, .None, .None) }
+    let .Some(dst_idx) = nav.area_idx(dst_id) else { return (.None, .None, .None, .None, .None) }
+
+    let blocked: Vec<u32> = []
+    for ci in 0..covered.len() {
+        if nav.area_idx(covered[ci]) is .Some(bi) { blocked.push(bi) }
+    }
+
+    let sources: [u32; 1] = [src_idx]
+    let no_blocked: [u32; 0] = []
+    nav.multi_source_dense(sources, bloodhound.nav.PathWeight.TravelTime, no_blocked, mut sc_base)
+    let baseline: Option<f32> = if sc_base.seen[dst_idx.to_u64()] == sc_base.gen {
+        .Some(sc_base.dist[dst_idx.to_u64()].to_f32())
+    } else { .None }
+
+    nav.multi_source_dense(sources, bloodhound.nav.PathWeight.TravelTime, blocked.view_of(), mut sc_denied)
+    let denied: Option<f32> = if sc_denied.seen[dst_idx.to_u64()] == sc_denied.gen {
+        .Some(sc_denied.dist[dst_idx.to_u64()].to_f32())
+    } else { .None }
+
+    let detour: Option<f32> = match (baseline, denied) {
+        (.Some(b), .Some(d)) => .Some(d - b),
+        _ => .None,
+    }
+    (.Some(src_id), .Some(dst_id), baseline, denied, detour)
+}
+
+/// Build nav-area smoke/fire denial episodes with enemy/ally dwell, crossings,
+/// and nav shortest-path detour cost.
+pub fn build_area_denial_episodes(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    opts: UtilityLedgerOptions,
+) -> Vec<AreaDenialEpisode> {
+    let recs = collect_denial_recs(m, opts)
+    let snap_v = m.snapshots.view_of()
+    let timeline = build_side_timeline(snap_v)
+    let n_areas = nav.areas.len()
+    let sc_base = bloodhound.nav.DijkstraScratch.new(n_areas)
+    let sc_denied = bloodhound.nav.DijkstraScratch.new(n_areas)
+    let tr = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
+    let out: Vec<AreaDenialEpisode> = Vec.with_capacity(recs.len())
+
+    for ri in 0..recs.len() {
+        let rec = recs[ri]
+        let covered: Vec<u32> = []
+        for ai in 0..n_areas {
+            if region_hits_area(rec, nav.areas[ai]) {
+                covered.push(nav.areas[ai].area_id)
+            }
+        }
+
+        let thrower_side_code = match rec.thrower_steamid {
+            .Some(sid) => resolve_side_code(rec.thrower_side, timeline, sid, rec.start_tick),
+            .None => match rec.thrower_side { .Some(s) => side_code(s), .None => 0 },
+        }
+
+        let enemy_dwell: i32 = 0
+        let ally_dwell: i32 = 0
+        let enemy_cross: u32 = 0
+        let ally_cross: u32 = 0
+        let prev_inside: Map<u64, bool> = Map.new()
+        let start_i = lower_bound_snap(snap_v.tick, rec.start_tick)
+        let pos_i = start_i
+        while pos_i < snap_v.tick.len() {
+            let row = pos_i
+            let tick = snap_v.tick[row]
+            if tick > rec.end_tick { break }
+            pos_i += 1
+            if !snap_v.has_steamid[row] || !snap_v.has_pos[row] || snap_v.health[row] <= 0 { continue }
+            let sd = snap_v.side[row]
+            if sd != 2 && sd != 3 { continue }
+            let sid = snap_v.steamid[row]
+            let pos: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row]]
+            let inside = pos_in_denial(pos, nav, covered.view_of(), rec)
+            let ally = thrower_side_code != 0 && sd == thrower_side_code
+
+            if inside {
+                if ally { ally_dwell += 1 } else { enemy_dwell += 1 }
+            }
+            if inside && prev_inside.lookup(sid) is .Some(false) {
+                if ally { ally_cross += 1 } else { enemy_cross += 1 }
+            }
+            prev_inside.insert(sid, inside)
+        }
+
+        let (src_area, dst_area, baseline, denied, detour) = compute_detour(
+            nav, rec, covered.view_of(), mut sc_base, mut sc_denied,
+        )
+
+        out.push(AreaDenialEpisode {
+            episode_id: ri,
+            round_num: rec.round_num,
+            kind: rec.kind.clone(),
+            thrower_steamid: rec.thrower_steamid,
+            thrower_side: rec.thrower_side.clone(),
+            start_tick: rec.start_tick,
+            end_tick: rec.end_tick,
+            center: rec.center,
+            radius: rec.radius,
+            covered_areas: move covered,
+            enemy_dwell_ticks: enemy_dwell,
+            ally_dwell_ticks: ally_dwell,
+            enemy_dwell_seconds: enemy_dwell.to_f32() / tr,
+            ally_dwell_seconds: ally_dwell.to_f32() / tr,
+            enemy_crossings: enemy_cross,
+            ally_crossings: ally_cross,
+            baseline_travel_s: baseline,
+            denied_travel_s: denied,
+            detour_cost_s: detour,
+            sample_source_area: src_area,
+            sample_target_area: dst_area,
+        })
+    }
+    out
+}
+
+// ── Site timing & spatial roles shared anchors ──
+
+priv fn normalize_site(label: str) -> u8 {
+    if label == "A" || label == "a" || label.ends_with("A") || label.ends_with("a") { 1 }
+    else if label == "B" || label == "b" || label.ends_with("B") || label.ends_with("b") { 2 }
+    else { 0 }
+}
+
+/// Derive bombsite A/B anchors from planted bomb events.
+pub fn site_anchors_from_match(m: bloodhound.datasets.MatchData, nav: bloodhound.nav.Nav) -> Vec<SiteAnchor> {
+    let ax: f32 = 0.0
+    let ay: f32 = 0.0
+    let az: f32 = 0.0
+    let an: u64 = 0
+    let bx: f32 = 0.0
+    let by: f32 = 0.0
+    let bz: f32 = 0.0
+    let bn: u64 = 0
+    for i in 0..m.bomb.len() {
+        let ev = m.bomb[i]
+        if ev.event != "planted" && ev.event != "bomb_planted" { continue }
+        let .Some(label) = ev.bombsite else { continue }
+        let .Some(x) = ev.x else { continue }
+        let .Some(y) = ev.y else { continue }
+        let .Some(z) = ev.z else { continue }
+        let site = normalize_site(label)
+        if site == 1 {
+            ax += x; ay += y; az += z; an += 1
+        } else if site == 2 {
+            bx += x; by += y; bz += z; bn += 1
+        }
+    }
+    let out: Vec<SiteAnchor> = []
+    if an > 0 {
+        let nf = an.to_f32()
+        let pos: [f32; 3] = [ax / nf, ay / nf, az / nf]
+        out.push(SiteAnchor { site: "A", pos, area_id: nav.find_area(pos) })
+    }
+    if bn > 0 {
+        let nf = bn.to_f32()
+        let pos: [f32; 3] = [bx / nf, by / nf, bz / nf]
+        out.push(SiteAnchor { site: "B", pos, area_id: nav.find_area(pos) })
+    }
+    out
+}
+
+priv fn site_index_at(
+    pos: [f32; 3],
+    anchors: [SiteAnchor],
+    nav: bloodhound.nav.Nav,
+    site_radius: f32,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d2: f32 = std.f32.INFINITY
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        let dx = pos[0] - a.pos[0]
+        let dy = pos[1] - a.pos[1]
+        let dz = pos[2] - a.pos[2]
+        if std.f32.abs(dz) > SITE_Z_TOL { continue }
+        let d2 = dx * dx + dy * dy
+        if d2 <= site_radius * site_radius && d2 < best_d2 {
+            best_d2 = d2
+            best = .Some(i)
+        }
+    }
+    if best.is_some() { return best }
+    // Fall back to nav-area membership when the anchor has a nav area.
+    for i in 0..anchors.len() {
+        if anchors[i].area_id is .Some(aid) {
+            if nav.find_area(pos) == .Some(aid) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn travel_sec(nav: bloodhound.nav.Nav, from_id: Option<u32>, to_id: Option<u32>) -> Option<f32> {
+    match (from_id, to_id) {
+        (.Some(a), .Some(b)) => match nav.travel_time(a, b) {
+            .Some(t) => .Some(t.to_f32()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Per-round site arrival order, actual vs nav-ideal travel time, and rotations.
+pub fn build_site_timing_trajectory(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    opts: UtilityLedgerOptions,
+) -> SiteTimingTrajectory {
+    let anchors = site_anchors_from_match(m, nav)
+    let arrivals: Vec<SiteArrival> = []
+    let rotations: Vec<RotationEpisode> = []
+    if anchors.is_empty() || m.snapshots.tick.is_empty() {
+        return SiteTimingTrajectory { anchors: move anchors, arrivals, rotations }
+    }
+    let anchors_v = anchors.view_of()
+    let snap_v = m.snapshots.view_of()
+    let rounds_v = m.rounds.view_of()
+    let tr = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
+    let none_site: u64 = std.u64.MAX
+
+    for ri in 0..rounds_v.len() {
+        let r = rounds_v[ri]
+        if r.is_knife_round { continue }
+        let live_start = r.live_start()
+        let end_tick = r.end_tick
+        if end_tick < live_start { continue }
+
+        let spawn_area: Map<u64, Option<u32>> = Map.new()
+        let spawn_side: Map<u64, Option<str>> = Map.new()
+        let arrived: Map<(u64, u64), bool> = Map.new()
+        let rot_site: Map<u64, u64> = Map.new()
+        let rot_last_tick: Map<u64, i32> = Map.new()
+        let round_arrivals: Vec<SiteArrival> = []
+
+        let start_i = lower_bound_snap(snap_v.tick, live_start)
+        let i = start_i
+        while i < snap_v.tick.len() {
+            let tick = snap_v.tick[i]
+            if tick > end_tick { break }
+            let frame_start = i
+            while i < snap_v.tick.len() && snap_v.tick[i] == tick { i += 1 }
+            for row in frame_start..i {
+                if !snap_v.has_steamid[row] || !snap_v.has_pos[row] || snap_v.health[row] <= 0 { continue }
+                let sd = snap_v.side[row]
+                if sd != 2 && sd != 3 { continue }
+                let sid = snap_v.steamid[row]
+                let pos: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row]]
+                if spawn_area.lookup(sid).is_none() {
+                    spawn_area.insert(sid, nav.find_area(pos))
+                    let sides: Option<str> = if sd == 2 { .Some("terrorist") } else { .Some("counter-terrorist") }
+                    spawn_side.insert(sid, sides)
+                }
+                let site_opt = site_index_at(pos, anchors_v, nav, opts.site_radius)
+                match site_opt {
+                    .Some(ai) => {
+                        if arrived.lookup((sid, ai)) is .None {
+                            arrived.insert((sid, ai), true)
+                            let a = anchors_v[ai]
+                            let sp_a = spawn_area.lookup(sid) ?? .None
+                            let actual = (tick - live_start).to_f32() / tr
+                            let ideal = travel_sec(nav, sp_a, a.area_id)
+                            let excess: Option<f32> = match ideal {
+                                .Some(iv) => .Some(actual - iv),
+                                .None => .None,
+                            }
+                            round_arrivals.push(SiteArrival {
+                                round_num: r.round_num,
+                                site: a.site.clone(),
+                                steamid: sid,
+                                side: spawn_side.lookup(sid) ?? .None,
+                                spawn_area_id: sp_a,
+                                site_area_id: a.area_id,
+                                arrival_tick: tick,
+                                entry_rank: 0,
+                                actual_travel_s: actual,
+                                ideal_travel_s: ideal,
+                                excess_s: excess,
+                            })
+                        }
+                        let prev_site = rot_site.lookup(sid) ?? none_site
+                        if prev_site == none_site {
+                            rot_site.insert(sid, ai)
+                            rot_last_tick.insert(sid, tick)
+                        } else if prev_site != ai {
+                            let depart = rot_last_tick.lookup(sid) ?? tick
+                            let from_a = anchors_v[prev_site]
+                            let to_a = anchors_v[ai]
+                            let dur = (tick - depart).to_f32() / tr
+                            let ideal = travel_sec(nav, from_a.area_id, to_a.area_id)
+                            let excess: Option<f32> = match ideal {
+                                .Some(iv) => .Some(dur - iv),
+                                .None => .None,
+                            }
+                            rotations.push(RotationEpisode {
+                                round_num: r.round_num,
+                                steamid: sid,
+                                side: spawn_side.lookup(sid) ?? .None,
+                                from_site: from_a.site.clone(),
+                                to_site: to_a.site.clone(),
+                                depart_tick: depart,
+                                arrive_tick: tick,
+                                duration_s: dur,
+                                ideal_travel_s: ideal,
+                                excess_s: excess,
+                            })
+                            rot_site.insert(sid, ai)
+                            rot_last_tick.insert(sid, tick)
+                        } else {
+                            rot_last_tick.insert(sid, tick)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        // Rank arrivals by (site, arrival_tick, steamid) within this round.
+        round_arrivals.sort_by { a, b =>
+            if a.site < b.site { Ordering.Less }
+            else if a.site > b.site { Ordering.Greater }
+            else if a.arrival_tick < b.arrival_tick { Ordering.Less }
+            else if a.arrival_tick > b.arrival_tick { Ordering.Greater }
+            else { a.steamid.cmp(b.steamid) }
+        }
+        let rank: u32 = 0
+        let last_site: str = ""
+        for item in mut round_arrivals {
+            if item.site != last_site {
+                last_site = item.site.clone()
+                rank = 0
+            }
+            rank += 1
+            item.entry_rank = rank
+            arrivals.push(SiteArrival {
+                round_num: item.round_num,
+                site: item.site.clone(),
+                steamid: item.steamid,
+                side: item.side.clone(),
+                spawn_area_id: item.spawn_area_id,
+                site_area_id: item.site_area_id,
+                arrival_tick: item.arrival_tick,
+                entry_rank: rank,
+                actual_travel_s: item.actual_travel_s,
+                ideal_travel_s: item.ideal_travel_s,
+                excess_s: item.excess_s,
+            })
+        }
+    }
+    rotations.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else if a.depart_tick < b.depart_tick { Ordering.Less }
+        else if a.depart_tick > b.depart_tick { Ordering.Greater }
+        else { a.steamid.cmp(b.steamid) }
+    }
+    SiteTimingTrajectory { anchors: move anchors, arrivals: move arrivals, rotations: move rotations }
+}
+
+// ── UtilitySequence ──
+
+priv struct SeqThrow {
+    round_num: i32
+    side: str
+    throw_tick: i32
+    grenade_type: str
+    landing_place_idx: u16
+    landing_x: f32
+    landing_y: f32
+    landing_z: f32
+    thrower_steamid: Option<u64>
+}
+
+priv fn collect_seq_throws(m: bloodhound.datasets.MatchData) -> Vec<SeqThrow> {
+    let out: Vec<SeqThrow> = []
+    let rounds_v = m.rounds.view_of()
+    if !m.grenade_throws.is_empty() {
+        for i in 0..m.grenade_throws.len() {
+            let gt = m.grenade_throws[i]
+            let rn = if gt.round_num > 0 { gt.round_num } else { round_num_at(rounds_v, gt.throw_tick) }
+            let side = match gt.thrower_side { .Some(s) => s, .None => "unknown" }
+            out.push(SeqThrow {
+                round_num: rn,
+                side: side.clone(),
+                throw_tick: gt.throw_tick,
+                grenade_type: gt.grenade_type.clone(),
+                landing_place_idx: gt.landing_place_idx,
+                landing_x: gt.landing_x,
+                landing_y: gt.landing_y,
+                landing_z: gt.landing_z,
+                thrower_steamid: gt.thrower_steamid,
+            })
+        }
+    } else if !m.grenades.is_empty() {
+        let index: Map<(i32, u32, i32), u64> = Map.new()
+        for i in 0..m.grenades.len() {
+            let g = m.grenades[i]
+            let key = (g.entity_id, g.entity_serial, g.start_tick)
+            if index.lookup(key) is .Some(ti) {
+                out[ti].landing_x = g.x
+                out[ti].landing_y = g.y
+                out[ti].landing_z = g.z
+            } else {
+                let ti = out.len()
+                index.insert(key, ti)
+                let side = match g.thrower_side { .Some(s) => s, .None => "unknown" }
+                out.push(SeqThrow {
+                    round_num: round_num_at(rounds_v, g.start_tick),
+                    side: side.clone(),
+                    throw_tick: g.start_tick,
+                    grenade_type: g.grenade_type.clone(),
+                    landing_place_idx: 0xFFFF,
+                    landing_x: g.x,
+                    landing_y: g.y,
+                    landing_z: g.z,
+                    thrower_steamid: g.thrower_steamid,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Canonical ordered per-round team utility sequences `(time_since_freeze_s,
+/// grenade_type, landing_place_or_area)` with a deterministic fingerprint string.
+pub fn build_utility_sequences(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    opts: UtilityLedgerOptions,
+) -> Vec<UtilitySequence> {
+    let _ = opts
+    let seq_throws = collect_seq_throws(m)
+    let rounds_v = m.rounds.view_of()
+    let tr = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
+    let seqs: Vec<UtilitySequence> = []
+    let seq_index: Map<(i32, str), u64> = Map.new()
+
+    for i in 0..seq_throws.len() {
+        let st = seq_throws[i]
+        let key = (st.round_num, st.side.clone())
+        let si: u64 = 0
+        if seq_index.lookup(key) is .Some(ex) {
+            si = ex
+        } else {
+            si = seqs.len()
+            seq_index.insert(key, si)
+            seqs.push(UtilitySequence {
+                round_num: st.round_num,
+                side: st.side.clone(),
+                entries: [],
+                fingerprint: "",
+            })
+        }
+        let freeze_tick = round_live_start_for(rounds_v, st.round_num)
+        let dt = st.throw_tick - freeze_tick
+        let tsec = if dt > 0 { dt.to_f32() / tr } else { 0.0 }
+        let pos: [f32; 3] = [st.landing_x, st.landing_y, st.landing_z]
+        let area_id = nav.find_area(pos)
+        let place_name: Option<str> = m.place_name_at(st.landing_place_idx)
+        seqs[si].entries.push(UtilitySequenceEntry {
+            time_since_freeze_s: tsec,
+            grenade_type: st.grenade_type.clone(),
+            landing_place_idx: st.landing_place_idx,
+            landing_place: place_name,
+            landing_area_id: area_id,
+            thrower_steamid: st.thrower_steamid,
+            throw_tick: st.throw_tick,
+        })
+    }
+
+    for seq in mut seqs {
+        // Sort entries by throw tick, then type.
+        let es = seq.entries.clone()
+        let order: Vec<u64> = Vec.with_capacity(es.len())
+        for k in 0..es.len() { order.push(k) }
+        order.sort_by { a, b =>
+            let ea = es[a]
+            let eb = es[b]
+            if ea.throw_tick < eb.throw_tick { Ordering.Less }
+            else if ea.throw_tick > eb.throw_tick { Ordering.Greater }
+            else { ea.grenade_type.cmp(eb.grenade_type) }
+        }
+        let sorted: Vec<UtilitySequenceEntry> = Vec.with_capacity(order.len())
+        let tokens: Vec<str> = Vec.with_capacity(order.len())
+        for k in 0..order.len() {
+            let e = es[order[k]]
+            let cs = (e.time_since_freeze_s * 100.0 + 0.5).to_i64()
+            let place: str = match e.landing_place {
+                .Some(p) => p.clone(),
+                .None => match e.landing_area_id {
+                    .Some(a) => "area:${a}",
+                    .None => "-",
+                },
+            }
+            tokens.push("${cs}|${e.grenade_type}|${place}")
+            sorted.push(UtilitySequenceEntry {
+                time_since_freeze_s: e.time_since_freeze_s,
+                grenade_type: e.grenade_type.clone(),
+                landing_place_idx: e.landing_place_idx,
+                landing_place: e.landing_place.clone(),
+                landing_area_id: e.landing_area_id,
+                thrower_steamid: e.thrower_steamid,
+                throw_tick: e.throw_tick,
+            })
+        }
+        seq.entries = move sorted
+        seq.fingerprint = std.text.join(tokens, ";")
+    }
+
+    seqs.sort_by { a, b =>
+        if a.round_num < b.round_num { Ordering.Less }
+        else if a.round_num > b.round_num { Ordering.Greater }
+        else { a.side.cmp(b.side) }
+    }
+    seqs
+}
+
+// ── SpatialRoleFeatureLedger ──
+
+@derive(Copy)
+priv struct RoleAcc {
+    steamid: u64
+    side_code: u8
+    rounds_observed: u32
+    survival_sum: f32
+    spacing_sum: f32
+    spacing_n: u32
+    offset_sum: f32
+    offset_n: u32
+    site_a_ticks: u32
+    site_b_ticks: u32
+    alive_ticks: u32
+    opening_duel_rounds: u32
+}
+
+@derive(Copy)
+priv struct PosFrame {
+    steamid: u64
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv fn role_acc_at(
+    mut accs: Vec<RoleAcc>,
+    mut acc_index: Map<(u64, u8), u64>,
+    steamid: u64,
+    sd: u8,
+) -> u64 {
+    let key = (steamid, sd)
+    if acc_index.lookup(key) is .Some(ex) { return ex }
+    let idx = accs.len()
+    acc_index.insert(key, idx)
+    accs.push(RoleAcc {
+        steamid,
+        side_code: sd,
+        rounds_observed: 0,
+        survival_sum: 0.0,
+        spacing_sum: 0.0,
+        spacing_n: 0,
+        offset_sum: 0.0,
+        offset_n: 0,
+        site_a_ticks: 0,
+        site_b_ticks: 0,
+        alive_ticks: 0,
+        opening_duel_rounds: 0,
+    })
+    idx
+}
+
+priv fn accumulate_team_geometry(
+    mut accs: Vec<RoleAcc>,
+    mut acc_index: Map<(u64, u8), u64>,
+    frames: [PosFrame],
+    sd: u8,
+) {
+    let n = frames.len()
+    if n < 2 { return }
+    let nf = n.to_f32()
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let cz: f32 = 0.0
+    for i in 0..n {
+        cx += frames[i].x
+        cy += frames[i].y
+        cz += frames[i].z
+    }
+    cx /= nf
+    cy /= nf
+    cz /= nf
+    for i in 0..n {
+        let p = frames[i]
+        let ox = p.x - cx
+        let oy = p.y - cy
+        let oz = p.z - cz
+        let offset = std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+        let nearest: f32 = std.f32.INFINITY
+        for j in 0..n {
+            if i == j { continue }
+            let q = frames[j]
+            let dx = p.x - q.x
+            let dy = p.y - q.y
+            let dz = p.z - q.z
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if d < nearest { nearest = d }
+        }
+        let ai = role_acc_at(mut accs, mut acc_index, p.steamid, sd)
+        accs[ai].offset_sum += offset
+        accs[ai].offset_n += 1
+        if nearest < std.f32.INFINITY {
+            accs[ai].spacing_sum += nearest
+            accs[ai].spacing_n += 1
+        }
+    }
+}
+
+/// Side-specific raw behavioral distributions per player: survival fraction,
+/// teammate spacing, centroid offset, site dwell fractions, opening duel share.
+pub fn build_spatial_role_feature_ledger(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    opts: UtilityLedgerOptions,
+) -> SpatialRoleFeatureLedger {
+    let anchors = site_anchors_from_match(m, nav)
+    let anchors_v = anchors.view_of()
+    let accs: Vec<RoleAcc> = []
+    let acc_index: Map<(u64, u8), u64> = Map.new()
+    let snap_v = m.snapshots.view_of()
+    let rounds_v = m.rounds.view_of()
+
+    // First kill per round (opening duel participants).
+    let first_kill: Map<i32, (i32, Option<u64>, Option<u64>)> = Map.new()
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        let rn = round_num_at(rounds_v, k.tick)
+        let replace = match first_kill.lookup(rn) {
+            .Some(cur) => k.tick < cur.0,
+            .None => true,
+        }
+        if replace {
+            first_kill.insert(rn, (k.tick, k.attacker_steamid, k.victim_steamid))
+        }
+    }
+
+    let ct: Vec<PosFrame> = Vec.with_capacity(8)
+    let t_side: Vec<PosFrame> = Vec.with_capacity(8)
+
+    for ri in 0..rounds_v.len() {
+        let r = rounds_v[ri]
+        if r.is_knife_round { continue }
+        let live_start = r.live_start()
+        let end_tick = r.end_tick
+        if end_tick < live_start { continue }
+        let duration = (end_tick - live_start).to_f32()
+        if duration <= 0.0 { continue }
+
+        // per-player (side, first_seen_tick, last_alive_tick)
+        let round_seen: Map<u64, (u8, i32, i32)> = Map.new()
+        let start_i = lower_bound_snap(snap_v.tick, live_start)
+        let i = start_i
+        while i < snap_v.tick.len() {
+            let tick = snap_v.tick[i]
+            if tick > end_tick { break }
+            let frame_start = i
+            while i < snap_v.tick.len() && snap_v.tick[i] == tick { i += 1 }
+            ct.clear()
+            t_side.clear()
+            for row in frame_start..i {
+                if !snap_v.has_steamid[row] || !snap_v.has_pos[row] || snap_v.health[row] <= 0 { continue }
+                let sd = snap_v.side[row]
+                if sd != 2 && sd != 3 { continue }
+                let sid = snap_v.steamid[row]
+                let pos: [f32; 3] = [snap_v.x[row], snap_v.y[row], snap_v.z[row]]
+                if sd == 3 {
+                    ct.push(PosFrame { steamid: sid, x: pos[0], y: pos[1], z: pos[2] })
+                } else {
+                    t_side.push(PosFrame { steamid: sid, x: pos[0], y: pos[1], z: pos[2] })
+                }
+                match round_seen.lookup(sid) {
+                    .Some((cur_sd, first_t, last_t)) => {
+                        if tick > last_t { round_seen.insert(sid, (cur_sd, first_t, tick)) }
+                    }
+                    .None => { round_seen.insert(sid, (sd, tick, tick)) }
+                }
+                let ai = role_acc_at(mut accs, mut acc_index, sid, sd)
+                accs[ai].alive_ticks += 1
+                match site_index_at(pos, anchors_v, nav, opts.site_radius) {
+                    .Some(si) => {
+                        if anchors_v[si].site == "A" {
+                            accs[ai].site_a_ticks += 1
+                        } else {
+                            accs[ai].site_b_ticks += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            accumulate_team_geometry(mut accs, mut acc_index, ct.view_of(), 3)
+            accumulate_team_geometry(mut accs, mut acc_index, t_side.view_of(), 2)
+        }
+
+        let open = first_kill.lookup(r.round_num)
+        let keys = round_seen.keys_view()
+        for k in 0..keys.len() {
+            let sid = keys[k]
+            let .Some((sd, first_t, last_t)) = round_seen.lookup(sid) else { continue }
+            let ai = role_acc_at(mut accs, mut acc_index, sid, sd)
+            accs[ai].rounds_observed += 1
+            let span = (last_t - live_start + 1).to_f32()
+            let surv = std.f32.clamp(span / duration, 0.0, 1.0)
+            accs[ai].survival_sum += surv
+            match open {
+                .Some((_, att, vic)) => {
+                    let is_att = att == .Some(sid)
+                    let is_vic = vic == .Some(sid)
+                    if is_att || is_vic { accs[ai].opening_duel_rounds += 1 }
+                }
+                .None => {}
+            }
+            let _ = first_t
+        }
+    }
+
+    let features: Vec<SpatialRoleFeatures> = Vec.with_capacity(accs.len())
+    for i in 0..accs.len() {
+        let a = accs[i]
+        let ro = if a.rounds_observed > 0 { a.rounds_observed.to_f32() } else { 1.0 }
+        let alive = if a.alive_ticks > 0 { a.alive_ticks.to_f32() } else { 1.0 }
+        features.push(SpatialRoleFeatures {
+            steamid: a.steamid,
+            side: side_str(a.side_code).clone(),
+            rounds_observed: a.rounds_observed,
+            mean_survival_fraction: a.survival_sum / ro,
+            mean_nearest_teammate_spacing: if a.spacing_n > 0 { a.spacing_sum / a.spacing_n.to_f32() } else { 0.0 },
+            mean_centroid_offset: if a.offset_n > 0 { a.offset_sum / a.offset_n.to_f32() } else { 0.0 },
+            site_dwell_fraction_a: a.site_a_ticks.to_f32() / alive,
+            site_dwell_fraction_b: a.site_b_ticks.to_f32() / alive,
+            opening_duel_share: a.opening_duel_rounds.to_f32() / ro,
+            opening_duel_rounds: a.opening_duel_rounds,
+            samples: a.alive_ticks,
+        })
+    }
+    features.sort_by { a, b =>
+        if a.side < b.side { Ordering.Less }
+        else if a.side > b.side { Ordering.Greater }
+        else { a.steamid.cmp(b.steamid) }
+    }
+    SpatialRoleFeatureLedger { features: move features }
+}
+
+/// Build every utility ledger component for a match + nav mesh.
+pub fn build_utility_ledger(
+    m: bloodhound.datasets.MatchData,
+    nav: bloodhound.nav.Nav,
+    opts: UtilityLedgerOptions,
+) -> UtilityLedger {
+    UtilityLedger {
+        effects: build_utility_effect_ledger(m, opts),
+        pairwise: build_pairwise_matrix(m),
+        denial: build_area_denial_episodes(m, nav, opts),
+        site_timing: build_site_timing_trajectory(m, nav, opts),
+        sequences: build_utility_sequences(m, nav, opts),
+        spatial_roles: build_spatial_role_feature_ledger(m, nav, opts),
+    }
+}

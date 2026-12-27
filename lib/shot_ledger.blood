@@ -1,0 +1,668 @@
+namespace bloodhound.shot_ledger
+
+// Layer-2 shot outcome ledger.
+// Joins every `datasets.Shot` / `datasets.ShotContext` to the `Damage` rows and
+// `Kill` row it produced, groups shots into weapon-cadence bursts, and
+// decomposes each burst shot's aim delta against a baseline recoil pattern for
+// the seven core rifles/SMGs. Raw measurements only: drill-down attribution
+// ambiguity (multi-pellet, same-tick) is reported as explicit flags rather than
+// guessed away.
+
+const PATTERN_SHOTS: u64 = 20
+const PATTERN_WEAPONS: u64 = 7
+
+// Baseline incremental recoil kicks (degrees per shot) for the seven core
+// rifles/SMGs, flattened as weapon_slot * PATTERN_SHOTS + shot_in_burst.
+// Source 2 pitch is positive DOWN, so upward recoil kick is negative pitch.
+// Index 0 is the first shot of a burst (zero incremental delta).
+// These are deterministic baseline tables for residual comparison, not exact
+// per-patch Valve weapon data.
+const PATTERN_PITCH: [f32; 140] = [
+    // 0: ak47
+    0.0, -0.55, -0.75, -0.90, -0.95, -0.95, -0.90, -0.85, -0.80, -0.75, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25,
+    // 1: m4a1
+    0.0, -0.45, -0.60, -0.75, -0.80, -0.80, -0.78, -0.74, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15,
+    // 2: m4a1_silencer
+    0.0, -0.40, -0.55, -0.68, -0.72, -0.72, -0.70, -0.66, -0.62, -0.58, -0.54, -0.50, -0.46, -0.42, -0.38, -0.34, -0.30, -0.26, -0.22, -0.18,
+    // 3: galilar
+    0.0, -0.55, -0.78, -0.95, -1.00, -1.00, -0.95, -0.90, -0.84, -0.78, -0.72, -0.66, -0.60, -0.54, -0.48, -0.42, -0.36, -0.30, -0.24, -0.18,
+    // 4: famas
+    0.0, -0.42, -0.58, -0.70, -0.75, -0.75, -0.72, -0.68, -0.64, -0.60, -0.56, -0.52, -0.48, -0.44, -0.40, -0.36, -0.32, -0.28, -0.24, -0.20,
+    // 5: mp9
+    0.0, -0.30, -0.40, -0.48, -0.52, -0.52, -0.50, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24,
+    // 6: mac10
+    0.0, -0.28, -0.38, -0.45, -0.48, -0.48, -0.46, -0.44, -0.42, -0.40, -0.38, -0.36, -0.34, -0.32, -0.30, -0.28, -0.26, -0.24, -0.22, -0.20,
+]
+
+const PATTERN_YAW: [f32; 140] = [
+    // 0: ak47
+    0.0, 0.00, 0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.60, 0.55, 0.35, 0.05, -0.25, -0.55, -0.75, -0.85, -0.75, -0.50, -0.20, 0.15,
+    // 1: m4a1
+    0.0, 0.00, 0.00, 0.05, 0.10, 0.20, 0.35, 0.45, 0.50, 0.45, 0.25, -0.05, -0.35, -0.60, -0.75, -0.70, -0.55, -0.30, -0.05, 0.20,
+    // 2: m4a1_silencer
+    0.0, 0.00, 0.00, 0.05, 0.08, 0.15, 0.28, 0.38, 0.42, 0.36, 0.20, -0.08, -0.32, -0.52, -0.62, -0.58, -0.45, -0.25, -0.02, 0.18,
+    // 3: galilar
+    0.0, 0.00, 0.08, 0.15, 0.22, 0.35, 0.45, 0.60, 0.65, 0.55, 0.30, 0.00, -0.30, -0.60, -0.80, -0.85, -0.70, -0.45, -0.15, 0.15,
+    // 4: famas
+    0.0, 0.00, 0.00, 0.05, 0.10, 0.20, 0.32, 0.42, 0.46, 0.40, 0.22, -0.05, -0.30, -0.55, -0.68, -0.65, -0.50, -0.28, -0.04, 0.18,
+    // 5: mp9
+    0.0, 0.00, 0.05, 0.10, 0.15, 0.22, 0.30, 0.36, 0.38, 0.30, 0.15, -0.08, -0.28, -0.42, -0.50, -0.45, -0.32, -0.15, 0.02, 0.15,
+    // 6: mac10
+    0.0, 0.00, -0.04, -0.08, 0.10, 0.15, 0.20, 0.25, 0.28, 0.25, 0.10, -0.10, -0.25, -0.35, -0.40, -0.35, -0.22, -0.08, 0.05, 0.14,
+]
+
+/// Options controlling burst cadence and damage/kill join windows.
+@derive(Copy)
+pub struct ShotLedgerOptions {
+    pub burst_gap_ticks: i32
+    pub damage_window_ticks: i32
+    pub kill_window_ticks: i32
+}
+
+pub fn ShotLedgerOptions.default() -> ShotLedgerOptions {
+    ShotLedgerOptions {
+        burst_gap_ticks: 16,
+        damage_window_ticks: 0,
+        kill_window_ticks: 0,
+    }
+}
+
+/// Raw outcome of a single fired shot, joined to its matched damage and kill rows.
+pub struct ShotOutcome {
+    pub shot_idx: u64
+    pub context_idx: Option<u64>
+    pub round_num: i32
+    pub tick: i32
+    pub shooter_steamid: Option<u64>
+    pub weapon: str
+    pub burst_id: u32
+    pub shot_in_burst: u32
+    pub hit: bool
+    pub kill: bool
+    pub headshot: bool
+    pub total_dmg_health: i32
+    pub total_dmg_armor: i32
+    pub hit_count: i32
+    pub ambiguous_multi_pellet: bool
+    pub same_tick_ambiguous: bool
+    pub victim_steamid: Option<u64>
+    pub hitgroup: Option<i32>
+}
+
+/// Per-shot aim delta versus the baseline weapon recoil pattern.
+///
+/// - `expected_recoil_*` is the baseline incremental recoil kick for this shot
+///   index within the burst (negative pitch = camera kicked up).
+/// - `player_comp_*` is the observed aim movement supplied by the player,
+///   i.e. `aim_delta` between the previous shot in the burst and this shot.
+/// - `residual_error_deg` is the angular norm of the uncompensated recoil
+///   `(player_comp + expected_recoil)`; zero when the player countered the
+///   baseline kick exactly. It is reported as 0 when `has_pattern` is false or
+///   no observed aim delta exists.
+pub struct SprayDecomposition {
+    pub shot_idx: u64
+    pub round_num: i32
+    pub tick: i32
+    pub shooter_steamid: Option<u64>
+    pub weapon: str
+    pub burst_id: u32
+    pub shot_in_burst: u32
+    pub has_pattern: bool
+    pub has_observed_delta: bool
+    pub expected_recoil_pitch: f32
+    pub expected_recoil_yaw: f32
+    pub player_comp_pitch: f32
+    pub player_comp_yaw: f32
+    pub residual_error_deg: f32
+}
+
+/// Aggregate of all shots sharing a `burst_id`.
+pub struct BurstSummary {
+    pub burst_id: u32
+    pub shooter_steamid: Option<u64>
+    pub weapon: str
+    pub start_tick: i32
+    pub end_tick: i32
+    pub shots_fired: u32
+    pub shots_hit: u32
+    pub headshots: u32
+    pub kills: u32
+    pub total_dmg: i32
+    pub mean_recoil_residual_deg: f32
+}
+
+/// Complete shot ledger for a match: per-shot outcomes, burst summaries, and
+/// per-shot spray decompositions (all three aligned to `m.shots` order).
+pub struct ShotOutcomeLedger {
+    pub shots: Vec<ShotOutcome>
+    pub bursts: Vec<BurstSummary>
+    pub spray: Vec<SprayDecomposition>
+}
+
+@inline(always)
+priv fn wrap_deg(a: f32) -> f32 {
+    let d = a
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    d
+}
+
+priv fn pattern_slot(weapon: str) -> Option<u64> {
+    match weapon {
+        "ak47" => .Some(0)
+        "m4a1" => .Some(1)
+        "m4a1_silencer" => .Some(2)
+        "galilar" => .Some(3)
+        "famas" => .Some(4)
+        "mp9" => .Some(5)
+        "mac10" => .Some(6)
+        _ => .None
+    }
+}
+
+/// Baseline incremental recoil kick for `weapon` at `shot_in_burst`, or `.None`
+/// when the weapon has no baseline table or the shot exceeds the table.
+pub fn baseline_recoil(weapon: str, shot_in_burst: u32) -> Option<(f32, f32)> {
+    let .Some(slot) = pattern_slot(weapon) else { return .None }
+    let idx = shot_in_burst.to_u64()
+    if idx >= PATTERN_SHOTS { return .None }
+    let off = slot * PATTERN_SHOTS + idx
+    .Some((PATTERN_PITCH[off], PATTERN_YAW[off]))
+}
+
+priv fn is_multipellel_weapon(weapon: str) -> bool {
+    weapon == "nova" || weapon == "xm1014" || weapon == "mag7" || weapon == "sawedoff"
+}
+
+priv fn is_utility_weapon(w: str) -> bool {
+    w.contains("hegrenade")
+        || w.contains("inferno")
+        || w.contains("molotov")
+        || w.contains("incgrenade")
+        || w.contains("incendiary")
+}
+
+priv fn round_num_at(rounds: [bloodhound.datasets.Round], tick: i32) -> i32 {
+    if rounds.is_empty() { return 0 }
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let start = r.live_start()
+        if tick >= start && tick <= r.end_tick { return r.round_num }
+    }
+    let best_i: u64 = 0
+    let best_d: i64 = std.i64.MAX
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let d: i64 = if tick < r.live_start() {
+            r.live_start().to_i64() - tick.to_i64()
+        } else {
+            tick.to_i64() - r.end_tick.to_i64()
+        }
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    rounds[best_i].round_num
+}
+
+priv fn lower_bound_ticks(ticks: [i32], t: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = ticks.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ticks[mid] < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Build a tick-sorted index order for event rows (identity when already sorted).
+priv fn sorted_damage_order(damages: [bloodhound.datasets.Damage]) -> Vec<u64> {
+    let n = damages.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let sorted = true
+    for i in 0..n {
+        order.push(i)
+        if i != 0 && damages[i].tick < damages[i - 1].tick { sorted = false }
+    }
+    if !sorted {
+        order.sort_by { a, b =>
+            let ta = damages[a].tick
+            let tb = damages[b].tick
+            if ta < tb { Ordering.Less }
+            else if ta > tb { Ordering.Greater }
+            else { a.cmp(b) }
+        }
+    }
+    order
+}
+
+priv fn sorted_kill_order(kills: [bloodhound.datasets.Kill]) -> Vec<u64> {
+    let n = kills.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let sorted = true
+    for i in 0..n {
+        order.push(i)
+        if i != 0 && kills[i].tick < kills[i - 1].tick { sorted = false }
+    }
+    if !sorted {
+        order.sort_by { a, b =>
+            let ta = kills[a].tick
+            let tb = kills[b].tick
+            if ta < tb { Ordering.Less }
+            else if ta > tb { Ordering.Greater }
+            else { a.cmp(b) }
+        }
+    }
+    order
+}
+
+priv fn build_shot_context_index(
+    contexts: [bloodhound.datasets.ShotContext],
+) -> Map<(i32, u64), u64> {
+    let idx: Map<(i32, u64), u64> = Map.new()
+    for i in 0..contexts.len() {
+        let c = contexts[i]
+        if c.steamid is .Some(sid) {
+            let key = (c.tick, sid)
+            if idx.lookup(key).is_none() {
+                idx.insert(key, i)
+            }
+        }
+    }
+    idx
+}
+
+@derive(Copy)
+priv struct ShotAimSample {
+    has_aim: bool
+    pitch: f32
+    yaw: f32
+}
+
+priv struct BurstAcc {
+    burst_id: u32
+    shooter_steamid: Option<u64>
+    weapon: str
+    start_tick: i32
+    end_tick: i32
+    shots_fired: u32
+    shots_hit: u32
+    headshots: u32
+    kills: u32
+    total_dmg: i32
+    residual_sum: f32
+    residual_count: u32
+}
+
+/// Build the full shot outcome ledger from `MatchData`.
+///
+/// Joins each `Shot` to a matching `ShotContext` (if `DS_SHOT_CONTEXT` was
+/// captured), to tick-window `Damage` rows from the same shooter, and to a
+/// `Kill` row. Attribution ambiguity is always flagged (`ambiguous_multi_pellet`,
+/// `same_tick_ambiguous`) and damage rows are consumed at most once.
+pub fn build_shot_outcome_ledger(
+    m: bloodhound.datasets.MatchData,
+    opts: ShotLedgerOptions,
+) -> ShotOutcomeLedger {
+    let shots_v = m.shots.view_of()
+    let damages_v = m.damages.view_of()
+    let kills_v = m.kills.view_of()
+    let rounds_v = m.rounds.view_of()
+    let contexts_v = m.shot_contexts.view_of()
+    let n_shots = shots_v.len()
+
+    let ctx_map = build_shot_context_index(contexts_v)
+    let dmg_order = sorted_damage_order(damages_v)
+    let kill_order = sorted_kill_order(kills_v)
+    let dmg_order_v = dmg_order.view_of()
+    let kill_order_v = kill_order.view_of()
+    let dmg_ticks: Vec<i32> = Vec.with_capacity(dmg_order_v.len())
+    for i in 0..dmg_order_v.len() { dmg_ticks.push(damages_v[dmg_order_v[i]].tick) }
+    let kill_ticks: Vec<i32> = Vec.with_capacity(kill_order_v.len())
+    for i in 0..kill_order_v.len() { kill_ticks.push(kills_v[kill_order_v[i]].tick) }
+    let dmg_ticks_v = dmg_ticks.view_of()
+    let kill_ticks_v = kill_ticks.view_of()
+
+    let used_dmg: Vec<bool> = Vec.filled(damages_v.len(), false)
+    let used_kill: Vec<bool> = Vec.filled(kills_v.len(), false)
+
+    // Count shots per (tick, shooter) to detect same-tick shot attribution ambiguity.
+    let same_tick_counts: Map<(i32, u64), u32> = Map.new()
+    for i in 0..n_shots {
+        let s = shots_v[i]
+        if s.steamid is .Some(sid) {
+            let key = (s.tick, sid)
+            let cur = same_tick_counts.lookup(key) ?? 0
+            same_tick_counts.insert(key, cur + 1)
+        }
+    }
+
+    let outcomes: Vec<ShotOutcome> = Vec.with_capacity(n_shots)
+    let burst_state: Map<u64, (i32, str, u32, u32)> = Map.new()
+    let next_burst_id: u32 = 1
+
+    for i in 0..n_shots {
+        let s = shots_v[i]
+        let round_num = round_num_at(rounds_v, s.tick)
+
+        // Burst assignment by same shooter + weapon cadence.
+        let burst_id: u32 = 0
+        let shot_in_burst: u32 = 0
+        if s.steamid is .Some(sid) {
+            match burst_state.lookup(sid) {
+                .Some((prev_tick, prev_wpn, bid, bidx)) => {
+                    if s.tick >= prev_tick
+                        && s.tick - prev_tick <= opts.burst_gap_ticks
+                        && prev_wpn == s.weapon {
+                        burst_id = bid
+                        shot_in_burst = bidx + 1
+                    } else {
+                        burst_id = next_burst_id
+                        next_burst_id += 1
+                        shot_in_burst = 0
+                    }
+                }
+                .None => {
+                    burst_id = next_burst_id
+                    next_burst_id += 1
+                    shot_in_burst = 0
+                }
+            }
+            burst_state.insert(sid, (s.tick, s.weapon.clone(), burst_id, shot_in_burst))
+        } else {
+            burst_id = next_burst_id
+            next_burst_id += 1
+            shot_in_burst = 0
+        }
+
+        let context_idx: Option<u64> = match s.steamid {
+            .Some(sid) => ctx_map.lookup((s.tick, sid)),
+            .None => .None,
+        }
+
+        // Match damage rows at the earliest tick in [tick, tick + window].
+        let total_dmg_health: i32 = 0
+        let total_dmg_armor: i32 = 0
+        let hit_count: i32 = 0
+        let first_victim: Option<u64> = .None
+        let victim_count: u32 = 0
+        let first_hitgroup: Option<i32> = .None
+        let hitgroup_count: u32 = 0
+        let any_head: bool = false
+        let matched_tick: i32 = -1
+        let found_dmg = false
+
+        if s.steamid is .Some(sid) {
+            let win = if opts.damage_window_ticks > 0 { opts.damage_window_ticks } else { 0 }
+            let limit_tick = s.tick + win
+            let start = lower_bound_ticks(dmg_ticks_v, s.tick)
+            let pos = start
+            while pos < dmg_order_v.len() {
+                let mi = dmg_order_v[pos]
+                let d = damages_v[mi]
+                if d.tick > limit_tick { break }
+                if !used_dmg[mi]
+                    && d.attacker_steamid is .Some(aid) && aid == sid
+                    && !is_utility_weapon(d.weapon)
+                    && !(d.victim_steamid is .Some(vid) && vid == sid)
+                {
+                    if !found_dmg {
+                        found_dmg = true
+                        matched_tick = d.tick
+                    }
+                    if d.tick == matched_tick {
+                        used_dmg[mi] = true
+                        hit_count += 1
+                        total_dmg_health += d.dmg_health
+                        total_dmg_armor += d.dmg_armor
+                        match d.victim_steamid {
+                            .Some(vid) => {
+                                if first_victim.is_none() {
+                                    first_victim = .Some(vid)
+                                    victim_count = 1
+                                } else if first_victim != .Some(vid) {
+                                    victim_count += 1
+                                }
+                            }
+                            .None => {}
+                        }
+                        if first_hitgroup.is_none() {
+                            first_hitgroup = .Some(d.hitgroup)
+                            hitgroup_count = 1
+                        } else if first_hitgroup != .Some(d.hitgroup) {
+                            hitgroup_count += 1
+                        }
+                        if d.hitgroup == 1 { any_head = true }
+                    }
+                }
+                pos += 1
+            }
+        }
+
+        // Match an unused kill row for this shot in [tick, tick + kill_window].
+        let kill_matched = false
+        let kill_headshot = false
+        let kill_victim: Option<u64> = .None
+        let kill_hitgroup: Option<i32> = .None
+        if s.steamid is .Some(sid) {
+            let kwin = if opts.kill_window_ticks > 0 { opts.kill_window_ticks } else { 0 }
+            let limit_tick = s.tick + kwin
+            let start = lower_bound_ticks(kill_ticks_v, s.tick)
+            let pos = start
+            while pos < kill_order_v.len() {
+                let ki = kill_order_v[pos]
+                let k = kills_v[ki]
+                if k.tick > limit_tick { break }
+                if !kill_matched && !used_kill[ki] {
+                    let att_ok = k.attacker_steamid is .Some(aid) && aid == sid
+                    let vic_ok = match k.victim_steamid {
+                        .Some(kv) => match first_victim {
+                            .Some(fv) => fv == kv,
+                            .None => true,
+                        }
+                        .None => first_victim.is_none(),
+                    }
+                    if att_ok && vic_ok {
+                        used_kill[ki] = true
+                        kill_matched = true
+                        kill_headshot = k.headshot
+                        kill_victim = k.victim_steamid
+                        kill_hitgroup = .Some(k.hitgroup)
+                    }
+                }
+                pos += 1
+            }
+        }
+
+        let hit = hit_count > 0 || kill_matched
+        let victim_steamid: Option<u64> = if victim_count == 1 {
+            first_victim
+        } else if victim_count > 1 {
+            .None
+        } else {
+            kill_victim
+        }
+        let hitgroup: Option<i32> = if hit_count > 0 {
+            if hitgroup_count == 1 { first_hitgroup } else { .None }
+        } else if kill_matched {
+            kill_hitgroup
+        } else {
+            .None
+        }
+        let same_tick_ambiguous = match s.steamid {
+            .Some(sid) => (same_tick_counts.lookup((s.tick, sid)) ?? 1) > 1 || victim_count > 1,
+            .None => victim_count > 1,
+        }
+        let ambiguous_multi_pellet = is_multipellel_weapon(s.weapon) && hit_count > 1
+
+        outcomes.push(ShotOutcome {
+            shot_idx: i,
+            context_idx,
+            round_num,
+            tick: s.tick,
+            shooter_steamid: s.steamid,
+            weapon: s.weapon.clone(),
+            burst_id,
+            shot_in_burst,
+            hit,
+            kill: kill_matched,
+            headshot: any_head || kill_headshot,
+            total_dmg_health,
+            total_dmg_armor,
+            hit_count,
+            ambiguous_multi_pellet,
+            same_tick_ambiguous,
+            victim_steamid,
+            hitgroup,
+        })
+    }
+
+    // Build aim samples (prefer ShotContext aim over Shot aim) for spray decomposition.
+    let aims: Vec<ShotAimSample> = Vec.with_capacity(n_shots)
+    for i in 0..n_shots {
+        let s = shots_v[i]
+        let o = outcomes[i]
+        let sample = ShotAimSample { has_aim: false, pitch: 0.0, yaw: 0.0 }
+        match o.context_idx {
+            .Some(ci) => {
+                let c = contexts_v[ci]
+                sample = ShotAimSample { has_aim: true, pitch: c.pitch, yaw: c.yaw }
+            }
+            .None => {}
+        }
+        if !sample.has_aim {
+            if s.pitch is .Some(p) && s.yaw is .Some(y) {
+                sample = ShotAimSample { has_aim: true, pitch: p, yaw: y }
+            }
+        }
+        aims.push(sample)
+    }
+
+    let spray: Vec<SprayDecomposition> = Vec.with_capacity(n_shots)
+    let prev_in_burst: Map<u32, u64> = Map.new()
+    for i in 0..n_shots {
+        let s = shots_v[i]
+        let o = outcomes[i]
+        let aim = aims[i]
+
+        let expected_opt = baseline_recoil(s.weapon, o.shot_in_burst)
+        let has_pattern = expected_opt.is_some()
+        let exp_pitch: f32 = match expected_opt { .Some((p, _)) => p, .None => 0.0 }
+        let exp_yaw: f32 = match expected_opt { .Some((_, y)) => y, .None => 0.0 }
+
+        let has_observed = false
+        let obs_pitch: f32 = 0.0
+        let obs_yaw: f32 = 0.0
+        if o.shot_in_burst > 0 {
+            if prev_in_burst.lookup(o.burst_id) is .Some(pi) {
+                let prev_aim = aims[pi]
+                if aim.has_aim && prev_aim.has_aim {
+                    obs_pitch = aim.pitch - prev_aim.pitch
+                    obs_yaw = wrap_deg(aim.yaw - prev_aim.yaw)
+                    has_observed = true
+                }
+            }
+        }
+        prev_in_burst.insert(o.burst_id, i)
+
+        let residual: f32 = if has_pattern && has_observed {
+            let rp = obs_pitch + exp_pitch
+            let ry = wrap_deg(obs_yaw + exp_yaw)
+            std.f32.sqrt(rp * rp + ry * ry)
+        } else {
+            0.0
+        }
+
+        spray.push(SprayDecomposition {
+            shot_idx: i,
+            round_num: o.round_num,
+            tick: s.tick,
+            shooter_steamid: s.steamid,
+            weapon: s.weapon.clone(),
+            burst_id: o.burst_id,
+            shot_in_burst: o.shot_in_burst,
+            has_pattern,
+            has_observed_delta: has_observed,
+            expected_recoil_pitch: exp_pitch,
+            expected_recoil_yaw: exp_yaw,
+            player_comp_pitch: obs_pitch,
+            player_comp_yaw: obs_yaw,
+            residual_error_deg: residual,
+        })
+    }
+
+    // Aggregate burst summaries.
+    let burst_accs: Vec<BurstAcc> = []
+    let burst_index: Map<u32, u64> = Map.new()
+    for i in 0..n_shots {
+        let o = outcomes[i]
+        let sp = spray[i]
+        let bi: u64 = 0
+        if burst_index.lookup(o.burst_id) is .Some(existing) {
+            bi = existing
+            burst_accs[bi].end_tick = o.tick
+            burst_accs[bi].shots_fired += 1
+            if o.hit { burst_accs[bi].shots_hit += 1 }
+            if o.headshot { burst_accs[bi].headshots += 1 }
+            if o.kill { burst_accs[bi].kills += 1 }
+            burst_accs[bi].total_dmg += o.total_dmg_health
+            if sp.has_pattern && sp.has_observed_delta {
+                burst_accs[bi].residual_sum += sp.residual_error_deg
+                burst_accs[bi].residual_count += 1
+            }
+        } else {
+            bi = burst_accs.len()
+            burst_index.insert(o.burst_id, bi)
+            burst_accs.push(BurstAcc {
+                burst_id: o.burst_id,
+                shooter_steamid: o.shooter_steamid,
+                weapon: o.weapon.clone(),
+                start_tick: o.tick,
+                end_tick: o.tick,
+                shots_fired: 1,
+                shots_hit: if o.hit { 1 } else { 0 },
+                headshots: if o.headshot { 1 } else { 0 },
+                kills: if o.kill { 1 } else { 0 },
+                total_dmg: o.total_dmg_health,
+                residual_sum: if sp.has_pattern && sp.has_observed_delta { sp.residual_error_deg } else { 0.0 },
+                residual_count: if sp.has_pattern && sp.has_observed_delta { 1 } else { 0 },
+            })
+        }
+    }
+
+    let bursts: Vec<BurstSummary> = Vec.with_capacity(burst_accs.len())
+    for i in 0..burst_accs.len() {
+        let a = burst_accs[i]
+        bursts.push(BurstSummary {
+            burst_id: a.burst_id,
+            shooter_steamid: a.shooter_steamid,
+            weapon: a.weapon.clone(),
+            start_tick: a.start_tick,
+            end_tick: a.end_tick,
+            shots_fired: a.shots_fired,
+            shots_hit: a.shots_hit,
+            headshots: a.headshots,
+            kills: a.kills,
+            total_dmg: a.total_dmg,
+            mean_recoil_residual_deg: if a.residual_count > 0 {
+                a.residual_sum / a.residual_count.to_f32()
+            } else {
+                0.0
+            },
+        })
+    }
+    bursts.sort_by { a, b =>
+        if a.start_tick < b.start_tick { Ordering.Less }
+        else if a.start_tick > b.start_tick { Ordering.Greater }
+        else if a.burst_id < b.burst_id { Ordering.Less }
+        else if a.burst_id > b.burst_id { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    ShotOutcomeLedger {
+        shots: move outcomes,
+        bursts: move bursts,
+        spray: move spray,
+    }
+}
