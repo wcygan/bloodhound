@@ -298,6 +298,7 @@ priv fn insert_sorted_unique(mut xs: Vec<u64>, v: u64) {
 }
 
 priv struct RoundRoster {
+    result_tick: i32
     obs: Map<u64, u8>
     roster_ct: Vec<u64>
     roster_t: Vec<u64>
@@ -308,12 +309,20 @@ priv struct RoundRoster {
     defuse_triggers: Vec<u64>
 }
 
-priv fn record_side_obs(mut rdata: Vec<RoundRoster>, r: u64, sid_opt: Option<u64>, side_opt: Option<str>) {
+// Players can switch sides after the result. Exit events still identify
+// otherwise unseen players, but cannot change a side observed during play.
+@inline(always)
+priv fn observe_side(mut rd: RoundRoster, sid: u64, sc: u8, tick: i32) {
+    if rd.obs.lookup(sid) is .Some(prev) {
+        if prev == sc || tick > rd.result_tick { return }
+    }
+    rd.obs.insert(sid, sc)
+}
+
+priv fn record_side_obs(mut rdata: Vec<RoundRoster>, r: u64, tick: i32, sid_opt: Option<u64>, side_opt: Option<str>) {
     if sid_opt is .Some(sid) {
         let sc = side_code_opt(side_opt)
-        if sc == 2 || sc == 3 {
-            rdata[r].obs.insert(sid, sc)
-        }
+        if sc == 2 || sc == 3 { observe_side(mut rdata[r], sid, sc, tick) }
     }
 }
 
@@ -340,13 +349,14 @@ priv fn default_live_state() -> PlayerLiveState {
 
 // Event kind codes for chronological per-round timeline replay.
 // Ordering priority on identical ticks:
-//   0: FreezeEnd -> 1: Plant -> 2: DefuseStart -> 3: DefuseAbort -> 4: Kill -> 5: RoundEnd
+//   FreezeEnd -> Plant -> DefuseStart -> DefuseAbort -> Return -> Kill -> RoundEnd
 const EV_FREEZE_END: u8 = 0
 const EV_PLANT: u8 = 1
 const EV_DEFUSE_START: u8 = 2
 const EV_DEFUSE_ABORT: u8 = 3
-const EV_KILL: u8 = 4
-const EV_ROUND_END: u8 = 5
+const EV_RETURN: u8 = 4
+const EV_KILL: u8 = 5
+const EV_ROUND_END: u8 = 6
 
 @derive(Copy)
 priv struct TimelineEvent {
@@ -354,6 +364,35 @@ priv struct TimelineEvent {
     kind: u8
     seq: u64
     payload_idx: u64
+}
+
+// A freeze-time elimination is real until a live snapshot confirms a
+// respawn. Never infer a return from a later kill or from the next round.
+priv fn freeze_return_sample(
+    kills: [bloodhound.datasets.Kill], round_kills: [u64], pos: u64,
+    snaps: bloodhound.datasets.PlayerTickSoAView, freeze_end: i32, round_end: i32,
+) -> Option<u64> {
+    let k = kills[round_kills[pos]]
+    let .Some(victim) = k.victim_steamid else { return .None }
+    let side = side_code_opt(k.victim_side)
+    let limit = round_end
+    for j in (pos + 1)..round_kills.len() {
+        let next = kills[round_kills[j]]
+        if next.victim_steamid != .Some(victim) { continue }
+        // Only the last freeze death can be followed by a live return.
+        if next.tick < freeze_end { return .None }
+        if next.tick < limit { limit = next.tick }
+        break
+    }
+    let i = lower_bound_i32(snaps.tick, freeze_end)
+    while i < snaps.tick.len() && snaps.tick[i] <= limit {
+        if snaps.has_steamid[i] && snaps.steamid[i] == victim && snaps.health[i] > 0 {
+            let sc = snaps.side[i]
+            if (sc == 2 || sc == 3) && (side == 0 || side == sc) { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
 }
 
 @derive(Copy)
@@ -523,8 +562,9 @@ priv fn build_rosters(
 ) -> Vec<RoundRoster> {
     let nr = m.rounds.len()
     let rdata: Vec<RoundRoster> = Vec.with_capacity(nr)
-    for _ in 0..nr {
+    for r in 0..nr {
         rdata.push(RoundRoster {
+            result_tick: m.rounds[r].end_tick,
             obs: Map.new(),
             roster_ct: [],
             roster_t: [],
@@ -548,8 +588,7 @@ priv fn build_rosters(
             if snap_v.has_steamid[i] {
                 let sc = snap_v.side[i]
                 if sc == 2 || sc == 3 {
-                    let sid = snap_v.steamid[i]
-                    rdata[r].obs.insert(sid, sc)
+                    observe_side(mut rdata[r], snap_v.steamid[i], sc, snap_v.tick[i])
                 }
             }
             i += 1
@@ -575,9 +614,9 @@ priv fn build_rosters(
         let ki = k_order[oi]
         let k = m.kills[ki]
         if round_index_for_tick(k.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, k.attacker_steamid, k.attacker_side)
-            record_side_obs(mut rdata, r, k.victim_steamid, k.victim_side)
-            record_side_obs(mut rdata, r, k.assister_steamid, k.assister_side)
+            record_side_obs(mut rdata, r, k.tick, k.attacker_steamid, k.attacker_side)
+            record_side_obs(mut rdata, r, k.tick, k.victim_steamid, k.victim_side)
+            record_side_obs(mut rdata, r, k.tick, k.assister_steamid, k.assister_side)
             rdata[r].kills.push(ki)
         }
     }
@@ -599,8 +638,8 @@ priv fn build_rosters(
         let di = d_order[oi]
         let d = m.damages[di]
         if round_index_for_tick(d.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, d.attacker_steamid, d.attacker_side)
-            record_side_obs(mut rdata, r, d.victim_steamid, d.victim_side)
+            record_side_obs(mut rdata, r, d.tick, d.attacker_steamid, d.attacker_side)
+            record_side_obs(mut rdata, r, d.tick, d.victim_steamid, d.victim_side)
             rdata[r].damages.push(di)
         }
     }
@@ -608,14 +647,14 @@ priv fn build_rosters(
     for bi in 0..m.blinds.len() {
         let b = m.blinds[bi]
         if round_index_for_tick(b.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, b.attacker_steamid, b.attacker_side)
-            record_side_obs(mut rdata, r, b.victim_steamid, b.victim_side)
+            record_side_obs(mut rdata, r, b.tick, b.attacker_steamid, b.attacker_side)
+            record_side_obs(mut rdata, r, b.tick, b.victim_steamid, b.victim_side)
         }
     }
     for si in 0..m.shots.len() {
         let s = m.shots[si]
         if round_index_for_tick(s.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, s.steamid, s.side)
+            record_side_obs(mut rdata, r, s.tick, s.steamid, s.side)
         }
     }
     for bi in 0..m.bomb.len() {
@@ -633,13 +672,13 @@ priv fn build_rosters(
     for ii in 0..m.item_events.len() {
         let ie = m.item_events[ii]
         if round_index_for_tick(ie.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, ie.steamid, ie.side)
+            record_side_obs(mut rdata, r, ie.tick, ie.steamid, ie.side)
         }
     }
     for ti in 0..m.round_triggers.len() {
         let tr = m.round_triggers[ti]
         if round_index_for_tick(tr.tick, starts, official_ends) is .Some(r) {
-            record_side_obs(mut rdata, r, tr.steamid, tr.side)
+            record_side_obs(mut rdata, r, tr.tick, tr.steamid, tr.side)
             let cue = if tr.cue_kind.is_empty() { tr.kind } else { tr.cue_kind }
             if is_defuse_begin_cue(cue) || is_defuse_abort_cue(cue) {
                 rdata[r].defuse_triggers.push(ti)
@@ -902,6 +941,15 @@ pub fn build_round_state_timeline_with(
             if k.tick >= r_start && k.tick <= r_off_end {
                 events.push(TimelineEvent { tick: k.tick, kind: EV_KILL, seq, payload_idx: ki })
                 seq += 1
+                if has_freeze && k.tick < r_freeze_end {
+                    let sample = freeze_return_sample(
+                        m.kills.view_of(), rdata[r].kills.view_of(), ki_pos, snap_v, r_freeze_end, r_end,
+                    )
+                    if sample is .Some(si) {
+                        events.push(TimelineEvent { tick: snap_v.tick[si], kind: EV_RETURN, seq, payload_idx: si })
+                        seq += 1
+                    }
+                }
             }
         }
 
@@ -1009,6 +1057,18 @@ pub fn build_round_state_timeline_with(
                     }
                 }
                 4 => {
+                    // EV_RETURN. Publish one interval for the whole sample,
+                    // including all teammates restored on this tick.
+                    let si = ev.payload_idx
+                    let sid = snap_v.steamid[si]
+                    if snap_v.side[si] == 3 {
+                        if !vec_contains_u64(alive_t.view_of(), sid) { insert_sorted_unique(mut alive_ct, sid) }
+                    } else if !vec_contains_u64(alive_ct.view_of(), sid) {
+                        insert_sorted_unique(mut alive_t, sid)
+                    }
+                    changed = ei + 1 == events.len() || events[ei + 1].kind != EV_RETURN || events[ei + 1].tick != ev.tick
+                }
+                5 => {
                     // EV_KILL
                     let ki = ev.payload_idx
                     let k = m.kills[ki]
@@ -1033,7 +1093,7 @@ pub fn build_round_state_timeline_with(
                         }
 
                         // Update active clutches (kills_during, clutcher death, or new 1vX start)
-                        if !round.is_knife_round && ev.tick <= r_end {
+                        if !round.is_knife_round && cur_phase != RoundPhase.Freeze && ev.tick <= r_end {
                             if k.attacker_steamid is .Some(att) && att != vic {
                                 let asc = side_code_opt(k.attacker_side)
                                 if asc != vside {
@@ -1093,7 +1153,7 @@ pub fn build_round_state_timeline_with(
                         }
                     }
                 }
-                5 => {
+                6 => {
                     // EV_ROUND_END
                     if cur_phase != RoundPhase.Ended {
                         cur_phase = RoundPhase.Ended

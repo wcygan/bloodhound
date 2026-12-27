@@ -488,3 +488,127 @@ test "round_state: honors MatchData.c4_timer_seconds and ingests MatchData.defus
     let .Some(iv_ov) = tl_override.state_at(1, 550) else { assert false; return }
     assert iv_ov.bomb_ticks_remaining == .Some(2880)
 }
+
+test "a freeze victim returns to death responses at the first living observation" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 32.0
+    m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+    m.kills.push(make_kill(10, 4, T, 4, T))
+    let death = make_kill(100, 2, CT, 3, T)
+    death.assister_steamid = .Some(1)
+    death.assister_side = .Some(CT)
+    m.kills.push(move death)
+    m.kills.push(make_kill(110, 4, T, 2, CT))
+    push_snap(mut m.snapshots, 96, 4, 2, 100, 80, 3000, 0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some((before, after)) = tl.kill_state_ids(0) else { assert false; return }
+    assert tl.intervals[before].t_alive == 2 && tl.intervals[after].t_alive == 1
+    let .Some(prior) = tl.state_at(1, 95) else { assert false; return }
+    assert prior.t_alive == 1
+    let .Some(restored) = tl.state_at(1, 96) else { assert false; return }
+    assert restored.t_alive == 2 && restored.t_equip_sum == 3000
+    let g = bloodhound.credit_graph.build_credit_graph(m, tl, bloodhound.credit_graph.KillCreditOptions.default())
+    assert g.kills[1].traded_by_kill_idx == .Some(2)
+    let found: i32 = 0
+    for e in g.death_responses.view_of() {
+        if e.death_kill_idx == 1 {
+            assert e.teammate_steamid == 4 && e.got_revenge_kill && e.teammate_hp == 100
+            found += 1
+        }
+    }
+    assert found == 1 && m.kills.len() == 3 && m.kills[0].tick == 10
+}
+
+test "a mass freeze reset restores sorted teams once and leaves live eliminations intact" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+    for i in 0..10 {
+        let id = 10 - i
+        let side = if id <= 5 { CT } else { T }
+        m.kills.push(make_kill(10, id, side, id, side))
+        push_snap(mut m.snapshots, 21, id, if id <= 5 { 3 } else { 2 }, 100, 80, 4000, 0)
+    }
+    m.kills.push(make_kill(100, 1, CT, 6, T))
+    m.kills.push(make_kill(100, 2, CT, 7, T))
+    push_snap(mut m.snapshots, 104, 6, 2, 100, 80, 4000, 0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some(iv) = tl.state_at(1, 21) else { assert false; return }
+    assert iv.ct_alive == 5 && iv.t_alive == 5 && iv.ct_hp_sum == 500 && iv.t_equip_sum == 20000
+    for i in 0..5 { assert iv.ct_alive_ids[i] == i + 1 && iv.t_alive_ids[i] == i + 6 }
+    let .Some((a, b)) = tl.kill_state_ids(10) else { assert false; return }
+    let .Some((c, d)) = tl.kill_state_ids(11) else { assert false; return }
+    assert a == iv.state_id && b == c && tl.intervals[b].t_alive == 4 && tl.intervals[d].t_alive == 3
+    let .Some(later) = tl.state_at(1, 105) else { assert false; return }
+    assert later.t_alive == 3 && tl.clutches.is_empty()
+}
+
+test "freeze deaths need same-round living evidence and a kill at freeze end stays live" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+    m.rounds.push(make_round(2, 441, 460, 800, 840, CT, ""))
+    m.kills.push(make_kill(10, 3, T, 3, T))
+    m.kills.push(make_kill(10, 4, T, 4, T))
+    m.kills.push(make_kill(10, 5, T, 5, T))
+    m.kills.push(make_kill(20, 1, CT, 2, T))
+    m.kills.push(make_kill(30, 1, CT, 5, T))
+    push_snap(mut m.snapshots, 8, 3, 2, 100, 0, 0, 0)
+    push_snap(mut m.snapshots, 32, 2, 2, 100, 0, 0, 0)
+    push_snap(mut m.snapshots, 32, 4, 2, 0, 0, 0, 0)
+    push_snap(mut m.snapshots, 32, 5, 2, 100, 0, 0, 0)
+    push_snap(mut m.snapshots, 480, 3, 2, 100, 0, 0, 0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some((pre, post)) = tl.kill_state_ids(3) else { assert false; return }
+    assert tl.intervals[pre].phase == bloodhound.round_state.RoundPhase.Live
+    assert tl.intervals[pre].t_alive == 1 && tl.intervals[post].t_alive == 0
+    let .Some(late) = tl.state_at(1, 390) else { assert false; return }
+    assert late.t_alive == 0
+}
+
+test "the final freeze death needs a matching identity and side before live play resumes" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+    m.kills.push(make_kill(8, 3, T, 3, T))
+    m.kills.push(make_kill(15, 3, T, 3, T))
+    push_snap(mut m.snapshots, 12, 3, 2, 100, 0, 0, 0)
+    push_snap(mut m.snapshots, 20, 3, 3, 100, 0, 0, 0)
+    push_snap(mut m.snapshots, 21, 3, 2, 100, 0, 0, 0)
+    m.snapshots.has_steamid[2] = false
+    push_snap(mut m.snapshots, 22, 3, 2, 100, 0, 0, 0)
+    m.kills.push(make_kill(22, 1, CT, 3, T))
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some(early) = tl.state_at(1, 21) else { assert false; return }
+    assert early.t_alive == 0
+    let .Some((a, b)) = tl.kill_state_ids(2) else { assert false; return }
+    assert tl.intervals[a].t_alive == 1 && tl.intervals[b].t_alive == 0
+    let .Some(late) = tl.state_at(1, 22) else { assert false; return }
+    assert late.t_alive == 0
+}
+
+test "post-result switches cannot change the live roster or discard exit events" {
+    for include_snapshots in [true, false] {
+        let m = bloodhound.datasets.MatchData.empty()
+        m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+        // Player 2 is CT through the result, then changes sides and dies.
+        m.kills.push(make_kill(70, 2, CT, 5, T))
+        m.kills.push(make_kill(100, 4, T, 1, CT))
+        m.kills.push(make_kill(421, 2, T, 2, T))
+        m.damages.push(make_dmg(421, 2, T, 2, T, 100, 100, 0))
+        if include_snapshots {
+            push_snap(mut m.snapshots, 20, 2, 3, 100, 0, 0, 0)
+            push_snap(mut m.snapshots, 422, 2, 2, 0, 0, 0, 0)
+        }
+        let tl = bloodhound.round_state.build_round_state_timeline(m)
+        let .Some(iv) = tl.state_at(1, 100) else { assert false; return }
+        assert iv.ct_alive == 1 && iv.ct_alive_ids[0] == 2 && iv.t_alive == 1
+        let g = bloodhound.credit_graph.build_credit_graph(m, tl, bloodhound.credit_graph.KillCreditOptions.default())
+        let responses: i32 = 0
+        for e in g.death_responses.view_of() {
+            if e.death_kill_idx == 1 {
+                assert e.teammate_steamid == 2
+                responses += 1
+            }
+        }
+        assert responses == 1 && tl.kill_state_ids(2).is_some()
+        assert m.kills[2].victim_side == .Some(T) && m.damages[0].victim_side == .Some(T)
+    }
+}
