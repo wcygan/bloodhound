@@ -5282,6 +5282,29 @@ pub fn plan_parse_request(
     }
 }
 
+priv fn segment_bytes(seg: SegmentPlan) -> u64 {
+    std.u64.saturating_sub(seg.end_offset, seg.pre_tick_offset)
+}
+
+/// Put the longest ranges first, then balance a sparse final wave across
+/// the available workers. Keep each seg_idx for limits and merge order.
+pub fn schedule_segments(mut scheduled: Vec<SegmentPlan>, width: u64) {
+    scheduled.sort_by { a, b => segment_bytes(b).cmp(segment_bytes(a)) }
+    // The range before the first keyframe is often empty.
+    let n = scheduled.len()
+    while n > 0 && segment_bytes(scheduled[n - 1]) == 0 { n -= 1 }
+    if width < 4 || n / width < 2 { return }
+    let tail = n % width
+    if tail == 0 || tail > width / 4 { return }
+    // Tiny final intervals already fit in the slack of a normal wave.
+    if segment_bytes(scheduled[n - tail]) < segment_bytes(scheduled[n / 2]) / 4 { return }
+    // Early finishers will need an extra job. Give them shorter work
+    // at the start of the last full wave and leave the shortest k jobs
+    // at the end. The extra slot allows one worker to start late.
+    let k = tail + 1
+    std.slice.rotate(mut scheduled.view_of_mut(), n - tail - width, n - 2 * k, n - k)
+}
+
 priv fn parse_datasets(
     data: [u8],
     prep: PreparedDemo,
@@ -5329,16 +5352,11 @@ priv fn parse_datasets(
             ordered[i] = .Some(try decode_segment_worker(data, req.plan[i], prep, compiled, index, mask, sbits_view, req.snap_all, snap_start, snap_end, req.snap_reserve, stop))
         }
     } else {
-        // Schedule longer byte ranges first to reduce the tail.
         let limits = req.limits.view_of()
         let snap_all = req.snap_all
         let snap_reserve = req.snap_reserve
         let scheduled = move req.plan
-        scheduled.sort_by { a, b =>
-            let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
-            let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
-            lb.cmp(la)
-        }
+        schedule_segments(mut scheduled, std.tasks.Tasks.width())
         let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
             let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
             try decode_segment_worker(data, seg, prep, compiled, index, mask, sbits_view, snap_all, snap_start, snap_end, snap_reserve, stop)
@@ -7554,11 +7572,7 @@ priv fn parse_match_profiled_body(
         let snap_all = req.snap_all
         let snap_reserve = req.snap_reserve
         let scheduled = move req.plan
-        scheduled.sort_by { a, b =>
-            let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
-            let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
-            lb.cmp(la)
-        }
+        schedule_segments(mut scheduled, std.tasks.Tasks.width())
         let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
             let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
             try decode_segment_worker_profiled(

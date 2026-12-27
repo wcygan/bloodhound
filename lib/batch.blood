@@ -867,11 +867,7 @@ pub fn parse_match_cached(
                 }
             } else {
                 let scheduled = move req.plan
-                scheduled.sort_by { a, b =>
-                    let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
-                    let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
-                    lb.cmp(la)
-                }
+                bloodhound.demo.schedule_segments(mut scheduled, std.tasks.Tasks.width())
                 let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
                     let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
                     try bloodhound.demo.decode_segment_worker(
@@ -897,11 +893,7 @@ pub fn parse_match_cached(
                 }
             } else {
                 let scheduled = move req.plan
-                scheduled.sort_by { a, b =>
-                    let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
-                    let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
-                    lb.cmp(la)
-                }
+                bloodhound.demo.schedule_segments(mut scheduled, std.tasks.Tasks.width())
                 let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
                     let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
                     try bloodhound.demo.decode_segment_worker(
