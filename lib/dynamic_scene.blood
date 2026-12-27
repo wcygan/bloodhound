@@ -1004,6 +1004,56 @@ pub fn DynamicObb.from_occluder_event(
     DynamicObb.from_pos_angles_extents(eid, ev.pos, ev.angles, half_extents, solid, kind)
 }
 
+/// A checked conversion never substitutes clear cells for missing data.
+@derive(Copy, Eq, Show)
+pub enum SmokeVoxelError {
+    EmptyPayload
+    MalformedRle
+    UnsupportedLayout { decoded_bytes: u64 }
+    InvalidGeometry
+}
+
+/// Interpret complete 16×16×16 byte-density frames only. RLE pairs are
+/// [count, value] with a nonzero byte count. A valid stream with any other
+/// expanded length (including 3072 bytes) has unknown spatial layout.
+///
+/// Source cell (x,y,z) is at x + 16*y + 256*z. Its minimum corner is
+/// detonation_pos - 16*cell_size + [x,y,z]*(2*cell_size). Each density at
+/// least max(1, threshold) sets the corresponding 2×2×2 cells of the 32³
+/// linear XYZ bitset. An all-zero grid is a supported, clear volume.
+/// This checks the documented shape, not the meaning of other wire layouts.
+pub fn SmokeVoxelVolume.from_voxel_frame_checked(
+    frame: bloodhound.datasets.SmokeVoxelFrame,
+    cell_size: f32,
+    threshold: u32,
+) -> SmokeVoxelVolume fails { SmokeVoxelError } {
+    let pairs = frame.rle_voxels.view_of()
+    if pairs.is_empty() { fail SmokeVoxelError.EmptyPayload }
+    if (pairs.len() & 1) != 0 { fail SmokeVoxelError.MalformedRle }
+    let n = 0u64
+    for i in 0..(pairs.len() / 2) {
+        let count = pairs[i * 2]
+        if count == 0 { fail SmokeVoxelError.MalformedRle }
+        n += count.to_u64()
+    }
+    if n != bloodhound.datasets.VOXEL_GRID_SIZE {
+        fail SmokeVoxelError.UnsupportedLayout { decoded_bytes: n }
+    }
+    let half = 16.0 * cell_size
+    if cell_size <= 0.0 || !std.f32.is_finite(half * 2.0) { fail SmokeVoxelError.InvalidGeometry }
+    for i in 0..3 {
+        let p = frame.detonation_pos[i]
+        if !std.f32.is_finite(p - half) || !std.f32.is_finite(p + half) {
+            fail SmokeVoxelError.InvalidGeometry
+        }
+    }
+    SmokeVoxelVolume.from_voxel_frame(frame, cell_size, threshold)
+}
+
+/// Legacy conversion pads short grids with zeros, ignores excess cells
+/// and accepts incomplete RLE. Prefer `from_voxel_frame_checked` when
+/// unknown occupancy must stay distinct from a clear volume.
+///
 /// Lift a Layer-1 RLE 16^3 `SmokeVoxelFrame` into a 32^3 `SmokeVoxelVolume`
 /// centered on `frame.detonation_pos`. Each 16^3 voxel maps to a 2x2x2 block
 /// in the 32^3 grid so the physical extent is `32 * cell_size` centered on detonation.
@@ -1023,25 +1073,25 @@ pub fn SmokeVoxelVolume.from_voxel_frame(
     let vol = SmokeVoxelVolume.empty_with_cell(eid, origin, cs)
     let thr = std.num.max(1u32, threshold)
     vol.density_threshold = thr
-    let grid = bloodhound.datasets.decode_voxel_grid_4096(frame.rle_voxels.view_of())
-    for gz in 0..16u64 {
-        for gy in 0..16u64 {
-            for gx in 0..16u64 {
-                let v = grid[gx + gy * 16u64 + gz * 256u64].to_u32()
-                if v >= thr {
-                    let bx = (gx * 2u64).to_i64()
-                    let by = (gy * 2u64).to_i64()
-                    let bz = (gz * 2u64).to_i64()
-                    for dz in 0..2i64 {
-                        for dy in 0..2i64 {
-                            for dx in 0..2i64 {
-                                set_cell_bit(mut vol, bx + dx, by + dy, bz + dz, true)
-                            }
-                        }
-                    }
-                }
+    // Consume RLE directly. Each source cell contributes two adjacent
+    // X bits in two rows of each of two planes. A 32-cell output row
+    // spans four bytes and each plane spans 128 bytes.
+    let pairs = frame.rle_voxels.view_of()
+    let pos = 0u64
+    for p in 0..(pairs.len() / 2) {
+        if pos >= bloodhound.datasets.VOXEL_GRID_SIZE { break }
+        let end = std.num.min(pos + pairs[2*p].to_u64(), bloodhound.datasets.VOXEL_GRID_SIZE)
+        if pairs[2*p + 1].to_u32() >= thr {
+            for i in pos..end {
+                let base = ((i & 15) >> 2) + ((i >> 4) & 15) * 8 + (i >> 8) * 256
+                let mask = 3u8 << ((i & 3) * 2).to_u8()
+                vol.bits[base] |= mask
+                vol.bits[base + 4] |= mask
+                vol.bits[base + 128] |= mask
+                vol.bits[base + 132] |= mask
             }
         }
+        pos = end
     }
     vol
 }
