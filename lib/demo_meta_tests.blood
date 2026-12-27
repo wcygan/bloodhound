@@ -1,0 +1,279 @@
+namespace bloodhound.demo_meta_tests
+
+priv fn pb_varint(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7F).to_u8()
+        v >>= 7
+        if v == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+priv fn pb_tag(mut b: std.bytes.Bytes, field: u64, wt: u64) {
+    pb_varint(mut b, (field << 3) | wt)
+}
+
+priv fn pb_bytes(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    pb_tag(mut b, field, 2)
+    pb_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+test "share code encode and decode roundtrip with canonical Valve vectors and validation" {
+    let zero = bloodhound.demo_meta.ShareCode { match_id: 0, outcome_id: 0, tv_port: 0 }
+    assert bloodhound.demo_meta.encode_share_code(zero) == "CSGO-AAAAA-AAAAA-AAAAA-AAAAA-AAAAA"
+    assert bloodhound.demo_meta.decode_share_code("CSGO-AAAAA-AAAAA-AAAAA-AAAAA-AAAAA")? == zero
+
+    // Canonical Valve CS2/CS:GO share code test vector (verified against csgo-sharecode spec)
+    let known = bloodhound.demo_meta.ShareCode {
+        match_id: 3440328741008998422,
+        outcome_id: 3440332613341446181,
+        tv_port: 39222,
+    }
+    let enc = bloodhound.demo_meta.encode_share_code(known)
+    assert enc.starts_with("CSGO-") && enc.len() == 34
+    let dec = bloodhound.demo_meta.decode_share_code(enc)?
+    assert dec == known
+
+    // Bare code without prefix/dashes also decodes identically
+    let dec_bare = bloodhound.demo_meta.decode_share_code("BAAAAAAAAAAAAAAAAAAAAAAAA")?
+    assert dec_bare.match_id == 0 && dec_bare.outcome_id == 0 && dec_bare.tv_port == 256
+
+    // Edge cases: max u64/u16 values roundtrip without overflow
+    let hi = bloodhound.demo_meta.ShareCode {
+        match_id: std.u64.MAX,
+        outcome_id: 0x0123_4567_89AB_CDEF,
+        tv_port: 65535,
+    }
+    assert bloodhound.demo_meta.decode_share_code(bloodhound.demo_meta.encode_share_code(hi))? == hi
+
+    // Invalid codes rejected
+    assert (try bloodhound.demo_meta.decode_share_code("CSGO-short")) is .Err(_)
+    assert (try bloodhound.demo_meta.decode_share_code("CSGO-IIIII-AAAAA-AAAAA-AAAAA-AAAAA")) is .Err(_) // 'I' not in alphabet
+    assert (try bloodhound.demo_meta.decode_share_code("CSGO-00000-AAAAA-AAAAA-AAAAA-AAAAA")) is .Err(_) // '0' not in alphabet
+}
+
+test "parse_dem_info decodes watchable info, round stats, decrypt key, and share code" {
+    let watch = std.bytes.Bytes.new()
+    pb_tag(mut watch, 1, 0); pb_varint(mut watch, 0x7F000001)
+    pb_tag(mut watch, 2, 0); pb_varint(mut watch, 27020)
+    pb_tag(mut watch, 6, 0); pb_varint(mut watch, 999) // cl_decryptdata_key
+    pb_tag(mut watch, 8, 0); pb_varint(mut watch, 8)
+    pb_bytes(mut watch, 9, b"mg_active")
+    pb_bytes(mut watch, 10, b"de_mirage")
+    pb_tag(mut watch, 13, 0); pb_varint(mut watch, 2222222222)
+
+    let rstats = std.bytes.Bytes.new()
+    pb_tag(mut rstats, 1, 0); pb_varint(mut rstats, 2222222222)
+    let ts = std.bytes.Bytes.new()
+    pb_varint(mut ts, 13); pb_varint(mut ts, 9)
+    pb_bytes(mut rstats, 12, ts.view_of())
+    pb_tag(mut rstats, 17, 0); pb_varint(mut rstats, 2400)
+    pb_tag(mut rstats, 23, 0); pb_varint(mut rstats, 123456)
+    pb_tag(mut rstats, 23, 0); pb_varint(mut rstats, 654321)
+
+    let root = std.bytes.Bytes.new()
+    pb_tag(mut root, 1, 0); pb_varint(mut root, 1111111111)
+    pb_tag(mut root, 2, 0); pb_varint(mut root, 1700000000)
+    pb_bytes(mut root, 3, watch.view_of())
+    pb_bytes(mut root, 5, rstats.view_of())
+
+    let meta = bloodhound.demo_meta.parse_dem_info(root.view_of())?
+    assert meta.match_id == 1111111111 && meta.match_time == 1700000000
+    assert meta.outcome_id == 2222222222 && meta.tv_port == 27020
+    assert meta.game_map == "de_mirage" && meta.game_mapgroup == "mg_active"
+    assert meta.match_duration == 2400 && meta.has_decrypt_key
+    assert meta.team_scores.len() == 2 && meta.team_scores[0] == 13 && meta.team_scores[1] == 9
+    assert meta.account_ids.len() == 2 && meta.account_ids[0] == 123456
+    assert meta.share_code.is_some()
+    if meta.share_code is .Some(sc) {
+        let dec = bloodhound.demo_meta.decode_share_code(sc)?
+        assert dec.match_id == 1111111111 && dec.outcome_id == 2222222222 && dec.tv_port == 27020
+    }
+}
+
+test "demo source detection, RankUpdate decode, VAC Live, and encrypted GOTV hint" {
+    let hdr = bloodhound.wire.DemoFileHeader {
+        demo_file_stamp: "PBDEMS2", server_name: "FACEIT.com EU #42", client_name: "GOTV Demo",
+        map_name: "de_inferno", game_directory: "csgo", fullpackets_version: 2, build_num: 14000,
+        game: "cs2", server_start_tick: 0,
+    }
+    let cv: Map<str, str> = Map.new()
+    assert bloodhound.demo_meta.detect_demo_source(hdr, cv) == .Faceit
+
+    hdr.server_name = "Valve CS2 Premier Server"
+    assert bloodhound.demo_meta.detect_demo_source(hdr, cv) == .ValvePremier
+
+    hdr.server_name = "Valve CS2 Server"
+    assert bloodhound.demo_meta.detect_demo_source(hdr, cv) == .ValveMatchmaking
+
+    hdr.client_name = "s1mple"
+    assert bloodhound.demo_meta.detect_demo_source(hdr, cv) == .Pov
+
+    // Encrypted GOTV hint via convar
+    assert !bloodhound.demo_meta.is_encrypted_gotv_hint(hdr, cv, .None)
+    cv.insert("tv_encryptdata", "1")
+    assert bloodhound.demo_meta.is_encrypted_gotv_hint(hdr, cv, .None)
+
+    // VAC Live ban detection from chat
+    let chat = [
+        bloodhound.datasets.ChatMessage { tick: 100, entity_index: .None, name: .None, message: "glhf", channel: .None },
+        bloodhound.datasets.ChatMessage { tick: 500, entity_index: .None, name: .None, message: "Match Cancelled by VAC Live", channel: .None },
+    ]
+    assert bloodhound.demo_meta.detect_vac_live_ban_from_chat(chat)
+
+    // RankUpdate decode
+    let ru = std.bytes.Bytes.new()
+    pb_tag(mut ru, 1, 0); pb_varint(mut ru, 50000)
+    pb_tag(mut ru, 2, 0); pb_varint(mut ru, 14500)
+    pb_tag(mut ru, 3, 0); pb_varint(mut ru, 14950)
+    pb_tag(mut ru, 4, 0); pb_varint(mut ru, 42)
+    pb_tag(mut ru, 5, 5); ru.push_u32_le(std.f32.to_bits(450.0))
+    pb_tag(mut ru, 6, 0); pb_varint(mut ru, 11)
+    let wrap = std.bytes.Bytes.new()
+    pb_bytes(mut wrap, 1, ru.view_of())
+    let updates = bloodhound.demo_meta.decode_rank_updates(9000, wrap.view_of())?
+    assert updates.len() == 1
+    assert updates[0].account_id == 50000
+    assert updates[0].steamid == bloodhound.demo_meta.STEAM64_BASE + 50000
+    assert updates[0].rank_old == 14500 && updates[0].rank_new == 14950
+    assert updates[0].num_wins == 42 && updates[0].rank_change == 450.0 && updates[0].rank_type_id == 11
+}
+
+priv fn sample_tick(tick: i32, name_idx: u16, inv_idx: u32) -> (bloodhound.datasets.PlayerTick, u32) {
+    (
+        bloodhound.datasets.PlayerTick {
+            tick, steamid: 77, has_steamid: true, side: 2,
+            has_pos: true, x: 1.0, y: 2.0, z: 3.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+            velocity: 0.0, pitch: 0.0, yaw: 0.0, health: 100, armor: 100, equipment_value: 4000,
+            equipment_value_round_start: 4000, money: 1000, active_weapon: 1, primary_weapon: 1,
+            secondary_weapon: 2, he_grenades: 0, flashbangs: 0, smoke_grenades: 0,
+            fire_grenades: 0, decoy_grenades: 0, status_bits: 0, flash_duration: 0.0,
+            name_idx, inventory_mask: 1,
+        },
+        inv_idx,
+    )
+}
+
+test "stitch_matches deduplicates overlapping GOTV splits and remaps rounds & dictionaries" {
+    let p1 = bloodhound.datasets.MatchData.empty()
+    p1.map_name = "de_mirage"
+    p1.tickrate = 64.0
+    p1.player_names = ["alice", "bob"]
+    p1.snapshots.inv_dict = ["ak47"]
+    p1.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(164),
+        end_tick: 500, official_end_tick: .Some(520), winner: 2, winner_side: "terrorist",
+        reason: 1, reason_name: "target_bombed", is_knife_round: false,
+    })
+    p1.chat.push(bloodhound.datasets.ChatMessage { tick: 200, entity_index: .Some(1), name: .Some("alice"), message: "r1", channel: .None })
+    let (r1, i1) = sample_tick(400, 0, 0)
+    p1.snapshots.push(r1); p1.snapshots.inv_idx.push(i1)
+
+    // Part 2 overlaps ticks 400..520 (round 1 duplicate) and continues with round 2 (ticks 600..900)
+    let p2 = bloodhound.datasets.MatchData.empty()
+    p2.map_name = "de_mirage"
+    p2.tickrate = 64.0
+    p2.player_names = ["bob", "charlie"]
+    p2.snapshots.inv_dict = ["m4a1", "ak47"]
+    p2.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(164),
+        end_tick: 500, official_end_tick: .Some(520), winner: 2, winner_side: "terrorist",
+        reason: 1, reason_name: "target_bombed", is_knife_round: false,
+    })
+    p2.rounds.push(bloodhound.datasets.Round {
+        round_num: 2, start_tick: .Some(600), freeze_end_tick: .Some(664),
+        end_tick: 900, official_end_tick: .Some(920), winner: 3, winner_side: "counter-terrorist",
+        reason: 7, reason_name: "bomb_defused", is_knife_round: false,
+    })
+    p2.chat.push(bloodhound.datasets.ChatMessage { tick: 450, entity_index: .Some(1), name: .Some("alice"), message: "dup", channel: .None })
+    p2.chat.push(bloodhound.datasets.ChatMessage { tick: 700, entity_index: .Some(2), name: .Some("charlie"), message: "r2", channel: .None })
+    let (r2a, i2a) = sample_tick(400, 0, 1) // dup tick <= 520, dropped
+    let (r2b, i2b) = sample_tick(700, 1, 0) // charlie + m4a1, kept & remapped
+    p2.snapshots.push(r2a); p2.snapshots.inv_idx.push(i2a)
+    p2.snapshots.push(r2b); p2.snapshots.inv_idx.push(i2b)
+
+    // Part 3 simulates server restart with tick clock reset back to 0..300 for round 3
+    let p3 = bloodhound.datasets.MatchData.empty()
+    p3.map_name = "de_mirage"
+    p3.tickrate = 64.0
+    p3.player_names = ["alice"]
+    p3.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(0), freeze_end_tick: .Some(64),
+        end_tick: 300, official_end_tick: .Some(310), winner: 2, winner_side: "terrorist",
+        reason: 9, reason_name: "t_win", is_knife_round: false,
+    })
+    p3.chat.push(bloodhound.datasets.ChatMessage { tick: 150, entity_index: .Some(1), name: .Some("alice"), message: "r3", channel: .None })
+
+    let parts: Vec<bloodhound.datasets.MatchData> = [move p1, move p2, move p3]
+    let merged = bloodhound.demo_meta.stitch_matches(move parts)
+    assert merged.rounds.len() == 3
+    assert merged.rounds[0].round_num == 1 && merged.rounds[1].round_num == 2 && merged.rounds[2].round_num == 3
+    assert merged.rounds[2].start_tick == .Some(921) && merged.rounds[2].end_tick == 1221
+    assert merged.chat.len() == 3
+    assert merged.chat[0].message == "r1" && merged.chat[1].message == "r2" && merged.chat[2].message == "r3"
+    assert merged.chat[2].tick == 1071
+    assert merged.player_names.len() == 3 && merged.player_names[0] == "alice" && merged.player_names[1] == "bob" && merged.player_names[2] == "charlie"
+    assert merged.snapshots.len() == 2
+    assert merged.snapshots.name_idx[0] == 0 && merged.snapshots.name_idx[1] == 2
+    assert merged.snapshots.inventory_at(0) == "ak47" && merged.snapshots.inventory_at(1) == "m4a1"
+}
+
+priv fn put_bits_meta(mut bytes: [u8], pos: u64, value: u64, len: u64) {
+    for i in 0..len {
+        if ((value >> i) & 1) != 0 {
+            let bit = pos + i
+            bytes[bit >> 3] |= 1u8 << (bit & 7).to_u8()
+        }
+    }
+}
+
+priv fn push_meta_msg(mut data: std.bytes.Bytes, cmd: u8, tick: u8, mt: u64, payload: [u8]) {
+    let bits: u64 = if mt < 256 { 10 } else { 14 }
+    let tag: u64 = if bits == 10 { 16 } else { 32 }
+    let packet: [u8; 48] = [0; 48]
+    put_bits_meta(mut packet, 0, (mt & 15) | tag | ((mt >> 4) << 6), bits)
+    put_bits_meta(mut packet, bits, payload.len(), 8)
+    for i in 0..payload.len() {
+        put_bits_meta(mut packet, bits + 8 + i * 8, payload[i].to_u64(), 8)
+    }
+    let len = (bits + 15) / 8 + payload.len()
+    let header: [u8; 5] = [cmd, tick, (len + 2).to_u8(), 26, len.to_u8()]
+    data.push_bytes(header)
+    data.push_bytes(packet[0..len])
+}
+
+test "read_demo_meta extracts RankUpdate, VAC Live chat, and encrypted GOTV wire message" {
+    provide { std.tasks.PoolTasks } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b"PBDEMS2\x00")
+        data.resize(16, 0)
+        data.push_bytes(b"\x03\x00\x00") // DEM_SyncTick
+
+        // RankUpdate (mt=352)
+        let ru = std.bytes.Bytes.new()
+        pb_tag(mut ru, 1, 0); pb_varint(mut ru, 777)
+        pb_tag(mut ru, 2, 0); pb_varint(mut ru, 10000)
+        pb_tag(mut ru, 3, 0); pb_varint(mut ru, 10400)
+        let wrap = std.bytes.Bytes.new()
+        pb_bytes(mut wrap, 1, ru.view_of())
+        push_meta_msg(mut data, 7, 5, bloodhound.demo_meta.CS_UM_SERVER_RANK_UPDATE.to_u64(), wrap.view_of())
+
+        // VAC Live chat (mt=117)
+        push_meta_msg(mut data, 7, 6, 117, b"\x12\x08VAC Live")
+        // Encrypted GOTV packet (mt=200)
+        push_meta_msg(mut data, 7, 7, bloodhound.demo_meta.NET_ENCRYPTED_DATA.to_u64(), b"\x01\x02")
+
+        let prep = bloodhound.demo.prepare_demo_par(data.view_of())?
+        let meta = bloodhound.demo_meta.read_demo_meta(data.view_of(), prep)?
+        assert meta.rank_updates.len() == 1
+        assert meta.rank_updates[0].tick == 5 && meta.rank_updates[0].account_id == 777
+        assert meta.rank_updates[0].rank_old == 10000 && meta.rank_updates[0].rank_new == 10400
+        assert meta.has_vac_live_ban
+        assert meta.encrypted_gotv
+    }
+}

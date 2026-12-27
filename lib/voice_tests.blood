@@ -1,0 +1,158 @@
+namespace bloodhound.voice_tests
+
+priv fn pb_varint(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7F).to_u8()
+        v >>= 7
+        if v == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+priv fn pb_tag(mut b: std.bytes.Bytes, field: u64, wt: u64) {
+    pb_varint(mut b, (field << 3) | wt)
+}
+
+priv fn pb_bytes(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    pb_tag(mut b, field, 2)
+    pb_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn pb_f32(mut b: std.bytes.Bytes, field: u64, v: f32) {
+    pb_tag(mut b, field, 5)
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn pb_vec3(mut b: std.bytes.Bytes, field: u64, v: [f32; 3]) {
+    let sub = std.bytes.Bytes.new()
+    pb_f32(mut sub, 1, v[0])
+    pb_f32(mut sub, 2, v[1])
+    pb_f32(mut sub, 3, v[2])
+    pb_bytes(mut b, field, sub.view_of())
+}
+
+test "voice wire decoders parse VoiceInit, VoiceAudio (packed & unpacked), and VoiceData" {
+    // VoiceInit: quality=5, codec="steam", version=3
+    let ib = std.bytes.Bytes.new()
+    pb_tag(mut ib, 1, 0); pb_varint(mut ib, 5)
+    pb_bytes(mut ib, 2, b"steam")
+    pb_tag(mut ib, 3, 0); pb_varint(mut ib, 3)
+    let init = bloodhound.wire.decode_voice_init(ib.view_of())?
+    assert init.quality == 5 && init.codec == "steam" && init.version == 3
+
+    // VoiceAudio: format=OPUS(2), voice_data=[0xAA, 0xBB, 0xCC], seq=12, sec=4, rate=48000,
+    // sample_offset=960, num_packets=2, packed packet_offsets=[1, 3], voice_level=0.75
+    let ab = std.bytes.Bytes.new()
+    pb_tag(mut ab, 1, 0); pb_varint(mut ab, 2)
+    pb_bytes(mut ab, 2, b"\xAA\xBB\xCC")
+    pb_tag(mut ab, 3, 0); pb_varint(mut ab, 12)
+    pb_tag(mut ab, 4, 0); pb_varint(mut ab, 4)
+    pb_tag(mut ab, 5, 0); pb_varint(mut ab, 48000)
+    pb_tag(mut ab, 6, 0); pb_varint(mut ab, 960)
+    pb_tag(mut ab, 7, 0); pb_varint(mut ab, 2)
+    let po = std.bytes.Bytes.new()
+    pb_varint(mut po, 1); pb_varint(mut po, 3)
+    pb_bytes(mut ab, 8, po.view_of())
+    pb_f32(mut ab, 9, 0.75)
+
+    // VoiceData wrapping audio
+    let db = std.bytes.Bytes.new()
+    pb_bytes(mut db, 1, ab.view_of())
+    pb_tag(mut db, 2, 0); pb_varint(mut db, 3)
+    pb_tag(mut db, 3, 0); pb_varint(mut db, 1)
+    pb_tag(mut db, 4, 1); db.push_u64_le(76561198000000123)
+    pb_tag(mut db, 5, 0); pb_varint(mut db, 0x1F)
+    pb_tag(mut db, 6, 0); pb_varint(mut db, 1024)
+    let vd = bloodhound.wire.decode_voice_data(db.view_of())?
+    assert vd.has_audio && vd.client == 3 && vd.proximity
+    assert vd.xuid == 76561198000000123 && vd.audible_mask == 0x1F && vd.tick == 1024
+    assert vd.audio.format == bloodhound.wire.VOICE_FORMAT_OPUS
+    assert vd.audio.sample_rate == 48000 && vd.audio.uncompressed_sample_offset == 960
+    assert vd.audio.voice_data.len() == 3 && vd.audio.voice_data[0] == 0xAA && vd.audio.voice_data[2] == 0xCC
+    assert vd.audio.packet_offsets.len() == 2 && vd.audio.packet_offsets[0] == 1 && vd.audio.packet_offsets[1] == 3
+    assert vd.audio.voice_level == 0.75
+}
+
+test "fire_bullets and bullet_hit wire decoders parse all fields including extra subtick" {
+    let extra = std.bytes.Bytes.new()
+    pb_vec3(mut extra, 1, [-1.5, 0.25, 0.0])
+    pb_f32(mut extra, 3, 0.375)
+    pb_f32(mut extra, 5, 0.625)
+
+    let fb = std.bytes.Bytes.new()
+    pb_vec3(mut fb, 1, [100.0, -200.0, 64.0])
+    pb_vec3(mut fb, 2, [-2.0, 90.0, 0.0])
+    pb_tag(mut fb, 3, 0); pb_varint(mut fb, 7)
+    pb_tag(mut fb, 5, 0); pb_varint(mut fb, 42)
+    pb_tag(mut fb, 6, 5); fb.push_u32_le(4)
+    pb_tag(mut fb, 18, 0); pb_varint(mut fb, 512)
+    pb_bytes(mut fb, 19, extra.view_of())
+
+    let wfb = bloodhound.wire.decode_fire_bullets(fb.view_of())?
+    assert wfb.origin[0] == 100.0 && wfb.origin[1] == -200.0 && wfb.origin[2] == 64.0
+    assert wfb.angles[0] == -2.0 && wfb.angles[1] == 90.0
+    assert wfb.weapon_id == 7 && wfb.seed == 42 && wfb.player == 4 && wfb.tick == 512
+    assert wfb.aim_punch[0] == -1.5 && wfb.aim_punch[1] == 0.25
+    assert wfb.attack_tick_frac == 0.375 && wfb.render_tick_frac == 0.625
+
+    let bh = std.bytes.Bytes.new()
+    pb_tag(mut bh, 1, 0); pb_varint(mut bh, 2)
+    pb_tag(mut bh, 2, 0); pb_varint(mut bh, 7)
+    pb_vec3(mut bh, 3, [10.0, 20.0, 30.0])
+    pb_tag(mut bh, 4, 0); pb_varint(mut bh, 1)
+    pb_tag(mut bh, 5, 0); pb_varint(mut bh, 1)
+    pb_tag(mut bh, 6, 0); pb_varint(mut bh, 1)
+
+    let wbh = bloodhound.wire.decode_bullet_hit(bh.view_of())?
+    assert wbh.attacker == 2 && wbh.victim == 7
+    assert wbh.pos[0] == 10.0 && wbh.pos[1] == 20.0 && wbh.pos[2] == 30.0
+    assert wbh.penetrated == 1 && wbh.thrusmoke && wbh.hitgroup == 1
+}
+
+test "VoiceIndex contiguous blob, append_move rebase, speakers, and filtered merge" {
+    let a = bloodhound.voice.VoiceIndex.empty()
+    assert !a.has_voice && a.is_empty()
+    a.record_init(bloodhound.wire.VoiceInitWire { quality: 5, codec: "steam", version: 3 })
+
+    let p1 = bloodhound.wire.VoiceDataWire {
+        audio: bloodhound.wire.VoiceAudioWire {
+            format: bloodhound.wire.VOICE_FORMAT_STEAM,
+            voice_data: [1u8, 2, 3],
+            sequence_bytes: 3, section_number: 1, sample_rate: 24000,
+            uncompressed_sample_offset: 0, num_packets: 1, packet_offsets: [3u32], voice_level: 0.5,
+        },
+        has_audio: true, client: 0, proximity: false, xuid: 1001, audible_mask: 0, tick: 100, passthrough: 0,
+    }
+    a.push_packet(100, move p1, .Some(1001), .Some("alice"), .Some("terrorist"))
+
+    let b = bloodhound.voice.VoiceIndex.empty()
+    let p2 = bloodhound.wire.VoiceDataWire {
+        audio: bloodhound.wire.VoiceAudioWire {
+            format: bloodhound.wire.VOICE_FORMAT_OPUS,
+            voice_data: [4u8, 5, 6, 7],
+            sequence_bytes: 4, section_number: 2, sample_rate: 48000,
+            uncompressed_sample_offset: 960, num_packets: 2, packet_offsets: [2u32, 4], voice_level: 0.9,
+        },
+        has_audio: true, client: 1, proximity: false, xuid: 2002, audible_mask: 0, tick: 200, passthrough: 0,
+    }
+    b.push_packet(200, move p2, .Some(2002), .Some("bob"), .Some("counter-terrorist"))
+
+    a.append_move(move b)
+    assert a.has_voice && a.len() == 2 && a.blob.len() == 7
+    assert a.payload_of(0).len() == 3 && a.payload_of(0)[0] == 1 && a.payload_of(0)[2] == 3
+    assert a.payload_of(1).len() == 4 && a.payload_of(1)[0] == 4 && a.payload_of(1)[3] == 7
+    assert a.speakers().len() == 2 && a.speakers()[0] == 1001 && a.speakers()[1] == 2002
+    assert a.packets_for_xuid(2002).len() == 1 && a.packets_for_xuid(2002)[0] == 1
+    assert bloodhound.voice.format_name(bloodhound.wire.VOICE_FORMAT_STEAM) == "steam"
+    assert bloodhound.voice.format_name(bloodhound.wire.VOICE_FORMAT_ENGINE) == "engine"
+    assert bloodhound.voice.format_name(bloodhound.wire.VOICE_FORMAT_OPUS) == "opus"
+
+    let c = bloodhound.voice.VoiceIndex.empty()
+    c.append_filtered(a, 150, 0)
+    assert c.len() == 1 && c.packets[0].tick == 200 && c.payload_of(0).len() == 4
+}

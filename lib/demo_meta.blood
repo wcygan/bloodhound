@@ -1,0 +1,1008 @@
+namespace bloodhound.demo_meta
+
+// Multipart GOTV demo stitching, `.dem.info` protobuf metadata parsing,
+// Valve CS2/CS:GO `CSGO-xxxxx-xxxxx-xxxxx-xxxxx-xxxxx` share-code encoding/decoding,
+// demo source classification, `RankUpdate` extraction, VAC Live ban detection,
+// and encrypted-GOTV hints. Zero `unsafe`.
+
+pub const STEAM64_BASE: u64 = 76561197960265728
+pub const CS_UM_SERVER_RANK_UPDATE: u32 = 352
+pub const NET_ENCRYPTED_DATA: u32 = 200
+
+// Valve's official 57-character CS:GO / CS2 share-code alphabet (omits I, g, l, 0, 1).
+const SHARE_ALPHABET: str = "ABCDEFGHJKLMNOPQRSTUVWXYZabcdefhijkmnopqrstuvwxyz23456789"
+
+/// Decoded CS2/CS:GO match share-code components.
+@derive(Copy, Eq)
+pub struct ShareCode {
+    pub match_id: u64
+    pub outcome_id: u64
+    pub tv_port: u16
+}
+
+priv fn share_char_index(b: u8) -> Option<u64> {
+    let alpha: [u8] = SHARE_ALPHABET
+    for i in 0..alpha.len() {
+        if alpha[i] == b { return .Some(i) }
+    }
+    .None
+}
+
+/// Encode `(match_id, outcome_id, tv_port)` into `CSGO-xxxxx-xxxxx-xxxxx-xxxxx-xxxxx`.
+pub fn encode_share_code(sc: ShareCode) -> str {
+    // Layout: le64(match_id) || le64(outcome_id) || le16(tv_port) interpreted as 18-byte big-endian int.
+    let buf: [u8; 18] = [0; 18]
+    for i in 0..8 { buf[i] = ((sc.match_id >> (i * 8)) & 0xFF).to_u8() }
+    for i in 0..8 { buf[8 + i] = ((sc.outcome_id >> (i * 8)) & 0xFF).to_u8() }
+    buf[16] = (sc.tv_port & 0xFF).to_u8()
+    buf[17] = ((sc.tv_port >> 8) & 0xFF).to_u8()
+
+    let alpha: [u8] = SHARE_ALPHABET
+    let digits: [u8; 25] = [0; 25]
+    for d in 0..25 {
+        let rem: u64 = 0
+        for i in 0..18 {
+            let cur = (rem << 8) | buf[i].to_u64()
+            buf[i] = (cur / 57).to_u8()
+            rem = cur % 57
+        }
+        digits[d] = alpha[rem]
+    }
+
+    let out = std.bytes.Bytes.with_capacity(34)
+    out.push_str("CSGO")
+    for g in 0..5 {
+        out.push_byte('-')
+        for j in 0..5 {
+            out.push_byte(digits[g * 5 + j])
+        }
+    }
+    let r = try out.to_str()
+    match move r {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+/// Decode `CSGO-xxxxx-xxxxx-xxxxx-xxxxx-xxxxx` (or bare 25-char code) into `ShareCode`.
+pub fn decode_share_code(code: str) -> ShareCode fails { bloodhound.error.Error } {
+    let trimmed = code.trim()
+    let bs: [u8] = trimmed
+    let start: u64 = if trimmed.starts_with("CSGO-") { 5 } else { 0 }
+    let clean: [u8; 25] = [0; 25]
+    let n: u64 = 0
+    for i in start..bs.len() {
+        let c = bs[i]
+        if c == '-' { continue }
+        if n >= 25 {
+            fail bloodhound.error.parse_err("share code too long")
+        }
+        clean[n] = c
+        n += 1
+    }
+    if n != 25 {
+        fail bloodhound.error.parse_err("share code must contain 25 base-57 characters")
+    }
+
+    // Reconstruct 18-byte big-endian integer from least-significant digit first (reversed order).
+    let buf: [u8; 18] = [0; 18]
+    let d: u64 = 25
+    while d > 0 {
+        d -= 1
+        let .Some(val) = share_char_index(clean[d]) else {
+            fail bloodhound.error.parse_err("invalid character in share code")
+        }
+        let carry: u64 = val
+        let i: u64 = 18
+        while i > 0 {
+            i -= 1
+            let acc = buf[i].to_u64() * 57 + carry
+            buf[i] = (acc & 0xFF).to_u8()
+            carry = acc >> 8
+        }
+        if carry != 0 {
+            fail bloodhound.error.parse_err("share code overflows 144 bits")
+        }
+    }
+
+    let match_id: u64 = 0
+    for i in 0..8 { match_id |= buf[i].to_u64() << (i * 8) }
+    let outcome_id: u64 = 0
+    for i in 0..8 { outcome_id |= buf[8 + i].to_u64() << (i * 8) }
+    let tv_port: u16 = buf[16].to_u16() | (buf[17].to_u16() << 8)
+    ShareCode { match_id, outcome_id, tv_port }
+}
+
+// ── `.dem.info` (`CDataGCCStrike15_v2_MatchInfo`) metadata parser ──
+
+pub struct DemInfoMeta {
+    pub match_id: u64
+    pub match_time: u32
+    pub outcome_id: u64
+    pub tv_port: u16
+    pub server_ip: u32
+    pub server_id: u64
+    pub game_type: u32
+    pub game_map: str
+    pub game_mapgroup: str
+    pub match_duration: i32
+    pub team_scores: Vec<i32>
+    pub account_ids: Vec<u32>
+    pub kills: Vec<i32>
+    pub assists: Vec<i32>
+    pub deaths: Vec<i32>
+    pub scores: Vec<i32>
+    pub mvps: Vec<i32>
+    pub has_decrypt_key: bool
+    pub share_code: Option<str>
+}
+
+pub fn DemInfoMeta.empty() -> DemInfoMeta {
+    DemInfoMeta {
+        match_id: 0,
+        match_time: 0,
+        outcome_id: 0,
+        tv_port: 0,
+        server_ip: 0,
+        server_id: 0,
+        game_type: 0,
+        game_map: "",
+        game_mapgroup: "",
+        match_duration: 0,
+        team_scores: [],
+        account_ids: [],
+        kills: [],
+        assists: [],
+        deaths: [],
+        scores: [],
+        mvps: [],
+        has_decrypt_key: false,
+        share_code: .None,
+    }
+}
+
+priv fn read_packed_i32(sub: [u8], mut out: Vec<i32>) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
+    while !cur.is_empty() {
+        out.push(cur.read_uvarint64()?.to_i32())
+    }
+}
+
+priv fn read_packed_u32(sub: [u8], mut out: Vec<u32>) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
+    while !cur.is_empty() {
+        out.push(cur.read_uvarint64()?.to_u32())
+    }
+}
+
+priv fn decode_watchable_info(sub: [u8], mut meta: DemInfoMeta) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let f = tag >> 3
+        let wt = tag & 7
+        match f {
+            1 if wt == 0 => { meta.server_ip = cur.read_uvarint64()?.to_u32() }
+            2 if wt == 0 => { meta.tv_port = cur.read_uvarint64()?.to_u16() }
+            5 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                cur.skip(n)?
+                if n > 0 { meta.has_decrypt_key = true }
+            }
+            6 | 7 if wt == 0 => {
+                if cur.read_uvarint64()? != 0 { meta.has_decrypt_key = true }
+            }
+            8 if wt == 0 => { meta.game_type = cur.read_uvarint64()?.to_u32() }
+            9 if wt == 2 => {
+                let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
+                meta.game_mapgroup = std.text.from_utf8_lossy(sub[a..b])
+            }
+            10 if wt == 2 => {
+                let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
+                meta.game_map = std.text.from_utf8_lossy(sub[a..b])
+            }
+            11 if wt == 0 => { meta.server_id = cur.read_uvarint64()? }
+            12 if wt == 0 => {
+                let mid = cur.read_uvarint64()?
+                if mid != 0 { meta.match_id = mid }
+            }
+            13 if wt == 0 => {
+                let rid = cur.read_uvarint64()?
+                if rid != 0 { meta.outcome_id = rid }
+            }
+            _ => bloodhound.wire.skip_field(mut cur, wt)?
+        }
+    }
+}
+
+priv fn decode_round_stats_info(sub: [u8], mut meta: DemInfoMeta) fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(sub)
+    let kills: Vec<i32> = []
+    let assists: Vec<i32> = []
+    let deaths: Vec<i32> = []
+    let scores: Vec<i32> = []
+    let team_scores: Vec<i32> = []
+    let mvps: Vec<i32> = []
+    let acct_ids: Vec<u32> = []
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let f = tag >> 3
+        let wt = tag & 7
+        match f {
+            1 if wt == 0 => {
+                let rid = cur.read_uvarint64()?
+                if rid != 0 { meta.outcome_id = rid }
+            }
+            3 if wt == 2 => {
+                let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
+                if meta.game_map.is_empty() { meta.game_map = std.text.from_utf8_lossy(sub[a..b]) }
+            }
+            5 if wt == 0 => { kills.push(cur.read_uvarint64()?.to_i32()) }
+            5 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut kills)? }
+            6 if wt == 0 => { assists.push(cur.read_uvarint64()?.to_i32()) }
+            6 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut assists)? }
+            7 if wt == 0 => { deaths.push(cur.read_uvarint64()?.to_i32()) }
+            7 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut deaths)? }
+            8 if wt == 0 => { scores.push(cur.read_uvarint64()?.to_i32()) }
+            8 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut scores)? }
+            12 if wt == 0 => { team_scores.push(cur.read_uvarint64()?.to_i32()) }
+            12 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut team_scores)? }
+            16 if wt == 0 => { mvps.push(cur.read_uvarint64()?.to_i32()) }
+            16 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_i32(sub[a..b], mut mvps)? }
+            17 if wt == 0 => { meta.match_duration = cur.read_uvarint64()?.to_i32() }
+            23 if wt == 0 => { acct_ids.push(cur.read_uvarint64()?.to_u32()) }
+            23 if wt == 2 => { let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?; read_packed_u32(sub[a..b], mut acct_ids)? }
+            _ => bloodhound.wire.skip_field(mut cur, wt)?
+        }
+    }
+    if !kills.is_empty() { meta.kills = move kills }
+    if !assists.is_empty() { meta.assists = move assists }
+    if !deaths.is_empty() { meta.deaths = move deaths }
+    if !scores.is_empty() { meta.scores = move scores }
+    if !team_scores.is_empty() { meta.team_scores = move team_scores }
+    if !mvps.is_empty() { meta.mvps = move mvps }
+    if !acct_ids.is_empty() { meta.account_ids = move acct_ids }
+}
+
+/// Parse a Valve `.dem.info` protobuf (`CDataGCCStrike15_v2_MatchInfo`) payload.
+pub fn parse_dem_info(data: [u8]) -> DemInfoMeta fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(data)
+    let meta = DemInfoMeta.empty()
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let f = tag >> 3
+        let wt = tag & 7
+        match f {
+            1 if wt == 0 => { meta.match_id = cur.read_uvarint64()? }
+            2 if wt == 0 => { meta.match_time = cur.read_uvarint64()?.to_u32() }
+            3 if wt == 2 => {
+                let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
+                decode_watchable_info(data[a..b], mut meta)?
+            }
+            4 | 5 if wt == 2 => {
+                let n = cur.read_uvarint64()?; let (a, b) = cur.read_span(n)?
+                decode_round_stats_info(data[a..b], mut meta)?
+            }
+            _ => bloodhound.wire.skip_field(mut cur, wt)?
+        }
+    }
+    if meta.match_id != 0 && meta.outcome_id != 0 {
+        meta.share_code = .Some(encode_share_code(ShareCode {
+            match_id: meta.match_id,
+            outcome_id: meta.outcome_id,
+            tv_port: meta.tv_port,
+        }))
+    }
+    meta
+}
+
+// ── Demo source classification, RankUpdate, VAC Live, & encrypted GOTV hints ──
+
+@derive(Copy, Eq)
+pub enum DemoSource {
+    ValvePremier
+    ValveMatchmaking
+    Faceit
+    Esea
+    Esportal
+    Hltv
+    Pov
+    Community
+    Unknown
+}
+
+pub fn DemoSource.name(s: DemoSource) -> str {
+    match s {
+        .ValvePremier => "valve_premier"
+        .ValveMatchmaking => "valve_mm"
+        .Faceit => "faceit"
+        .Esea => "esea"
+        .Esportal => "esportal"
+        .Hltv => "hltv"
+        .Pov => "pov"
+        .Community => "community"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    let res = try out.to_str()
+    match move res {
+        .Ok(r) => move r
+        .Err(_) => ""
+    }
+}
+
+/// Classify demo recording source from `DemoFileHeader` and server convars.
+pub fn detect_demo_source(
+    header: bloodhound.wire.DemoFileHeader,
+    convars: Map<str, str>,
+) -> DemoSource {
+    let client_l = to_ascii_lower(header.client_name)
+    let srv_l = to_ascii_lower(header.server_name)
+    let host_l = match convars.get_view("hostname") {
+        .Some(v) => to_ascii_lower(v.to_owned())
+        .None => ""
+    }
+    let tv_l = match convars.get_view("tv_name") {
+        .Some(v) => to_ascii_lower(v.to_owned())
+        .None => ""
+    }
+
+    let is_gotv = client_l.is_empty()
+        || client_l.contains("gotv")
+        || client_l.contains("sourcetv")
+        || client_l.contains("hltv")
+        || client_l.contains("cstv")
+    if !is_gotv { return .Pov }
+
+    if srv_l.contains("faceit") || host_l.contains("faceit") || tv_l.contains("faceit") {
+        return .Faceit
+    }
+    if srv_l.contains("esea") || host_l.contains("esea") || tv_l.contains("esea") {
+        return .Esea
+    }
+    if srv_l.contains("esportal") || host_l.contains("esportal") {
+        return .Esportal
+    }
+    if srv_l.contains("hltv") || host_l.contains("hltv") || tv_l.contains("hltv") {
+        return .Hltv
+    }
+    if srv_l.contains("valve") || host_l.contains("valve") {
+        if srv_l.contains("premier") || host_l.contains("premier") {
+            return .ValvePremier
+        }
+        if convars.get_view("game_mode") == .Some("1") && convars.get_view("mp_match_end_changelevel") == .Some("0") {
+            if convars.get_view("sv_competitive_official_5v5") == .Some("1") && srv_l.contains("competitive") {
+                return .ValveMatchmaking
+            }
+        }
+        return .ValveMatchmaking
+    }
+    if !srv_l.is_empty() || !host_l.is_empty() {
+        return .Community
+    }
+    .Unknown
+}
+
+/// Decoded `CCSUsrMsg_ServerRankUpdate.RankUpdate` record (`CS_UM_ServerRankUpdate = 352`).
+@derive(Copy, Eq)
+pub struct RankUpdate {
+    pub tick: i32
+    pub account_id: i32
+    pub steamid: u64
+    pub rank_old: i32
+    pub rank_new: i32
+    pub num_wins: i32
+    pub rank_change: f32
+    pub rank_type_id: i32
+}
+
+/// Decode one `CCSUsrMsg_ServerRankUpdate` message payload.
+pub fn decode_rank_updates(tick: i32, body: [u8]) -> Vec<RankUpdate> fails { bloodhound.error.Error } {
+    let cur = bloodhound.bits.ByteCursor.new(body)
+    let out: Vec<RankUpdate> = []
+    while !cur.is_empty() {
+        let tag = cur.read_uvarint64()?
+        let f = tag >> 3
+        let wt = tag & 7
+        if f == 1 && wt == 2 {
+            let n = cur.read_uvarint64()?
+            let (a, b) = cur.read_span(n)?
+            let sub = body[a..b]
+            let scur = bloodhound.bits.ByteCursor.new(sub)
+            let acct: i32 = 0
+            let old_r: i32 = 0
+            let new_r: i32 = 0
+            let wins: i32 = 0
+            let chg: f32 = 0.0
+            let rtype: i32 = 0
+            while !scur.is_empty() {
+                let stag = scur.read_uvarint64()?
+                let sf = stag >> 3
+                let swt = stag & 7
+                match sf {
+                    1 if swt == 0 => { acct = scur.read_uvarint64()?.to_i32() }
+                    2 if swt == 0 => { old_r = scur.read_uvarint64()?.to_i32() }
+                    3 if swt == 0 => { new_r = scur.read_uvarint64()?.to_i32() }
+                    4 if swt == 0 => { wins = scur.read_uvarint64()?.to_i32() }
+                    5 if swt == 5 => { chg = scur.read_f32_le()? }
+                    6 if swt == 0 => { rtype = scur.read_uvarint64()?.to_i32() }
+                    _ => bloodhound.wire.skip_field(mut scur, swt)?
+                }
+            }
+            let sid: u64 = if acct > 0 { STEAM64_BASE + acct.to_u64() } else { 0 }
+            out.push(RankUpdate {
+                tick,
+                account_id: acct,
+                steamid: sid,
+                rank_old: old_r,
+                rank_new: new_r,
+                num_wins: wins,
+                rank_change: chg,
+                rank_type_id: rtype,
+            })
+        } else {
+            bloodhound.wire.skip_field(mut cur, wt)?
+        }
+    }
+    out
+}
+
+priv fn is_vac_live_text(s: str) -> bool {
+    let l = to_ascii_lower(s)
+    l.contains("vac live")
+        || l.contains("vac_live")
+        || l.contains("matchcancelled_vac")
+        || l.contains("has been permanently banned")
+        || l.contains("irregular gameplay")
+}
+
+/// Detect whether chat messages indicate a VAC Live match cancellation or ban.
+pub fn detect_vac_live_ban_from_chat(chat: [bloodhound.datasets.ChatMessage]) -> bool {
+    for i in 0..chat.len() {
+        if is_vac_live_text(chat[i].message) { return true }
+        if chat[i].channel is .Some(ch) && is_vac_live_text(ch) { return true }
+    }
+    false
+}
+
+/// Detect whether header, convars, or `.dem.info` indicate encrypted GOTV packets.
+pub fn is_encrypted_gotv_hint(
+    header: bloodhound.wire.DemoFileHeader,
+    convars: Map<str, str>,
+    dem_info: Option<DemInfoMeta>,
+) -> bool {
+    if dem_info is .Some(di) && di.has_decrypt_key { return true }
+    if convars.get_view("tv_encryptdata") == .Some("1") { return true }
+    if convars.get_view("tv_encryptdata_key") is .Some(k) && !k.is_empty() && k != "0" { return true }
+    if convars.get_view("cl_decryptdata_key") is .Some(k) && !k.is_empty() && k != "0" { return true }
+    let srv_l = to_ascii_lower(header.server_name)
+    if srv_l.contains("encrypted") { return true }
+    false
+}
+
+/// Aggregated demo metadata from one fast scan pass.
+pub struct DemoMetadata {
+    pub source: DemoSource
+    pub server_name: str
+    pub client_name: str
+    pub map_name: str
+    pub build_num: i32
+    pub tickrate: f32
+    pub rank_updates: Vec<RankUpdate>
+    pub has_vac_live_ban: bool
+    pub encrypted_gotv: bool
+    pub convars: Map<str, str>
+}
+
+priv fn read_pkt_msg_meta(mut br: bloodhound.bits.BitCursor) -> Option<(u32, u64)> fails { bloodhound.error.Error } {
+    if br.bits_remaining() <= 8 { return .None }
+    let mt = br.read_ubitvar()?
+    let sz = br.read_uvarint32()?.to_u64()
+    .Some((mt, sz))
+}
+
+priv fn borrow_meta_payload(
+    mut br: bloodhound.bits.BitCursor,
+    sz: u64,
+    mut scratch: std.bytes.Bytes,
+) -> [u8] fails { bloodhound.error.Error } {
+    if sz == 0 { return br.data[0..0] }
+    if br.try_borrow_bytes(sz)? is .Some(p) { return p }
+    br.read_bytes_into_buf(sz, mut scratch)?
+    scratch.view_of()[0..sz]
+}
+
+/// Fast metadata extraction: source detection, convars, `RankUpdate`s, VAC Live ban, and encrypted GOTV hint.
+pub fn read_demo_meta(
+    data: [u8],
+    prep: bloodhound.demo.PreparedDemo,
+) -> DemoMetadata needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let convars = bloodhound.demo.read_convars_par(data, prep)?
+    let chat = bloodhound.demo.read_chat(data, prep, std.tasks.Tasks.width())?
+    let has_vac = detect_vac_live_ban_from_chat(chat.view_of())
+    let enc_gotv = is_encrypted_gotv_hint(prep.header, convars, .None)
+    let rank_updates: Vec<RankUpdate> = []
+
+    // Scan packet messages for CS_UM_ServerRankUpdate (352) & NET_ENCRYPTED_DATA (200).
+    let cur = bloodhound.bits.ByteCursor.new(data[bloodhound.demo.HEADER_SIZE..prep.stop_offset])
+    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
+    while !cur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP { break }
+        if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
+            cur.skip(hdr.body_size.to_u64())?
+            continue
+        }
+        let (a, b) = cur.read_span(hdr.body_size.to_u64())?
+        let raw = data[bloodhound.demo.HEADER_SIZE + a..bloodhound.demo.HEADER_SIZE + b]
+        let body: [u8] = if hdr.compressed {
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            cmd_scratch.view_of()[0..ulen]
+        } else { raw }
+        let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
+            bloodhound.wire.decode_full_packet(body)?.packet_data
+        } else {
+            bloodhound.wire.decode_packet_data(body)?
+        }
+        let br = bloodhound.bits.BitCursor.new(pdata)
+        while read_pkt_msg_meta(mut br)? is .Some((mt, sz)) {
+            let want = mt == CS_UM_SERVER_RANK_UPDATE
+                || mt == NET_ENCRYPTED_DATA
+                || mt == bloodhound.wire.SVC_USER_MESSAGE
+            if !want {
+                if sz > 0 { br.skip_bits(sz << 3)? }
+                continue
+            }
+            let payload = borrow_meta_payload(mut br, sz, mut pkt_scratch)?
+            if mt == NET_ENCRYPTED_DATA {
+                enc_gotv = true
+            } else if mt == CS_UM_SERVER_RANK_UPDATE {
+                if (try decode_rank_updates(hdr.tick, payload)) is .Ok(rus) {
+                    for ru in rus { rank_updates.push(ru) }
+                }
+            } else if mt == bloodhound.wire.SVC_USER_MESSAGE {
+                if (try bloodhound.wire.decode_user_message_slice(payload)) is .Ok(um) {
+                    if um.msg_type.to_u32() == CS_UM_SERVER_RANK_UPDATE {
+                        if (try decode_rank_updates(hdr.tick, um.msg_data)) is .Ok(rus) {
+                            for ru in rus { rank_updates.push(ru) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let source = detect_demo_source(prep.header, convars)
+    DemoMetadata {
+        source,
+        server_name: prep.header.server_name.clone(),
+        client_name: prep.header.client_name.clone(),
+        map_name: prep.header.map_name.clone(),
+        build_num: prep.header.build_num,
+        tickrate: prep.tickrate,
+        rank_updates: move rank_updates,
+        has_vac_live_ban: has_vac,
+        encrypted_gotv: enc_gotv,
+        convars: move convars,
+    }
+}
+
+// ── Multipart GOTV demo stitching (`stitch_matches`) ──
+
+priv fn intern_str_u16(s: str, mut ids: Map<str, u16>, mut dict: Vec<str>) -> u16 {
+    if ids.lookup(s) is .Some(id) { return id }
+    let id = dict.len().to_u16()
+    ids.insert(s.clone(), id)
+    dict.push(s.clone())
+    id
+}
+
+priv fn intern_str_u32(s: str, mut ids: Map<str, u32>, mut dict: Vec<str>) -> u32 {
+    if ids.lookup(s) is .Some(id) { return id }
+    let id = dict.len().to_u32()
+    ids.insert(s.clone(), id)
+    dict.push(s.clone())
+    id
+}
+
+priv fn match_tick_bounds(m: bloodhound.datasets.MatchData) -> (bool, i32, i32) {
+    let any = false
+    let lo = std.i32.MAX
+    let hi = std.i32.MIN
+    for r in m.rounds {
+        let s = r.live_start()
+        let e = r.official_end_tick ?? r.end_tick
+        if s < lo { lo = s }; if e > hi { hi = e }; any = true
+    }
+    for k in m.kills { if k.tick < lo { lo = k.tick }; if k.tick > hi { hi = k.tick }; any = true }
+    for d in m.damages { if d.tick < lo { lo = d.tick }; if d.tick > hi { hi = d.tick }; any = true }
+    for b in m.bomb { if b.tick < lo { lo = b.tick }; if b.tick > hi { hi = b.tick }; any = true }
+    for bl in m.blinds { if bl.tick < lo { lo = bl.tick }; if bl.tick > hi { hi = bl.tick }; any = true }
+    for sh in m.shots { if sh.tick < lo { lo = sh.tick }; if sh.tick > hi { hi = sh.tick }; any = true }
+    for g in m.grenades { if g.tick < lo { lo = g.tick }; if g.tick > hi { hi = g.tick }; any = true }
+    for f in m.fires { if f.start_tick < lo { lo = f.start_tick }; if f.end_tick > hi { hi = f.end_tick }; any = true }
+    for sm in m.smokes { if sm.start_tick < lo { lo = sm.start_tick }; if sm.end_tick > hi { hi = sm.end_tick }; any = true }
+    for it in m.item_events { if it.tick < lo { lo = it.tick }; if it.tick > hi { hi = it.tick }; any = true }
+    for c in m.chat { if c.tick < lo { lo = c.tick }; if c.tick > hi { hi = c.tick }; any = true }
+    if !m.snapshots.tick.is_empty() {
+        let s0 = m.snapshots.tick[0]
+        let s1 = m.snapshots.tick[m.snapshots.tick.len() - 1]
+        if s0 < lo { lo = s0 }; if s1 > hi { hi = s1 }; any = true
+    }
+    for sc in m.shot_contexts { if sc.tick < lo { lo = sc.tick }; if sc.tick > hi { hi = sc.tick }; any = true }
+    for gt in m.grenade_throws { if gt.throw_tick < lo { lo = gt.throw_tick }; if gt.throw_tick > hi { hi = gt.throw_tick }; any = true }
+    for rt in m.round_triggers { if rt.tick < lo { lo = rt.tick }; if rt.tick > hi { hi = rt.tick }; any = true }
+    for fb in m.fire_bullets { if fb.tick < lo { lo = fb.tick }; if fb.tick > hi { hi = fb.tick }; any = true }
+    for bh in m.bullet_hits { if bh.tick < lo { lo = bh.tick }; if bh.tick > hi { hi = bh.tick }; any = true }
+    for pp in m.player_pings { if pp.tick < lo { lo = pp.tick }; if pp.tick > hi { hi = pp.tick }; any = true }
+    for pr in m.player_radio { if pr.tick < lo { lo = pr.tick }; if pr.tick > hi { hi = pr.tick }; any = true }
+    for vp in m.voice.packets { if vp.tick < lo { lo = vp.tick }; if vp.tick > hi { hi = vp.tick }; any = true }
+    for oc in m.dynamic_occluders { if oc.tick < lo { lo = oc.tick }; if oc.tick > hi { hi = oc.tick }; any = true }
+    for sv in m.smoke_voxels { if sv.tick < lo { lo = sv.tick }; if sv.tick > hi { hi = sv.tick }; any = true }
+    for gp in m.grenade_physics { if gp.tick < lo { lo = gp.tick }; if gp.tick > hi { hi = gp.tick }; any = true }
+    for idf in m.inferno_detail { if idf.tick < lo { lo = idf.tick }; if idf.tick > hi { hi = idf.tick }; any = true }
+    (any, lo, hi)
+}
+
+priv fn append_filtered_snapshots(
+    mut dst: bloodhound.datasets.PlayerTickSoA,
+    src: bloodhound.datasets.PlayerTickSoA,
+    name_remap: [u16],
+    inv_remap: [u32],
+    cutoff_tick: i32,
+    tick_offset: i32,
+) {
+    let n = src.len()
+    let has_inv = !src.inv_idx.is_empty() && src.inv_idx.len() == n
+    for i in 0..n {
+        let adj_t = src.tick[i] + tick_offset
+        if adj_t <= cutoff_tick { continue }
+        let ni = src.name_idx[i]
+        let new_ni: u16 = if ni != 0xFFFF && ni.to_u64() < name_remap.len() { name_remap[ni.to_u64()] } else { ni }
+        dst.push(bloodhound.datasets.PlayerTick {
+            tick: adj_t,
+            steamid: src.steamid[i],
+            has_steamid: src.has_steamid[i],
+            side: src.side[i],
+            has_pos: src.has_pos[i],
+            x: src.x[i], y: src.y[i], z: src.z[i],
+            has_vel: src.has_vel[i],
+            vx: src.vx[i], vy: src.vy[i], vz: src.vz[i],
+            velocity: src.velocity[i],
+            pitch: src.pitch[i], yaw: src.yaw[i],
+            health: src.health[i], armor: src.armor[i],
+            equipment_value: src.equipment_value[i],
+            equipment_value_round_start: src.equipment_value_round_start[i],
+            money: src.money[i],
+            active_weapon: src.active_weapon[i],
+            primary_weapon: src.primary_weapon[i],
+            secondary_weapon: src.secondary_weapon[i],
+            he_grenades: src.he_grenades[i],
+            flashbangs: src.flashbangs[i],
+            smoke_grenades: src.smoke_grenades[i],
+            fire_grenades: src.fire_grenades[i],
+            decoy_grenades: src.decoy_grenades[i],
+            status_bits: src.status_bits[i],
+            flash_duration: src.flash_duration[i],
+            name_idx: new_ni,
+            inventory_mask: src.inventory_mask[i],
+        })
+        if has_inv {
+            let ii = src.inv_idx[i]
+            let new_ii: u32 = if ii.to_u64() < inv_remap.len() { inv_remap[ii.to_u64()] } else { ii }
+            dst.inv_idx.push(new_ii)
+        }
+    }
+}
+
+priv fn shift_opt_tick(t: Option<i32>, off: i32) -> Option<i32> {
+    match t {
+        .Some(v) => .Some(v + off)
+        .None => .None
+    }
+}
+
+/// Stitch multiple parsed `MatchData` parts (e.g. GOTV reconnect splits or server
+/// backup-restore restarts) into a single continuous `MatchData`:
+/// - Deduplicates overlapping ticks & rounds when parts share a tick clock.
+/// - Shifts ticks monotonically when a subsequent part resets its server tick clock.
+/// - Renumbers rounds continuously (`1..=N`) and remaps round references, player/inventory/place
+///   dictionaries, players, and voice indices.
+pub fn stitch_matches(move parts: Vec<bloodhound.datasets.MatchData>) -> bloodhound.datasets.MatchData {
+    if parts.is_empty() { return bloodhound.datasets.MatchData.empty() }
+    if parts.len() == 1 {
+        let .Ok(only) = try parts.pop() else { return bloodhound.datasets.MatchData.empty() }
+        return move only
+    }
+
+    let out = bloodhound.datasets.MatchData.empty()
+    let name_map: Map<str, u16> = Map.new()
+    let inv_map: Map<str, u32> = Map.new()
+    let place_map: Map<str, u16> = Map.new()
+    let player_by_sid: Map<u64, u64> = Map.new()
+    let player_by_bot: Map<str, u64> = Map.new()
+
+    let have_prev = false
+    let prev_min_tick: i32 = 0
+    let prev_max_tick: i32 = std.i32.MIN
+    let next_round_num: i32 = 1
+
+    for part in move parts {
+        if out.map_name.is_empty() && !part.map_name.is_empty() {
+            out.map_name = part.map_name.clone()
+        }
+        if out.tickrate <= 0.0 && part.tickrate > 0.0 {
+            out.tickrate = part.tickrate
+        }
+        if part.has_subtick_usercmds { out.has_subtick_usercmds = true }
+
+        let (has_ticks, p_min, p_max) = match_tick_bounds(part)
+        let tick_offset: i32 = 0
+        let cutoff_tick: i32 = std.i32.MIN
+        if have_prev && has_ticks {
+            // Tick-clock reset (e.g. server reload): p_max <= prev_max_tick or p_min dropped near 0
+            // without overlapping the tail of the previous part.
+            let is_clock_reset = p_max <= prev_max_tick
+                || (p_min < prev_min_tick + 64 && prev_max_tick > prev_min_tick + 640 && p_min <= prev_max_tick - 640)
+            if is_clock_reset {
+                tick_offset = (prev_max_tick + 1) - p_min
+                cutoff_tick = prev_max_tick
+            } else {
+                // Continuous or overlapping GOTV reconnect on the same tick clock.
+                cutoff_tick = prev_max_tick
+            }
+        }
+
+        // Remap dictionaries
+        let name_remap: Vec<u16> = Vec.with_capacity(part.player_names.len())
+        for nm in part.player_names {
+            name_remap.push(intern_str_u16(nm, mut name_map, mut out.player_names))
+        }
+        let inv_remap: Vec<u32> = Vec.with_capacity(part.snapshots.inv_dict.len())
+        for iv in part.snapshots.inv_dict {
+            inv_remap.push(intern_str_u32(iv, mut inv_map, mut out.snapshots.inv_dict))
+        }
+        let place_remap: Vec<u16> = Vec.with_capacity(part.place_names.len())
+        for pl in part.place_names {
+            place_remap.push(intern_str_u16(pl, mut place_map, mut out.place_names))
+        }
+
+        // Merge players (dedup by steamid, else bot name)
+        for pl in move part.players {
+            let sid = pl.steamid ?? 0
+            if sid != 0 {
+                if player_by_sid.lookup(sid) is .Some(idx) {
+                    out.players[idx] = move pl
+                } else {
+                    player_by_sid.insert(sid, out.players.len())
+                    out.players.push(move pl)
+                }
+            } else {
+                let bname = (pl.name ?? "").clone()
+                if player_by_bot.lookup(bname) is .Some(idx) {
+                    out.players[idx] = move pl
+                } else {
+                    player_by_bot.insert(move bname, out.players.len())
+                    out.players.push(move pl)
+                }
+            }
+        }
+
+        // Merge rounds, deduping overlapping rounds and building old->new round_num map.
+        let round_remap: Map<i32, i32> = Map.new()
+        for r in move part.rounds {
+            let adj_end = r.end_tick + tick_offset
+            let adj_off = shift_opt_tick(r.official_end_tick, tick_offset)
+            let adj_start = shift_opt_tick(r.start_tick, tick_offset)
+            let adj_fend = shift_opt_tick(r.freeze_end_tick, tick_offset)
+            if adj_end <= cutoff_tick {
+                // Duplicate round from overlap; map its old round_num to the last existing round if present.
+                if !out.rounds.is_empty() {
+                    round_remap.insert(r.round_num, out.rounds[out.rounds.len() - 1].round_num)
+                }
+                continue
+            }
+            let new_rn = next_round_num
+            next_round_num += 1
+            round_remap.insert(r.round_num, new_rn)
+            out.rounds.push(bloodhound.datasets.Round {
+                round_num: new_rn,
+                start_tick: adj_start,
+                freeze_end_tick: adj_fend,
+                end_tick: adj_end,
+                official_end_tick: adj_off,
+                winner: r.winner,
+                winner_side: move r.winner_side,
+                reason: r.reason,
+                reason_name: move r.reason_name,
+                is_knife_round: r.is_knife_round,
+            })
+        }
+
+        for re in move part.round_economy {
+            if round_remap.lookup(re.round_num) is .Some(nr) {
+                re.round_num = nr
+                // Avoid duplicate (round_num, side) from overlapped rounds.
+                let dup = for ex in out.round_economy {
+                    if ex.round_num == re.round_num && ex.side == re.side { break true }
+                } else { false }
+                if !dup { out.round_economy.push(move re) }
+            }
+        }
+
+        for k in move part.kills {
+            let t = k.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            k.tick = t
+            k.traded_death_tick = shift_opt_tick(k.traded_death_tick, tick_offset)
+            out.kills.push(move k)
+        }
+        for d in move part.damages {
+            let t = d.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            d.tick = t
+            out.damages.push(move d)
+        }
+        for b in move part.bomb {
+            let t = b.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            b.tick = t
+            out.bomb.push(move b)
+        }
+        for bl in move part.blinds {
+            let t = bl.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            bl.tick = t
+            out.blinds.push(move bl)
+        }
+        for sh in move part.shots {
+            let t = sh.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            sh.tick = t
+            out.shots.push(move sh)
+        }
+        for g in move part.grenades {
+            let t = g.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            g.tick = t
+            g.start_tick += tick_offset
+            g.end_tick += tick_offset
+            out.grenades.push(move g)
+        }
+        for f in move part.fires {
+            let et = f.end_tick + tick_offset
+            if et <= cutoff_tick { continue }
+            f.start_tick += tick_offset
+            f.end_tick = et
+            out.fires.push(move f)
+        }
+        for sm in move part.smokes {
+            let et = sm.end_tick + tick_offset
+            if et <= cutoff_tick { continue }
+            sm.start_tick += tick_offset
+            sm.end_tick = et
+            out.smokes.push(move sm)
+        }
+        for it in move part.item_events {
+            let t = it.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            it.tick = t
+            out.item_events.push(move it)
+        }
+        for c in move part.chat {
+            let t = c.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            c.tick = t
+            out.chat.push(move c)
+        }
+        append_filtered_snapshots(
+            mut out.snapshots, part.snapshots, name_remap.view_of(), inv_remap.view_of(), cutoff_tick, tick_offset,
+        )
+        for sc in move part.shot_contexts {
+            let t = sc.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            sc.tick = t
+            if round_remap.lookup(sc.round_num) is .Some(nr) { sc.round_num = nr }
+            out.shot_contexts.push(move sc)
+        }
+        for gt in move part.grenade_throws {
+            let t = gt.throw_tick + tick_offset
+            if t <= cutoff_tick { continue }
+            gt.throw_tick = t
+            gt.detonate_tick = shift_opt_tick(gt.detonate_tick, tick_offset)
+            gt.expire_tick = shift_opt_tick(gt.expire_tick, tick_offset)
+            if round_remap.lookup(gt.round_num) is .Some(nr) { gt.round_num = nr }
+            if gt.release_place_idx != 0xFFFF && gt.release_place_idx.to_u64() < place_remap.len() {
+                gt.release_place_idx = place_remap[gt.release_place_idx.to_u64()]
+            }
+            if gt.landing_place_idx != 0xFFFF && gt.landing_place_idx.to_u64() < place_remap.len() {
+                gt.landing_place_idx = place_remap[gt.landing_place_idx.to_u64()]
+            }
+            out.grenade_throws.push(move gt)
+        }
+        for rt in move part.round_triggers {
+            let t = rt.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            rt.tick = t
+            if round_remap.lookup(rt.round_num) is .Some(nr) { rt.round_num = nr }
+            if rt.from_place_idx != 0xFFFF && rt.from_place_idx.to_u64() < place_remap.len() {
+                rt.from_place_idx = place_remap[rt.from_place_idx.to_u64()]
+            }
+            if rt.place_idx != 0xFFFF && rt.place_idx.to_u64() < place_remap.len() {
+                rt.place_idx = place_remap[rt.place_idx.to_u64()]
+            }
+            out.round_triggers.push(move rt)
+        }
+        for fb in move part.fire_bullets {
+            let t = fb.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            fb.tick = t
+            out.fire_bullets.push(fb)
+        }
+        for bh in move part.bullet_hits {
+            let t = bh.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            bh.tick = t
+            out.bullet_hits.push(bh)
+        }
+        for pp in move part.player_pings {
+            let t = pp.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            pp.tick = t
+            out.player_pings.push(move pp)
+        }
+        for pr in move part.player_radio {
+            let t = pr.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            pr.tick = t
+            out.player_radio.push(move pr)
+        }
+        out.voice.append_filtered(part.voice, cutoff_tick, tick_offset)
+        for oc in move part.dynamic_occluders {
+            let t = oc.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            oc.tick = t
+            out.dynamic_occluders.push(oc)
+        }
+        for sv in move part.smoke_voxels {
+            let t = sv.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            sv.tick = t
+            out.smoke_voxels.push(move sv)
+        }
+        for gp in move part.grenade_physics {
+            let t = gp.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            gp.tick = t
+            out.grenade_physics.push(gp)
+        }
+        for idf in move part.inferno_detail {
+            let t = idf.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            idf.tick = t
+            out.inferno_detail.push(idf)
+        }
+
+        if has_ticks {
+            let adj_max = p_max + tick_offset
+            if !have_prev {
+                prev_min_tick = p_min
+                prev_max_tick = adj_max
+                have_prev = true
+            } else if adj_max > prev_max_tick {
+                prev_max_tick = adj_max
+            }
+        }
+    }
+
+    out
+}

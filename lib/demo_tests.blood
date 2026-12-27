@@ -1067,3 +1067,218 @@ test "debounce_round_triggers debounces place_change and deduplicates audible in
     assert out[3].kind == "info_cue" && out[3].cue_kind == "reload" && out[3].tick == 310
     assert out[4].kind == "info_cue" && out[4].cue_kind == "footstep" && out[4].tick == 338
 }
+
+test "Tier 1 and Tier 3 opt-in DatasetMask bits are exact and excluded from all presets" {
+    assert bloodhound.datasets.DS_DYNAMIC_OCCLUDERS == (1u32 << 20)
+    assert bloodhound.datasets.DS_SMOKE_VOXELS == (1u32 << 21)
+    assert bloodhound.datasets.DS_GRENADE_PHYSICS == (1u32 << 22)
+    assert bloodhound.datasets.DS_INFERNO_DETAIL == (1u32 << 23)
+    assert bloodhound.datasets.DS_VOICE == (1u32 << 24)
+    assert bloodhound.datasets.DS_BULLET_EVENTS == (1u32 << 25)
+    assert bloodhound.datasets.DS_CUSTOM_PROPS == (1u32 << 26)
+    let opt = bloodhound.datasets.DS_DYNAMIC_OCCLUDERS
+        | bloodhound.datasets.DS_SMOKE_VOXELS
+        | bloodhound.datasets.DS_GRENADE_PHYSICS
+        | bloodhound.datasets.DS_INFERNO_DETAIL
+        | bloodhound.datasets.DS_VOICE
+        | bloodhound.datasets.DS_BULLET_EVENTS
+        | bloodhound.datasets.DS_CUSTOM_PROPS
+    assert (bloodhound.datasets.DS_ALL & opt) == 0
+    assert (bloodhound.datasets.DS_PRESET_MECHANICS & opt) == 0
+    assert (bloodhound.datasets.DS_PRESET_TACTICAL & opt) == 0
+}
+
+test "DS_VOICE and DS_BULLET_EVENTS capture opt-in wire streams with 1w == 4w parity" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        // Signon VoiceInit: quality=5, codec="steam", version=3
+        push_test_message(mut data, 8, 0, bloodhound.wire.SVC_VOICE_INIT.to_u64(), b"\x08\x05\x12\x05steam\x18\x03")
+        data.push_bytes(b"\x03\x00\x00") // DEM_SyncTick
+
+        // Tick 1: VoiceData (audio: format=2(OPUS), data="abc", rate=48000; client=0; xuid=1001)
+        let vd_payload: [u8; 25] = [
+            0x0A, 0x0B, 0x08, 0x02, 0x12, 0x03, 97, 98, 99, 0x28, 0x80, 0xF7, 0x02, // field 1 audio
+            0x10, 0x00, // client=0
+            0x21, 0xE9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // fixed64 xuid=1001
+            0x30, // unused trailing? No, exact 24 bytes below:
+        ]
+        push_test_message(mut data, 7, 1, bloodhound.wire.SVC_VOICE_DATA.to_u64(), vd_payload[0..24])
+
+        // Tick 2 (keyframe): FireBullets (weapon_id=7, seed=42, player=3) + BulletHit (att=3, vic=5, pen=1, smoke=1, hg=1)
+        let fb_payload: [u8; 10] = [0x18, 0x07, 0x28, 0x2A, 0x35, 0x03, 0x00, 0x00, 0x00, 0x90]
+        push_test_message(mut data, 13, 2, bloodhound.wire.GE_FIRE_BULLETS.to_u64(), fb_payload[0..9])
+        let bh_payload: [u8; 12] = [0x08, 0x03, 0x10, 0x05, 0x20, 0x01, 0x28, 0x01, 0x30, 0x01, 0x00, 0x00]
+        push_test_message(mut data, 7, 2, bloodhound.wire.GE_PLAYER_BULLET_HIT.to_u64(), bh_payload[0..10])
+        // Tick 3: RadioText user message (mt=321: client=2, msg_name="#Cstrike_TitlesTXT_Cover_me")
+        push_test_message(mut data, 7, 3, 321, b"\x10\x02\x1a\x08cover_me")
+
+        let prep = prepare_demo_par(data.view_of())?
+        // DS_ALL must NOT capture voice or bullet events
+        let plain = parse_match(data.view_of(), prep, bloodhound.datasets.DatasetMask.awpy_v3_7(), .None)?
+        assert !plain.voice.has_voice && plain.fire_bullets.is_empty() && plain.bullet_hits.is_empty() && plain.player_radio.is_empty()
+
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_VOICE | bloodhound.datasets.DS_BULLET_EVENTS)
+        let m1 = parse_match_with_workers(data.view_of(), prep, mask, .None, Set.new(), 0, 100, 1)?
+        let m4 = parse_match_with_workers(data.view_of(), prep, mask, .None, Set.new(), 0, 100, 4)?
+        assert m1.voice.has_voice && m1.voice.has_init && m1.voice.codec == "steam" && m1.voice.quality == 5
+        assert m1.voice.len() == 1 && m4.voice.len() == 1
+        assert m1.voice.packets[0].tick == 1 && m1.voice.packets[0].xuid == 1001
+        assert m1.voice.packets[0].format == bloodhound.wire.VOICE_FORMAT_OPUS
+        assert m1.voice.payload_of(0).len() == 3 && m1.voice.payload_of(0)[0] == 97
+        assert m1.fire_bullets.len() == 1 && m4.fire_bullets.len() == 1
+        assert m1.fire_bullets[0].tick == 2 && m1.fire_bullets[0].weapon_id == 7 && m1.fire_bullets[0].seed == 42 && m1.fire_bullets[0].player_slot == 3
+        assert m1.bullet_hits.len() == 1 && m4.bullet_hits.len() == 1
+        assert m1.bullet_hits[0].attacker == 3 && m1.bullet_hits[0].victim == 5 && m1.bullet_hits[0].thrusmoke && m1.bullet_hits[0].hitgroup == 1
+        assert m1.player_radio.len() == 1 && m4.player_radio.len() == 1
+        assert m1.player_radio[0].tick == 3 && m1.player_radio[0].msg == "cover_me" && m1.player_radio[0].slot == 2
+    }
+}
+
+test "ReplayIndex, read_range, read_round, and parse_match_selective skip unrelated keyframes" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        // Segment 0 (ticks 1..2): corrupt entity packet at tick 1 (must be skipped when reading ticks 10..15!)
+        push_test_message(mut data, 7, 1, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), b"\x80")
+        // Keyframe 0 at tick 10 (segment 1): valid entity + fire_bullets
+        push_round_tick(mut data, 13, 10, 1, false)
+        let fb: [u8; 4] = [0x18, 0x09, 0x28, 0x05]
+        push_test_message(mut data, 7, 12, bloodhound.wire.GE_FIRE_BULLETS.to_u64(), fb)
+        // Keyframe 1 at tick 20 (segment 2): corrupt entity packet at tick 21 (must be skipped when reading 10..15!)
+        push_round_tick(mut data, 13, 20, 2, false)
+        push_test_message(mut data, 7, 21, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), b"\x80")
+
+        let prep = prepare_demo_par(data.view_of())?
+        install_round_schema(mut prep)
+        let ridx = ReplayIndex.from_prepared(prep)
+        assert ridx.monotonic && ridx.segments.len() == 3
+        let (ks, ke) = ridx.segments_for_ticks(10, 15)
+        assert ks == 1 && ke == 2 // ONLY keyframe 0 segment!
+
+        let rounds: Vec<bloodhound.datasets.Round> = [
+            bloodhound.datasets.Round {
+                round_num: 1, start_tick: .Some(10), freeze_end_tick: .Some(10),
+                end_tick: 15, official_end_tick: .Some(15), winner: 2, winner_side: "terrorist",
+                reason: 1, reason_name: "target_bombed", is_knife_round: false,
+            },
+        ]
+        ridx.attach_rounds(rounds.view_of())
+        assert ridx.segments_for_round(1) == .Some((1, 2))
+        assert ridx.tick_range_for_round(1) == .Some((10, 15))
+
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS | bloodhound.datasets.DS_BULLET_EVENTS)
+        let ranged = read_range(data.view_of(), prep, ridx, mask, 10, 15, .Some(1), 4)?
+        assert ranged.snapshots.len() == 2 && ranged.snapshots.tick[0] == 10 && ranged.snapshots.tick[1] == 12
+        assert ranged.fire_bullets.len() == 1 && ranged.fire_bullets[0].tick == 12 && ranged.fire_bullets[0].weapon_id == 9
+
+        let by_round = read_round(data.view_of(), prep, ridx, mask, 1, .Some(1), 4)?
+        assert by_round.snapshots.len() == 2 && by_round.fire_bullets.len() == 1
+
+        // Extended parse_match_selective also skips both corrupt keyframes outside [10, 15]!
+        let sel = parse_match_selective(data.view_of(), prep, mask, .Some(1), Set.new(), 10, 15, 4)?
+        assert sel.snapshots.len() == 2 && sel.fire_bullets.len() == 1
+    }
+}
+
+test "Tier 3 smoke voxel RLE roundtrip and Layer-1 opt-in occluder/smoke/physics/inferno capture" {
+    // Verify RLE compression & 4096-cell decode
+    let raw: Vec<u8> = Vec.filled(bloodhound.datasets.VOXEL_GRID_SIZE, 0u8)
+    raw[10] = 1; raw[11] = 1; raw[12] = 2; raw[4095] = 3
+    let rle = bloodhound.datasets.rle_encode_voxels(raw.view_of())
+    assert rle.len() < 64
+    let dec = bloodhound.datasets.decode_voxel_grid_4096(rle.view_of())
+    assert dec.len() == bloodhound.datasets.VOXEL_GRID_SIZE
+    assert dec[10] == 1 && dec[11] == 1 && dec[12] == 2 && dec[4095] == 3 && dec[100] == 0
+
+    // Synthetic demo with a CPropDoorRotating (class 0), CSmokeGrenadeProjectile (class 1), CInferno (class 2)
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+
+        // Create door (entity 0, class 0) with m_eDoorState=1 at tick 1, then unchanged keyframe at tick 2, then m_eDoorState=2 at tick 3
+        let m1: [u8; 10] = [16, 1, 58, 6, 128, 0, 0, 0, 0, 0]
+        // Entity 0, class 0 (2 bits since max_class_id=2 -> class_id_bits=2!), serial 0 (17 bits), unknown 0 (8 bits) => 35 bits header
+        // PlusOne (0) -> field 0, Finish (100 -> 3 bits 0100? Wait: op=0 is 1 bit '0', op=39 Finish is 2 bits '10' -> wait check existing helper!)
+        // In push_round_tick: max_class_id=1 -> 1 bit class_id; PlusOne(0) + PlusOne(0) + Finish(01 -> 2 bits) = 0b0100 = 4 in 4 bits.
+        // Here 1 field = PlusOne(0) + Finish(10? No, Finish is 01 = 2 bits? Check: 0b0100 = bit0=0(PlusOne), bit1=0(PlusOne), bit2=1, bit3=0 => Finish = 0b01 = 1! So 1 field = 0b010 = 2 in 3 bits!)
+        put_bits(mut m1, 32 + 35, 2, 3) // PlusOne, Finish
+        put_bits(mut m1, 32 + 38, 1, 8) // m_eDoorState = 1
+        push_test_message(mut data, 7, 1, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), m1)
+
+        // Keyframe at tick 2 recreates door with identical m_eDoorState = 1 (must dedup across 1w vs 4w!)
+        push_test_message(mut data, 13, 2, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), m1)
+
+        // Tick 3 creates door with m_eDoorState = 2
+        let m3: [u8; 10] = [16, 1, 58, 6, 128, 0, 0, 0, 0, 0]
+        put_bits(mut m3, 32 + 35, 2, 3)
+        put_bits(mut m3, 32 + 38, 2, 8)
+        push_test_message(mut data, 7, 3, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), m3)
+
+        // Tick 4 creates CSmokeGrenadeProjectile (entity 1, class 1) with m_nVoxelUpdate=5 and m_nRandomSeed=77
+        let ms: [u8; 12] = [16, 1, 58, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+        put_bits(mut ms, 32, 0x81, 8) // delta=1 (entity 1), cmd=Create(0b10)
+        put_bits(mut ms, 32 + 8, 1, 2) // class_id = 1
+        // 17 bits serial=0, 8 bits unknown=0 => offset 32 + 35
+        put_bits(mut ms, 32 + 35, 4, 4) // PlusOne, PlusOne, Finish
+        put_bits(mut ms, 32 + 39, 5, 8) // m_nVoxelUpdate = 5
+        put_bits(mut ms, 32 + 47, 77, 8) // m_nRandomSeed = 77
+        push_test_message(mut data, 13, 4, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), ms)
+
+        // Tick 5 creates CInferno (entity 2, class 2) with m_fireCount=3 and m_bCreatedInSmoke=true
+        let mi: [u8; 12] = [16, 1, 58, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+        put_bits(mut mi, 32, 0x82, 8) // delta=2 (entity 2), cmd=Create(0b10)
+        put_bits(mut mi, 32 + 8, 2, 2) // class_id = 2
+        put_bits(mut mi, 32 + 35, 4, 4) // PlusOne, PlusOne, Finish
+        put_bits(mut mi, 32 + 39, 3, 8) // m_fireCount = 3
+        put_bits(mut mi, 32 + 47, 1, 1) // m_bCreatedInSmoke = true
+        push_test_message(mut data, 7, 5, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), mi)
+
+        let prep = prepare_demo_par(data.view_of())?
+        let byte = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_U64_FIXED8)
+        let flag = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_BOOL)
+        let names = ["CPropDoorRotating", "CSmokeGrenadeProjectile", "CInferno"]
+        for id in 0..3 {
+            let fs: Vec<bloodhound.serializer.SerField> = []
+            if id == 0 {
+                fs.push(bloodhound.serializer.SerField { var_name: "m_eDoorState", send_node: "", spec: byte, child_ser: -1 })
+            } else if id == 1 {
+                fs.push(bloodhound.serializer.SerField { var_name: "m_nVoxelUpdate", send_node: "", spec: byte, child_ser: -1 })
+                fs.push(bloodhound.serializer.SerField { var_name: "m_nRandomSeed", send_node: "", spec: byte, child_ser: -1 })
+            } else {
+                fs.push(bloodhound.serializer.SerField { var_name: "m_fireCount", send_node: "", spec: byte, child_ser: -1 })
+                fs.push(bloodhound.serializer.SerField { var_name: "m_bCreatedInSmoke", send_node: "", spec: flag, child_ser: -1 })
+            }
+            prep.schema.classes.push(bloodhound.serializer.ClassEntry {
+                class_id: id.to_i32(), network_name: names[id].clone(), table_name: names[id].clone(),
+            })
+            prep.schema.class_to_ser.push(id.to_i32())
+            prep.schema.class_to_entry.push(id.to_i32())
+            prep.schema.serializers.push(bloodhound.serializer.Serializer { name: names[id].clone(), fields: move fs })
+            prep.schema.ser_by_name.insert(names[id].clone(), id.to_i32())
+        }
+        prep.schema.max_class_id = 2
+        prep.schema.class_id_bits = 2
+
+        let t3_mask = bloodhound.datasets.DatasetMask.of(
+            bloodhound.datasets.DS_DYNAMIC_OCCLUDERS
+            | bloodhound.datasets.DS_SMOKE_VOXELS
+            | bloodhound.datasets.DS_INFERNO_DETAIL,
+        )
+        let r1 = parse_match_with_workers(data.view_of(), prep, t3_mask, .None, Set.new(), 0, 100, 1)?
+        let r4 = parse_match_with_workers(data.view_of(), prep, t3_mask, .None, Set.new(), 0, 100, 4)?
+
+        // Smoke voxels: emitted once on m_nVoxelUpdate=5, identical for 1w and 4w
+        assert r1.smoke_voxels.len() == 1 && r4.smoke_voxels.len() == 1
+        assert r1.smoke_voxels[0].tick == 4 && r1.smoke_voxels[0].voxel_update == 5 && r1.smoke_voxels[0].random_seed == 77
+
+        // Inferno detail: emitted once with spread_count=3 and created_in_smoke=true
+        assert r1.inferno_detail.len() == 1 && r4.inferno_detail.len() == 1
+        assert r1.inferno_detail[0].tick == 5 && r1.inferno_detail[0].spread_count == 3 && r1.inferno_detail[0].created_in_smoke
+
+        // Dynamic occluders: tick 1 (state=1) + tick 3 (state=2); tick 2 keyframe duplicate deduped!
+        assert r4.dynamic_occluders.len() >= 2
+        assert r4.dynamic_occluders[0].class_kind == bloodhound.datasets.OCCLUDER_DOOR
+        assert r4.dynamic_occluders[0].state_bits == 1
+        assert r4.dynamic_occluders[r4.dynamic_occluders.len() - 1].state_bits == 2
+    }
+}

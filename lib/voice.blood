@@ -1,0 +1,205 @@
+namespace bloodhound.voice
+
+// Opt-in voice packet capture & speaker index (`DS_VOICE = 1 << 24`).
+// Stores raw encoded voice payloads contiguously in `blob: Vec<u8>` with per-packet
+// metadata and frame offsets (`STEAM` / `ENGINE` / `OPUS`). Zero `unsafe`, zero overhead
+// when `DS_VOICE` is unset.
+
+/// One captured voice packet (`CSVCMsg_VoiceData`).
+pub struct VoicePacket {
+    pub tick: i32
+    pub xuid: u64
+    pub client: i32
+    pub steamid: Option<u64>
+    pub player_name: Option<str>
+    pub side: Option<str>
+    pub format: u8              // VOICE_FORMAT_STEAM (0), VOICE_FORMAT_ENGINE (1), VOICE_FORMAT_OPUS (2)
+    pub sample_rate: u32
+    pub sample_offset: u32      // uncompressed_sample_offset
+    pub section_number: u32
+    pub sequence_bytes: i32
+    pub blob_offset: u64        // byte offset inside VoiceIndex.blob
+    pub blob_len: u32           // byte length inside VoiceIndex.blob
+    pub packet_offsets: Vec<u32>
+    pub proximity: bool
+    pub audible_mask: i32
+}
+
+/// Contiguous opt-in voice store across a parsed match.
+pub struct VoiceIndex {
+    pub codec: str
+    pub quality: i32
+    pub version: i32
+    pub has_init: bool
+    pub has_voice: bool
+    pub blob: Vec<u8>
+    pub packets: Vec<VoicePacket>
+}
+
+pub fn VoiceIndex.empty() -> VoiceIndex {
+    VoiceIndex {
+        codec: "",
+        quality: 0,
+        version: 0,
+        has_init: false,
+        has_voice: false,
+        blob: [],
+        packets: [],
+    }
+}
+
+pub fn VoiceIndex.len(v: VoiceIndex) -> u64 { v.packets.len() }
+
+pub fn VoiceIndex.is_empty(v: VoiceIndex) -> bool { v.packets.is_empty() }
+
+/// Return human-readable voice format label.
+pub fn format_name(fmt: u8) -> str {
+    match fmt {
+        0 => "steam"
+        1 => "engine"
+        2 => "opus"
+        _ => "unknown"
+    }
+}
+
+/// Record `CSVCMsg_VoiceInit` stream header metadata.
+pub fn VoiceIndex.record_init(mut v: VoiceIndex, init: bloodhound.wire.VoiceInitWire) {
+    v.codec = init.codec.clone()
+    v.quality = init.quality
+    v.version = init.version
+    v.has_init = true
+}
+
+/// Append a decoded `CSVCMsg_VoiceData` packet and its raw audio payload into `blob`.
+pub fn VoiceIndex.push_packet(
+    mut v: VoiceIndex,
+    tick: i32,
+    move wire: bloodhound.wire.VoiceDataWire,
+    steamid: Option<u64>,
+    player_name: Option<str>,
+    side: Option<str>,
+) {
+    let off = v.blob.len()
+    let payload_len = wire.audio.voice_data.len()
+    if payload_len > 0 {
+        v.blob.append_copy(wire.audio.voice_data)
+    }
+    let resolved_sid: Option<u64> = match steamid {
+        .Some(s) => .Some(s)
+        .None => if wire.xuid != 0 { .Some(wire.xuid) } else { .None }
+    }
+    v.packets.push(VoicePacket {
+        tick,
+        xuid: wire.xuid,
+        client: wire.client,
+        steamid: resolved_sid,
+        player_name: player_name.clone(),
+        side: side.clone(),
+        format: wire.audio.format,
+        sample_rate: wire.audio.sample_rate,
+        sample_offset: wire.audio.uncompressed_sample_offset,
+        section_number: wire.audio.section_number,
+        sequence_bytes: wire.audio.sequence_bytes,
+        blob_offset: off,
+        blob_len: payload_len.to_u32(),
+        packet_offsets: move wire.audio.packet_offsets,
+        proximity: wire.proximity,
+        audible_mask: wire.audible_mask,
+    })
+    v.has_voice = true
+}
+
+/// Borrow the raw encoded bytes for packet `idx` without copying.
+pub fn VoiceIndex.payload_of(v: VoiceIndex, idx: u64) -> [u8] {
+    if idx >= v.packets.len() { return v.blob.view_of()[0..0] }
+    let p = v.packets[idx]
+    let end = p.blob_offset + p.blob_len.to_u64()
+    if p.blob_offset <= end && end <= v.blob.len() {
+        v.blob.view_of()[p.blob_offset..end]
+    } else {
+        v.blob.view_of()[0..0]
+    }
+}
+
+/// Deterministically merge `src` onto the end of `dst`, rebasing `blob_offset`.
+pub fn VoiceIndex.append_move(mut dst: VoiceIndex, move src: VoiceIndex) {
+    if !dst.has_init && src.has_init {
+        dst.codec = move src.codec
+        dst.quality = src.quality
+        dst.version = src.version
+        dst.has_init = true
+    }
+    if src.packets.is_empty() { return }
+    let base = dst.blob.len()
+    dst.blob.append_copy(src.blob)
+    dst.packets.reserve(src.packets.len())
+    for p in move src.packets {
+        p.blob_offset += base
+        dst.packets.push(move p)
+    }
+    dst.has_voice = true
+}
+
+/// Merge `src` onto `dst` keeping only packets with `tick > cutoff_tick`, applying `tick_offset`.
+pub fn VoiceIndex.append_filtered(mut dst: VoiceIndex, src: VoiceIndex, cutoff_tick: i32, tick_offset: i32) {
+    if !dst.has_init && src.has_init {
+        dst.codec = src.codec.clone()
+        dst.quality = src.quality
+        dst.version = src.version
+        dst.has_init = true
+    }
+    for i in 0..src.packets.len() {
+        let p = src.packets[i]
+        let adj_tick = p.tick + tick_offset
+        if adj_tick <= cutoff_tick { continue }
+        let slice = src.payload_of(i)
+        let off = dst.blob.len()
+        if !slice.is_empty() {
+            dst.blob.reserve(slice.len())
+            for b in slice { dst.blob.push(b) }
+        }
+        let poffs: Vec<u32> = Vec.with_capacity(p.packet_offsets.len())
+        poffs.append_copy(p.packet_offsets)
+        dst.packets.push(VoicePacket {
+            tick: adj_tick,
+            xuid: p.xuid,
+            client: p.client,
+            steamid: p.steamid,
+            player_name: p.player_name.clone(),
+            side: p.side.clone(),
+            format: p.format,
+            sample_rate: p.sample_rate,
+            sample_offset: p.sample_offset,
+            section_number: p.section_number,
+            sequence_bytes: p.sequence_bytes,
+            blob_offset: off,
+            blob_len: slice.len().to_u32(),
+            packet_offsets: move poffs,
+            proximity: p.proximity,
+            audible_mask: p.audible_mask,
+        })
+        dst.has_voice = true
+    }
+}
+
+/// Return packet indices belonging to a specific Steam XUID.
+pub fn VoiceIndex.packets_for_xuid(v: VoiceIndex, xuid: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.packets.len() {
+        if v.packets[i].xuid == xuid { out.push(i) }
+    }
+    out
+}
+
+/// Return distinct non-zero speaker XUIDs in first-appearance order.
+pub fn VoiceIndex.speakers(v: VoiceIndex) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for i in 0..v.packets.len() {
+        let x = v.packets[i].xuid
+        if x != 0 && seen.insert(x) {
+            out.push(x)
+        }
+    }
+    out
+}

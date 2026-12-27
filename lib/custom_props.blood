@@ -1,0 +1,443 @@
+namespace bloodhound.custom_props
+
+// Opt-in generic schema-property watcher & event-aligned sampler (`DS_CUSTOM_PROPS = 1 << 26`).
+// Compiles arbitrary `(class_name, dotted_field_path)` specs against `Schema.resolve_field_key`
+// into a dedicated `CLS_CUSTOM_ONLY` `CompiledPlan`, skipping all unwatched classes and fields
+// in O(1) while leaving hot `DS_ALL` entity paths 100% untouched. Zero `unsafe`.
+
+/// Specification of one schema property to watch and record.
+pub struct CustomPropSpec {
+    pub class_name: str     // exact network class name, or "" / "*" for any matching class
+    pub field_path: str     // dotted SendTable path (e.g. "m_iHealth", "m_pWeaponServices.m_hActiveWeapon")
+    pub alias: str          // output column name (defaults to `field_path` if empty)
+}
+
+pub fn CustomPropSpec.of(class_name: str, field_path: str) -> CustomPropSpec {
+    CustomPropSpec { class_name: class_name.clone(), field_path: field_path.clone(), alias: "" }
+}
+
+pub fn CustomPropSpec.aliased(class_name: str, field_path: str, alias: str) -> CustomPropSpec {
+    CustomPropSpec { class_name: class_name.clone(), field_path: field_path.clone(), alias: alias.clone() }
+}
+
+pub fn CustomPropSpec.display_name(s: CustomPropSpec) -> str {
+    if !s.alias.is_empty() { s.alias.clone() } else { s.field_path.clone() }
+}
+
+/// Filter controlling which ticks and entities are sampled into a `CustomPropTable`.
+pub struct PropStateFilter {
+    pub tick_start: i32
+    pub tick_end: i32
+    pub tick_step: i32        // <= 1 means every tick
+    pub ticks: Set<i32>       // if non-empty, sample ONLY these ticks
+    pub entity_ids: Set<i32>  // if non-empty, sample ONLY these entity indices
+    pub only_on_change: bool  // if true, emit only when the property changed since last observation
+}
+
+pub fn PropStateFilter.all() -> PropStateFilter {
+    PropStateFilter {
+        tick_start: 0,
+        tick_end: std.i32.MAX,
+        tick_step: 1,
+        ticks: Set.new(),
+        entity_ids: Set.new(),
+        only_on_change: false,
+    }
+}
+
+pub fn PropStateFilter.range(tick_start: i32, tick_end: i32, tick_step: i32) -> PropStateFilter {
+    PropStateFilter {
+        tick_start,
+        tick_end,
+        tick_step: if tick_step <= 0 { 1 } else { tick_step },
+        ticks: Set.new(),
+        entity_ids: Set.new(),
+        only_on_change: false,
+    }
+}
+
+pub fn PropStateFilter.at_ticks(ticks: Set<i32>) -> PropStateFilter {
+    PropStateFilter {
+        tick_start: 0,
+        tick_end: std.i32.MAX,
+        tick_step: 1,
+        ticks: ticks.clone(),
+        entity_ids: Set.new(),
+        only_on_change: false,
+    }
+}
+
+pub fn PropStateFilter.on_change() -> PropStateFilter {
+    PropStateFilter {
+        tick_start: 0,
+        tick_end: std.i32.MAX,
+        tick_step: 1,
+        ticks: Set.new(),
+        entity_ids: Set.new(),
+        only_on_change: true,
+    }
+}
+
+pub fn PropStateFilter.matches_tick(f: PropStateFilter, tick: i32) -> bool {
+    if tick < f.tick_start || tick > f.tick_end { return false }
+    if !f.ticks.is_empty() { return f.ticks.contains(tick) }
+    if f.tick_step > 1 {
+        let dt = tick - f.tick_start
+        return dt >= 0 && (dt % f.tick_step) == 0
+    }
+    true
+}
+
+/// Compare two `PropValue`s for value equality (used by `only_on_change` deduplication).
+pub fn prop_value_eq(a: bloodhound.datasets.PropValue, b: bloodhound.datasets.PropValue) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Int(x), .Int(y)) => x == y
+        (.Uint(x), .Uint(y)) => x == y
+        (.Float(x), .Float(y)) => std.f32.to_bits(x) == std.f32.to_bits(y)
+        (.Bool(x), .Bool(y)) => x == y
+        (.Str(x), .Str(y)) => x == y
+        (.Vec3(x), .Vec3(y)) => {
+            std.f32.to_bits(x[0]) == std.f32.to_bits(y[0])
+                && std.f32.to_bits(x[1]) == std.f32.to_bits(y[1])
+                && std.f32.to_bits(x[2]) == std.f32.to_bits(y[2])
+        }
+        (.Bytes(x), .Bytes(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Append all rows from `src` into `dst` (which must share identical `prop_names`/`prop_kinds`).
+pub fn append_custom_table(
+    mut dst: bloodhound.datasets.CustomPropTable,
+    src: bloodhound.datasets.CustomPropTable,
+) {
+    let n = src.len()
+    for i in 0..n {
+        let v = src.value_at(i)
+        dst.push_value(src.ticks[i], src.entity_ids[i], src.entity_serials[i], src.prop_idx[i], move v)
+    }
+}
+
+priv fn read_pkt_msg(mut br: bloodhound.bits.BitCursor) -> Option<(u32, u64)> fails { bloodhound.error.Error } {
+    if br.bits_remaining() <= 8 { return .None }
+    let mt = br.read_ubitvar()?
+    let sz = br.read_uvarint32()?.to_u64()
+    .Some((mt, sz))
+}
+
+priv fn borrow_or_copy(
+    mut br: bloodhound.bits.BitCursor,
+    sz: u64,
+    mut scratch: std.bytes.Bytes,
+) -> [u8] fails { bloodhound.error.Error } {
+    if sz == 0 { return br.data[0..0] }
+    if br.try_borrow_bytes(sz)? is .Some(payload) { return payload }
+    br.read_bytes_into_buf(sz, mut scratch)?
+    scratch.view_of()[0..sz]
+}
+
+priv fn flush_custom_tick(
+    mut world: bloodhound.entity.EntityWorld,
+    tick: i32,
+    filter: PropStateFilter,
+    mut last_vals: Map<(bloodhound.entity.EntityId, u16), bloodhound.datasets.PropValue>,
+    mut out: bloodhound.datasets.CustomPropTable,
+) {
+    if !filter.matches_tick(tick) {
+        world.clear_tick_changes()
+        return
+    }
+    let filter_eids = !filter.entity_ids.is_empty()
+    let ord: Vec<u64> = []
+    for i in 0..world.custom_entities.len() {
+        let ce = world.custom_entities[i]
+        if !ce.occupied || !ce.active { continue }
+        if filter_eids && !filter.entity_ids.contains(ce.entity_idx) { continue }
+        ord.push(i)
+    }
+    ord.sort_by { a, b =>
+        world.custom_entities[a].entity_idx.cmp(world.custom_entities[b].entity_idx)
+    }
+    for ci in ord {
+        let ce = world.custom_entities[ci]
+        let eid = bloodhound.entity.EntityId { index: ce.entity_idx, serial: ce.serial }
+        for pi in 0..ce.values.len() {
+            let v = ce.values[pi]
+            if v.is_none() { continue }
+            let upi = pi.to_u16()
+            if filter.only_on_change {
+                let key = (eid, upi)
+                if last_vals.get_view(key) is .Some(prev) {
+                    if prop_value_eq(prev.to_owned(), v) { continue }
+                }
+                last_vals.insert(key, v.clone())
+            }
+            out.push_value(tick, ce.entity_idx, ce.serial, upi, v.clone())
+        }
+        world.custom_entities[ci].dirty = false
+    }
+    world.clear_tick_changes()
+}
+
+priv fn decode_custom_segment(
+    data: [u8],
+    seg: bloodhound.demo.SegmentPlan,
+    prep: bloodhound.demo.PreparedDemo,
+    compiled: bloodhound.entity.CompiledPlan,
+    index: bloodhound.field_path.FieldPathIndex,
+    prop_names: [str],
+    prop_kinds: [u8],
+    filter: PropStateFilter,
+    stop_tick: i32,
+) -> bloodhound.datasets.CustomPropTable fails { bloodhound.error.Error } {
+    let tables = if seg.is_first {
+        prep.signon_tables.clone()
+    } else {
+        let ktp = prep.kf_tables_pre.view_of()
+        let found: i64 = -1
+        for ki in 0..ktp.len() {
+            if ktp[ki].0 < seg.kf_offset { found = ki.to_i64() } else { break }
+        }
+        if found >= 0 { ktp[found.to_u64()].1.clone() } else { prep.signon_tables.clone() }
+    }
+    let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
+    let world = bloodhound.entity.EntityWorld.new(prep.tick_interval)
+    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
+    let last_vals: Map<(bloodhound.entity.EntityId, u16), bloodhound.datasets.PropValue> = Map.new()
+
+    let out = bloodhound.datasets.CustomPropTable.empty()
+    for nm in prop_names { out.prop_names.push(nm.clone()) }
+    for k in prop_kinds { out.prop_kinds.push(k) }
+
+    let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
+    let cur_tick: i32 = -1
+    let have_tick = false
+    let passed_kf = seg.is_first
+
+    while !cur.is_empty() {
+        let abs_off = seg.pre_tick_offset + cur.pos
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.tick > stop_tick { break }
+
+        if have_tick && hdr.tick != cur_tick {
+            flush_custom_tick(mut world, cur_tick, filter, mut last_vals, mut out)
+        }
+        cur_tick = hdr.tick
+        have_tick = true
+
+        if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
+            cur.skip(hdr.body_size.to_u64())?
+            continue
+        }
+        let (a, b) = cur.read_span(hdr.body_size.to_u64())?
+        let raw = data[seg.pre_tick_offset + a..seg.pre_tick_offset + b]
+        let body: [u8] = if hdr.compressed {
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            cmd_scratch.view_of()[0..ulen]
+        } else { raw }
+
+        let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
+            passed_kf = true
+            let fp = bloodhound.wire.decode_full_packet(body)?
+            if !fp.string_tables.is_empty() { tables.apply_full_tables(fp.string_tables)? }
+            fp.packet_data
+        } else {
+            bloodhound.wire.decode_packet_data(body)?
+        }
+
+        let skip_entities_before_kf = !passed_kf && abs_off < seg.kf_offset
+        let br = bloodhound.bits.BitCursor.new(pdata)
+        while read_pkt_msg(mut br)? is .Some((mt, sz)) {
+            let want = (mt == bloodhound.wire.SVC_PACKET_ENTITIES && !skip_entities_before_kf)
+                || mt == bloodhound.wire.SVC_CREATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_SERVER_INFO
+            if !want {
+                if sz > 0 { br.skip_bits(sz << 3)? }
+                continue
+            }
+            let payload = borrow_or_copy(mut br, sz, mut pkt_scratch)?
+            if mt == bloodhound.wire.SVC_PACKET_ENTITIES {
+                let pe = bloodhound.wire.decode_packet_entities(payload)?
+                world.apply_segment_packet(pe, mut decoder, tables)?
+            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
+                tables.handle_create(payload)?
+            } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
+                tables.handle_update(payload)?
+            } else if mt == bloodhound.wire.SVC_SERVER_INFO {
+                if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
+                    world.tick_interval = ti
+                }
+            }
+        }
+    }
+    if have_tick {
+        flush_custom_tick(mut world, cur_tick, filter, mut last_vals, mut out)
+    }
+    out
+}
+
+/// Extract arbitrary schema properties matching `specs` across the demo under `filter`.
+/// Uses `Schema.resolve_field_key` and keyframe skipping via `ReplayIndex`.
+pub fn parse_custom_props(
+    data: [u8],
+    prep: bloodhound.demo.PreparedDemo,
+    specs: [CustomPropSpec],
+    filter: PropStateFilter,
+    max_workers: u64,
+) -> bloodhound.datasets.CustomPropTable needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let out = bloodhound.datasets.CustomPropTable.empty()
+    if specs.is_empty() { return out }
+
+    let raw_specs: Vec<(str, str)> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        out.prop_names.push(specs[i].display_name())
+        raw_specs.push((specs[i].class_name.clone(), specs[i].field_path.clone()))
+    }
+    let (compiled, prop_kinds) = bloodhound.entity.CompiledPlan.build_custom(prep.schema, raw_specs.view_of())
+    out.prop_kinds = prop_kinds
+
+    let any_watched = for p in compiled.plans {
+        if p.kind == bloodhound.entity.CLS_CUSTOM_ONLY { break true }
+    } else { false }
+    if !any_watched { return out }
+
+    // Restrict keyframes via ReplayIndex whenever the filter bounds ticks cleanly.
+    let ridx = bloodhound.demo.ReplayIndex.from_prepared(prep)
+    let eff_lo = filter.tick_start
+    let eff_hi = filter.tick_end
+    if !filter.ticks.is_empty() {
+        let items = filter.ticks.items_view()
+        let lo_t = std.i32.MAX
+        let hi_t = std.i32.MIN
+        for t in items {
+            if t >= filter.tick_start && t <= filter.tick_end {
+                if t < lo_t { lo_t = t }
+                if t > hi_t { hi_t = t }
+            }
+        }
+        if lo_t > hi_t { return out }
+        eff_lo = lo_t
+        eff_hi = hi_t
+    }
+
+    let (ks, ke) = ridx.segments_for_ticks(eff_lo, eff_hi)
+    if ks >= ke { return out }
+
+    let plan: Vec<bloodhound.demo.SegmentPlan> = []
+    let stops: Vec<i32> = []
+    for si in ks..ke {
+        let sp = ridx.segments[si]
+        // When sampling an explicit tick set on a monotonic demo, skip segments containing none of them.
+        if !filter.ticks.is_empty() && ridx.monotonic {
+            let has_any = false
+            let items = filter.ticks.items_view()
+            let seg_stop = -1i32
+            for t in items {
+                if t >= sp.start_tick && t <= sp.end_tick && t >= eff_lo && t <= eff_hi {
+                    has_any = true
+                    if t > seg_stop { seg_stop = t }
+                }
+            }
+            if !has_any { continue }
+            plan.push(bloodhound.demo.SegmentPlan {
+                seg_idx: plan.len(),
+                is_first: sp.kf_index < 0,
+                pre_tick_offset: sp.pre_tick_offset,
+                kf_offset: sp.kf_offset,
+                kf_tick: if sp.kf_index < 0 { -1 } else { sp.start_tick },
+                end_offset: sp.end_offset,
+            })
+            stops.push(seg_stop)
+        } else {
+            plan.push(bloodhound.demo.SegmentPlan {
+                seg_idx: plan.len(),
+                is_first: sp.kf_index < 0,
+                pre_tick_offset: sp.pre_tick_offset,
+                kf_offset: sp.kf_offset,
+                kf_tick: if sp.kf_index < 0 { -1 } else { sp.start_tick },
+                end_offset: sp.end_offset,
+            })
+            stops.push(if si + 1 == ke && ridx.monotonic { eff_hi } else { std.i32.MAX })
+        }
+    }
+    if plan.is_empty() { return out }
+
+    let fpt_idx = bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+    let pnames_v = out.prop_names.view_of()
+    let pkinds_v = out.prop_kinds.view_of()
+    let n_plan = plan.len()
+    let parts: Vec<Result<bloodhound.datasets.CustomPropTable, bloodhound.error.Error>> = []
+    if n_plan == 1 || max_workers <= 1 {
+        for i in 0..n_plan {
+            parts.push(try decode_custom_segment(data, plan[i], prep, compiled, fpt_idx, pnames_v, pkinds_v, filter, stops[i]))
+        }
+    } else {
+        let stop_v = stops.view_of()
+        parts = std.tasks.par_map_dynamic(plan.view_of(), 1, { seg =>
+            try decode_custom_segment(data, seg, prep, compiled, fpt_idx, pnames_v, pkinds_v, filter, stop_v[seg.seg_idx])
+        })
+    }
+
+    // Merge deterministically in segment order, deduplicating cross-boundary unchanged rows when `only_on_change`.
+    let global_last: Map<(bloodhound.entity.EntityId, u16), bloodhound.datasets.PropValue> = Map.new()
+    for part_res in move parts {
+        let part = match move part_res {
+            .Ok(t) => move t
+            .Err(e) => fail e
+        }
+        if !filter.only_on_change {
+            append_custom_table(mut out, part)
+        } else {
+            for i in 0..part.len() {
+                let eid = bloodhound.entity.EntityId { index: part.entity_ids[i], serial: part.entity_serials[i] }
+                let pi = part.prop_idx[i]
+                let v = part.value_at(i)
+                let key = (eid, pi)
+                if global_last.get_view(key) is .Some(prev) {
+                    if prop_value_eq(prev.to_owned(), v) { continue }
+                }
+                global_last.insert(key, v.clone())
+                out.push_value(part.ticks[i], part.entity_ids[i], part.entity_serials[i], pi, move v)
+            }
+        }
+    }
+    out
+}
+
+/// Sample custom schema properties ONLY at specific event ticks (e.g. kill/shot/bomb ticks),
+/// skipping all keyframes that contain none of `event_ticks`.
+pub fn sample_props_at_events(
+    data: [u8],
+    prep: bloodhound.demo.PreparedDemo,
+    specs: [CustomPropSpec],
+    event_ticks: [i32],
+    entity_ids: Set<i32>,
+    max_workers: u64,
+) -> bloodhound.datasets.CustomPropTable needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    if event_ticks.is_empty() || specs.is_empty() {
+        let empty = bloodhound.datasets.CustomPropTable.empty()
+        for s in specs {
+            empty.prop_names.push(s.display_name())
+            empty.prop_kinds.push(bloodhound.datasets.PROP_KIND_NONE)
+        }
+        return empty
+    }
+    let tick_set: Set<i32> = Set.new()
+    for t in event_ticks { let _ = tick_set.insert(t) }
+    let filter = PropStateFilter {
+        tick_start: 0,
+        tick_end: std.i32.MAX,
+        tick_step: 1,
+        ticks: move tick_set,
+        entity_ids: entity_ids.clone(),
+        only_on_change: false,
+    }
+    parse_custom_props(data, prep, specs, filter, max_workers)?
+}

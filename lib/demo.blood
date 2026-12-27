@@ -30,6 +30,8 @@ const EV_MOLOTOV_DET: u8 = 18
 const EV_HE_DET: u8 = 19
 const EV_DECOY_DET: u8 = 20
 const EV_INFERNO_EXTINGUISH: u8 = 21
+const EV_PLAYER_PING: u8 = 22
+const EV_PLAYER_RADIO: u8 = 23
 
 /// Compiled field-position indices for one legacy event type (avoids string lookups).
 @derive(Copy)
@@ -58,6 +60,10 @@ pub struct EventSchema {
     pub k_y: i8
     pub k_z: i8
     pub k_entityid: i8
+    pub k_ping: i8
+    pub k_loss: i8
+    pub k_slot: i8
+    pub k_msg: i8
 }
 
 pub fn EventSchema.empty() -> EventSchema {
@@ -68,6 +74,7 @@ pub fn EventSchema.empty() -> EventSchema {
         k_assistedflash: -1, k_dominated: -1, k_noscope: -1, k_penetrated: -1,
         k_revenge: -1, k_thrusmoke: -1, k_hitgroup: -1, k_dmg_health: -1,
         k_dmg_armor: -1, k_health: -1, k_armor: -1, k_x: -1, k_y: -1, k_z: -1, k_entityid: -1,
+        k_ping: -1, k_loss: -1, k_slot: -1, k_msg: -1,
     }
 }
 
@@ -108,6 +115,8 @@ priv fn classify_event_name(name: str) -> u8 {
         "hegrenade_detonate" => EV_HE_DET
         "decoy_detonate" => EV_DECOY_DET
         "inferno_extinguish" => EV_INFERNO_EXTINGUISH
+        "player_ping" => EV_PLAYER_PING
+        "player_radio" => EV_PLAYER_RADIO
         _ => EV_IGNORE
     }
 }
@@ -188,6 +197,10 @@ pub fn EventRegistry.install_list(mut reg: EventRegistry, body: [u8]) fails { bl
                     "y" => { es.k_y = idx }
                     "z" => { es.k_z = idx }
                     "entityid" => { es.k_entityid = idx }
+                    "ping" => { es.k_ping = idx }
+                    "loss" => { es.k_loss = idx }
+                    "slot" => { es.k_slot = idx }
+                    "msg" | "text" | "message" => { if es.k_msg < 0 { es.k_msg = idx } }
                     _ => {}
                 }
             }
@@ -1889,6 +1902,17 @@ pub struct SegmentOut {
     shot_ctx_slots: Vec<i32>
     subtick_tail: Vec<bloodhound.subtick.SlotTracker>
     has_subtick_usercmds: bool
+    // Tier 1C / 1D opt-in voice & bullet/ping/radio streams
+    voice: bloodhound.voice.VoiceIndex
+    fire_bullets: Vec<bloodhound.datasets.FireBulletEvent>
+    bullet_hits: Vec<bloodhound.datasets.BulletHitEvent>
+    player_pings: Vec<bloodhound.datasets.PingEvent>
+    player_radio: Vec<bloodhound.datasets.RadioEvent>
+    // Tier 3 opt-in physical telemetry
+    dynamic_occluders: Vec<bloodhound.datasets.DynamicOccluderEvent>
+    smoke_voxels: Vec<bloodhound.datasets.SmokeVoxelFrame>
+    grenade_physics: Vec<bloodhound.datasets.GrenadePhysicsSample>
+    inferno_detail: Vec<bloodhound.datasets.InfernoDetailFrame>
 }
 
 @inline(always)
@@ -2244,6 +2268,7 @@ priv fn want_event_kind(kind: u8, mask: bloodhound.datasets.DatasetMask) -> bool
         13 | 14 => mask.has(bloodhound.datasets.DS_SMOKES) || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
         15 | 16 | 17 => mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
         18 | 19 | 20 | 21 => mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
+        22 | 23 => mask.has(bloodhound.datasets.DS_BULLET_EVENTS)
         _ => false
     }
 }
@@ -2435,6 +2460,12 @@ priv struct SegState {
     want_econ: bool
     want_grenade_throws: bool
     want_round_triggers: bool
+    want_voice: bool
+    want_bullet_events: bool
+    want_dynamic_occluders: bool
+    want_smoke_voxels: bool
+    want_grenade_physics: bool
+    want_inferno_detail: bool
     need_knife_kills: bool
 
     world: bloodhound.entity.EntityWorld
@@ -2505,6 +2536,20 @@ priv struct SegState {
     tick_det_events: Vec<DetEventPos>
     raw_triggers: Vec<bloodhound.datasets.RoundTrigger>
     pawn_last_place: Map<bloodhound.entity.EntityId, u16>
+
+    // Tier 1C / 1D opt-in voice & bullet/ping/radio state (empty unless enabled)
+    voice: bloodhound.voice.VoiceIndex
+    fire_bullets: Vec<bloodhound.datasets.FireBulletEvent>
+    bullet_hits: Vec<bloodhound.datasets.BulletHitEvent>
+    player_pings: Vec<bloodhound.datasets.PingEvent>
+    player_radio: Vec<bloodhound.datasets.RadioEvent>
+
+    // Tier 3 opt-in Layer-1 physical telemetry (empty unless enabled)
+    dynamic_occluders: Vec<bloodhound.datasets.DynamicOccluderEvent>
+    smoke_voxels: Vec<bloodhound.datasets.SmokeVoxelFrame>
+    grenade_physics: Vec<bloodhound.datasets.GrenadePhysicsSample>
+    inferno_detail: Vec<bloodhound.datasets.InfernoDetailFrame>
+    last_inferno_detail: Map<bloodhound.entity.EntityId, (i32, [f32; 3], [f32; 3], bool)>
 }
 
 priv fn visit_ctrl_player(mut s: SegState, ci: u64) {
@@ -2951,6 +2996,315 @@ priv fn update_pawn_lookback_and_places(mut s: SegState, tick: i32) {
     }
 }
 
+priv fn resolve_voice_speaker(
+    w: bloodhound.entity.EntityWorld,
+    client: i32,
+    xuid: u64,
+) -> (Option<u64>, Option<str>, Option<str>) {
+    let ctrls = w.controllers.view_of()
+    // 1. Direct controller entity index match (client slot + 1)
+    if client >= 0 {
+        let eidx = client + 1
+        for ci in 0..ctrls.len() {
+            let ct = ctrls[ci]
+            if ct.occupied && ct.entity_idx == eidx {
+                let sid: Option<u64> = if ct.has_steamid { .Some(ct.steamid) } else if xuid != 0 { .Some(xuid) } else { .None }
+                let nm: Option<str> = if ct.has_name { .Some(ct.name.clone()) } else { .None }
+                let sd: Option<str> = if ct.team > 0 { .Some(bloodhound.tables.team_name(ct.team.to_i64())) } else { .None }
+                return (sid, move nm, move sd)
+            }
+        }
+    }
+    // 2. Fallback match by XUID == controller steamid
+    if xuid != 0 {
+        for ci in 0..ctrls.len() {
+            let ct = ctrls[ci]
+            if ct.occupied && ct.has_steamid && ct.steamid == xuid {
+                let nm: Option<str> = if ct.has_name { .Some(ct.name.clone()) } else { .None }
+                let sd: Option<str> = if ct.team > 0 { .Some(bloodhound.tables.team_name(ct.team.to_i64())) } else { .None }
+                return (.Some(xuid), move nm, move sd)
+            }
+        }
+        return (.Some(xuid), .None, .None)
+    }
+    (.None, .None, .None)
+}
+
+priv fn decode_radio_text_um(
+    tick: i32,
+    payload: [u8],
+    world: bloodhound.entity.EntityWorld,
+) -> Option<bloodhound.datasets.RadioEvent> {
+    let cur = bloodhound.bits.ByteCursor.new(payload)
+    let client: i32 = -1
+    let msg_name: str = ""
+    let ok = try {
+        while !cur.is_empty() {
+            let tag = cur.read_uvarint64()?
+            let f = tag >> 3
+            let wt = tag & 7
+            match f {
+                2 if wt == 0 => { client = cur.read_uvarint64()?.to_i32() }
+                3 if wt == 2 => {
+                    let n = cur.read_uvarint64()?
+                    let (a, b) = cur.read_span(n)?
+                    msg_name = std.text.from_utf8_lossy(payload[a..b])
+                }
+                _ => bloodhound.wire.skip_field(mut cur, wt)?
+            }
+        }
+        true
+    } catch {
+        bloodhound.error.Error.Parse { .. }
+        | bloodhound.error.Error.Overflow { .. }
+        | bloodhound.error.Error.InvalidMagic { .. }
+        | bloodhound.error.Error.Decompress { .. }
+        | bloodhound.error.Error.Io { .. } => false
+    }
+    if !ok || msg_name.is_empty() { return .None }
+    let (sid, nm, _) = resolve_voice_speaker(world, client, 0)
+    .Some(bloodhound.datasets.RadioEvent {
+        tick,
+        entity_id: if client >= 0 { .Some(client + 1) } else { .None },
+        steamid: sid,
+        name: move nm,
+        msg: move msg_name,
+        slot: client,
+    })
+}
+
+priv fn grenade_type_code(label: str) -> u8 {
+    match label {
+        "he" => 1
+        "flashbang" => 2
+        "smoke" => 3
+        "molotov" | "incendiary" => 4
+        "decoy" => 5
+        _ => 0
+    }
+}
+
+priv fn emit_dynamic_occluders(mut s: SegState, tick: i32) {
+    if !s.world.deleted_occluders.is_empty() {
+        let dels = s.world.deleted_occluders.view_of()
+        for di in 0..dels.len() {
+            let oc = dels[di]
+            s.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+                tick,
+                entity_id: oc.entity_idx,
+                entity_serial: oc.serial,
+                class_kind: oc.class_kind,
+                pos: oc.world_pos(),
+                angles: oc.angles,
+                state_bits: oc.state_bits,
+                health: oc.health,
+                c4_blow_time: oc.c4_blow_time,
+                c4_defuse_countdown: oc.c4_defuse_countdown,
+                c4_being_defused: oc.c4_being_defused,
+            })
+        }
+    }
+    if !s.world.updated_occluders.is_empty() {
+        // Order deterministically by entity_idx and deduplicate same-tick updates.
+        let ord: Vec<i16> = Vec.with_capacity(s.world.updated_occluders.len())
+        for j in 0..s.world.updated_occluders.len() {
+            let pi = s.world.updated_occluders[j]
+            let upi = pi.to_u64()
+            if upi >= s.world.occluders.len() || !s.world.occluders[upi].dirty { continue }
+            s.world.occluders[upi].dirty = false
+            ord.push(pi)
+        }
+        ord.sort_by { a, b =>
+            s.world.occluders[a.to_u64()].entity_idx.cmp(s.world.occluders[b.to_u64()].entity_idx)
+        }
+        for pi in ord {
+            let oc = s.world.occluders[pi.to_u64()]
+            if !oc.occupied || !oc.active { continue }
+            s.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+                tick,
+                entity_id: oc.entity_idx,
+                entity_serial: oc.serial,
+                class_kind: oc.class_kind,
+                pos: oc.world_pos(),
+                angles: oc.angles,
+                state_bits: oc.state_bits,
+                health: oc.health,
+                c4_blow_time: oc.c4_blow_time,
+                c4_defuse_countdown: oc.c4_defuse_countdown,
+                c4_being_defused: oc.c4_being_defused,
+            })
+        }
+    }
+    if !s.world.c4_occluder.is_empty() && s.world.c4_occluder[0].active && s.world.c4_occluder[0].dirty {
+        let oc = s.world.c4_occluder[0]
+        s.world.c4_occluder[0].dirty = false
+        s.dynamic_occluders.push(bloodhound.datasets.DynamicOccluderEvent {
+            tick,
+            entity_id: oc.entity_idx,
+            entity_serial: oc.serial,
+            class_kind: bloodhound.datasets.OCCLUDER_C4,
+            pos: oc.world_pos(),
+            angles: oc.angles,
+            state_bits: oc.state_bits,
+            health: oc.health,
+            c4_blow_time: oc.c4_blow_time,
+            c4_defuse_countdown: oc.c4_defuse_countdown,
+            c4_being_defused: oc.c4_being_defused,
+        })
+    }
+}
+
+priv fn emit_tier3_projectiles(mut s: SegState, tick: i32) {
+    let pr_ord: [u16; 128] = [0; 128]
+    let pr_cnt: u64 = 0
+    for pri in 0..s.world.projectiles.len() {
+        let pr = s.world.projectiles[pri]
+        if !pr.occupied || !pr.active { continue }
+        if pr_cnt < 128 {
+            let eidx = pr.entity_idx
+            let ins = pr_cnt
+            while ins > 0 && s.world.projectiles[pr_ord[ins - 1].to_u64()].entity_idx > eidx {
+                pr_ord[ins] = pr_ord[ins - 1]
+                ins -= 1
+            }
+            pr_ord[ins] = pri.to_u16()
+            pr_cnt += 1
+        }
+    }
+    for oi in 0..pr_cnt {
+        let pri = pr_ord[oi].to_u64()
+        let pr = s.world.projectiles[pri]
+        let eid = bloodhound.entity.EntityId { index: pr.entity_idx, serial: pr.serial }
+
+        if s.want_smoke_voxels && pr.is_smoke {
+            if s.world.smoke_voxels.index_of_opt(eid) is .Some(si) {
+                let svs = s.world.smoke_voxels.values_view_mut()
+                if svs[si].voxel_update != svs[si].last_emitted_update
+                    && (svs[si].voxel_update >= 0 || !svs[si].voxel_data.is_empty())
+                {
+                    svs[si].last_emitted_update = svs[si].voxel_update
+                    let det_pos = svs[si].detonation_pos
+                    let final_pos: [f32; 3] = if det_pos[0] == 0.0 && det_pos[1] == 0.0 && det_pos[2] == 0.0 {
+                        match pr.world_pos() {
+                            .Some((x, y, z)) => [x, y, z]
+                            .None => [0.0, 0.0, 0.0]
+                        }
+                    } else { det_pos }
+                    let rle = bloodhound.datasets.rle_encode_voxels(svs[si].voxel_data.view_of())
+                    s.smoke_voxels.push(bloodhound.datasets.SmokeVoxelFrame {
+                        tick,
+                        entity_id: pr.entity_idx,
+                        entity_serial: pr.serial,
+                        voxel_update: svs[si].voxel_update,
+                        random_seed: svs[si].random_seed,
+                        detonation_pos: final_pos,
+                        rle_voxels: move rle,
+                    })
+                }
+            }
+        }
+
+        if s.want_grenade_physics && pr.is_grenade {
+            if pr.world_pos() is .Some((px, py, pz)) {
+                let speed2 = pr.vx * pr.vx + pr.vy * pr.vy + pr.vz * pr.vz
+                let hit_n: [f32; 3] = [0.0, 0.0, 0.0]
+                let spin: [f32; 3] = [0.0, 0.0, 0.0]
+                let zticks: i32 = 0
+                let det_t: f32 = 0.0
+                let opp_hit: i32 = 0
+                if s.world.grenade_phys.index_of_opt(eid) is .Some(gi) {
+                    let gps = s.world.grenade_phys.values_view_mut()
+                    if !gps[gi].has_zero_vel_field {
+                        if pr.has_vel && speed2 < 1.0 { gps[gi].ticks_at_zero_vel += 1 }
+                        else { gps[gi].ticks_at_zero_vel = 0 }
+                    }
+                    hit_n = gps[gi].last_hit_normal
+                    spin = gps[gi].spin
+                    zticks = gps[gi].ticks_at_zero_vel
+                    det_t = gps[gi].time_to_detonate
+                    opp_hit = gps[gi].opponents_hit
+                }
+                s.grenade_physics.push(bloodhound.datasets.GrenadePhysicsSample {
+                    tick,
+                    entity_id: pr.entity_idx,
+                    entity_serial: pr.serial,
+                    grenade_type: grenade_type_code(pr.grenade_label),
+                    pos: [px, py, pz],
+                    vel: [pr.vx, pr.vy, pr.vz],
+                    last_hit_normal: hit_n,
+                    spin,
+                    ticks_at_zero_vel: zticks,
+                    time_to_detonate: det_t,
+                    opponents_hit: opp_hit,
+                })
+            }
+        }
+
+        if s.want_inferno_detail && pr.is_fire {
+            let spread: i32 = 0
+            let emin: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+            let emax: [f32; 3] = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+            if s.world.inferno_cells.index_of_opt(eid) is .Some(ci) {
+                let ic = s.world.inferno_cells.values_view()[ci]
+                let limit = if pr.fire_count > 0 && pr.fire_count <= 64 { pr.fire_count.to_u64() } else { 64 }
+                for k in 0..limit {
+                    if ic.burning[k] {
+                        let p = ic.pos[k]
+                        spread += 1
+                        if p[0] < emin[0] { emin[0] = p[0] }
+                        if p[1] < emin[1] { emin[1] = p[1] }
+                        if p[2] < emin[2] { emin[2] = p[2] }
+                        if p[0] > emax[0] { emax[0] = p[0] }
+                        if p[1] > emax[1] { emax[1] = p[1] }
+                        if p[2] > emax[2] { emax[2] = p[2] }
+                    }
+                }
+            }
+            if spread == 0 {
+                if pr.world_pos() is .Some((fx, fy, fz)) {
+                    emin = [fx, fy, fz]
+                    emax = [fx, fy, fz]
+                } else {
+                    emin = [0.0, 0.0, 0.0]
+                    emax = [0.0, 0.0, 0.0]
+                }
+                spread = pr.fire_count
+            }
+            let bnorm: [f32; 3] = [0.0, 0.0, 1.0]
+            let flife: f32 = 0.0
+            let in_smoke = false
+            if s.world.inferno_detail.index_of_opt(eid) is .Some(ii) {
+                let det = s.world.inferno_detail.values_view()[ii]
+                bnorm = det.burn_normals
+                flife = det.fire_lifetime
+                in_smoke = det.created_in_smoke
+            }
+            let changed = match s.last_inferno_detail.lookup(eid) {
+                .Some((ps, pmin, pmax, psmk)) => {
+                    ps != spread || psmk != in_smoke
+                        || pmin[0] != emin[0] || pmin[1] != emin[1] || pmin[2] != emin[2]
+                        || pmax[0] != emax[0] || pmax[1] != emax[1] || pmax[2] != emax[2]
+                }
+                .None => true
+            }
+            if changed {
+                s.last_inferno_detail.insert(eid, (spread, emin, emax, in_smoke))
+                s.inferno_detail.push(bloodhound.datasets.InfernoDetailFrame {
+                    tick,
+                    entity_id: pr.entity_idx,
+                    entity_serial: pr.serial,
+                    burn_normals: bnorm,
+                    extent_min: emin,
+                    extent_max: emax,
+                    fire_lifetime: flife,
+                    spread_count: spread,
+                    created_in_smoke: in_smoke,
+                })
+            }
+        }
+    }
+}
+
 priv fn flush_tick(
     mut s: SegState,
     tick: i32,
@@ -3349,6 +3703,32 @@ priv fn flush_tick(
                         x: ox ?? 0.0, y: oy ?? 0.0, z: oz ?? 0.0,
                     })
                 }
+                22 if s.want_bullet_events => {
+                    let p = resolve_event_player(s.world, get_ev_i32(ks, es.k_userid), get_ev_i64(ks, es.k_userid_pawn))
+                    let eid_opt: Option<i32> = match p.entity_id {
+                        .Some(id) => .Some(id)
+                        .None => if es.k_entityid >= 0 { .Some(get_ev_i32(ks, es.k_entityid)) } else { .None }
+                    }
+                    s.player_pings.push(bloodhound.datasets.PingEvent {
+                        tick,
+                        entity_id: eid_opt,
+                        steamid: p.steamid,
+                        name: p.name,
+                        ping: get_ev_i32(ks, es.k_ping),
+                        loss: get_ev_i32(ks, es.k_loss),
+                    })
+                }
+                23 if s.want_bullet_events => {
+                    let p = resolve_event_player(s.world, get_ev_i32(ks, es.k_userid), get_ev_i64(ks, es.k_userid_pawn))
+                    s.player_radio.push(bloodhound.datasets.RadioEvent {
+                        tick,
+                        entity_id: p.entity_id,
+                        steamid: p.steamid,
+                        name: p.name,
+                        msg: get_ev_str(ks, es.k_msg),
+                        slot: get_ev_i32(ks, es.k_slot),
+                    })
+                }
                 _ => {}
             }
         }
@@ -3569,6 +3949,14 @@ priv fn flush_tick(
     // 5c. Opt-in pawn 2-tick lookback (throws) & place_change triggers
     if s.want_grenade_throws || s.want_round_triggers {
         update_pawn_lookback_and_places(mut s, tick)
+    }
+
+    // 5d. Opt-in Tier 3 dynamic occluders & projectile physics/voxel/inferno telemetry
+    if s.want_dynamic_occluders {
+        emit_dynamic_occluders(mut s, tick)
+    }
+    if (s.want_smoke_voxels || s.want_grenade_physics || s.want_inferno_detail) && s.world.active_proj_count > 0 {
+        emit_tier3_projectiles(mut s, tick)
     }
 
     // 6. Item events (purchases, pickups, drops)
@@ -3883,6 +4271,12 @@ pub fn decode_segment_worker(
         want_econ: mask.has(bloodhound.datasets.DS_ECONOMY),
         want_grenade_throws: mask.has(bloodhound.datasets.DS_GRENADE_THROWS),
         want_round_triggers: mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS),
+        want_voice: mask.has(bloodhound.datasets.DS_VOICE),
+        want_bullet_events: mask.has(bloodhound.datasets.DS_BULLET_EVENTS),
+        want_dynamic_occluders: mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS),
+        want_smoke_voxels: mask.has(bloodhound.datasets.DS_SMOKE_VOXELS),
+        want_grenade_physics: mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS),
+        want_inferno_detail: mask.has(bloodhound.datasets.DS_INFERNO_DETAIL),
         need_knife_kills: want_rounds && !want_kills,
 
         world: bloodhound.entity.EntityWorld.new(prep.tick_interval),
@@ -3948,6 +4342,16 @@ pub fn decode_segment_worker(
         tick_det_events: [],
         raw_triggers: [],
         pawn_last_place: Map.new(),
+        voice: bloodhound.voice.VoiceIndex.empty(),
+        fire_bullets: [],
+        bullet_hits: [],
+        player_pings: [],
+        player_radio: [],
+        dynamic_occluders: [],
+        smoke_voxels: [],
+        grenade_physics: [],
+        inferno_detail: [],
+        last_inferno_detail: Map.new(),
     }
     if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
         st.snapshots.inv_idx = Vec.with_capacity(snap_reserve)
@@ -4005,6 +4409,8 @@ pub fn decode_segment_worker(
                 || mt == bloodhound.wire.SVC_SERVER_INFO
                 || (st.want_subtick && mt == bloodhound.wire.SVC_USER_COMMANDS)
                 || (st.want_chat && is_chat_message(mt))
+                || (st.want_voice && (mt == bloodhound.wire.SVC_VOICE_INIT || mt == bloodhound.wire.SVC_VOICE_DATA))
+                || (st.want_bullet_events && (mt == bloodhound.wire.GE_FIRE_BULLETS || mt == bloodhound.wire.GE_PLAYER_BULLET_HIT || mt == 321 || mt == bloodhound.wire.SVC_USER_MESSAGE))
             if !want_msg {
                 if sz > 0 { br.skip_bits(sz << 3)? }
                 continue
@@ -4041,8 +4447,58 @@ pub fn decode_segment_worker(
                         })
                     }
                 }
-            } else if st.want_chat && decode_chat_message(cur_tick, mt, payload)? is .Some(cm) {
-                st.chat.push(move cm)
+            } else if st.want_voice && mt == bloodhound.wire.SVC_VOICE_INIT {
+                if (try bloodhound.wire.decode_voice_init(payload)) is .Ok(vi) {
+                    st.voice.record_init(vi)
+                }
+            } else if st.want_voice && mt == bloodhound.wire.SVC_VOICE_DATA {
+                if (try bloodhound.wire.decode_voice_data(payload)) is .Ok(vd) {
+                    let (sid, nm, sd) = resolve_voice_speaker(st.world, vd.client, vd.xuid)
+                    st.voice.push_packet(cur_tick, move vd, sid, nm, sd)
+                }
+            } else if st.want_bullet_events && mt == bloodhound.wire.GE_FIRE_BULLETS {
+                if (try bloodhound.wire.decode_fire_bullets(payload)) is .Ok(fb) {
+                    st.fire_bullets.push(bloodhound.datasets.FireBulletEvent {
+                        tick: cur_tick,
+                        player_slot: fb.player,
+                        weapon_id: fb.weapon_id.to_i32(),
+                        seed: fb.seed,
+                        origin: fb.origin,
+                        angles: fb.angles,
+                        aim_punch: fb.aim_punch,
+                        attack_tick_frac: fb.attack_tick_frac,
+                        render_tick_frac: fb.render_tick_frac,
+                    })
+                }
+            } else if st.want_bullet_events && mt == bloodhound.wire.GE_PLAYER_BULLET_HIT {
+                if (try bloodhound.wire.decode_bullet_hit(payload)) is .Ok(bh) {
+                    st.bullet_hits.push(bloodhound.datasets.BulletHitEvent {
+                        tick: cur_tick,
+                        attacker: bh.attacker,
+                        victim: bh.victim,
+                        pos: bh.pos,
+                        penetrated: bh.penetrated,
+                        thrusmoke: bh.thrusmoke,
+                        hitgroup: bh.hitgroup,
+                    })
+                }
+            } else if st.want_bullet_events && mt == 321 {
+                if decode_radio_text_um(cur_tick, payload, st.world) is .Some(re) {
+                    st.player_radio.push(move re)
+                }
+            } else {
+                if st.want_chat && decode_chat_message(cur_tick, mt, payload)? is .Some(cm) {
+                    st.chat.push(move cm)
+                }
+                if st.want_bullet_events && mt == bloodhound.wire.SVC_USER_MESSAGE {
+                    if (try bloodhound.wire.decode_user_message_slice(payload)) is .Ok(um) {
+                        if um.msg_type == 321 {
+                            if decode_radio_text_um(cur_tick, um.msg_data, st.world) is .Some(re) {
+                                st.player_radio.push(move re)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4148,6 +4604,15 @@ pub fn decode_segment_worker(
         shot_ctx_slots: if st.want_subtick { move st.shot_ctx_slots } else { [] },
         subtick_tail: if st.want_subtick && st.subtick.seen_any { move st.subtick.slots } else { [] },
         has_subtick_usercmds: st.subtick.seen_any,
+        voice: move st.voice,
+        fire_bullets: move st.fire_bullets,
+        bullet_hits: move st.bullet_hits,
+        player_pings: move st.player_pings,
+        player_radio: move st.player_radio,
+        dynamic_occluders: move st.dynamic_occluders,
+        smoke_voxels: move st.smoke_voxels,
+        grenade_physics: move st.grenade_physics,
+        inferno_detail: move st.inferno_detail,
     }
 }
 
@@ -4357,6 +4822,9 @@ pub fn plan_parse_request(
     if mask.has(bloodhound.datasets.DS_PLAYERS) {
         cls_mask |= bloodhound.entity.MASK_CONTROLLER | bloodhound.entity.MASK_TEAM
     }
+    if mask.has(bloodhound.datasets.DS_VOICE) {
+        cls_mask |= bloodhound.entity.MASK_CONTROLLER
+    }
     if mask.has(bloodhound.datasets.DS_KILLS)
         || mask.has(bloodhound.datasets.DS_DAMAGES)
         || mask.has(bloodhound.datasets.DS_BOMB)
@@ -4372,11 +4840,15 @@ pub fn plan_parse_request(
         || mask.has(bloodhound.datasets.DS_ECONOMY)
         || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
         || mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
+        || mask.has(bloodhound.datasets.DS_BULLET_EVENTS)
     {
         cls_mask |= bloodhound.entity.MASK_PAWN | bloodhound.entity.MASK_CONTROLLER
     }
-    if mask.has(bloodhound.datasets.DS_BOMB) {
+    if mask.has(bloodhound.datasets.DS_BOMB) || mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS) {
         cls_mask |= bloodhound.entity.MASK_PLANTED_C4
+    }
+    if mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS) {
+        cls_mask |= bloodhound.entity.MASK_OCCLUDER
     }
     if mask.has(bloodhound.datasets.DS_SHOTS)
         || mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
@@ -4390,6 +4862,9 @@ pub fn plan_parse_request(
         || mask.has(bloodhound.datasets.DS_FIRES)
         || mask.has(bloodhound.datasets.DS_SMOKES)
         || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
+        || mask.has(bloodhound.datasets.DS_SMOKE_VOXELS)
+        || mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS)
+        || mask.has(bloodhound.datasets.DS_INFERNO_DETAIL)
     {
         cls_mask |= bloodhound.entity.MASK_PROJECTILE
     }
@@ -4504,17 +4979,56 @@ pub fn plan_parse_request(
         fg |= bloodhound.entity.FG_PAWN_POSITION | bloodhound.entity.FG_PAWN_SNAP_EXTRA
             | bloodhound.entity.FG_PAWN_PLACE
     }
+    if mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS) {
+        fg |= bloodhound.entity.FG_DYNAMIC_OCCLUDERS
+    }
+    if mask.has(bloodhound.datasets.DS_SMOKE_VOXELS) {
+        fg |= bloodhound.entity.FG_SMOKE_VOXELS
+    }
+    if mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS) {
+        fg |= bloodhound.entity.FG_GRENADE_PHYSICS
+    }
+    if mask.has(bloodhound.datasets.DS_INFERNO_DETAIL) {
+        fg |= bloodhound.entity.FG_INFERNO_DETAIL
+    }
 
     // Dense queries seldom save any work by checking the whole index
     // twice. Keep the single-stream decoder for unrestricted serial scans.
     let dt = prep.distinct_ticks.view_of()
-    let seek = selective && (mask.bits & ~bloodhound.datasets.DS_SNAP_INVENTORY) == bloodhound.datasets.DS_SNAPSHOTS
+    let bounded_window = snap_start >= 0 && snap_end >= snap_start && !prep.has_schema_changes
+        && (snap_start > 0 || (!dt.is_empty() && snap_end < dt[dt.len() - 1]))
+    let snap_only = (mask.bits & ~bloodhound.datasets.DS_SNAP_INVENTORY) == bloodhound.datasets.DS_SNAPSHOTS
+    let seek = selective && snap_only
         && snap_start >= 0 && !prep.has_schema_changes
         && (snap_start > 0 || (!dt.is_empty() && snap_end < dt[dt.len() - 1])
             || (!snap_all && sample_count < (prep.keyframes.len() + 1) * 8))
-    let plan = segment_plan(prep, seek || max_workers > 1)
+    let range_seek = selective && !seek && bounded_window
+        && !mask.has(bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_ECONOMY | bloodhound.datasets.DS_PLAYERS)
+    let plan = segment_plan(prep, seek || range_seek || max_workers > 1)
     let limits: Vec<i32> = if seek {
         snapshot_limits(mut plan, dt, sbits_view, snap_all, snap_start, snap_end)
+    } else if range_seek {
+        let ridx = ReplayIndex.from_prepared(prep)
+        if ridx.monotonic {
+            let (ks, ke) = ridx.segments_for_ticks(snap_start, snap_end)
+            if ks >= ke {
+                plan.clear()
+                []
+            } else {
+                let sliced: Vec<SegmentPlan> = Vec.with_capacity(ke - ks)
+                let lims: Vec<i32> = Vec.with_capacity(ke - ks)
+                for si in ks..ke {
+                    let seg = plan[si]
+                    seg.seg_idx = si - ks
+                    sliced.push(seg)
+                    lims.push(if si + 1 == ke { snap_end } else { std.i32.MAX })
+                }
+                plan = move sliced
+                lims
+            }
+        } else {
+            []
+        }
     } else { [] }
     if plan.is_empty() {
         return ParseRequestPlan {
@@ -4523,7 +5037,7 @@ pub fn plan_parse_request(
         }
     }
     // An empty limits vector with a nonempty plan signals a tick rollback.
-    if seek && limits.is_empty() && max_workers <= 1 { plan = segment_plan(prep, false) }
+    if (seek || range_seek) && limits.is_empty() && max_workers <= 1 { plan = segment_plan(prep, false) }
     let n_plan = plan.len()
     // Reserve all 32 snapshot columns once per worker segment. An estimate
     // based on a ten-player game keeps this bounded even on sparse windows.
@@ -4614,7 +5128,29 @@ priv fn parse_datasets(
         }
     }
 
-    merge_segment_outs(prep, mask, max_workers, move ordered)?
+    let out = merge_segment_outs(prep, mask, max_workers, move ordered)?
+    if mask.has(bloodhound.datasets.DS_VOICE) && !out.voice.has_init {
+        if scan_signon_voice_init(data, prep.signon_end_offset) is .Some(vi) {
+            out.voice.record_init(vi)
+        }
+    }
+    out
+}
+
+priv fn scan_signon_voice_init(data: [u8], signon_end_offset: u64) -> Option<bloodhound.wire.VoiceInitWire> {
+    if signon_end_offset <= HEADER_SIZE || signon_end_offset > data.len() { return .None }
+    let found: Option<bloodhound.wire.VoiceInitWire> = .None
+    let res = try scan_metadata<bloodhound.error.Error>(
+        data[HEADER_SIZE..signon_end_offset],
+        { mt => mt == bloodhound.wire.SVC_VOICE_INIT },
+        { _, _, payload =>
+            if (try bloodhound.wire.decode_voice_init(payload)) is .Ok(vi) {
+                found = .Some(move vi)
+            }
+        },
+    )
+    if res is .Err(_) { return found }
+    found
 }
 
 pub fn merge_segment_outs(
@@ -4699,6 +5235,15 @@ pub fn merge_segment_outs(
     let carry_steam_place: Map<u64, u16> = Map.new()
     let want_throws = mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
     let want_triggers = mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
+    let want_voice = mask.has(bloodhound.datasets.DS_VOICE)
+    let want_bullets = mask.has(bloodhound.datasets.DS_BULLET_EVENTS)
+    let want_occluders = mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS)
+    let want_voxels = mask.has(bloodhound.datasets.DS_SMOKE_VOXELS)
+    let want_gphys = mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS)
+    let want_idetail = mask.has(bloodhound.datasets.DS_INFERNO_DETAIL)
+    let last_occ_state: Map<bloodhound.entity.EntityId, bloodhound.datasets.DynamicOccluderEvent> = Map.new()
+    let last_voxel_upd: Map<bloodhound.entity.EntityId, i32> = Map.new()
+    let last_inf_det: Map<bloodhound.entity.EntityId, bloodhound.datasets.InfernoDetailFrame> = Map.new()
 
     let si: u64 = 0
     for slot_opt in move ordered {
@@ -4979,6 +5524,83 @@ pub fn merge_segment_outs(
         if part.has_subtick_usercmds { out.has_subtick_usercmds = true }
         out.chat.append_move(move part.chat)
 
+        if want_voice {
+            out.voice.append_move(move part.voice)
+        }
+        if want_bullets {
+            append_rows(mut out.fire_bullets, move part.fire_bullets, single)
+            append_rows(mut out.bullet_hits, move part.bullet_hits, single)
+            append_rows(mut out.player_pings, move part.player_pings, single)
+            append_rows(mut out.player_radio, move part.player_radio, single)
+        }
+        if want_occluders {
+            if single {
+                out.dynamic_occluders = move part.dynamic_occluders
+            } else {
+                let ft = part.first_tick ?? -1
+                for ev in move part.dynamic_occluders {
+                    let eid = bloodhound.entity.EntityId { index: ev.entity_id, serial: ev.entity_serial }
+                    let dup = si > 0 && ev.tick == ft && match last_occ_state.lookup(eid) {
+                        .Some(prev) => {
+                            prev.class_kind == ev.class_kind
+                                && prev.pos[0] == ev.pos[0] && prev.pos[1] == ev.pos[1] && prev.pos[2] == ev.pos[2]
+                                && prev.angles[0] == ev.angles[0] && prev.angles[1] == ev.angles[1] && prev.angles[2] == ev.angles[2]
+                                && prev.state_bits == ev.state_bits && prev.health == ev.health
+                                && prev.c4_being_defused == ev.c4_being_defused
+                        }
+                        .None => false
+                    }
+                    if !dup {
+                        last_occ_state.insert(eid, ev)
+                        out.dynamic_occluders.push(ev)
+                    }
+                }
+            }
+        }
+        if want_voxels {
+            if single {
+                out.smoke_voxels = move part.smoke_voxels
+            } else {
+                for sv in move part.smoke_voxels {
+                    let eid = bloodhound.entity.EntityId { index: sv.entity_id, serial: sv.entity_serial }
+                    let dup = si > 0 && match last_voxel_upd.lookup(eid) {
+                        .Some(prev_upd) => prev_upd == sv.voxel_update
+                        .None => false
+                    }
+                    if !dup {
+                        last_voxel_upd.insert(eid, sv.voxel_update)
+                        out.smoke_voxels.push(move sv)
+                    }
+                }
+            }
+        }
+        if want_gphys {
+            append_rows(mut out.grenade_physics, move part.grenade_physics, single)
+        }
+        if want_idetail {
+            if single {
+                out.inferno_detail = move part.inferno_detail
+            } else {
+                let ft = part.first_tick ?? -1
+                for df in move part.inferno_detail {
+                    let eid = bloodhound.entity.EntityId { index: df.entity_id, serial: df.entity_serial }
+                    let dup = si > 0 && df.tick == ft && match last_inf_det.lookup(eid) {
+                        .Some(prev) => {
+                            prev.spread_count == df.spread_count
+                                && prev.created_in_smoke == df.created_in_smoke
+                                && prev.extent_min[0] == df.extent_min[0] && prev.extent_min[1] == df.extent_min[1] && prev.extent_min[2] == df.extent_min[2]
+                                && prev.extent_max[0] == df.extent_max[0] && prev.extent_max[1] == df.extent_max[1] && prev.extent_max[2] == df.extent_max[2]
+                        }
+                        .None => false
+                    }
+                    if !dup {
+                        last_inf_det.insert(eid, df)
+                        out.inferno_detail.push(df)
+                    }
+                }
+            }
+        }
+
         // Remap place_names & stitch Layer 1 grenade_throws / round_triggers
         if want_throws || want_triggers {
             let place_remap: Vec<u16> = Vec.with_capacity(part.place_names.len())
@@ -5197,6 +5819,43 @@ pub fn merge_segment_outs(
             debounced[i].round_num = round_num_for_tick(rs, debounced[i].tick)
         }
         out.round_triggers = move debounced
+    }
+    if want_voice && !out.voice.packets.is_empty() {
+        // Backfill missing player_name/side on packets whose XUID appeared resolved elsewhere.
+        let xuid_name: Map<u64, str> = Map.new()
+        let xuid_side: Map<u64, str> = Map.new()
+        for pl in out.players {
+            if pl.steamid is .Some(sid) {
+                if pl.name is .Some(nm) { xuid_name.insert(sid, nm.clone()) }
+                if pl.side is .Some(sd) { xuid_side.insert(sid, sd.clone()) }
+            }
+        }
+        for i in 0..out.voice.packets.len() {
+            let x = out.voice.packets[i].xuid
+            if x != 0 {
+                if out.voice.packets[i].player_name is .Some(nm) && !xuid_name.contains(x) {
+                    xuid_name.insert(x, nm.clone())
+                }
+                if out.voice.packets[i].side is .Some(sd) && !xuid_side.contains(x) {
+                    xuid_side.insert(x, sd.clone())
+                }
+            }
+        }
+        for i in 0..out.voice.packets.len() {
+            let x = out.voice.packets[i].xuid
+            if x != 0 {
+                if out.voice.packets[i].player_name.is_none() {
+                    if xuid_name.get_view(x) is .Some(nm) {
+                        out.voice.packets[i].player_name = .Some(nm.to_owned())
+                    }
+                }
+                if out.voice.packets[i].side.is_none() {
+                    if xuid_side.get_view(x) is .Some(sd) {
+                        out.voice.packets[i].side = .Some(sd.to_owned())
+                    }
+                }
+            }
+        }
     }
 
     out
@@ -5459,4 +6118,362 @@ pub fn read_events(
         try read_events_range(data[seg.pre_tick_offset..seg.end_offset], prep, filter)
     })
     merge_metadata_rows(move parts)?
+}
+
+// ── Tier 1B: Keyframe-indexed ReplayIndex & random-access `read_range` ──
+
+/// One keyframe-bounded segment inside a `ReplayIndex`.
+@derive(Copy)
+pub struct KeyframeSpan {
+    pub seg_idx: u64
+    pub kf_index: i64        // -1 for pre-first-keyframe segment 0, else index in prep.keyframes
+    pub start_tick: i32
+    pub end_tick: i32
+    pub pre_tick_offset: u64
+    pub kf_offset: u64
+    pub end_offset: u64
+}
+
+/// Round-to-keyframe mapping entry inside a `ReplayIndex`.
+@derive(Copy)
+pub struct RoundSpan {
+    pub round_num: i32
+    pub start_tick: i32
+    pub freeze_end_tick: Option<i32>
+    pub end_tick: i32
+    pub official_end_tick: Option<i32>
+    pub kf_start: u64        // inclusive segment index into ReplayIndex.segments
+    pub kf_end: u64          // exclusive segment index into ReplayIndex.segments
+}
+
+/// Keyframe-indexed seek table mapping tick ranges and round numbers to minimal
+/// keyframe slices `[kf_start..kf_end]` for fast random-access clip/round reads.
+pub struct ReplayIndex {
+    pub segments: Vec<KeyframeSpan>
+    pub rounds: Vec<RoundSpan>
+    pub monotonic: bool
+    pub min_tick: i32
+    pub max_tick: i32
+}
+
+pub fn ReplayIndex.from_prepared(prep: PreparedDemo) -> ReplayIndex {
+    let dt = prep.distinct_ticks.view_of()
+    let kfs = prep.keyframes.view_of()
+    let monotonic = !prep.has_schema_changes
+    let min_t: i32 = if !dt.is_empty() { dt[0] } else if !kfs.is_empty() { kfs[0].tick } else { 0 }
+    let max_t: i32 = if !dt.is_empty() { dt[dt.len() - 1] } else { std.i32.MAX }
+
+    if monotonic {
+        for i in 1..dt.len() {
+            if dt[i] <= dt[i - 1] {
+                monotonic = false
+                break
+            }
+        }
+    }
+    if monotonic {
+        for i in 1..kfs.len() {
+            if kfs[i].tick <= kfs[i - 1].tick {
+                monotonic = false
+                break
+            }
+        }
+    }
+    if !monotonic && !dt.is_empty() {
+        min_t = dt[0]
+        max_t = dt[0]
+        for t in dt {
+            if t < min_t { min_t = t }
+            if t > max_t { max_t = t }
+        }
+    }
+
+    if kfs.is_empty() || prep.has_schema_changes {
+        let segs: Vec<KeyframeSpan> = [
+            KeyframeSpan {
+                seg_idx: 0,
+                kf_index: -1,
+                start_tick: min_t,
+                end_tick: max_t,
+                pre_tick_offset: prep.signon_end_offset,
+                kf_offset: prep.signon_end_offset,
+                end_offset: prep.stop_offset,
+            },
+        ]
+        return ReplayIndex { segments: move segs, rounds: [], monotonic, min_tick: min_t, max_tick: max_t }
+    }
+
+    let segs: Vec<KeyframeSpan> = Vec.with_capacity(kfs.len() + 1)
+    let seg0_end: i32 = if kfs[0].tick > min_t { kfs[0].tick - 1 } else { kfs[0].tick }
+    segs.push(KeyframeSpan {
+        seg_idx: 0,
+        kf_index: -1,
+        start_tick: min_t,
+        end_tick: seg0_end,
+        pre_tick_offset: prep.signon_end_offset,
+        kf_offset: prep.signon_end_offset,
+        end_offset: kfs[0].pre_tick_offset,
+    })
+    for i in 0..kfs.len() {
+        let end_off = if i + 1 < kfs.len() { kfs[i + 1].pre_tick_offset } else { prep.stop_offset }
+        let et: i32 = if i + 1 < kfs.len() {
+            if kfs[i + 1].tick > kfs[i].tick { kfs[i + 1].tick - 1 } else { kfs[i].tick }
+        } else {
+            if max_t >= kfs[i].tick { max_t } else { kfs[i].tick }
+        }
+        segs.push(KeyframeSpan {
+            seg_idx: i + 1,
+            kf_index: i.to_i64(),
+            start_tick: kfs[i].tick,
+            end_tick: et,
+            pre_tick_offset: kfs[i].pre_tick_offset,
+            kf_offset: kfs[i].offset,
+            end_offset: end_off,
+        })
+    }
+    ReplayIndex { segments: move segs, rounds: [], monotonic, min_tick: min_t, max_tick: max_t }
+}
+
+pub fn ReplayIndex.attach_rounds(mut idx: ReplayIndex, rounds: [bloodhound.datasets.Round]) {
+    idx.rounds.clear()
+    idx.rounds.reserve(rounds.len())
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let st = r.live_start()
+        let et = r.official_end_tick ?? r.end_tick
+        let (ks, ke) = idx.segments_for_ticks(st, et)
+        idx.rounds.push(RoundSpan {
+            round_num: r.round_num,
+            start_tick: st,
+            freeze_end_tick: r.freeze_end_tick,
+            end_tick: r.end_tick,
+            official_end_tick: r.official_end_tick,
+            kf_start: ks,
+            kf_end: ke,
+        })
+    }
+}
+
+pub fn ReplayIndex.with_rounds(prep: PreparedDemo, rounds: [bloodhound.datasets.Round]) -> ReplayIndex {
+    let idx = ReplayIndex.from_prepared(prep)
+    idx.attach_rounds(rounds)
+    idx
+}
+
+/// Return minimal half-open segment slice `(kf_start, kf_end)` in `idx.segments`
+/// covering `[tick_lo, tick_hi]`. Falls back to the full slice on non-monotonic demos.
+pub fn ReplayIndex.segments_for_ticks(idx: ReplayIndex, tick_lo: i32, tick_hi: i32) -> (u64, u64) {
+    let n = idx.segments.len()
+    if n == 0 || tick_hi < tick_lo { return (0, 0) }
+    if !idx.monotonic { return (0, n) }
+    if tick_hi < idx.min_tick || tick_lo > idx.max_tick { return (0, 0) }
+
+    // Binary search for largest segment index with start_tick <= tick_lo.
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if idx.segments[mid].start_tick <= tick_lo { lo = mid + 1 } else { hi = mid }
+    }
+    let ks: u64 = if lo > 0 { lo - 1 } else { 0 }
+    // If segment 0 has zero byte span (first keyframe starts at signon_end_offset), advance.
+    while ks < n && idx.segments[ks].end_offset <= idx.segments[ks].pre_tick_offset {
+        ks += 1
+    }
+
+    // Binary search for largest segment index with start_tick <= tick_hi.
+    let lo2: u64 = ks
+    let hi2: u64 = n
+    while lo2 < hi2 {
+        let mid = lo2 + ((hi2 - lo2) >> 1)
+        if idx.segments[mid].start_tick <= tick_hi { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    let ke: u64 = lo2
+    if ke <= ks { (0, 0) } else { (ks, ke) }
+}
+
+pub fn ReplayIndex.segments_for_round(idx: ReplayIndex, round_num: i32) -> Option<(u64, u64)> {
+    for i in 0..idx.rounds.len() {
+        if idx.rounds[i].round_num == round_num {
+            return .Some((idx.rounds[i].kf_start, idx.rounds[i].kf_end))
+        }
+    }
+    .None
+}
+
+pub fn ReplayIndex.tick_range_for_round(idx: ReplayIndex, round_num: i32) -> Option<(i32, i32)> {
+    for i in 0..idx.rounds.len() {
+        if idx.rounds[i].round_num == round_num {
+            let r = idx.rounds[i]
+            return .Some((r.start_tick, r.official_end_tick ?? r.end_tick))
+        }
+    }
+    .None
+}
+
+priv fn filter_match_tick_range(mut m: bloodhound.datasets.MatchData, tick_lo: i32, tick_hi: i32) {
+    m.kills.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.damages.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.bomb.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.blinds.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.shots.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.grenades.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.fires.retain { x => x.end_tick >= tick_lo && x.start_tick <= tick_hi }
+    m.smokes.retain { x => x.end_tick >= tick_lo && x.start_tick <= tick_hi }
+    m.item_events.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.chat.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.shot_contexts.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.grenade_throws.retain { x => x.throw_tick >= tick_lo && x.throw_tick <= tick_hi }
+    m.round_triggers.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.fire_bullets.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.bullet_hits.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.player_pings.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.player_radio.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.dynamic_occluders.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.smoke_voxels.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.grenade_physics.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.inferno_detail.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    if !m.voice.packets.is_empty() {
+        let filtered = bloodhound.voice.VoiceIndex.empty()
+        if m.voice.has_init {
+            filtered.codec = m.voice.codec.clone()
+            filtered.quality = m.voice.quality
+            filtered.version = m.voice.version
+            filtered.has_init = true
+        }
+        for i in 0..m.voice.packets.len() {
+            let p = m.voice.packets[i]
+            if p.tick >= tick_lo && p.tick <= tick_hi {
+                let slice = m.voice.payload_of(i)
+                let off = filtered.blob.len()
+                for b in slice { filtered.blob.push(b) }
+                let poffs: Vec<u32> = Vec.with_capacity(p.packet_offsets.len())
+                poffs.append_copy(p.packet_offsets)
+                filtered.packets.push(bloodhound.voice.VoicePacket {
+                    tick: p.tick, xuid: p.xuid, client: p.client,
+                    steamid: p.steamid, player_name: p.player_name.clone(), side: p.side.clone(),
+                    format: p.format, sample_rate: p.sample_rate, sample_offset: p.sample_offset,
+                    section_number: p.section_number, sequence_bytes: p.sequence_bytes,
+                    blob_offset: off, blob_len: slice.len().to_u32(), packet_offsets: move poffs,
+                    proximity: p.proximity, audible_mask: p.audible_mask,
+                })
+                filtered.has_voice = true
+            }
+        }
+        m.voice = move filtered
+    }
+}
+
+/// Keyframe-indexed random-access range reader: decodes ONLY the minimal keyframe slice
+/// covering `[tick_lo, tick_hi]` (skipping all earlier and later keyframes) for events,
+/// entities, snapshots, voice, and Tier 3 telemetry.
+pub fn read_range(
+    data: [u8],
+    prep: PreparedDemo,
+    idx: ReplayIndex,
+    req_mask: bloodhound.datasets.DatasetMask,
+    tick_lo: i32,
+    tick_hi: i32,
+    snap_every: Option<i32>,
+    max_workers: u64,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let mask = normalize_mask(req_mask)
+    let (ks, ke) = idx.segments_for_ticks(tick_lo, tick_hi)
+    if ks >= ke {
+        let empty = bloodhound.datasets.MatchData.empty()
+        empty.map_name = prep.header.map_name.clone()
+        empty.tickrate = prep.tickrate
+        return empty
+    }
+
+    let req = plan_parse_request(prep, mask, snap_every, Set.new(), tick_lo, tick_hi, max_workers, true)
+    if req.skip_entities {
+        let out = bloodhound.datasets.MatchData.empty()
+        out.map_name = prep.header.map_name.clone()
+        out.tickrate = prep.tickrate
+        if mask.has(bloodhound.datasets.DS_CHAT) {
+            let parts: Vec<Result<Vec<bloodhound.datasets.ChatMessage>, bloodhound.error.Error>> = []
+            for si in ks..ke {
+                let sp = idx.segments[si]
+                parts.push(try read_chat_range(data[sp.pre_tick_offset..sp.end_offset]))
+            }
+            out.chat = merge_metadata_rows(move parts)?
+            out.chat.retain { c => c.tick >= tick_lo && c.tick <= tick_hi }
+        }
+        return out
+    }
+
+    // Build minimal SegmentPlan strictly for `ks..ke`.
+    let n_plan = ke - ks
+    let plan: Vec<SegmentPlan> = Vec.with_capacity(n_plan)
+    let limits: Vec<i32> = Vec.with_capacity(n_plan)
+    for si in ks..ke {
+        let sp = idx.segments[si]
+        plan.push(SegmentPlan {
+            seg_idx: si - ks,
+            is_first: sp.kf_index < 0,
+            pre_tick_offset: sp.pre_tick_offset,
+            kf_offset: sp.kf_offset,
+            kf_tick: if sp.kf_index < 0 { -1 } else { sp.start_tick },
+            end_offset: sp.end_offset,
+        })
+        limits.push(if si + 1 == ke && idx.monotonic { tick_hi } else { std.i32.MAX })
+    }
+
+    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+    let index = if (req.cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
+        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+    } else {
+        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
+    }
+    let sbits_view = req.sampled_bits.view_of()
+    let ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
+    for _ in 0..n_plan { ordered.push(.None) }
+
+    if n_plan == 1 || max_workers <= 1 {
+        for i in 0..n_plan {
+            ordered[i] = .Some(try decode_segment_worker(data, plan[i], prep, compiled, index, mask, sbits_view, req.snap_all, tick_lo, tick_hi, req.snap_reserve, limits[i]))
+        }
+    } else {
+        let lim_view = limits.view_of()
+        let snap_all = req.snap_all
+        let snap_reserve = req.snap_reserve
+        let raw_res = std.tasks.par_map_dynamic(plan.view_of(), 1, { seg =>
+            try decode_segment_worker(data, seg, prep, compiled, index, mask, sbits_view, snap_all, tick_lo, tick_hi, snap_reserve, lim_view[seg.seg_idx])
+        })
+        let ki = n_plan
+        while ki > 0 {
+            ki -= 1
+            let .Ok(res_item) = try raw_res.pop() else { break }
+            ordered[plan[ki].seg_idx] = .Some(move res_item)
+        }
+    }
+
+    let out = merge_segment_outs(prep, mask, max_workers, move ordered)?
+    if mask.has(bloodhound.datasets.DS_VOICE) && !out.voice.has_init {
+        if scan_signon_voice_init(data, prep.signon_end_offset) is .Some(vi) {
+            out.voice.record_init(vi)
+        }
+    }
+    filter_match_tick_range(mut out, tick_lo, tick_hi)
+    out
+}
+
+/// Convenience random-access reader for one round indexed inside `ReplayIndex`.
+pub fn read_round(
+    data: [u8],
+    prep: PreparedDemo,
+    idx: ReplayIndex,
+    mask: bloodhound.datasets.DatasetMask,
+    round_num: i32,
+    snap_every: Option<i32>,
+    max_workers: u64,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let .Some((tlo, thi)) = idx.tick_range_for_round(round_num) else {
+        let empty = bloodhound.datasets.MatchData.empty()
+        empty.map_name = prep.header.map_name.clone()
+        empty.tickrate = prep.tickrate
+        return empty
+    }
+    read_range(data, prep, idx, mask, tlo, thi, snap_every, max_workers)?
 }
