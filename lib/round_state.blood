@@ -340,13 +340,14 @@ priv fn default_live_state() -> PlayerLiveState {
 
 // Event kind codes for chronological per-round timeline replay.
 // Ordering priority on identical ticks:
-//   0: FreezeEnd -> 1: Plant -> 2: DefuseStart -> 3: DefuseAbort -> 4: Kill -> 5: RoundEnd
+//   FreezeEnd -> Plant -> DefuseStart -> DefuseAbort -> Return -> Kill -> RoundEnd
 const EV_FREEZE_END: u8 = 0
 const EV_PLANT: u8 = 1
 const EV_DEFUSE_START: u8 = 2
 const EV_DEFUSE_ABORT: u8 = 3
-const EV_KILL: u8 = 4
-const EV_ROUND_END: u8 = 5
+const EV_RETURN: u8 = 4
+const EV_KILL: u8 = 5
+const EV_ROUND_END: u8 = 6
 
 @derive(Copy)
 priv struct TimelineEvent {
@@ -354,6 +355,35 @@ priv struct TimelineEvent {
     kind: u8
     seq: u64
     payload_idx: u64
+}
+
+// A freeze-time elimination is real until a live snapshot confirms a
+// respawn. Never infer a return from a later kill or from the next round.
+priv fn freeze_return_sample(
+    kills: [bloodhound.datasets.Kill], round_kills: [u64], pos: u64,
+    snaps: bloodhound.datasets.PlayerTickSoAView, freeze_end: i32, round_end: i32,
+) -> Option<u64> {
+    let k = kills[round_kills[pos]]
+    let .Some(victim) = k.victim_steamid else { return .None }
+    let side = side_code_opt(k.victim_side)
+    let limit = round_end
+    for j in (pos + 1)..round_kills.len() {
+        let next = kills[round_kills[j]]
+        if next.victim_steamid != .Some(victim) { continue }
+        // Only the last freeze death can be followed by a live return.
+        if next.tick < freeze_end { return .None }
+        if next.tick < limit { limit = next.tick }
+        break
+    }
+    let i = lower_bound_i32(snaps.tick, freeze_end)
+    while i < snaps.tick.len() && snaps.tick[i] <= limit {
+        if snaps.has_steamid[i] && snaps.steamid[i] == victim && snaps.health[i] > 0 {
+            let sc = snaps.side[i]
+            if (sc == 2 || sc == 3) && (side == 0 || side == sc) { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
 }
 
 @derive(Copy)
@@ -902,6 +932,15 @@ pub fn build_round_state_timeline_with(
             if k.tick >= r_start && k.tick <= r_off_end {
                 events.push(TimelineEvent { tick: k.tick, kind: EV_KILL, seq, payload_idx: ki })
                 seq += 1
+                if has_freeze && k.tick < r_freeze_end {
+                    let sample = freeze_return_sample(
+                        m.kills.view_of(), rdata[r].kills.view_of(), ki_pos, snap_v, r_freeze_end, r_end,
+                    )
+                    if sample is .Some(si) {
+                        events.push(TimelineEvent { tick: snap_v.tick[si], kind: EV_RETURN, seq, payload_idx: si })
+                        seq += 1
+                    }
+                }
             }
         }
 
@@ -1009,6 +1048,18 @@ pub fn build_round_state_timeline_with(
                     }
                 }
                 4 => {
+                    // EV_RETURN. Publish one interval for the whole sample,
+                    // including all teammates restored on this tick.
+                    let si = ev.payload_idx
+                    let sid = snap_v.steamid[si]
+                    if snap_v.side[si] == 3 {
+                        if !vec_contains_u64(alive_t.view_of(), sid) { insert_sorted_unique(mut alive_ct, sid) }
+                    } else if !vec_contains_u64(alive_ct.view_of(), sid) {
+                        insert_sorted_unique(mut alive_t, sid)
+                    }
+                    changed = ei + 1 == events.len() || events[ei + 1].kind != EV_RETURN || events[ei + 1].tick != ev.tick
+                }
+                5 => {
                     // EV_KILL
                     let ki = ev.payload_idx
                     let k = m.kills[ki]
@@ -1033,7 +1084,7 @@ pub fn build_round_state_timeline_with(
                         }
 
                         // Update active clutches (kills_during, clutcher death, or new 1vX start)
-                        if !round.is_knife_round && ev.tick <= r_end {
+                        if !round.is_knife_round && cur_phase != RoundPhase.Freeze && ev.tick <= r_end {
                             if k.attacker_steamid is .Some(att) && att != vic {
                                 let asc = side_code_opt(k.attacker_side)
                                 if asc != vside {
@@ -1093,7 +1144,7 @@ pub fn build_round_state_timeline_with(
                         }
                     }
                 }
-                5 => {
+                6 => {
                     // EV_ROUND_END
                     if cur_phase != RoundPhase.Ended {
                         cur_phase = RoundPhase.Ended
