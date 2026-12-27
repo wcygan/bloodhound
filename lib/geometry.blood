@@ -2286,11 +2286,17 @@ pub fn VisibilityMesh.is_visible(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3])
 /// requires a segment intersection, and misses fall through to the whole BVH.
 @inline(always)
 pub fn ShadowCache.bucket(dx: f32, dy: f32) -> u64 {
+    bearing_bucket(dx, dy, 4)
+}
+
+@inline(always)
+priv fn bearing_bucket(dx: f32, dy: f32, bits: u32) -> u64 {
     let quadrant = (std.f32.to_bits(dx) >> 31) | ((std.f32.to_bits(dy) >> 30) & 2)
     let fraction = std.f32.abs(dx) / (std.f32.abs(dx) + std.f32.abs(dy) + 1.0)
-    // Four high mantissa bits of 1 + fraction give 16 sectors per quadrant.
-    let sector = (std.f32.to_bits(1.0 + fraction) >> 19) & 15
-    (quadrant * 16 + sector).to_u64()
+    // The high mantissa bits of 1 + fraction select a sector in the quadrant.
+    let sectors = 1u32 << bits
+    let sector = (std.f32.to_bits(1.0 + fraction) >> (23 - bits)) & (sectors - 1)
+    (quadrant * sectors + sector).to_u64()
 }
 
 // One origin gives coherent rays even when targets arrive out of order.
@@ -2328,6 +2334,31 @@ priv fn from_eye_profiled(
             let k = ShadowCache.bucket(b[i][0] - eye[0], b[i][1] - eye[1])
             out[i] = mesh.is_occluded_cached_profiled(eye, b[i], mut cache[k], mut prof)
         }
+    }
+}
+
+// Long sweeps amortize twice as many direction buckets. Keep the larger
+// stack arrays out of shorter sweeps, including the parallel chunks.
+const LONG_SWEEP: u64 = 16_384
+
+@inline(never)
+priv fn from_eye_long(mesh: VisibilityMesh, eye: [f32; 3], b: [[f32; 3]], mut out: [bool]) {
+    let cache: [ShadowCache; 128] = [ShadowCache.empty(); 128]
+    for i in 0..b.len() {
+        let k = bearing_bucket(b[i][0] - eye[0], b[i][1] - eye[1], 5)
+        out[i] = mesh.is_occluded_cached(eye, b[i], mut cache[k])
+    }
+}
+
+@inline(never)
+priv fn from_eye_long_profiled(
+    mesh: VisibilityMesh, eye: [f32; 3], b: [[f32; 3]], mut out: [bool],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let cache: [ShadowCache; 128] = [ShadowCache.empty(); 128]
+    for i in 0..b.len() {
+        let k = bearing_bucket(b[i][0] - eye[0], b[i][1] - eye[1], 5)
+        out[i] = mesh.is_occluded_cached_profiled(eye, b[i], mut cache[k], mut prof)
     }
 }
 
@@ -2433,7 +2464,11 @@ priv fn trace_batch_profiled(
 pub fn VisibilityMesh.occluded_into(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut out: [bool]) {
     if b.is_empty() { return }
     if a.len() == 1 {
-        from_eye(mesh, a[0], b, mut out)
+        if b.len() >= LONG_SWEEP {
+            from_eye_long(mesh, a[0], b, mut out)
+        } else {
+            from_eye(mesh, a[0], b, mut out)
+        }
     } else {
         trace_batch(mesh, a, b, mut out)
     }
@@ -2449,7 +2484,11 @@ pub fn VisibilityMesh.occluded_into_profiled(
 ) {
     if b.is_empty() { return }
     if a.len() == 1 {
-        from_eye_profiled(mesh, a[0], b, mut out, mut prof)
+        if b.len() >= LONG_SWEEP {
+            from_eye_long_profiled(mesh, a[0], b, mut out, mut prof)
+        } else {
+            from_eye_profiled(mesh, a[0], b, mut out, mut prof)
+        }
     } else {
         trace_batch_profiled(mesh, a, b, mut out, mut prof)
     }

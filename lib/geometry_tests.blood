@@ -184,6 +184,38 @@ test "interleaved segment batches preserve order and exact tails" {
     }
 }
 
+test "long single-eye sweeps preserve scalar hits across the bucket threshold" {
+    let vis = VisibilityMesh.build(wall_strip(73))
+    let eye: [[f32; 3]; 1] = [[-1.0, 1.0, 1.0]]
+    let ends: Vec<[f32; 3]> = Vec.with_capacity(16_385)
+    for i in 0..16_385u64 {
+        let y = (i % 61).to_f32() - 15.0
+        let b: [f32; 3] = if i % 7 == 0 { eye[0] }
+            else if i % 5 == 0 { [-1.0, y, 4.0] }
+            else if i % 3 == 0 { [-4.0, y, 1.0] }
+            else if i % 2 == 0 { [1.0, 1.0, 1.0] }
+            else { [7.0, y, 1.0] }
+        ends.push(b)
+    }
+    let actual = Vec.filled(ends.len() + 1, false)
+    let measured = Vec.filled(ends.len() + 1, true)
+    let sizes: [u64; 3] = [16_383, 16_384, 16_385]
+    for n in sizes {
+        let prof = bloodhound.profile.SpatialProfile.zero()
+        let targets = ends.view_of()[0..n]
+        serial_batch(vis, eye, targets, mut actual.view_of_mut())
+        vis.occluded_into_profiled(eye, targets, mut measured.view_of_mut(), mut prof)
+        assert prof.shadow_cache_hits > 0 && prof.shadow_cache_misses > 0
+        for i in 0..n {
+            let hit = vis.is_occluded(eye[0], ends[i])
+            assert actual[i] == hit && measured[i] == hit
+            actual[i] = !hit
+            measured[i] = !hit
+        }
+        assert !actual[n] && measured[n]
+    }
+}
+
 test "parallel mesh builders, batched rays and shadow hits agree with scalar triangles" {
     // The last triangle spans multiple partitions. Queries near its edges
     // must reach it even when its centroid lies in a distant subtree.
