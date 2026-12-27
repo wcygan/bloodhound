@@ -1,0 +1,366 @@
+namespace bloodhound.belief
+
+// Tier 3B — Acoustic audibility graph and bounded-speed nav reachable-set belief propagation.
+//
+// Raw-measurements-first boundary:
+// - `evaluate_audibility` reports exact distance, direct/occluded ray state, and
+//   parameterized volume from an explicit `AcousticCurve`.
+// - `propagate_reachable` reports the exact set of nav areas an unseen enemy could
+//   physically occupy, bounded by graph travel time and friendly LOS clear history.
+
+const MIN_TRAVEL_EPS: f64 = 1e-12
+
+@derive(Copy, Eq)
+pub enum SoundKind {
+    Footstep
+    Gunshot
+    Reload
+    BombPlant
+    Defuse
+    GrenadeBounce
+    JumpLand
+}
+
+@derive(Copy)
+pub struct SoundEvent {
+    pub tick: i32
+    pub source_steamid: u64
+    pub pos: [f32; 3]
+    pub kind: SoundKind
+    pub max_audible_radius: f32
+}
+
+@derive(Copy)
+pub struct Listener {
+    pub steamid: u64
+    pub pos: [f32; 3]
+}
+
+@derive(Copy)
+pub struct AudibilityEdge {
+    pub event_idx: u64
+    pub listener_steamid: u64
+    pub distance: f32
+    pub occluded: bool
+    pub effective_volume: f32
+    pub audible: bool
+}
+
+@derive(Copy)
+pub struct AcousticPoint {
+    pub distance: f32
+    pub gain: f32
+}
+
+/// Piecewise-linear distance→gain curve plus direct/occluded attenuation.
+pub struct AcousticCurve {
+    pub points: Vec<AcousticPoint>
+    pub occlusion_attenuation: f32
+}
+
+pub fn AcousticCurve.new(move points: Vec<AcousticPoint>, occlusion_attenuation: f32) -> AcousticCurve {
+    points.sort_by { a, b => a.distance.cmp(b.distance) }
+    AcousticCurve { points, occlusion_attenuation }
+}
+
+pub fn AcousticCurve.default() -> AcousticCurve {
+    let points: Vec<AcousticPoint> = [
+        AcousticPoint { distance: 0.0, gain: 1.0 },
+        AcousticPoint { distance: 512.0, gain: 0.8 },
+        AcousticPoint { distance: 1024.0, gain: 0.45 },
+        AcousticPoint { distance: 2048.0, gain: 0.15 },
+        AcousticPoint { distance: 3200.0, gain: 0.0 },
+    ]
+    AcousticCurve { points, occlusion_attenuation: 0.35 }
+}
+
+/// Piecewise-linear interpolation of the curve gain at `distance`.
+pub fn AcousticCurve.gain_at(curve: AcousticCurve, distance: f32) -> f32 {
+    let pts = curve.points.view_of()
+    if pts.len() == 0 { return 0.0 }
+    let d: f32 = if distance < 0.0 { 0.0 } else { distance }
+    if d <= pts[0].distance { return pts[0].gain }
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        if d <= b.distance {
+            if b.distance <= a.distance { return b.gain }
+            let t = (d - a.distance) / (b.distance - a.distance)
+            return a.gain + (b.gain - a.gain) * t
+        }
+    }
+    pts[pts.len() - 1].gain
+}
+
+@inline(always)
+priv fn dist3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0].to_f64() - b[0].to_f64()
+    let dy = a[1].to_f64() - b[1].to_f64()
+    let dz = a[2].to_f64() - b[2].to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_f32()
+}
+
+/// Evaluate every event/listener pair. Direct rays use `VisibilityMesh.is_occluded`;
+/// occluded propagation applies `curve.occlusion_attenuation` once per obstruction.
+pub fn evaluate_audibility(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    events: [SoundEvent],
+    listeners: [Listener],
+    curve: AcousticCurve,
+) -> Vec<AudibilityEdge> {
+    let out: Vec<AudibilityEdge> = Vec.with_capacity(events.len() * listeners.len())
+    for i in 0..events.len() {
+        let ev = events[i]
+        for j in 0..listeners.len() {
+            let ls = listeners[j]
+            let distance = dist3_f32(ev.pos, ls.pos)
+            let occluded = mesh.is_occluded(ev.pos, ls.pos)
+            let effective_volume: f32 = 0.0
+            if distance <= ev.max_audible_radius {
+                let gain = curve.gain_at(distance)
+                effective_volume = if occluded { gain * curve.occlusion_attenuation } else { gain }
+            }
+            let audible = distance <= ev.max_audible_radius && effective_volume > 0.0
+            out.push(AudibilityEdge {
+                event_idx: i,
+                listener_steamid: ls.steamid,
+                distance,
+                occluded,
+                effective_volume,
+                audible,
+            })
+        }
+    }
+    out
+}
+
+// ── Enemy knowledge and reachable-set belief propagation ──
+
+@derive(Copy)
+pub struct EnemyKnowledge {
+    pub steamid: u64
+    pub last_seen_tick: Option<i32>
+    pub last_seen_area: Option<u32>
+    pub last_heard_tick: Option<i32>
+    pub last_heard_area: Option<u32>
+    pub is_alive: bool
+}
+
+/// Compact nav-area reachability bitset (one bit per dense nav area).
+pub struct ReachableBitset {
+    pub words: Vec<u64>
+    pub n_areas: u64
+}
+
+pub fn ReachableBitset.word_count(n_areas: u64) -> u64 {
+    (n_areas + 63) >> 6
+}
+
+pub fn ReachableBitset.empty(n_areas: u64) -> ReachableBitset {
+    let w = ReachableBitset.word_count(n_areas)
+    let words: Vec<u64> = Vec.filled(w, 0u64)
+    ReachableBitset { words, n_areas }
+}
+
+pub fn ReachableBitset.area_possible(b: ReachableBitset, idx: u64) -> bool {
+    if idx >= b.n_areas || b.words.is_empty() { return false }
+    (b.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+pub fn ReachableBitset.set(mut b: ReachableBitset, idx: u64) {
+    if idx >= b.n_areas || b.words.is_empty() { return }
+    b.words[idx >> 6] |= 1u64 << (idx & 63)
+}
+
+pub fn ReachableBitset.clear(mut b: ReachableBitset, idx: u64) {
+    if idx >= b.n_areas || b.words.is_empty() { return }
+    b.words[idx >> 6] &= ~(1u64 << (idx & 63))
+}
+
+pub fn ReachableBitset.possible_count(b: ReachableBitset) -> u64 {
+    if b.words.is_empty() { return 0 }
+    let count: u64 = 0
+    let last = b.words.len() - 1
+    for i in 0..b.words.len() {
+        let w = if i == last {
+            let rem = b.n_areas & 63
+            if rem == 0 { b.words[i] } else { b.words[i] & ((1u64 << rem) - 1) }
+        } else {
+            b.words[i]
+        }
+        count += std.u64.popcount(w)
+    }
+    count
+}
+
+pub fn ReachableBitset.possible_area_ids(b: ReachableBitset, nav: bloodhound.nav.Nav) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.possible_count())
+    let limit = std.num.min(b.n_areas, nav.areas.len())
+    for wi in 0..b.words.len() {
+        let bits = b.words[wi]
+        let mut_bits = bits
+        while mut_bits != 0 {
+            let bit = std.u64.trailing_zeros(mut_bits)
+            mut_bits &= mut_bits - 1
+            let idx = wi * 64 + bit
+            if idx < limit {
+                out.push(nav.areas[idx].area_id)
+            }
+        }
+    }
+    out
+}
+
+pub fn ReachableBitset.possible_area_fraction(b: ReachableBitset, nav: bloodhound.nav.Nav) -> f32 {
+    let total = nav.areas.len()
+    if total == 0 { return 0.0 }
+    let count = std.num.min(b.possible_count(), total)
+    count.to_f32() / total.to_f32()
+}
+
+priv fn fill_all_uncleared(n: u64, current_tick: i32, cleared_ticks: [i32]) -> ReachableBitset {
+    let out = ReachableBitset.empty(n)
+    for i in 0..n {
+        let ct: i32 = if i < cleared_ticks.len() { cleared_ticks[i] } else { -1 }
+        if ct < current_tick { out.set(i) }
+    }
+    out
+}
+
+priv fn min_incoming_edge_seconds(nav: bloodhound.nav.Nav, n: u64) -> Vec<f64> {
+    let mins: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    let off = nav.adj_off.view_of()
+    let dst = nav.adj_dst.view_of()
+    let times = nav.adj_time.view_of()
+    for u in 0..n {
+        for e in off[u].to_u64()..off[u + 1].to_u64() {
+            let v = dst[e].to_u64()
+            if v >= n { continue }
+            let t = times[e]
+            if t < mins[v] { mins[v] = t }
+        }
+    }
+    mins
+}
+
+/// Propagate the exact set of nav areas an unseen enemy could physically occupy.
+///
+/// - `knowledge`: most recent sight/hearing observation supplies the last known area and tick.
+///   A dead enemy yields an empty set. A live enemy with no observation yields every area
+///   not currently cleared.
+/// - `cleared_ticks`: per dense nav area tick when friendlies last observed that area clear;
+///   negative values mean never cleared. `>= current_tick` is treated as currently cleared.
+///   A previously cleared area becomes possible again only when it is re-reachable after the
+///   clear: either the earliest arrival from last-known is after the clear tick, or enough
+///   time has passed since the clear to traverse at least one incoming nav edge.
+/// - Travel bound: shortest nav graph distance / `max_speed_u_s <= dt_seconds`.
+///   `AllPairsDist` is built from the same `Distance` weights as `multi_source_dense`, so both
+///   backends return identical sets.
+pub fn propagate_reachable(
+    nav: bloodhound.nav.Nav,
+    apd_opt: Option<view bloodhound.nav.AllPairsDist>,
+    mut sc: bloodhound.nav.DijkstraScratch,
+    knowledge: EnemyKnowledge,
+    current_tick: i32,
+    tickrate: f32,
+    max_speed_u_s: f32,
+    cleared_ticks: [i32],
+) -> ReachableBitset {
+    let n = nav.areas.len()
+    if n == 0 { return ReachableBitset.empty(0) }
+    if !knowledge.is_alive { return ReachableBitset.empty(n) }
+
+    // Choose the most recent observation (sight wins ties over hearing).
+    let have_seen = knowledge.last_seen_tick.is_some() && knowledge.last_seen_area.is_some()
+    let have_heard = knowledge.last_heard_tick.is_some() && knowledge.last_heard_area.is_some()
+    let last_tick_opt: Option<i32> = .None
+    let last_area_opt: Option<u32> = .None
+    if have_seen {
+        last_tick_opt = knowledge.last_seen_tick
+        last_area_opt = knowledge.last_seen_area
+    }
+    if have_heard {
+        let heard_tick = match knowledge.last_heard_tick {
+            .Some(t) => t,
+            .None => 0,
+        }
+        let take = match last_tick_opt {
+            .Some(t) => heard_tick > t,
+            .None => true,
+        }
+        if take {
+            last_tick_opt = knowledge.last_heard_tick
+            last_area_opt = knowledge.last_heard_area
+        }
+    }
+    if last_tick_opt.is_none() || last_area_opt.is_none() {
+        return fill_all_uncleared(n, current_tick, cleared_ticks)
+    }
+    let last_tick = match last_tick_opt { .Some(t) => t, .None => 0 }
+    let last_area_id = match last_area_opt { .Some(a) => a, .None => 0 }
+    let .Some(last_idx_u32) = nav.area_idx(last_area_id) else {
+        return fill_all_uncleared(n, current_tick, cleared_ticks)
+    }
+    let last_idx = last_idx_u32.to_u64()
+
+    let dt: f64 = if tickrate <= 0.0 {
+        0.0
+    } else {
+        let raw = (current_tick - last_tick).to_f64() / tickrate.to_f64()
+        if raw < 0.0 { 0.0 } else { raw }
+    }
+    let max_speed = max_speed_u_s.to_f64()
+
+    // Prepare optional travel-time source.
+    let has_apd = apd_opt.is_some()
+    if !has_apd {
+        let sources: [u32; 1] = [last_idx_u32]
+        nav.multi_source_dense(sources, bloodhound.nav.PathWeight.Distance, [], mut sc)
+    }
+
+    // Precompute incoming edge times only when a post-observation clear may matter.
+    let need_history: bool = for i in 0..n {
+        let ct = if i < cleared_ticks.len() { cleared_ticks[i] } else { -1 }
+        if ct >= last_tick && ct < current_tick { break true }
+    } else { false }
+    let min_in: Vec<f64> = if need_history { min_incoming_edge_seconds(nav, n) } else { [] }
+    let has_min_in = !min_in.is_empty()
+
+    let out = ReachableBitset.empty(n)
+    for a in 0..n {
+        // Travel bound: travel_time(last_known_area, a) <= dt.
+        let travel_s: f64 = if has_apd {
+            let .Some(apd) = apd_opt else { continue }
+            let d = apd.dist[last_idx * apd.n + a]
+            if !std.f64.is_finite(d) || d < 0.0 { continue }
+            if max_speed <= 0.0 && d > 0.0 { continue }
+            if max_speed <= 0.0 { 0.0 } else { d / max_speed }
+        } else {
+            if sc.seen[a] != sc.gen { continue }
+            let d = sc.dist[a]
+            if !std.f64.is_finite(d) || d < 0.0 { continue }
+            if max_speed <= 0.0 && d > 0.0 { continue }
+            if max_speed <= 0.0 { 0.0 } else { d / max_speed }
+        }
+        if travel_s > dt + MIN_TRAVEL_EPS { continue }
+
+        let cleared_tick: i32 = if a < cleared_ticks.len() { cleared_ticks[a] } else { -1 }
+        // Currently observed clear: unseen enemy cannot occupy it right now.
+        if cleared_tick >= current_tick { continue }
+
+        let possible = true
+        if cleared_tick >= 0 && cleared_tick > last_tick {
+            let clear_elapsed = (cleared_tick - last_tick).to_f64() / tickrate.to_f64()
+            if travel_s <= clear_elapsed + MIN_TRAVEL_EPS {
+                // Could have arrived before the clear; must be able to re-enter after it.
+                let since_clear = (current_tick - cleared_tick).to_f64() / tickrate.to_f64()
+                let min_edge = if has_min_in { min_in[a] } else { std.f64.INFINITY }
+                if !(since_clear + MIN_TRAVEL_EPS >= min_edge) {
+                    possible = false
+                }
+            }
+        }
+        if possible { out.set(a) }
+    }
+    out
+}
