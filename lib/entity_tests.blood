@@ -25,8 +25,11 @@ priv fn check_pawn_bytes(
 ) -> (i32, u64) fails { bloodhound.error.Error } {
     let br = bloodhound.bits.BitCursor.new(data)
     let pawn = PawnState.empty()
+    let scratch = std.bytes.Bytes.new()
+    let place_dict: Vec<str> = []
+    let place_map: Map<str, u16> = Map.new()
     apply_pawn_fields(mut pawn, mut br, 0, plan, schema, tables, 0.015625,
-        mut out, mut prefixes, 0, len)?
+        mut out, mut prefixes, 0, mut scratch, mut place_dict, mut place_map, len)?
     (pawn.team, br.bit_pos())
 }
 
@@ -402,4 +405,27 @@ test "read_and_resolve_fields op 30 fallback consumes delta once and rejects hug
         let res = try read_and_resolve_fields(mut br2, index, compiled.plans[0], s, 0, mut out, mut empty_pfx, 0)
         assert res is .Err(_)
     }
+}
+
+test "opt-in place and throw field groups stay outside FG_ALL and intern places" {
+    assert (FG_ALL & FG_PAWN_PLACE) == 0
+    assert (FG_ALL & FG_PROJ_THROW) == 0
+    assert (FG_ALL_PROJECTED & FG_PAWN_PLACE) == 0
+    assert (FG_ALL_PROJECTED & FG_PROJ_THROW) == 0
+
+    let dict: Vec<str> = []
+    let map: Map<str, u16> = Map.new()
+    assert intern_place("", mut dict, mut map) == 0xFFFF
+    assert dict.is_empty()
+    let a = intern_place("Lobby", mut dict, mut map)
+    let b = intern_place("Outside", mut dict, mut map)
+    let a2 = intern_place("Lobby", mut dict, mut map)
+    assert a == 0 && b == 1 && a2 == 0
+    assert dict.len() == 2
+
+    let ic = InfernoCells.empty()
+    assert !ic.burning[0] && !ic.burning[63]
+    ic.burning[0] = true
+    ic.pos[0] = [1.0, 2.0, 3.0]
+    assert ic.burning[0] && ic.pos[0][2] == 3.0
 }

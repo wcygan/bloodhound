@@ -1,0 +1,226 @@
+namespace bloodhound.subtick_tests
+
+priv fn push_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    while true {
+        let byte = (x & 0x7F).to_u8()
+        x >>= 7
+        if x == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+priv fn push_tag(mut b: std.bytes.Bytes, field: u64, wt: u64) {
+    push_varint(mut b, (field << 3) | wt)
+}
+
+priv fn push_bytes_field(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    push_tag(mut b, field, 2)
+    push_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn push_f32_field(mut b: std.bytes.Bytes, field: u64, v: f32) {
+    push_tag(mut b, field, 5)
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn build_subtick_move(button: u64, pressed: bool, when: f32) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    push_tag(mut m, 1, 0)
+    push_varint(mut m, button)
+    push_tag(mut m, 2, 0)
+    push_varint(mut m, if pressed { 1 } else { 0 })
+    push_f32_field(mut m, 3, when)
+    move m
+}
+
+priv fn build_qangle(pitch: f32, yaw: f32) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.new()
+    push_f32_field(mut q, 1, pitch)
+    push_f32_field(mut q, 2, yaw)
+    move q
+}
+
+priv fn build_usercmd(
+    slot: u32,
+    server_tick: u32,
+    client_tick: u32,
+    moves: [bloodhound.subtick.SubtickMove],
+    hist_pitch: f32,
+    hist_yaw: f32,
+    player_frac: f32,
+    include_hist: bool,
+) -> std.bytes.Bytes {
+    let base = std.bytes.Bytes.new()
+    let ang = build_qangle(hist_pitch, hist_yaw)
+    push_bytes_field(mut base, 4, ang.view_of())
+    for i in 0..moves.len() {
+        let mv = build_subtick_move(moves[i].button, moves[i].pressed, moves[i].when)
+        push_bytes_field(mut base, 18, mv.view_of())
+    }
+
+    let cmd = std.bytes.Bytes.new()
+    push_bytes_field(mut cmd, 1, base.view_of())
+    if include_hist {
+        let he = std.bytes.Bytes.new()
+        let ha = build_qangle(hist_pitch, hist_yaw)
+        push_bytes_field(mut he, 2, ha.view_of())
+        push_tag(mut he, 4, 0)
+        push_varint(mut he, server_tick.to_u64())
+        push_f32_field(mut he, 5, player_frac)
+        push_tag(mut he, 6, 0)
+        push_varint(mut he, server_tick.to_u64())
+        push_f32_field(mut he, 7, player_frac)
+        push_bytes_field(mut cmd, 2, he.view_of())
+    }
+
+    let inner = std.bytes.Bytes.new()
+    push_bytes_field(mut inner, 1, cmd.view_of())
+    push_tag(mut inner, 3, 0)
+    push_varint(mut inner, slot.to_u64())
+    push_tag(mut inner, 4, 0)
+    push_varint(mut inner, server_tick.to_u64())
+    push_tag(mut inner, 5, 0)
+    push_varint(mut inner, client_tick.to_u64())
+    let msg = std.bytes.Bytes.new()
+    push_bytes_field(mut msg, 1, inner.view_of())
+    move msg
+}
+
+test "subtick header and shot query decode click, move release, and aim history" {
+    let tr = bloodhound.subtick.SubtickTracker.with_slots()
+    let m0 = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_MOVERIGHT, pressed: true, when: 0.25 },
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_MOVELEFT, pressed: false, when: 0.50 },
+    ]
+    let p0 = build_usercmd(2, 100, 99, m0, -1.5, 90.0, 0.25, true)
+    assert tr.ingest(p0.view_of(), 100)
+
+    let m1 = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: true, when: 0.50 },
+    ]
+    let p1 = build_usercmd(2, 101, 100, m1, -1.0, 93.0, 0.75, true)
+    assert tr.ingest(p1.view_of(), 101)
+
+    let q = tr.query_shot(2, 101, 1.0 / 64.0)
+    assert q.has_subtick
+    assert q.click_when is .Some(w) && std.f32.abs(w - 0.50) < 0.001
+    assert q.last_move_release_btn is .Some(b) && b == bloodhound.subtick.IN_MOVELEFT
+    assert q.last_move_press_btn is .Some(b) && b == bloodhound.subtick.IN_MOVERIGHT
+    assert q.last_move_release_dt_ms is .Some(dt) && std.f32.abs(dt - 15.625) < 0.05
+    assert q.last_move_press_dt_ms is .Some(dt) && std.f32.abs(dt - (1.25 * 1000.0 / 64.0)) < 0.05
+    assert q.subtick_pitch is .Some(p) && std.f32.abs(p - (-1.0)) < 0.001
+    assert q.subtick_yaw is .Some(y) && std.f32.abs(y - 93.0) < 0.001
+    assert q.subtick_aim_vel_deg_s is .Some(v) && v > 100.0
+}
+
+test "subtick throw query computes jump-to-release delta" {
+    let tr = bloodhound.subtick.SubtickTracker.with_slots()
+    let m0 = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_JUMP, pressed: true, when: 0.25 },
+    ]
+    let p0 = build_usercmd(0, 200, 199, m0, 0.0, 0.0, 0.0, false)
+    assert tr.ingest(p0.view_of(), 200)
+
+    let m1 = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: false, when: 0.75 },
+    ]
+    let p1 = build_usercmd(0, 201, 200, m1, 0.0, 0.0, 0.0, false)
+    assert tr.ingest(p1.view_of(), 201)
+
+    let tq = tr.query_throw(0, 201, 1.0 / 64.0)
+    assert tq.has_subtick
+    assert tq.subtick_when is .Some(w) && std.f32.abs(w - 0.75) < 0.001
+    assert tq.jump_to_release_ms is .Some(dt) && std.f32.abs(dt - (1.5 * 1000.0 / 64.0)) < 0.05
+    assert (tq.click_buttons & bloodhound.subtick.IN_ATTACK.to_u32()) != 0
+}
+
+test "subtick guards reject malformed payloads and out-of-range when" {
+    let tr = bloodhound.subtick.SubtickTracker.with_slots()
+    let garbage: [u8] = [0xFF, 0xFF, 0xFF, 0x12, 0x7F]
+    assert !tr.ingest(garbage, 10)
+    assert !tr.has_seen_usercmds()
+
+    let bad_moves = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: true, when: 1.5 },
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: true, when: -0.2 },
+    ]
+    let p = build_usercmd(1, 50, 49, bad_moves, 0.0, 0.0, 0.0, false)
+    assert tr.ingest(p.view_of(), 50)
+    assert tr.total_subtick_moves == 0
+    assert !tr.query_shot(1, 50, 1.0 / 64.0).has_subtick
+}
+
+@budget(max_heap_allocs: 0)
+priv fn header_zero_alloc_check(buf: [u8]) -> bool {
+    let hdr = bloodhound.subtick.parse_user_cmds_header(buf)
+    hdr.has_cmd
+}
+
+test "parse_user_cmds_header is zero allocation" {
+    let moves = [
+        bloodhound.subtick.SubtickMove { button: bloodhound.subtick.IN_ATTACK, pressed: true, when: 0.5 },
+    ]
+    let p = build_usercmd(0, 10, 9, moves, 0.0, 0.0, 0.0, false)
+    assert header_zero_alloc_check(p.view_of())
+}
+
+test "subtick decodes real CS2 f6 pb_delta subtick_moves and uses demo fallback tick" {
+    let tr = bloodhound.subtick.SubtickTracker.with_slots()
+    // Build outer f1 wrapper containing slot=4, server_tick=18438 (offset from demo tick 15000),
+    // and f6 pb_delta command with f1 CBaseUserCmdPB containing f18 reset+elem0 (IN_ATTACK pressed at 0.375).
+    let mv = build_subtick_move(bloodhound.subtick.IN_ATTACK, true, 0.375)
+    let f18_delta = std.bytes.Bytes.new()
+    f18_delta.push_byte(0x0F) // WT_CLEAR
+    f18_delta.push_byte(0x02) // elem 0, wire type 2
+    push_varint(mut f18_delta, mv.len())
+    f18_delta.push_bytes(mv.view_of())
+
+    let base = std.bytes.Bytes.new()
+    base.push_byte(0x2F) // clear f5
+    push_bytes_field(mut base, 18, f18_delta.view_of())
+
+    let he_entry = std.bytes.Bytes.new()
+    let ha = build_qangle(-2.0, 120.0)
+    push_bytes_field(mut he_entry, 2, ha.view_of())
+    push_tag(mut he_entry, 4, 0)
+    push_varint(mut he_entry, 18437)
+    push_f32_field(mut he_entry, 5, 0.5)
+    push_tag(mut he_entry, 6, 0)
+    push_varint(mut he_entry, 18438)
+    push_f32_field(mut he_entry, 7, 0.5)
+    let f2_delta = std.bytes.Bytes.new()
+    f2_delta.push_byte(0x0F)
+    f2_delta.push_byte(0x02)
+    push_varint(mut f2_delta, he_entry.len())
+    f2_delta.push_bytes(he_entry.view_of())
+
+    let cmd = std.bytes.Bytes.new()
+    push_bytes_field(mut cmd, 1, base.view_of())
+    push_bytes_field(mut cmd, 2, f2_delta.view_of())
+
+    let inner = std.bytes.Bytes.new()
+    push_tag(mut inner, 3, 0)
+    push_varint(mut inner, 4)
+    push_tag(mut inner, 4, 0)
+    push_varint(mut inner, 18438) // offset from demo tick 15000
+    push_tag(mut inner, 5, 0)
+    push_varint(mut inner, 18435)
+    push_bytes_field(mut inner, 6, cmd.view_of())
+
+    let msg = std.bytes.Bytes.new()
+    push_bytes_field(mut msg, 1, inner.view_of())
+
+    let hdr = bloodhound.subtick.parse_user_cmds_header(msg.view_of())
+    assert hdr.has_cmd && hdr.is_delta && hdr.slot == 4
+    assert tr.ingest(msg.view_of(), 15000)
+    let q = tr.query_shot(4, 15000, 1.0 / 64.0)
+    assert q.has_subtick
+    assert q.click_when is .Some(w) && std.f32.abs(w - 0.375) < 0.001
+    assert q.subtick_pitch is .Some(p) && std.f32.abs(p - (-2.0)) < 0.001
+    assert q.subtick_yaw is .Some(y) && std.f32.abs(y - 120.0) < 0.001
+}

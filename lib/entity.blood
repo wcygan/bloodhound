@@ -49,6 +49,8 @@ pub const FG_ALL: u32 = 0x1FF
 pub const FG_PAWN_POSITION: u32 = 1 << 9
 pub const FG_PAWN_EQUIPMENT: u32 = 1 << 10
 pub const FG_ALL_PROJECTED: u32 = FG_ALL | FG_PAWN_POSITION | FG_PAWN_EQUIPMENT
+pub const FG_PAWN_PLACE: u32 = 1 << 11          // DS_GRENADE_THROWS | DS_ROUND_TRIGGERS (NOT in FG_ALL)
+pub const FG_PROJ_THROW: u32 = 1 << 12          // DS_GRENADE_THROWS (NOT in FG_ALL)
 
 // Watched field slot IDs (unique per class category, 0 = unwatched)
 // GameRules:
@@ -104,6 +106,7 @@ const PW_ACTIVE_WPN: u16 = 28
 const PW_WPN_COUNT: u16 = 29
 const PW_AMMO_BASE: u16 = 30   // 30..=34 for slots 13..=17
 const PW_WPN_BASE: u16 = 64    // 64..=127 for m_hMyWeapons.0..=63
+const PW_PLACE_NAME: u16 = 128
 
 // Weapon:
 const WP_DEF_IDX: u16 = 1
@@ -127,6 +130,15 @@ const PR_OFF_Y: u16 = 5
 const PR_OFF_Z: u16 = 6
 const PR_THROWER: u16 = 7
 const PR_OWNER: u16 = 8
+const PR_INIT_POS: u16 = 9
+const PR_INIT_VEL: u16 = 10
+const PR_BOUNCES: u16 = 11
+const PR_VX: u16 = 12
+const PR_VY: u16 = 13
+const PR_VZ: u16 = 14
+const PR_FIRE_COUNT: u16 = 15
+const PR_FIRE_POS_BASE: u16 = 64   // 64..=127 for m_firePositions.0..=63
+const PR_FIRE_BURN_BASE: u16 = 128 // 128..=191 for m_bFireIsBurning.0..=63
 
 @derive(Copy, Eq, Hash)
 pub struct EntityId {
@@ -480,6 +492,9 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
                     let _ = add_watch(s, name, "m_pWeaponServices.m_hMyWeapons.${wi}", PW_WPN_BASE + wi.to_u16(), mut pairs)
                 }
             }
+            if (field_groups & FG_PAWN_PLACE) != 0 {
+                let _ = add_watch(s, name, "m_szLastPlaceName", PW_PLACE_NAME, mut pairs)
+            }
             plans[ucid].kind = CLS_PAWN
             plans[ucid].watch = WatchTable.build(pairs.view_of())
         } else if (mask & MASK_PROJECTILE) != 0 && (name == "CInferno" || bloodhound.tables.grenade_type_for_class(name).is_some()) {
@@ -492,6 +507,22 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", PR_OFF_Z, mut pairs)
             let _ = add_watch(s, name, "m_hThrower", PR_THROWER, mut pairs)
             let _ = add_watch(s, name, "m_hOwnerEntity", PR_OWNER, mut pairs)
+            if (field_groups & FG_PROJ_THROW) != 0 {
+                if name == "CInferno" {
+                    let _ = add_watch(s, name, "m_fireCount", PR_FIRE_COUNT, mut pairs)
+                    for fi in 0..64 {
+                        let _ = add_watch(s, name, "m_firePositions.${fi}", PR_FIRE_POS_BASE + fi.to_u16(), mut pairs)
+                        let _ = add_watch(s, name, "m_bFireIsBurning.${fi}", PR_FIRE_BURN_BASE + fi.to_u16(), mut pairs)
+                    }
+                } else {
+                    let _ = add_watch(s, name, "m_vInitialPosition", PR_INIT_POS, mut pairs)
+                    let _ = add_watch(s, name, "m_vInitialVelocity", PR_INIT_VEL, mut pairs)
+                    let _ = add_watch(s, name, "m_nBounces", PR_BOUNCES, mut pairs)
+                    let _ = add_watch(s, name, "m_vecVelocity.m_vecX", PR_VX, mut pairs)
+                    let _ = add_watch(s, name, "m_vecVelocity.m_vecY", PR_VY, mut pairs)
+                    let _ = add_watch(s, name, "m_vecVelocity.m_vecZ", PR_VZ, mut pairs)
+                }
+            }
             plans[ucid].kind = CLS_PROJECTILE
             plans[ucid].is_fire = name == "CInferno"
             plans[ucid].is_smoke = name == "CSmokeGrenadeProjectile"
@@ -1304,6 +1335,7 @@ pub struct PawnState {
     pub flash_dirty: bool
     pub grenade_ammo: [i32; 5]
     pub has_grenade_ammo: [bool; 5]
+    pub place_idx: u16
 }
 
 pub fn PawnState.empty() -> PawnState {
@@ -1319,6 +1351,7 @@ pub fn PawnState.empty() -> PawnState {
         flash_duration: 0.0, flashing: false, in_bomb_zone: false, has_helmet: false, has_defuser: false,
         active_weapon: INVALID_HANDLE, has_active_weapon: false, weapon_count: 0,
         weapons: [INVALID_HANDLE; 64], weapons_dirty: true, flash_dirty: true, grenade_ammo: [0; 5], has_grenade_ammo: [false; 5],
+        place_idx: 0xFFFF,
     }
 }
 
@@ -1379,6 +1412,16 @@ pub fn WeaponState.original_owner(w: WeaponState) -> Option<u64> {
     if id > 0 { .Some(id) } else { .None }
 }
 
+@derive(Copy)
+pub struct InfernoCells {
+    pub pos: [[f32; 3]; 64]
+    pub burning: [bool; 64]
+}
+
+pub fn InfernoCells.empty() -> InfernoCells {
+    InfernoCells { pos: [[0.0; 3]; 64], burning: [false; 64] }
+}
+
 pub struct ProjectileState {
     pub occupied: bool
     pub active: bool
@@ -1400,6 +1443,21 @@ pub struct ProjectileState {
     pub has_thrower: bool
     pub owner: u32
     pub has_owner: bool
+    pub init_pos_x: f32
+    pub init_pos_y: f32
+    pub init_pos_z: f32
+    pub has_init_pos: bool
+    pub init_vx: f32
+    pub init_vy: f32
+    pub init_vz: f32
+    pub has_init_vel: bool
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub has_vel: bool
+    pub bounces: i32
+    pub has_bounces: bool
+    pub fire_count: i32
 }
 
 pub fn ProjectileState.empty() -> ProjectileState {
@@ -1408,6 +1466,10 @@ pub fn ProjectileState.empty() -> ProjectileState {
         is_grenade: false, is_fire: false, is_smoke: false, grenade_label: "",
         cell_x: 0, cell_y: 0, cell_z: 0, off_x: 0.0, off_y: 0.0, off_z: 0.0, has_origin: false,
         thrower: INVALID_HANDLE, has_thrower: false, owner: INVALID_HANDLE, has_owner: false,
+        init_pos_x: 0.0, init_pos_y: 0.0, init_pos_z: 0.0, has_init_pos: false,
+        init_vx: 0.0, init_vy: 0.0, init_vz: 0.0, has_init_vel: false,
+        vx: 0.0, vy: 0.0, vz: 0.0, has_vel: false,
+        bounces: 0, has_bounces: false, fire_count: 0,
     }
 }
 
@@ -1472,6 +1534,11 @@ pub struct EntityWorld {
     pub ff_buf: Vec<FastField>
     pub str_scratch: std.bytes.Bytes
     pub tick_interval: f32
+
+    // Opt-in side tables (empty unless FG_PAWN_PLACE / FG_PROJ_THROW is set)
+    pub place_dict: Vec<str>
+    pub place_map: Map<str, u16>
+    pub inferno_cells: Map<EntityId, InfernoCells>
 }
 
 const INIT_ENTITY_SLOTS: u64 = 1024
@@ -1528,6 +1595,9 @@ pub fn EntityWorld.new(tick_interval: f32) -> EntityWorld {
         ff_buf,
         str_scratch: std.bytes.Bytes.with_capacity(256),
         tick_interval,
+        place_dict: [],
+        place_map: Map.new(),
+        inferno_cells: Map.new(),
     }
 }
 
@@ -1778,6 +1848,20 @@ priv fn apply_ctrl_fields(
     }
 }
 
+priv fn intern_place(
+    move name: str,
+    mut place_dict: Vec<str>,
+    mut place_map: Map<str, u16>,
+) -> u16 {
+    if name.is_empty() { return 0xFFFF }
+    if place_map.lookup(name) is .Some(id) { return id }
+    if place_dict.len() >= 0xFFFF { return 0xFFFF }
+    let id = place_dict.len().to_u16()
+    place_map.insert(name.clone(), id)
+    place_dict.push(move name)
+    id
+}
+
 priv fn apply_pawn_fields(
     mut pw: PawnState,
     mut br: bloodhound.bits.BitCursor,
@@ -1789,6 +1873,9 @@ priv fn apply_pawn_fields(
     mut ff_buf: Vec<FastField>,
     mut prefixes: [PawnPrefix],
     class_id: u32,
+    mut str_scratch: std.bytes.Bytes,
+    mut place_dict: Vec<str>,
+    mut place_map: Map<str, u16>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
@@ -1873,6 +1960,10 @@ priv fn apply_pawn_fields(
                 pw.weapon_count = clamped
                 pw.weapons_dirty = true
             }
+            128 => {
+                let pname = bloodhound.serializer.decode_string_field(ff_to_spec(ff), qfs, mut br, mut str_scratch)?
+                pw.place_idx = intern_place(move pname, mut place_dict, mut place_map)
+            }
             _ => skip_fast_field(ff, qfs, mut br)?
         }
     }
@@ -1943,6 +2034,7 @@ priv fn apply_proj_fields(
     fpt: bloodhound.field_path.FieldPathIndex,
     tick_interval: f32,
     mut ff_buf: Vec<FastField>,
+    mut inferno_cells: Map<EntityId, InfernoCells>,
     bit_len: Option<u64>,
 ) fails { bloodhound.error.Error } {
     let start = br.bit_pos()
@@ -1958,11 +2050,36 @@ priv fn apply_proj_fields(
     }
     let qfs = schema.qfloats.view_of()
     let ffs = ff_buf.view_of()
+    let eid = EntityId { index: pr.entity_idx, serial: pr.serial }
     for i in 0..limit {
         let ff = ffs[i]
         let slot = ff_slot(ff)
         if slot == 0 {
             skip_fast_field(ff, qfs, mut br)?
+            continue
+        }
+        if slot >= PR_FIRE_POS_BASE && slot < PR_FIRE_POS_BASE + 64 {
+            let v = bloodhound.serializer.decode_vec3_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+            let fi = (slot - PR_FIRE_POS_BASE).to_u64()
+            let ic = if inferno_cells.index_of_opt(eid) is .Some(idx) {
+                idx
+            } else {
+                inferno_cells.put(eid, InfernoCells.empty())
+            }
+            let cells = inferno_cells.values_view_mut()
+            cells[ic].pos[fi] = v
+            continue
+        }
+        if slot >= PR_FIRE_BURN_BASE && slot < PR_FIRE_BURN_BASE + 64 {
+            let b = fast_bool(ff, qfs, mut br)?
+            let fi = (slot - PR_FIRE_BURN_BASE).to_u64()
+            let ic = if inferno_cells.index_of_opt(eid) is .Some(idx) {
+                idx
+            } else {
+                inferno_cells.put(eid, InfernoCells.empty())
+            }
+            let cells = inferno_cells.values_view_mut()
+            cells[ic].burning[fi] = b
             continue
         }
         match slot {
@@ -1974,6 +2091,19 @@ priv fn apply_proj_fields(
             6 => { pr.off_z = fast_f32(ff, qfs, tick_interval, mut br)? }
             7 => { pr.thrower = fast_u64(ff, qfs, mut br)?.to_u32(); pr.has_thrower = true }
             8 => { pr.owner = fast_u64(ff, qfs, mut br)?.to_u32(); pr.has_owner = true }
+            9 => {
+                let v = bloodhound.serializer.decode_vec3_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+                pr.init_pos_x = v[0]; pr.init_pos_y = v[1]; pr.init_pos_z = v[2]; pr.has_init_pos = true
+            }
+            10 => {
+                let v = bloodhound.serializer.decode_vec3_field(ff_to_spec(ff), qfs, tick_interval, mut br)?
+                pr.init_vx = v[0]; pr.init_vy = v[1]; pr.init_vz = v[2]; pr.has_init_vel = true
+            }
+            11 => { pr.bounces = fast_i32(ff, qfs, mut br)?; pr.has_bounces = true }
+            12 => { pr.vx = fast_f32(ff, qfs, tick_interval, mut br)?; pr.has_vel = true }
+            13 => { pr.vy = fast_f32(ff, qfs, tick_interval, mut br)?; pr.has_vel = true }
+            14 => { pr.vz = fast_f32(ff, qfs, tick_interval, mut br)?; pr.has_vel = true }
+            15 => { pr.fire_count = fast_i32(ff, qfs, mut br)? }
             _ => skip_fast_field(ff, qfs, mut br)?
         }
     }
@@ -2236,7 +2366,7 @@ priv fn apply_packet_impl(
                     let upi = pi.to_u64()
                     let was_active = w.pawns[upi].active
                     w.pawns[upi].active = true
-                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), blen)?
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     if !was_active {
                         w.pawns[upi].flash_dirty = true
                         w.pawns_item_dirty = true
@@ -2286,7 +2416,7 @@ priv fn apply_packet_impl(
                         w.projectiles[upi].active = true
                         w.active_proj_count += 1
                     }
-                    apply_proj_fields(mut w.projectiles[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    apply_proj_fields(mut w.projectiles[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.inferno_cells, blen)?
                 }
                 _ => {}
             }
@@ -2343,7 +2473,7 @@ priv fn apply_packet_impl(
                         let bp = PawnState.empty()
                         if tables.baseline_for(cid) is .Some(bbytes) {
                             let bbr = bloodhound.bits.BitCursor.new(bbytes)
-                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), .None)?
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
                         }
                         w.base_pawn = bp
                         w.base_pawn_valid = true
@@ -2357,7 +2487,7 @@ priv fn apply_packet_impl(
                     p.serial = serial
                     p.weapons_dirty = true
                     p.flash_dirty = true
-                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), blen)?
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
                     w.pawns[pi.to_u64()] = p
                     w.updated_pawns.push(pi)
                     w.pawns_flash_dirty = true
@@ -2488,7 +2618,7 @@ priv fn apply_packet_impl(
                         bpr.grenade_label = plans[ucid].grenade_label.clone()
                         if tables.baseline_for(cid) is .Some(bbytes) {
                             let bbr = bloodhound.bits.BitCursor.new(bbytes)
-                            apply_proj_fields(mut bpr, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                            apply_proj_fields(mut bpr, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.inferno_cells, .None)?
                         }
                         w.base_proj[ucid] = move bpr
                         w.base_proj_valid[ucid] = true
@@ -2500,7 +2630,15 @@ priv fn apply_packet_impl(
                     pr.active = true
                     pr.entity_idx = entity_index
                     pr.serial = serial
-                    apply_proj_fields(mut pr, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    if pr.is_fire {
+                        let base_eid = EntityId { index: -1, serial: 0 }
+                        if w.inferno_cells.index_of_opt(base_eid) is .Some(bi) {
+                            let bcells = w.inferno_cells.values_view()[bi]
+                            let real_eid = EntityId { index: entity_index, serial }
+                            w.inferno_cells.insert(real_eid, bcells)
+                        }
+                    }
+                    apply_proj_fields(mut pr, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.inferno_cells, blen)?
                     w.projectiles[pi.to_u64()] = move pr
                     w.active_proj_count += 1
                 }

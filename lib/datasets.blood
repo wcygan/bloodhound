@@ -35,12 +35,19 @@ pub const DS_CHAT: u32 = 1 << 12
 pub const DS_SNAPSHOTS: u32 = 1 << 13
 pub const DS_ECONOMY: u32 = 1 << 14
 pub const DS_SNAP_INVENTORY: u32 = 1 << 15 // opt-in slot-ordered inventory strings (NOT in DS_ALL)
+pub const DS_SHOT_CONTEXT: u32 = 1 << 16   // opt-in Layer-1 shot context ring buffer (NOT in DS_ALL)
+pub const DS_SUBTICK: u32 = 1 << 17        // opt-in lazy svc_UserCmds subtick decoding (NOT in DS_ALL)
+pub const DS_GRENADE_THROWS: u32 = 1 << 18 // opt-in grenade throws & CInferno fire cells (NOT in DS_ALL)
+pub const DS_ROUND_TRIGGERS: u32 = 1 << 19 // opt-in debounced place changes & audible info cues (NOT in DS_ALL)
 
 pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
 pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
 pub const DS_ALL: u32 = DS_ROUNDS | DS_PLAYERS | DS_EVENT_DATASETS | DS_PROJECTILES | DS_ITEM_EVENTS | DS_CHAT | DS_SNAPSHOTS | DS_ECONOMY
+pub const DS_PRESET_MECHANICS: u32 = DS_ALL | DS_SHOT_CONTEXT | DS_SUBTICK | DS_GRENADE_THROWS
+pub const DS_PRESET_TACTICAL: u32 = DS_PRESET_MECHANICS | DS_ROUND_TRIGGERS
 
 pub fn DatasetMask.of(bits: u32) -> DatasetMask { DatasetMask { bits } }
+pub fn DatasetMask.awpy_v3_7() -> DatasetMask { DatasetMask.of(DS_ALL) }
 pub fn DatasetMask.has(m: DatasetMask, flag: u32) -> bool { (m.bits & flag) != 0 }
 
 pub fn trade_ticks(tickrate: f32) -> i32 {
@@ -193,6 +200,44 @@ pub struct Blind {
     pub duration: f32
 }
 
+pub const STANCE_CROUCHED: u8 = 1 << 0
+pub const STANCE_WALKING: u8 = 1 << 1
+pub const STANCE_AIRBORNE: u8 = 1 << 2
+pub const STANCE_SCOPED: u8 = 1 << 3
+
+/// Layer-1 shot context captured per `weapon_fire` with a 16-tick ring buffer
+/// and optional subtick `svc_UserCmds` deltas (`DS_SHOT_CONTEXT` / `DS_SUBTICK`).
+pub struct ShotContext {
+    pub tick: i32
+    pub round_num: i32
+    pub steamid: Option<u64>
+    pub side: Option<str>
+    pub weapon: str
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub pitch: f32
+    pub yaw: f32
+    pub inaccuracy: Option<f32>
+    pub stance_bits: u8
+    pub speed_curve_xy: [f32; 6]
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub aim_delta_6t_deg: f32
+    pub aim_delta_16t_deg: f32
+    pub has_subtick: bool
+    pub click_when: Option<f32>
+    pub m1_hold_ms: Option<f32>
+    pub last_move_release_btn: Option<u64>
+    pub last_move_release_dt_ms: Option<f32>
+    pub last_move_press_btn: Option<u64>
+    pub last_move_press_dt_ms: Option<f32>
+    pub subtick_pitch: Option<f32>
+    pub subtick_yaw: Option<f32>
+    pub subtick_aim_vel_deg_s: Option<f32>
+}
+
 pub struct Shot {
     pub tick: i32
     pub entity_id: Option<i32>
@@ -251,6 +296,64 @@ pub struct Smoke {
     pub x: f32
     pub y: f32
     pub z: f32
+}
+
+/// Complete grenade throw record capturing release mechanics, trajectory summary,
+/// CS2 practice command, and active CInferno fire cells (opt-in via DS_GRENADE_THROWS).
+pub struct GrenadeThrow {
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub round_num: i32
+    pub throw_tick: i32
+    pub detonate_tick: Option<i32>
+    pub expire_tick: Option<i32>
+    pub thrower_steamid: Option<u64>
+    pub thrower_name: Option<str>
+    pub thrower_side: Option<str>
+    pub grenade_type: str
+    pub throw_x: f32
+    pub throw_y: f32
+    pub throw_z: f32
+    pub pitch: f32
+    pub yaw: f32
+    pub throw_vx: f32
+    pub throw_vy: f32
+    pub throw_vz: f32
+    pub init_vx: f32
+    pub init_vy: f32
+    pub init_vz: f32
+    pub release_button: str
+    pub throw_type: str
+    pub practice_cmd: str
+    pub landing_x: f32
+    pub landing_y: f32
+    pub landing_z: f32
+    pub bounces: i32
+    pub release_place_idx: u16
+    pub landing_place_idx: u16
+    pub fire_cells: Vec<[f32; 3]>
+    pub subtick_when: Option<f32>
+    pub jump_to_release_ms: Option<f32>
+    pub click_buttons: u32
+}
+
+/// Debounced zone crossing (`place_change`) or deduplicated audible sound cue
+/// (`info_cue`) emitted when DS_ROUND_TRIGGERS is set.
+pub struct RoundTrigger {
+    pub tick: i32
+    pub round_num: i32
+    pub kind: str
+    pub cue_kind: str
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub from_place_idx: u16
+    pub place_idx: u16
+    pub nearest_enemy_dist: f32
+    pub enemy_heard_count: i32
 }
 
 pub struct Player {
@@ -800,6 +903,11 @@ pub struct MatchData {
     pub round_economy: Vec<RoundEconomy>
     pub snapshots: PlayerTickSoA
     pub player_names: Vec<str>
+    pub shot_contexts: Vec<ShotContext>
+    pub has_subtick_usercmds: bool
+    pub grenade_throws: Vec<GrenadeThrow>
+    pub round_triggers: Vec<RoundTrigger>
+    pub place_names: Vec<str>
 }
 
 pub fn MatchData.empty() -> MatchData {
@@ -821,6 +929,20 @@ pub fn MatchData.empty() -> MatchData {
         round_economy: [],
         snapshots: PlayerTickSoA.new(),
         player_names: [],
+        shot_contexts: [],
+        has_subtick_usercmds: false,
+        grenade_throws: [],
+        round_triggers: [],
+        place_names: [],
+    }
+}
+
+/// Resolve an interned callout name index from `MatchData.place_names`.
+pub fn MatchData.place_name_at(m: MatchData, idx: u16) -> Option<str> {
+    if idx == 0xFFFF || idx.to_u64() >= m.place_names.len() {
+        .None
+    } else {
+        .Some(m.place_names[idx.to_u64()].clone())
     }
 }
 

@@ -935,3 +935,135 @@ test "demo preparation rejects truncated headers and invalid magic" {
         assert e2 is bloodhound.error.Error.InvalidMagic { .. }
     }
 }
+
+test "opt-in Layer 1 DatasetMask flags are excluded from DS_ALL" {
+    let all = bloodhound.datasets.DS_ALL
+    assert (all & bloodhound.datasets.DS_SHOT_CONTEXT) == 0
+    assert (all & bloodhound.datasets.DS_SUBTICK) == 0
+    assert (all & bloodhound.datasets.DS_GRENADE_THROWS) == 0
+    assert (all & bloodhound.datasets.DS_ROUND_TRIGGERS) == 0
+    assert bloodhound.datasets.DS_SHOT_CONTEXT == (1u32 << 16)
+    assert bloodhound.datasets.DS_SUBTICK == (1u32 << 17)
+    assert bloodhound.datasets.DS_GRENADE_THROWS == (1u32 << 18)
+    assert bloodhound.datasets.DS_ROUND_TRIGGERS == (1u32 << 19)
+}
+
+test "format_practice_cmd formats feet setpos and pre-recoil setang" {
+    assert format_practice_cmd(100.0, -250.5, 64.05, -12.346, 90.0)
+        == "setpos 100.00 -250.50 64.05; setang -12.35 90.00 0"
+    assert format_practice_cmd(-0.001, 0.0, -10.0, 0.0, -179.99)
+        == "setpos 0.00 0.00 -10.00; setang 0.00 -179.99 0"
+}
+
+test "classify_release_button and classify_throw_type cover all variants" {
+    // Speed-based fallback when subtick is absent
+    assert classify_release_button(750.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0) == "left_click"
+    assert classify_release_button(500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0) == "mid_click"
+    assert classify_release_button(300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0) == "right_click"
+    // Subtick click_buttons override
+    assert classify_release_button(300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1) == "left_click"
+    assert classify_release_button(750.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2048) == "right_click"
+    assert classify_release_button(750.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1 | 2048) == "mid_click"
+
+    let g = bloodhound.datasets.FL_ONGROUND
+    assert classify_throw_type(0.0, 0.0, 0.0, g, false, false, -1) == "stand_throw"
+    assert classify_throw_type(0.0, 0.0, 0.0, g, true, false, -1) == "crouch_throw"
+    assert classify_throw_type(60.0, 0.0, 0.0, g, true, false, -1) == "crouch_walk_throw"
+    assert classify_throw_type(100.0, 0.0, 0.0, g, false, true, -1) == "walk_throw"
+    assert classify_throw_type(215.0, 0.0, 0.0, g, false, false, -1) == "run_throw"
+    assert classify_throw_type(0.0, 0.0, 200.0, 0, false, false, 2) == "jump_throw"
+    assert classify_throw_type(200.0, 0.0, 150.0, 0, false, false, 4) == "run_jump_throw"
+    // Recent jump-impulse tick triggers jump_throw even if grounded flag briefly lagged
+    assert classify_throw_type(0.0, 0.0, 0.0, g, false, false, 8) == "jump_throw"
+}
+
+test "is_velocity_reversal detects bounces and ignores low-speed noise" {
+    assert is_velocity_reversal(200.0, 0.0, 0.0, -120.0, 50.0, 0.0)
+    assert !is_velocity_reversal(200.0, 0.0, 0.0, 190.0, 10.0, 0.0)
+    assert !is_velocity_reversal(5.0, 0.0, 0.0, -5.0, 0.0, 0.0)
+}
+
+test "stitch_grenade_throws_and_fires attaches CInferno fire cells to matching molotov" {
+    let throws: Vec<bloodhound.datasets.GrenadeThrow> = [
+        bloodhound.datasets.GrenadeThrow {
+            entity_id: 10, entity_serial: 1, round_num: 1, throw_tick: 100,
+            detonate_tick: .None, expire_tick: .None,
+            thrower_steamid: .Some(111), thrower_name: .Some("a"), thrower_side: .Some("terrorist"),
+            grenade_type: "molotov", throw_x: 0.0, throw_y: 0.0, throw_z: 0.0,
+            pitch: -10.0, yaw: 45.0, throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+            init_vx: 500.0, init_vy: 500.0, init_vz: 100.0,
+            release_button: "left_click", throw_type: "stand_throw",
+            practice_cmd: "setpos 0.00 0.00 0.00; setang -10.00 45.00 0",
+            landing_x: 400.0, landing_y: 300.0, landing_z: 10.0, bounces: 1,
+            release_place_idx: 0xFFFF, landing_place_idx: 0xFFFF, fire_cells: [],
+            subtick_when: .None, jump_to_release_ms: .None, click_buttons: 0,
+        },
+        bloodhound.datasets.GrenadeThrow {
+            entity_id: 11, entity_serial: 1, round_num: 1, throw_tick: 100,
+            detonate_tick: .None, expire_tick: .None,
+            thrower_steamid: .Some(222), thrower_name: .Some("b"), thrower_side: .Some("counter-terrorist"),
+            grenade_type: "smoke", throw_x: 0.0, throw_y: 0.0, throw_z: 0.0,
+            pitch: 0.0, yaw: 0.0, throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+            init_vx: 500.0, init_vy: 500.0, init_vz: 100.0,
+            release_button: "left_click", throw_type: "stand_throw",
+            practice_cmd: "setpos 0.00 0.00 0.00; setang 0.00 0.00 0",
+            landing_x: 400.0, landing_y: 300.0, landing_z: 10.0, bounces: 0,
+            release_place_idx: 0xFFFF, landing_place_idx: 0xFFFF, fire_cells: [],
+            subtick_when: .None, jump_to_release_ms: .None, click_buttons: 0,
+        },
+    ]
+    let fires: Vec<InfernoRecord> = [
+        InfernoRecord {
+            entity_id: 99, entity_serial: 3, start_tick: 180, end_tick: 620,
+            x: 405.0, y: 298.0, z: 12.0, thrower_steamid: .Some(111),
+            fire_cells: [[400.0, 300.0, 10.0], [420.0, 310.0, 10.0], [390.0, 290.0, 10.0]],
+        },
+    ]
+    stitch_grenade_throws_and_fires(mut throws, fires.view_of())
+    assert throws[0].fire_cells.len() == 3
+    assert throws[0].detonate_tick == .Some(180)
+    assert throws[0].expire_tick == .Some(620)
+    assert throws[1].fire_cells.is_empty()
+}
+
+priv fn mk_trigger(
+    tick: i32, kind: str, cue: str, sid: u64, from_p: u16, to_p: u16, heard: i32,
+) -> bloodhound.datasets.RoundTrigger {
+    bloodhound.datasets.RoundTrigger {
+        tick, round_num: 1, kind: kind.clone(), cue_kind: cue.clone(),
+        steamid: .Some(sid), name: .Some("p"), side: .Some("terrorist"),
+        x: 0.0, y: 0.0, z: 0.0,
+        from_place_idx: from_p, place_idx: to_p,
+        nearest_enemy_dist: 500.0, enemy_heard_count: heard,
+    }
+}
+
+test "debounce_round_triggers debounces place_change and deduplicates audible info_cue" {
+    let raw: Vec<bloodhound.datasets.RoundTrigger> = [
+        // Initial spawn marker (from=0xFFFF) must be skipped
+        mk_trigger(10, "place_change", "", 1, 0xFFFF, 0, 0),
+        // First real crossing: kept
+        mk_trigger(100, "place_change", "", 1, 0, 1, 0),
+        // Within 64-tick debounce window: dropped
+        mk_trigger(140, "place_change", "", 1, 1, 2, 0),
+        // At +64 ticks: kept
+        mk_trigger(164, "place_change", "", 1, 2, 3, 0),
+        // Inaudible cue (enemy_heard_count == 0): suppressed
+        mk_trigger(200, "info_cue", "footstep", 1, 0xFFFF, 3, 0),
+        // First audible footstep: kept
+        mk_trigger(210, "info_cue", "footstep", 1, 0xFFFF, 3, 2),
+        // Duplicate footstep within 128 ticks: suppressed
+        mk_trigger(300, "info_cue", "footstep", 1, 0xFFFF, 3, 2),
+        // Different cue_kind for same player inside 128 ticks: kept
+        mk_trigger(310, "info_cue", "reload", 1, 0xFFFF, 3, 1),
+        // Footstep at +128 ticks: kept
+        mk_trigger(338, "info_cue", "footstep", 1, 0xFFFF, 3, 1),
+    ]
+    let out = debounce_round_triggers(move raw, PLACE_DEBOUNCE_TICKS, CUE_DEDUP_TICKS)
+    assert out.len() == 5
+    assert out[0].kind == "place_change" && out[0].tick == 100
+    assert out[1].kind == "place_change" && out[1].tick == 164
+    assert out[2].kind == "info_cue" && out[2].cue_kind == "footstep" && out[2].tick == 210
+    assert out[3].kind == "info_cue" && out[3].cue_kind == "reload" && out[3].tick == 310
+    assert out[4].kind == "info_cue" && out[4].cue_kind == "footstep" && out[4].tick == 338
+}

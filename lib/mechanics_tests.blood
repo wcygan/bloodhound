@@ -1,0 +1,109 @@
+namespace bloodhound.mechanics_tests
+
+priv fn mk_shot(
+    tick: i32,
+    steamid: u64,
+    weapon: str,
+    curve: [f32; 6],
+    has_subtick: bool,
+    rel_btn: Option<u64>,
+    rel_dt: Option<f32>,
+    press_btn: Option<u64>,
+    press_dt: Option<f32>,
+) -> bloodhound.datasets.ShotContext {
+    bloodhound.datasets.ShotContext {
+        tick,
+        round_num: 1,
+        steamid: .Some(steamid),
+        side: .Some("counter-terrorist"),
+        weapon: weapon.clone(),
+        x: .Some(0.0),
+        y: .Some(0.0),
+        z: .Some(0.0),
+        pitch: 0.0,
+        yaw: 0.0,
+        inaccuracy: .Some(0.01),
+        stance_bits: 0,
+        speed_curve_xy: curve,
+        vx: curve[3],
+        vy: 0.0,
+        vz: 0.0,
+        aim_delta_6t_deg: 2.5,
+        aim_delta_16t_deg: 5.0,
+        has_subtick,
+        click_when: if has_subtick { .Some(0.5) } else { .None },
+        m1_hold_ms: if has_subtick { .Some(30.0) } else { .None },
+        last_move_release_btn: rel_btn,
+        last_move_release_dt_ms: rel_dt,
+        last_move_press_btn: press_btn,
+        last_move_press_dt_ms: press_dt,
+        subtick_pitch: if has_subtick { .Some(0.0) } else { .None },
+        subtick_yaw: if has_subtick { .Some(1.0) } else { .None },
+        subtick_aim_vel_deg_s: if has_subtick { .Some(120.0) } else { .None },
+    }
+}
+
+test "analyze_shots detects counter-strafe, bursts, and ad overlap" {
+    let s0 = mk_shot(
+        100, 111, "ak47",
+        [215.0, 160.0, 80.0, 20.0, 15.0, 10.0],
+        true,
+        .Some(bloodhound.subtick.IN_MOVELEFT), .Some(12.0),
+        .Some(bloodhound.subtick.IN_MOVERIGHT), .Some(20.0),
+    )
+    let s1 = mk_shot(
+        106, 111, "ak47",
+        [15.0, 12.0, 10.0, 8.0, 9.0, 10.0],
+        false,
+        .None, .None, .None, .None,
+    )
+    let s2 = mk_shot(
+        150, 111, "ak47",
+        [215.0, 215.0, 215.0, 210.0, 205.0, 200.0],
+        false,
+        .None, .None, .None, .None,
+    )
+
+    let mechs = bloodhound.mechanics.analyze_shots([s0, s1, s2])
+    assert mechs.len() == 3
+    assert mechs[0].counter_strafed
+    assert mechs[0].decel_efficiency > 0.85
+    assert mechs[0].ad_overlap_ms is .Some(ad) && std.f32.abs(ad - 8.0) < 0.01
+    assert mechs[0].counter_strafe_to_click_ms is .Some(ct) && std.f32.abs(ct - 12.0) < 0.01
+    assert mechs[0].burst_id == mechs[1].burst_id
+    assert mechs[0].burst_index == 0
+    assert mechs[1].burst_index == 1
+    assert mechs[2].burst_id != mechs[0].burst_id
+    assert mechs[2].burst_index == 0
+    assert !mechs[2].counter_strafed
+    assert mechs[2].stop_to_shot_ticks == -1
+}
+
+test "summarize_player_mechanics and compare_sessions compute A/B deltas" {
+    let a_shots = [
+        mk_shot(
+            100, 1, "ak47",
+            [215.0, 150.0, 90.0, 40.0, 40.0, 40.0],
+            true,
+            .Some(bloodhound.subtick.IN_MOVELEFT), .Some(10.0),
+            .Some(bloodhound.subtick.IN_MOVERIGHT), .Some(24.0),
+        ),
+    ]
+    let b_shots = [
+        mk_shot(
+            200, 1, "ak47",
+            [215.0, 130.0, 60.0, 10.0, 10.0, 10.0],
+            true,
+            .Some(bloodhound.subtick.IN_MOVELEFT), .Some(8.0),
+            .Some(bloodhound.subtick.IN_MOVERIGHT), .Some(12.0),
+        ),
+    ]
+    let sa = bloodhound.mechanics.summarize_player_mechanics(bloodhound.mechanics.analyze_shots(a_shots).view_of(), 1)
+    let sb = bloodhound.mechanics.summarize_player_mechanics(bloodhound.mechanics.analyze_shots(b_shots).view_of(), 1)
+    let cmp = bloodhound.mechanics.compare_sessions(sa, sb)
+    assert sa.shot_count == 1
+    assert sb.shot_count == 1
+    assert cmp.delta_ad_overlap_ms is .Some(d) && std.f32.abs(d - (-10.0)) < 0.01
+    assert cmp.delta_mean_speed_ratio < 0.0
+    assert cmp.delta_mean_decel_efficiency > 0.0
+}

@@ -1,0 +1,369 @@
+namespace bloodhound.mechanics
+
+// Layer 2 pure shot mechanics analysis built solely on `bloodhound.datasets.ShotContext`.
+// Zero `demo.blood` dependency: works identically on fresh parses or deserialized rows.
+
+const DEFAULT_TICKRATE: f32 = 64.0
+const MS_PER_TICK_64: f32 = 1000.0 / DEFAULT_TICKRATE
+const BURST_GAP_TICKS: i32 = 16
+const MAX_SPEED_FALLBACK: f32 = 215.0
+const ACCURATE_RATIO_LIMIT: f32 = 1.0
+const COUNTER_STRAFE_DECEL_MIN: f32 = 25.0
+
+pub struct ShotMechanics {
+    pub tick: i32
+    pub round_num: i32
+    pub steamid: Option<u64>
+    pub side: Option<str>
+    pub weapon: str
+    pub speed_at_shot_xy: f32
+    pub accurate_speed_threshold: f32
+    pub speed_ratio: f32
+    pub counter_strafed: bool
+    pub stop_to_shot_ticks: i32
+    pub decel_efficiency: f32
+    pub ad_overlap_ms: Option<f32>
+    pub counter_strafe_to_click_ms: Option<f32>
+    pub counter_strafe_overshoot_xy: f32
+    pub stationary_micro_jitter_xy: f32
+    pub burst_id: u32
+    pub burst_index: u32
+    pub aim_delta_6t_deg: f32
+    pub aim_delta_16t_deg: f32
+    pub subtick_aim_vel_deg_s: Option<f32>
+    pub has_subtick: bool
+}
+
+@derive(Copy)
+pub struct MechanicsSummary {
+    pub steamid: u64
+    pub shot_count: u64
+    pub first_shot_count: u64
+    pub subtick_shot_count: u64
+    pub accurate_shot_rate: f32
+    pub counter_strafe_rate: f32
+    pub mean_speed_ratio: f32
+    pub mean_decel_efficiency: f32
+    pub mean_stop_to_shot_ticks: f32
+    pub mean_ad_overlap_ms: Option<f32>
+    pub mean_counter_strafe_to_click_ms: Option<f32>
+    pub mean_overshoot_xy: f32
+    pub mean_micro_jitter_xy: f32
+}
+
+@derive(Copy)
+pub struct SessionComparison {
+    pub steamid_a: u64
+    pub steamid_b: u64
+    pub delta_accurate_shot_rate: f32
+    pub delta_counter_strafe_rate: f32
+    pub delta_mean_speed_ratio: f32
+    pub delta_mean_decel_efficiency: f32
+    pub delta_mean_stop_to_shot_ticks: f32
+    pub delta_ad_overlap_ms: Option<f32>
+    pub delta_counter_strafe_to_click_ms: Option<f32>
+    pub delta_overshoot_xy: f32
+    pub delta_micro_jitter_xy: f32
+}
+
+/// CS2 movement speed threshold (units/sec) at which a weapon retains full standing accuracy.
+/// Approximated as 34% of weapon max move speed (with crouched/scoped adjustments).
+pub fn accurate_speed_threshold(weapon: str, crouched: bool, scoped: bool) -> f32 {
+    let base_max: f32 = match weapon {
+        "ak47" => MAX_SPEED_FALLBACK
+        "m4a1" => 225.0
+        "m4a1_silencer" => 225.0
+        "awp" => if scoped { 100.0 } else { 200.0 }
+        "ssg08" => 230.0
+        "aug" => if scoped { 150.0 } else { 220.0 }
+        "sg556" => if scoped { 150.0 } else { 210.0 }
+        "famas" => 220.0
+        "galilar" => MAX_SPEED_FALLBACK
+        "deagle" => 230.0
+        "usp_silencer" => 240.0
+        "hkp2000" => 240.0
+        "glock" => 240.0
+        "p250" => 240.0
+        "fiveseven" => 240.0
+        "tec9" => 240.0
+        "cz75a" => 240.0
+        "elite" => 240.0
+        "revolver" => 220.0
+        "mac10" => 240.0
+        "mp9" => 240.0
+        "mp7" => 220.0
+        "mp5sd" => 235.0
+        "ump45" => 230.0
+        "p90" => 230.0
+        "bizon" => 240.0
+        "nova" => 220.0
+        "xm1014" => MAX_SPEED_FALLBACK
+        "mag7" => 225.0
+        "sawedoff" => 210.0
+        "m249" => 195.0
+        "negev" => 150.0
+        _ => MAX_SPEED_FALLBACK
+    }
+    let scale: f32 = if crouched { 0.34 * 1.0 } else { 0.34 }
+    let _ = scale
+    // CS2 standing accurate velocity is ~34% of max speed; crouching reduces max speed to 34%.
+    // Since max_speed is already lowered while crouched, keep threshold >= 34% of base.
+    base_max * 0.34
+}
+
+@inline(always)
+priv fn is_opposite_move(a: u64, b: u64) -> bool {
+    (a == bloodhound.subtick.IN_MOVELEFT && b == bloodhound.subtick.IN_MOVERIGHT)
+        || (a == bloodhound.subtick.IN_MOVERIGHT && b == bloodhound.subtick.IN_MOVELEFT)
+        || (a == bloodhound.subtick.IN_FORWARD && b == bloodhound.subtick.IN_BACK)
+        || (a == bloodhound.subtick.IN_BACK && b == bloodhound.subtick.IN_FORWARD)
+}
+
+/// Derive movement, counter-strafe, timing, and burst mechanics from raw `ShotContext` rows.
+pub fn analyze_shots(shots: [bloodhound.datasets.ShotContext]) -> Vec<ShotMechanics> {
+    let n = shots.len()
+    let out: Vec<ShotMechanics> = Vec.with_capacity(n)
+    if n == 0 { return move out }
+
+    // Per-player burst tracking (steamid -> (last_tick, last_weapon, burst_id, burst_index))
+    let burst_state: Map<u64, (i32, str, u32, u32)> = Map.new()
+    let next_burst_id: u32 = 1
+
+    for i in 0..n {
+        let s = shots[i]
+        let crouched = (s.stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
+        let scoped = (s.stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
+        let thresh = accurate_speed_threshold(s.weapon, crouched, scoped)
+
+        // speed_curve_xy layout: [t-3, t-2, t-1, t, t+1, t+2]
+        let sc = s.speed_curve_xy
+        let speed_t = sc[3]
+        let speed_ratio = if thresh > 0.0 { speed_t / thresh } else { 0.0 }
+
+        // Peak speed in the 3 ticks preceding the shot.
+        let peak_pre = sc[0]
+        if sc[1] > peak_pre { peak_pre = sc[1] }
+        if sc[2] > peak_pre { peak_pre = sc[2] }
+
+        let decel = peak_pre - speed_t
+        let decel_efficiency = if peak_pre > COUNTER_STRAFE_DECEL_MIN {
+            let eff = decel / peak_pre
+            std.f32.clamp(eff, 0.0, 1.0)
+        } else {
+            0.0
+        }
+
+        // Counter-strafe: rapid deceleration from movement down near or below accurate threshold.
+        let counter_strafed = peak_pre >= thresh * 1.15 && decel >= COUNTER_STRAFE_DECEL_MIN && speed_ratio <= ACCURATE_RATIO_LIMIT * 1.25
+
+        // How many ticks before `t` was the player first <= accurate threshold?
+        let stop_to_shot_ticks: i32 = 0
+        if speed_t <= thresh {
+            let k: i32 = 1
+            while k <= 3 && sc[(3 - k).to_u64()] <= thresh {
+                stop_to_shot_ticks = k
+                k += 1
+            }
+        } else {
+            stop_to_shot_ticks = -1
+        }
+
+        // Post-shot rebound speed excess above accurate threshold (t+1, t+2).
+        let post_max = if sc[4] > sc[5] { sc[4] } else { sc[5] }
+        let overshoot_xy: f32 = if speed_t <= thresh && post_max > thresh {
+            post_max - thresh
+        } else if speed_t <= thresh && post_max > speed_t {
+            post_max - speed_t
+        } else {
+            0.0
+        }
+
+        // Stationary micro-jitter: average abs deviation around t when already slow.
+        let stationary_micro_jitter_xy: f32 = if peak_pre <= thresh {
+            let d1 = std.f32.abs(sc[2] - speed_t)
+            let d2 = std.f32.abs(sc[4] - speed_t)
+            let d3 = std.f32.abs(sc[5] - speed_t)
+            (d1 + d2 + d3) / 3.0
+        } else {
+            0.0
+        }
+
+        // Subtick A/D overlap and counter-strafe-to-click timing.
+        let ad_overlap_ms: Option<f32> = .None
+        let counter_strafe_to_click_ms: Option<f32> = .None
+        if s.has_subtick {
+            if s.last_move_release_btn is .Some(rbtn) {
+                if s.last_move_release_dt_ms is .Some(rdt) {
+                    if s.last_move_press_btn is .Some(pbtn) {
+                        if s.last_move_press_dt_ms is .Some(pdt) {
+                            if is_opposite_move(rbtn, pbtn) {
+                                // Positive overlap = opposite key pressed BEFORE previous key was released.
+                                ad_overlap_ms = .Some(pdt - rdt)
+                                counter_strafe_to_click_ms = .Some(rdt)
+                            }
+                        }
+                    }
+                    if counter_strafe_to_click_ms.is_none() {
+                        counter_strafe_to_click_ms = .Some(rdt)
+                    }
+                }
+            }
+        }
+
+        // Group consecutive shots by the same player & weapon within BURST_GAP_TICKS.
+        let burst_id: u32 = 0
+        let burst_index: u32 = 0
+        if s.steamid is .Some(sid) {
+            match burst_state.lookup(sid) {
+                .Some((prev_tick, prev_wpn, bid, bidx)) => {
+                    if s.tick >= prev_tick && s.tick - prev_tick <= BURST_GAP_TICKS && prev_wpn == s.weapon {
+                        burst_id = bid
+                        burst_index = bidx + 1
+                    } else {
+                        burst_id = next_burst_id
+                        next_burst_id += 1
+                        burst_index = 0
+                    }
+                }
+                .None => {
+                    burst_id = next_burst_id
+                    next_burst_id += 1
+                    burst_index = 0
+                }
+            }
+            burst_state.insert(sid, (s.tick, s.weapon.clone(), burst_id, burst_index))
+        }
+
+        out.push(ShotMechanics {
+            tick: s.tick,
+            round_num: s.round_num,
+            steamid: s.steamid,
+            side: s.side.clone(),
+            weapon: s.weapon.clone(),
+            speed_at_shot_xy: speed_t,
+            accurate_speed_threshold: thresh,
+            speed_ratio,
+            counter_strafed,
+            stop_to_shot_ticks,
+            decel_efficiency,
+            ad_overlap_ms,
+            counter_strafe_to_click_ms,
+            counter_strafe_overshoot_xy: overshoot_xy,
+            stationary_micro_jitter_xy,
+            burst_id,
+            burst_index,
+            aim_delta_6t_deg: s.aim_delta_6t_deg,
+            aim_delta_16t_deg: s.aim_delta_16t_deg,
+            subtick_aim_vel_deg_s: s.subtick_aim_vel_deg_s,
+            has_subtick: s.has_subtick,
+        })
+    }
+    let _ = MS_PER_TICK_64
+    move out
+}
+
+/// Aggregate per-shot mechanics for a single player (`steamid`).
+pub fn summarize_player_mechanics(mechs: [ShotMechanics], steamid: u64) -> MechanicsSummary {
+    let shot_count: u64 = 0
+    let first_shot_count: u64 = 0
+    let subtick_shot_count: u64 = 0
+    let accurate_count: u64 = 0
+    let cs_count: u64 = 0
+    let sum_speed_ratio: f32 = 0.0
+    let sum_decel: f32 = 0.0
+    let sum_stop: f32 = 0.0
+    let stop_n: u64 = 0
+    let sum_ad: f32 = 0.0
+    let ad_n: u64 = 0
+    let sum_cs_click: f32 = 0.0
+    let cs_click_n: u64 = 0
+    let sum_overshoot: f32 = 0.0
+    let sum_jitter: f32 = 0.0
+
+    for i in 0..mechs.len() {
+        let m = mechs[i]
+        let .Some(sid) = m.steamid else { continue }
+        if sid != steamid { continue }
+        shot_count += 1
+        if m.burst_index == 0 { first_shot_count += 1 }
+        if m.has_subtick { subtick_shot_count += 1 }
+        if m.speed_ratio <= ACCURATE_RATIO_LIMIT { accurate_count += 1 }
+        if m.counter_strafed { cs_count += 1 }
+        sum_speed_ratio += m.speed_ratio
+        sum_decel += m.decel_efficiency
+        if m.stop_to_shot_ticks >= 0 {
+            sum_stop += m.stop_to_shot_ticks.to_f32()
+            stop_n += 1
+        }
+        if m.ad_overlap_ms is .Some(ad) {
+            sum_ad += ad
+            ad_n += 1
+        }
+        if m.counter_strafe_to_click_ms is .Some(ct) {
+            sum_cs_click += ct
+            cs_click_n += 1
+        }
+        sum_overshoot += m.counter_strafe_overshoot_xy
+        sum_jitter += m.stationary_micro_jitter_xy
+    }
+
+    if shot_count == 0 {
+        return MechanicsSummary {
+            steamid,
+            shot_count: 0,
+            first_shot_count: 0,
+            subtick_shot_count: 0,
+            accurate_shot_rate: 0.0,
+            counter_strafe_rate: 0.0,
+            mean_speed_ratio: 0.0,
+            mean_decel_efficiency: 0.0,
+            mean_stop_to_shot_ticks: 0.0,
+            mean_ad_overlap_ms: .None,
+            mean_counter_strafe_to_click_ms: .None,
+            mean_overshoot_xy: 0.0,
+            mean_micro_jitter_xy: 0.0,
+        }
+    }
+
+    let nf = shot_count.to_f32()
+    MechanicsSummary {
+        steamid,
+        shot_count,
+        first_shot_count,
+        subtick_shot_count,
+        accurate_shot_rate: accurate_count.to_f32() / nf,
+        counter_strafe_rate: cs_count.to_f32() / nf,
+        mean_speed_ratio: sum_speed_ratio / nf,
+        mean_decel_efficiency: sum_decel / nf,
+        mean_stop_to_shot_ticks: if stop_n > 0 { sum_stop / stop_n.to_f32() } else { 0.0 },
+        mean_ad_overlap_ms: if ad_n > 0 { .Some(sum_ad / ad_n.to_f32()) } else { .None },
+        mean_counter_strafe_to_click_ms: if cs_click_n > 0 { .Some(sum_cs_click / cs_click_n.to_f32()) } else { .None },
+        mean_overshoot_xy: sum_overshoot / nf,
+        mean_micro_jitter_xy: sum_jitter / nf,
+    }
+}
+
+/// Compare two session summaries (`b - a`) for A/B input or hardware calibration.
+pub fn compare_sessions(a: MechanicsSummary, b: MechanicsSummary) -> SessionComparison {
+    let delta_ad_overlap_ms: Option<f32> = match (a.mean_ad_overlap_ms, b.mean_ad_overlap_ms) {
+        (.Some(va), .Some(vb)) => .Some(vb - va)
+        _ => .None
+    }
+    let delta_counter_strafe_to_click_ms: Option<f32> = match (a.mean_counter_strafe_to_click_ms, b.mean_counter_strafe_to_click_ms) {
+        (.Some(va), .Some(vb)) => .Some(vb - va)
+        _ => .None
+    }
+    SessionComparison {
+        steamid_a: a.steamid,
+        steamid_b: b.steamid,
+        delta_accurate_shot_rate: b.accurate_shot_rate - a.accurate_shot_rate,
+        delta_counter_strafe_rate: b.counter_strafe_rate - a.counter_strafe_rate,
+        delta_mean_speed_ratio: b.mean_speed_ratio - a.mean_speed_ratio,
+        delta_mean_decel_efficiency: b.mean_decel_efficiency - a.mean_decel_efficiency,
+        delta_mean_stop_to_shot_ticks: b.mean_stop_to_shot_ticks - a.mean_stop_to_shot_ticks,
+        delta_ad_overlap_ms,
+        delta_counter_strafe_to_click_ms,
+        delta_overshoot_xy: b.mean_overshoot_xy - a.mean_overshoot_xy,
+        delta_micro_jitter_xy: b.mean_micro_jitter_xy - a.mean_micro_jitter_xy,
+    }
+}

@@ -1,0 +1,975 @@
+namespace bloodhound.subtick
+
+// Zero-alloc raw protobuf scanner for CS2 CSVCMsg_UserCommands (mt=76)
+// and per-slot rolling tracker for subtick button transitions and input history.
+// Fast-skips commands with empty subtick_moves and parses input_history lazily.
+// Malformed or stripped demos gracefully yield has_subtick = false / None.
+
+pub const SVC_USER_COMMANDS: u32 = 76
+
+// Standard Source 2 InputBitMask_t constants
+pub const IN_ATTACK: u64 = 1
+pub const IN_JUMP: u64 = 2
+pub const IN_DUCK: u64 = 4
+pub const IN_FORWARD: u64 = 8
+pub const IN_BACK: u64 = 16
+pub const IN_MOVELEFT: u64 = 512
+pub const IN_MOVERIGHT: u64 = 1024
+pub const IN_ATTACK2: u64 = 2048
+
+pub const MOVE_BUTTON_MASK: u64 = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT
+pub const TRACKED_BUTTON_MASK: u64 = IN_ATTACK | IN_JUMP | IN_DUCK | MOVE_BUTTON_MASK | IN_ATTACK2
+
+pub const MAX_SLOTS: u64 = 64
+pub const TRANSITION_CAP: u64 = 16
+pub const HISTORY_CAP: u64 = 8
+const MS_PER_SEC: f32 = 1000.0
+const MAX_LOOKBACK_TICKS: i32 = 32
+
+@derive(Copy)
+pub struct SubtickMove {
+    pub button: u64
+    pub pressed: bool
+    pub when: f32
+}
+
+@derive(Copy)
+pub struct ButtonTransition {
+    pub tick: i32
+    pub when: f32
+    pub button: u64
+    pub pressed: bool
+}
+
+pub fn ButtonTransition.empty() -> ButtonTransition {
+    ButtonTransition { tick: -1, when: 0.0, button: 0, pressed: false }
+}
+
+@derive(Copy)
+pub struct InputHistorySample {
+    pub tick: i32
+    pub pitch: f32
+    pub yaw: f32
+    pub render_tick: i32
+    pub render_frac: f32
+    pub player_tick: i32
+    pub player_frac: f32
+}
+
+pub fn InputHistorySample.empty() -> InputHistorySample {
+    InputHistorySample {
+        tick: -1, pitch: 0.0, yaw: 0.0,
+        render_tick: -1, render_frac: 0.0,
+        player_tick: -1, player_frac: 0.0,
+    }
+}
+
+@derive(Copy)
+pub struct UserCmdHeader {
+    pub slot: u32
+    pub server_tick: i32
+    pub client_tick: i32
+    pub cmd_bytes_start: u64
+    pub cmd_bytes_end: u64
+    pub has_cmd: bool
+    pub is_delta: bool
+}
+
+@derive(Copy)
+pub struct SlotTracker {
+    pub transitions: [ButtonTransition; 16]
+    pub tr_head: u32
+    pub tr_len: u32
+    pub history: [InputHistorySample; 8]
+    pub hi_head: u32
+    pub hi_len: u32
+    pub last_seen_tick: i32
+    pub last_buttons_down: u64
+    pub last_forwardmove: f32
+    pub last_leftmove: f32
+    pub last_pitch: f32
+    pub last_yaw: f32
+    pub has_viewangles: bool
+}
+
+pub fn SlotTracker.empty() -> SlotTracker {
+    SlotTracker {
+        transitions: [ButtonTransition.empty(); 16],
+        tr_head: 0,
+        tr_len: 0,
+        history: [InputHistorySample.empty(); 8],
+        hi_head: 0,
+        hi_len: 0,
+        last_seen_tick: -1,
+        last_buttons_down: 0,
+        last_forwardmove: 0.0,
+        last_leftmove: 0.0,
+        last_pitch: 0.0,
+        last_yaw: 0.0,
+        has_viewangles: false,
+    }
+}
+
+pub struct SubtickTracker {
+    pub slots: Vec<SlotTracker>
+    pub seen_any: bool
+    pub total_cmds: u64
+    pub total_subtick_moves: u64
+}
+
+/// Empty tracker with zero heap allocations (used when DS_SUBTICK / DS_SHOT_CONTEXT are off).
+pub fn SubtickTracker.new() -> SubtickTracker {
+    SubtickTracker { slots: [], seen_any: false, total_cmds: 0, total_subtick_moves: 0 }
+}
+
+/// Allocated per-slot rolling tracker for up to 64 CS2 player slots.
+pub fn SubtickTracker.with_slots() -> SubtickTracker {
+    SubtickTracker {
+        slots: Vec.filled(MAX_SLOTS, SlotTracker.empty()),
+        seen_any: false,
+        total_cmds: 0,
+        total_subtick_moves: 0,
+    }
+}
+
+pub fn SubtickTracker.has_seen_usercmds(tr: SubtickTracker) -> bool {
+    tr.seen_any
+}
+
+@derive(Copy)
+pub struct SubtickShotQuery {
+    pub has_subtick: bool
+    pub click_when: Option<f32>
+    pub m1_hold_ms: Option<f32>
+    pub last_move_release_btn: Option<u64>
+    pub last_move_release_dt_ms: Option<f32>
+    pub last_move_press_btn: Option<u64>
+    pub last_move_press_dt_ms: Option<f32>
+    pub subtick_pitch: Option<f32>
+    pub subtick_yaw: Option<f32>
+    pub subtick_aim_vel_deg_s: Option<f32>
+}
+
+pub fn SubtickShotQuery.none() -> SubtickShotQuery {
+    SubtickShotQuery {
+        has_subtick: false,
+        click_when: .None,
+        m1_hold_ms: .None,
+        last_move_release_btn: .None,
+        last_move_release_dt_ms: .None,
+        last_move_press_btn: .None,
+        last_move_press_dt_ms: .None,
+        subtick_pitch: .None,
+        subtick_yaw: .None,
+        subtick_aim_vel_deg_s: .None,
+    }
+}
+
+@derive(Copy)
+pub struct SubtickThrowQuery {
+    pub has_subtick: bool
+    pub subtick_when: Option<f32>
+    pub jump_to_release_ms: Option<f32>
+    pub click_buttons: u32
+}
+
+pub fn SubtickThrowQuery.none() -> SubtickThrowQuery {
+    SubtickThrowQuery {
+        has_subtick: false,
+        subtick_when: .None,
+        jump_to_release_ms: .None,
+        click_buttons: 0,
+    }
+}
+
+@inline(always)
+priv fn valid_when(w: f32) -> bool {
+    std.f32.is_finite(w) && w >= 0.0 && w <= 1.0
+}
+
+@inline(always)
+priv fn valid_angles(pitch: f32, yaw: f32) -> bool {
+    std.f32.is_finite(pitch) && std.f32.is_finite(yaw)
+        && std.f32.abs(pitch) <= 90.0 && std.f32.abs(yaw) <= 360.0
+}
+
+@inline(always)
+priv fn read_uvarint_safe(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while pos < end && shift < 64 {
+        let b = data[pos].to_u64()
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0 { return .Some(result) }
+        shift += 7
+    }
+    .None
+}
+
+@inline(always)
+priv fn read_f32_safe(data: [u8], mut pos: u64, end: u64) -> Option<f32> {
+    if pos + 4 > end { return .None }
+    let bits = std.bytes.load_u32_le(data, pos)
+    pos += 4
+    .Some(std.f32.from_bits(bits))
+}
+
+@inline(always)
+priv fn skip_field_safe(data: [u8], wt: u64, mut pos: u64, end: u64) -> bool {
+    if wt == 0 {
+        return read_uvarint_safe(data, mut pos, end).is_some()
+    } else if wt == 1 {
+        if pos + 8 > end { return false }
+        pos += 8
+        return true
+    } else if wt == 2 {
+        let .Some(n) = read_uvarint_safe(data, mut pos, end) else { return false }
+        if n > end - pos { return false }
+        pos += n
+        return true
+    } else if wt == 5 {
+        if pos + 4 > end { return false }
+        pos += 4
+        return true
+    } else if wt == 7 {
+        // Valve CS2 pb_delta "clear field" opcode (zero payload bytes).
+        return true
+    }
+    false
+}
+
+/// Normalize signed angle difference into [-180, 180].
+@inline(always)
+pub fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    let d = a - b
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    d
+}
+
+/// Shortest angular distance between two (pitch, yaw) pairs in degrees.
+@inline(always)
+pub fn angular_distance_deg(p1: f32, y1: f32, p2: f32, y2: f32) -> f32 {
+    let dp = p2 - p1
+    let dy = angle_diff_deg(y2, y1)
+    std.f32.sqrt(dp * dp + dy * dy)
+}
+
+/// Zero-alloc scanner for the top-level CSVCMsg_UserCommands (mt=76) message.
+/// Real CS2 layout wraps `{ f1: CSGOUserCmdPB (full) OR f6: CSGOUserCmdPB (pb_delta),
+/// f3: slot, f4: server_tick, f5: client_tick }` inside outer `f1` (`0a <len> ...`).
+/// Never fails on malformed payloads: returns `has_cmd: false` on any wire error.
+pub fn parse_user_cmds_header(payload: [u8]) -> UserCmdHeader {
+    let empty = UserCmdHeader { slot: 0, server_tick: -1, client_tick: -1, cmd_bytes_start: 0, cmd_bytes_end: 0, has_cmd: false, is_delta: false }
+    let pos: u64 = 0
+    let end = payload.len()
+    let slot: u32 = 0
+    let server_tick: i32 = -1
+    let client_tick: i32 = -1
+    let cmd_start: u64 = 0
+    let cmd_end: u64 = 0
+    let has_cmd = false
+    let is_delta = false
+
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            // Outer wrapper in real CS2 CSVCMsg_UserCommands (mt=76)
+            let .Some(wn) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+            if wn > end - pos { return empty }
+            let wpos = pos
+            let wend = pos + wn
+            pos = wend
+            while wpos < wend {
+                let .Some(wtag) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                let wf = wtag >> 3
+                let wwt = wtag & 7
+                if wf == 1 && wwt == 2 {
+                    let .Some(cn) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                    if cn > wend - wpos { return empty }
+                    cmd_start = wpos
+                    cmd_end = wpos + cn
+                    has_cmd = true
+                    is_delta = false
+                    wpos += cn
+                } else if wf == 6 && wwt == 2 {
+                    let .Some(cn) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                    if cn > wend - wpos { return empty }
+                    if !has_cmd {
+                        cmd_start = wpos
+                        cmd_end = wpos + cn
+                        has_cmd = true
+                        is_delta = true
+                    }
+                    wpos += cn
+                } else if wf == 3 && wwt == 0 {
+                    let .Some(v) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                    slot = v.to_u32()
+                } else if wf == 4 && wwt == 0 {
+                    let .Some(v) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                    server_tick = v.to_i32()
+                } else if wf == 5 && wwt == 0 {
+                    let .Some(v) = read_uvarint_safe(payload, mut wpos, wend) else { return empty }
+                    client_tick = v.to_i32()
+                } else if !skip_field_safe(payload, wwt, mut wpos, wend) {
+                    return empty
+                }
+            }
+        } else if field == 3 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+            slot = v.to_u32()
+        } else if field == 4 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+            server_tick = v.to_i32()
+        } else if field == 5 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+            client_tick = v.to_i32()
+        } else if field == 6 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(payload, mut pos, end) else { return empty }
+            if n > end - pos { return empty }
+            cmd_start = pos
+            cmd_end = pos + n
+            has_cmd = true
+            is_delta = false
+            pos += n
+        } else if !skip_field_safe(payload, wt, mut pos, end) {
+            return empty
+        }
+    }
+    UserCmdHeader { slot, server_tick, client_tick, cmd_bytes_start: cmd_start, cmd_bytes_end: cmd_end, has_cmd, is_delta }
+}
+
+priv fn decode_qangle(data: [u8], start: u64, end: u64) -> Option<(f32, f32)> {
+    let pos = start
+    let pitch: f32 = 0.0
+    let yaw: f32 = 0.0
+    let got_p = false
+    let got_y = false
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, end) else { return .None }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 5 {
+            let .Some(v) = read_f32_safe(data, mut pos, end) else { return .None }
+            pitch = v
+            got_p = true
+        } else if field == 2 && wt == 5 {
+            let .Some(v) = read_f32_safe(data, mut pos, end) else { return .None }
+            yaw = v
+            got_y = true
+        } else if !skip_field_safe(data, wt, mut pos, end) {
+            return .None
+        }
+    }
+    if (got_p || got_y) && valid_angles(pitch, yaw) { .Some((pitch, yaw)) } else { .None }
+}
+
+priv fn decode_subtick_move(data: [u8], start: u64, end: u64) -> Option<SubtickMove> {
+    let pos = start
+    let button: u64 = 0
+    let pressed = false
+    let has_pressed = false
+    let when: f32 = -1.0
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, end) else { return .None }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(data, mut pos, end) else { return .None }
+            button = v
+        } else if field == 2 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(data, mut pos, end) else { return .None }
+            pressed = v != 0
+            has_pressed = true
+        } else if field == 3 && wt == 5 {
+            let .Some(v) = read_f32_safe(data, mut pos, end) else { return .None }
+            when = v
+        } else if !skip_field_safe(data, wt, mut pos, end) {
+            return .None
+        }
+    }
+    if button == 0 || !has_pressed || !valid_when(when) { return .None }
+    .Some(SubtickMove { button, pressed, when })
+}
+
+priv fn decode_buttons_pb(data: [u8], start: u64, end: u64) -> Option<u64> {
+    let pos = start
+    let down: u64 = 0
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, end) else { return .None }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 0 {
+            let .Some(v) = read_uvarint_safe(data, mut pos, end) else { return .None }
+            down = v
+        } else if !skip_field_safe(data, wt, mut pos, end) {
+            return .None
+        }
+    }
+    .Some(down)
+}
+
+priv fn decode_qangle_delta(data: [u8], start: u64, end: u64, base_pitch: f32, base_yaw: f32) -> Option<(f32, f32)> {
+    let pos = start
+    let pitch = base_pitch
+    let yaw = base_yaw
+    let got_any = false
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, end) else { return .None }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 5 {
+            let .Some(v) = read_f32_safe(data, mut pos, end) else { return .None }
+            pitch = v
+            got_any = true
+        } else if field == 2 && wt == 5 {
+            let .Some(v) = read_f32_safe(data, mut pos, end) else { return .None }
+            yaw = v
+            got_any = true
+        } else if !skip_field_safe(data, wt, mut pos, end) {
+            return .None
+        }
+    }
+    if got_any && valid_angles(pitch, yaw) { .Some((pitch, yaw)) } else { .None }
+}
+
+priv fn decode_input_history_entry(
+    data: [u8], e_start: u64, e_end: u64, server_tick: i32, base_pitch: f32, base_yaw: f32,
+) -> Option<InputHistorySample> {
+    let ep = e_start
+    let pitch = base_pitch
+    let yaw = base_yaw
+    let has_ang = false
+    let render_tick: i32 = -1
+    let render_frac: f32 = 0.0
+    let player_tick: i32 = -1
+    let player_frac: f32 = 0.0
+    while ep < e_end {
+        let .Some(etag) = read_uvarint_safe(data, mut ep, e_end) else { return .None }
+        let ef = etag >> 3
+        let ewt = etag & 7
+        if ef == 2 && ewt == 2 {
+            let .Some(an) = read_uvarint_safe(data, mut ep, e_end) else { return .None }
+            if an > e_end - ep { return .None }
+            if decode_qangle_delta(data, ep, ep + an, pitch, yaw) is .Some((p, y)) {
+                pitch = p
+                yaw = y
+                has_ang = true
+            }
+            ep += an
+        } else if ef == 4 && ewt == 0 {
+            let .Some(v) = read_uvarint_safe(data, mut ep, e_end) else { return .None }
+            render_tick = v.to_i32()
+        } else if ef == 5 && ewt == 5 {
+            let .Some(v) = read_f32_safe(data, mut ep, e_end) else { return .None }
+            render_frac = v
+        } else if ef == 6 && ewt == 0 {
+            let .Some(v) = read_uvarint_safe(data, mut ep, e_end) else { return .None }
+            player_tick = v.to_i32()
+        } else if ef == 7 && ewt == 5 {
+            let .Some(v) = read_f32_safe(data, mut ep, e_end) else { return .None }
+            player_frac = v
+        } else if !skip_field_safe(data, ewt, mut ep, e_end) {
+            return .None
+        }
+    }
+    if has_ang && std.f32.is_finite(render_frac) && std.f32.is_finite(player_frac) {
+        .Some(InputHistorySample {
+            tick: server_tick, pitch, yaw,
+            render_tick, render_frac, player_tick, player_frac,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn decode_input_history_delta_list(
+    data: [u8], l_start: u64, l_end: u64, server_tick: i32,
+    base_pitch: f32, base_yaw: f32, mut out: [InputHistorySample],
+) -> u64 {
+    if out.is_empty() { return 0 }
+    let pos = l_start
+    let written: u64 = 0
+    while pos < l_end && written < out.len() {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, l_end) else { break }
+        let wt = tag & 7
+        if wt == 7 { continue }
+        if wt == 2 {
+            let .Some(n) = read_uvarint_safe(data, mut pos, l_end) else { break }
+            if n > l_end - pos { break }
+            if decode_input_history_entry(data, pos, pos + n, server_tick, base_pitch, base_yaw) is .Some(sm) {
+                out[written] = sm
+                written += 1
+            }
+            pos += n
+        } else if !skip_field_safe(data, wt, mut pos, l_end) {
+            break
+        }
+    }
+    written
+}
+
+/// Decode a CS2 `pb_delta` `subtick_moves` field (`f18` inside `f6` `CBaseUserCmdPB`).
+priv fn ingest_subtick_delta_list(
+    data: [u8], l_start: u64, l_end: u64, tick: i32, mut tr: SubtickTracker, slot_idx: u64,
+) -> (u64, bool, bool) {
+    let pos = l_start
+    let count: u64 = 0
+    let tracked = false
+    let atk_or_jmp = false
+    while pos < l_end {
+        let .Some(tag) = read_uvarint_safe(data, mut pos, l_end) else { break }
+        let wt = tag & 7
+        if wt == 7 { continue }
+        if wt == 2 {
+            let .Some(n) = read_uvarint_safe(data, mut pos, l_end) else { break }
+            if n > l_end - pos { break }
+            if decode_subtick_move(data, pos, pos + n) is .Some(mv) {
+                count += 1
+                tr.total_subtick_moves += 1
+                if (mv.button & TRACKED_BUTTON_MASK) != 0 {
+                    tracked = true
+                    if (mv.button & (IN_ATTACK | IN_ATTACK2 | IN_JUMP)) != 0 {
+                        atk_or_jmp = true
+                    }
+                    push_transition(mut tr.slots[slot_idx], ButtonTransition {
+                        tick,
+                        when: mv.when,
+                        button: mv.button & TRACKED_BUTTON_MASK,
+                        pressed: mv.pressed,
+                    })
+                }
+            }
+            pos += n
+        } else if !skip_field_safe(data, wt, mut pos, l_end) {
+            break
+        }
+    }
+    (count, tracked, atk_or_jmp)
+}
+
+/// Lazily decode `CSGOInputHistoryEntryPB` entries (field 2 of `CSGOUserCmdPB`).
+/// Writes up to `out.len()` valid samples and returns the count written.
+pub fn decode_input_history(cmd_payload: [u8], server_tick: i32, mut out: [InputHistorySample]) -> u64 {
+    if out.is_empty() { return 0 }
+    let pos: u64 = 0
+    let end = cmd_payload.len()
+    let written: u64 = 0
+    while pos < end && written < out.len() {
+        let .Some(tag) = read_uvarint_safe(cmd_payload, mut pos, end) else { break }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 2 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd_payload, mut pos, end) else { break }
+            if n > end - pos { break }
+            let e_start = pos
+            let e_end = pos + n
+            pos = e_end
+
+            let ep = e_start
+            let pitch: f32 = 0.0
+            let yaw: f32 = 0.0
+            let has_ang = false
+            let render_tick: i32 = -1
+            let render_frac: f32 = 0.0
+            let player_tick: i32 = -1
+            let player_frac: f32 = 0.0
+            let ok = true
+            while ep < e_end {
+                let .Some(etag) = read_uvarint_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                let ef = etag >> 3
+                let ewt = etag & 7
+                if ef == 2 && ewt == 2 {
+                    let .Some(an) = read_uvarint_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                    if an > e_end - ep { ok = false; break }
+                    if decode_qangle(cmd_payload, ep, ep + an) is .Some((p, y)) {
+                        pitch = p
+                        yaw = y
+                        has_ang = true
+                    }
+                    ep += an
+                } else if ef == 4 && ewt == 0 {
+                    let .Some(v) = read_uvarint_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                    render_tick = v.to_i32()
+                } else if ef == 5 && ewt == 5 {
+                    let .Some(v) = read_f32_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                    render_frac = v
+                } else if ef == 6 && ewt == 0 {
+                    let .Some(v) = read_uvarint_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                    player_tick = v.to_i32()
+                } else if ef == 7 && ewt == 5 {
+                    let .Some(v) = read_f32_safe(cmd_payload, mut ep, e_end) else { ok = false; break }
+                    player_frac = v
+                } else if !skip_field_safe(cmd_payload, ewt, mut ep, e_end) {
+                    ok = false
+                    break
+                }
+            }
+            if ok && has_ang && std.f32.is_finite(render_frac) && std.f32.is_finite(player_frac) {
+                out[written] = InputHistorySample {
+                    tick: server_tick,
+                    pitch,
+                    yaw,
+                    render_tick,
+                    render_frac,
+                    player_tick,
+                    player_frac,
+                }
+                written += 1
+            }
+        } else if !skip_field_safe(cmd_payload, wt, mut pos, end) {
+            break
+        }
+    }
+    written
+}
+
+@inline(always)
+priv fn push_transition(mut st: SlotTracker, t: ButtonTransition) {
+    let idx = st.tr_head.to_u64()
+    st.transitions[idx] = t
+    st.tr_head = ((st.tr_head + 1) & 15)
+    if st.tr_len < 16 { st.tr_len += 1 }
+}
+
+@inline(always)
+priv fn push_history(mut st: SlotTracker, h: InputHistorySample) {
+    let idx = st.hi_head.to_u64()
+    st.history[idx] = h
+    st.hi_head = ((st.hi_head + 1) & 7)
+    if st.hi_len < 8 { st.hi_len += 1 }
+}
+
+/// Ingest one `CSVCMsg_UserCommands` (`mt=76`) payload into the rolling tracker.
+/// Fast-skips commands with empty `subtick_moves`, and decodes `input_history` lazily
+/// only when a tracked subtick move (attack/jump/duck/move) is present.
+/// Returns true when the top-level message contained a valid `CSGOUserCmdPB`.
+pub fn SubtickTracker.ingest(mut tr: SubtickTracker, payload: [u8], fallback_tick: i32) -> bool {
+    let hdr = parse_user_cmds_header(payload)
+    if !hdr.has_cmd { return false }
+    tr.seen_any = true
+    tr.total_cmds += 1
+    if tr.slots.is_empty() { return true }
+    let slot_idx = hdr.slot.to_u64()
+    if slot_idx >= tr.slots.len() { return true }
+
+    // Use the demo command tick (`fallback_tick`) when available because CS2's
+    // `CSVCMsg_UserCommands.server_tick` is offset by pre-demo warmup/server ticks.
+    let tick = if fallback_tick >= 0 { fallback_tick } else { hdr.server_tick }
+    let cmd = payload[hdr.cmd_bytes_start..hdr.cmd_bytes_end]
+    let pos: u64 = 0
+    let end = cmd.len()
+    let has_base = false
+    let base_start: u64 = 0
+    let base_end: u64 = 0
+    let has_input_hist_field = false
+
+    while pos < end {
+        let .Some(tag) = read_uvarint_safe(cmd, mut pos, end) else { return true }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd, mut pos, end) else { return true }
+            if n > end - pos { return true }
+            base_start = pos
+            base_end = pos + n
+            has_base = true
+            pos += n
+        } else if field == 2 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd, mut pos, end) else { return true }
+            if n > end - pos { return true }
+            has_input_hist_field = true
+            pos += n
+        } else if !skip_field_safe(cmd, wt, mut pos, end) {
+            return true
+        }
+    }
+    if !has_base { return true }
+
+    // Scan CBaseUserCmdPB (field 1 of CSGOUserCmdPB).
+    let bpos = base_start
+    let subtick_count: u64 = 0
+    let tracked_event = false
+    let attack_or_jump = false
+    let buttons_down = tr.slots[slot_idx].last_buttons_down
+    let fwd = tr.slots[slot_idx].last_forwardmove
+    let left = tr.slots[slot_idx].last_leftmove
+    let pitch = tr.slots[slot_idx].last_pitch
+    let yaw = tr.slots[slot_idx].last_yaw
+    let has_ang = false
+
+    while bpos < base_end {
+        let .Some(tag) = read_uvarint_safe(cmd, mut bpos, base_end) else { return true }
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 18 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd, mut bpos, base_end) else { return true }
+            if n > base_end - bpos { return true }
+            if hdr.is_delta {
+                let (cnt_d, trk_d, aj_d) = ingest_subtick_delta_list(cmd, bpos, bpos + n, tick, mut tr, slot_idx)
+                subtick_count += cnt_d
+                if trk_d { tracked_event = true }
+                if aj_d { attack_or_jump = true }
+            } else if decode_subtick_move(cmd, bpos, bpos + n) is .Some(mv) {
+                subtick_count += 1
+                tr.total_subtick_moves += 1
+                if (mv.button & TRACKED_BUTTON_MASK) != 0 {
+                    tracked_event = true
+                    if (mv.button & (IN_ATTACK | IN_ATTACK2 | IN_JUMP)) != 0 {
+                        attack_or_jump = true
+                    }
+                    push_transition(mut tr.slots[slot_idx], ButtonTransition {
+                        tick,
+                        when: mv.when,
+                        button: mv.button & TRACKED_BUTTON_MASK,
+                        pressed: mv.pressed,
+                    })
+                }
+            }
+            bpos += n
+        } else if field == 3 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd, mut bpos, base_end) else { return true }
+            if n > base_end - bpos { return true }
+            if decode_buttons_pb(cmd, bpos, bpos + n) is .Some(down) {
+                buttons_down = down
+            }
+            bpos += n
+        } else if field == 4 && wt == 2 {
+            let .Some(n) = read_uvarint_safe(cmd, mut bpos, base_end) else { return true }
+            if n > base_end - bpos { return true }
+            if decode_qangle_delta(cmd, bpos, bpos + n, pitch, yaw) is .Some((p, y)) {
+                pitch = p
+                yaw = y
+                has_ang = true
+            }
+            bpos += n
+        } else if field == 5 && wt == 5 {
+            let .Some(v) = read_f32_safe(cmd, mut bpos, base_end) else { return true }
+            if std.f32.is_finite(v) { fwd = v }
+        } else if field == 6 && wt == 5 {
+            let .Some(v) = read_f32_safe(cmd, mut bpos, base_end) else { return true }
+            if std.f32.is_finite(v) { left = v }
+        } else if !skip_field_safe(cmd, wt, mut bpos, base_end) {
+            return true
+        }
+    }
+
+    tr.slots[slot_idx].last_seen_tick = tick
+    tr.slots[slot_idx].last_buttons_down = buttons_down
+    tr.slots[slot_idx].last_forwardmove = fwd
+    tr.slots[slot_idx].last_leftmove = left
+    if has_ang {
+        tr.slots[slot_idx].last_pitch = pitch
+        tr.slots[slot_idx].last_yaw = yaw
+        tr.slots[slot_idx].has_viewangles = true
+    }
+
+    // Fast path: skip input_history decoding on commands without attack/jump/tracked subtick moves.
+    if has_input_hist_field && (attack_or_jump || (tracked_event && subtick_count > 0)) {
+        let hist_buf: [InputHistorySample; 4] = [InputHistorySample.empty(); 4]
+        let cnt = if hdr.is_delta {
+            // Find f2 inside delta command and decode its sub-entries carrying slot pitch/yaw.
+            let hpos: u64 = 0
+            let hwritten: u64 = 0
+            while hpos < end {
+                let .Some(htag) = read_uvarint_safe(cmd, mut hpos, end) else { break }
+                let hf = htag >> 3
+                let hwt = htag & 7
+                if hf == 2 && hwt == 2 {
+                    let .Some(hn) = read_uvarint_safe(cmd, mut hpos, end) else { break }
+                    if hn > end - hpos { break }
+                    hwritten = decode_input_history_delta_list(cmd, hpos, hpos + hn, tick, pitch, yaw, mut hist_buf)
+                    break
+                } else if !skip_field_safe(cmd, hwt, mut hpos, end) {
+                    break
+                }
+            }
+            hwritten
+        } else {
+            decode_input_history(cmd, tick, mut hist_buf)
+        }
+        for i in 0..cnt {
+            push_history(mut tr.slots[slot_idx], hist_buf[i])
+        }
+    }
+    true
+}
+
+/// Query subtick shot timing and aim context for `slot` at `fire_tick`.
+pub fn SubtickTracker.query_shot(
+    tr: SubtickTracker, slot: u32, fire_tick: i32, tick_interval_s: f32,
+) -> SubtickShotQuery {
+    let slot_idx = slot.to_u64()
+    if !tr.seen_any || slot_idx >= tr.slots.len() { return SubtickShotQuery.none() }
+    let st = tr.slots[slot_idx]
+    if st.tr_len == 0 && st.hi_len == 0 { return SubtickShotQuery.none() }
+
+    let tick_ms = tick_interval_s * MS_PER_SEC
+    let has_any = false
+    let click_tick: i32 = fire_tick
+    let click_when: Option<f32> = .None
+    let m1_hold_ms: Option<f32> = .None
+    let found_m1_press = false
+    let last_m1_release_t: f32 = -1.0
+    let has_m1_release = false
+
+    let last_move_release_btn: Option<u64> = .None
+    let last_move_release_dt_ms: Option<f32> = .None
+    let last_move_press_btn: Option<u64> = .None
+    let last_move_press_dt_ms: Option<f32> = .None
+
+    // Walk newest -> oldest through transitions ring buffer.
+    let tr_len = st.tr_len.to_u64()
+    for step in 0..tr_len {
+        let idx = ((st.tr_head.to_u64() + TRANSITION_CAP - 1 - step) & 15)
+        let ev = st.transitions[idx]
+        if ev.tick < 0 || ev.tick > fire_tick || fire_tick - ev.tick > MAX_LOOKBACK_TICKS { continue }
+        let ev_t = ev.tick.to_f32() + ev.when
+
+        if (ev.button & IN_ATTACK) != 0 {
+            if ev.pressed && !found_m1_press {
+                found_m1_press = true
+                click_tick = ev.tick
+                click_when = .Some(ev.when)
+                has_any = true
+                if has_m1_release && last_m1_release_t >= ev_t {
+                    m1_hold_ms = .Some((last_m1_release_t - ev_t) * tick_ms)
+                }
+            } else if !ev.pressed && !has_m1_release {
+                has_m1_release = true
+                last_m1_release_t = ev_t
+            }
+        }
+    }
+
+    let ref_t: f32 = match click_when {
+        .Some(w) => click_tick.to_f32() + w
+        .None => fire_tick.to_f32()
+    }
+
+    for step in 0..tr_len {
+        let idx = ((st.tr_head.to_u64() + TRANSITION_CAP - 1 - step) & 15)
+        let ev = st.transitions[idx]
+        if ev.tick < 0 || ev.tick > fire_tick || fire_tick - ev.tick > MAX_LOOKBACK_TICKS { continue }
+        let ev_t = ev.tick.to_f32() + ev.when
+        if ev_t > ref_t + 0.001 { continue }
+
+        if (ev.button & MOVE_BUTTON_MASK) != 0 {
+            let dt_ms = (ref_t - ev_t) * tick_ms
+            if !ev.pressed && last_move_release_btn.is_none() {
+                last_move_release_btn = .Some(ev.button & MOVE_BUTTON_MASK)
+                last_move_release_dt_ms = .Some(dt_ms)
+                has_any = true
+            } else if ev.pressed && last_move_press_btn.is_none() {
+                last_move_press_btn = .Some(ev.button & MOVE_BUTTON_MASK)
+                last_move_press_dt_ms = .Some(dt_ms)
+                has_any = true
+            }
+        }
+    }
+
+    let subtick_pitch: Option<f32> = .None
+    let subtick_yaw: Option<f32> = .None
+    let subtick_aim_vel_deg_s: Option<f32> = .None
+    let hi_len = st.hi_len.to_u64()
+    if hi_len > 0 {
+        let best_idx: u64 = 0
+        let found_hi = false
+        for step in 0..hi_len {
+            let idx = ((st.hi_head.to_u64() + HISTORY_CAP - 1 - step) & 7)
+            let hs = st.history[idx]
+            if hs.tick >= 0 && hs.tick <= fire_tick && fire_tick - hs.tick <= 4 {
+                best_idx = idx
+                found_hi = true
+                break
+            }
+        }
+        if found_hi {
+            let cur = st.history[best_idx]
+            subtick_pitch = .Some(cur.pitch)
+            subtick_yaw = .Some(cur.yaw)
+            has_any = true
+            if hi_len >= 2 {
+                let prev_idx = ((best_idx + HISTORY_CAP - 1) & 7)
+                let prev = st.history[prev_idx]
+                if prev.tick >= 0 && prev.tick <= cur.tick {
+                    let dt_ticks = (cur.tick.to_f32() + cur.player_frac) - (prev.tick.to_f32() + prev.player_frac)
+                    let dt_s = dt_ticks * tick_interval_s
+                    if dt_s > 0.0005 && std.f32.is_finite(dt_s) {
+                        let d_deg = angular_distance_deg(prev.pitch, prev.yaw, cur.pitch, cur.yaw)
+                        subtick_aim_vel_deg_s = .Some(d_deg / dt_s)
+                    }
+                }
+            }
+        }
+    }
+
+    SubtickShotQuery {
+        has_subtick: has_any,
+        click_when,
+        m1_hold_ms,
+        last_move_release_btn,
+        last_move_release_dt_ms,
+        last_move_press_btn,
+        last_move_press_dt_ms,
+        subtick_pitch,
+        subtick_yaw,
+        subtick_aim_vel_deg_s,
+    }
+}
+
+/// Query subtick grenade release timing (jump-to-release delta & click buttons).
+pub fn SubtickTracker.query_throw(
+    tr: SubtickTracker, slot: u32, release_tick: i32, tick_interval_s: f32,
+) -> SubtickThrowQuery {
+    let slot_idx = slot.to_u64()
+    if !tr.seen_any || slot_idx >= tr.slots.len() { return SubtickThrowQuery.none() }
+    let st = tr.slots[slot_idx]
+    if st.tr_len == 0 { return SubtickThrowQuery.none() }
+
+    let tick_ms = tick_interval_s * MS_PER_SEC
+    let subtick_when: Option<f32> = .None
+    let rel_t: f32 = release_tick.to_f32()
+    let has_rel = false
+    let jump_to_release_ms: Option<f32> = .None
+    let click_buttons: u32 = 0
+    let tr_len = st.tr_len.to_u64()
+
+    for step in 0..tr_len {
+        let idx = ((st.tr_head.to_u64() + TRANSITION_CAP - 1 - step) & 15)
+        let ev = st.transitions[idx]
+        if ev.tick < 0 || ev.tick > release_tick || release_tick - ev.tick > MAX_LOOKBACK_TICKS { continue }
+        let ev_t = ev.tick.to_f32() + ev.when
+        if (ev.button & (IN_ATTACK | IN_ATTACK2)) != 0 {
+            if !ev.pressed && !has_rel {
+                has_rel = true
+                rel_t = ev_t
+                subtick_when = .Some(ev.when)
+            }
+            click_buttons |= (ev.button & (IN_ATTACK | IN_ATTACK2)).to_u32()
+        }
+    }
+
+    for step in 0..tr_len {
+        let idx = ((st.tr_head.to_u64() + TRANSITION_CAP - 1 - step) & 15)
+        let ev = st.transitions[idx]
+        if ev.tick < 0 || ev.tick > release_tick || release_tick - ev.tick > MAX_LOOKBACK_TICKS { continue }
+        if (ev.button & IN_JUMP) != 0 && ev.pressed {
+            let jt = ev.tick.to_f32() + ev.when
+            if jt <= rel_t + 0.001 {
+                jump_to_release_ms = .Some((rel_t - jt) * tick_ms)
+                break
+            }
+        }
+    }
+
+    SubtickThrowQuery {
+        has_subtick: has_rel || jump_to_release_ms.is_some(),
+        subtick_when,
+        jump_to_release_ms,
+        click_buttons,
+    }
+}

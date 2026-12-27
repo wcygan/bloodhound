@@ -1047,3 +1047,22 @@ pub fn decode_string_field(
     skip_field_value(spec, qfloats, mut br)?
     ""
 }
+
+pub fn decode_vec3_field(
+    spec: DecoderSpec,
+    qfloats: [bloodhound.quantized.QuantizedFloat],
+    tick_interval: f32,
+    mut br: bloodhound.bits.BitCursor,
+) -> [f32; 3] fails { bloodhound.error.Error } {
+    if spec.kind == DEC_VEC3 {
+        if spec.inner_kind == DEC_F32_NORMAL {
+            return br.read_bitvec3normal()?
+        }
+        let x = decode_f32_scalar(spec.inner_kind, spec.qf_idx, qfloats, tick_interval, mut br)?
+        let y = decode_f32_scalar(spec.inner_kind, spec.qf_idx, qfloats, tick_interval, mut br)?
+        let z = decode_f32_scalar(spec.inner_kind, spec.qf_idx, qfloats, tick_interval, mut br)?
+        return [x, y, z]
+    }
+    skip_field_value(spec, qfloats, mut br)?
+    [0.0, 0.0, 0.0]
+}
