@@ -6838,7 +6838,8 @@ priv enum ProfiledPrepPart {
     Scan { res: Result<(IndexScanOut, u64, bool), bloodhound.error.Error> }
 }
 
-priv fn scan_demo_index_fast_profiled(
+/// Return the index, scan duration in nanoseconds and sequential fallback flag.
+pub fn scan_demo_index_fast_profiled(
     data: [u8],
     signon_end_offset: u64,
     playback_ticks: i32,
@@ -7512,7 +7513,9 @@ pub fn parse_match_profiled_traced(
         t0_ns, prep_start_ns, prep_ns, scan_start_ns, keyframe_scan_ns, fallback_sequential)?
 }
 
-priv fn parse_match_profiled_body(
+/// Decode a planned match with borrowed schema tables and normalize its worker
+/// spans. Results remain in merge order, including any segment errors.
+pub fn decode_segments_profiled(
     data: [u8],
     prep: PreparedDemo,
     mask: bloodhound.datasets.DatasetMask,
@@ -7520,21 +7523,11 @@ priv fn parse_match_profiled_body(
     snap_start: i32,
     snap_end: i32,
     max_workers: u64,
-    t0_ns: u64,
-    prep_start_ns: u64,
-    prep_ns: u64,
-    scan_start_ns: u64,
-    keyframe_scan_ns: u64,
-    fallback_sequential: bool,
-) -> ParseTraceOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
-    let parse_start_ns = std.perf.now_ns()
+    compiled: bloodhound.entity.CompiledPlan,
+    index: bloodhound.field_path.FieldPathIndex,
+    parse_start_ns: u64,
+) -> (Vec<Option<Result<SegmentOut, bloodhound.error.Error>>>, Vec<bloodhound.profile.WorkerSpan>, bloodhound.profile.ParseProfile) needs { std.tasks.Tasks } {
     let n_plan = req.plan.len()
-    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
-    let index = if (req.cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
-        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
-    } else {
-        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
-    }
     let sbits_view = req.sampled_bits.view_of()
     let ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
     for _ in 0..n_plan { ordered.push(.None) }
@@ -7605,6 +7598,45 @@ priv fn parse_match_profiled_body(
     let (worker_count, worker_min_ns, worker_p50_ns, worker_max_ns) =
         bloodhound.profile.normalize_worker_lanes(mut spans.view_of_mut(), raw_tids.view_of())
 
+    let profile = bloodhound.profile.ParseProfile.zero()
+    profile.parse_ns = parse_ns
+    profile.worker_count = worker_count
+    profile.worker_min_ns = worker_min_ns
+    profile.worker_p50_ns = worker_p50_ns
+    profile.worker_max_ns = worker_max_ns
+    profile.input_bytes = data.len()
+    profile.decompressed_bytes = decompressed_bytes
+    profile.entity_updates = entity_updates
+    profile.fast_skips_limit0 = fast_skips_limit0
+    profile.peak_scratch_bytes = peak_scratch_bytes
+    (move ordered, move spans, profile)
+}
+
+priv fn parse_match_profiled_body(
+    data: [u8],
+    prep: PreparedDemo,
+    mask: bloodhound.datasets.DatasetMask,
+    move req: ParseRequestPlan,
+    snap_start: i32,
+    snap_end: i32,
+    max_workers: u64,
+    t0_ns: u64,
+    prep_start_ns: u64,
+    prep_ns: u64,
+    scan_start_ns: u64,
+    keyframe_scan_ns: u64,
+    fallback_sequential: bool,
+) -> ParseTraceOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let parse_start_ns = std.perf.now_ns()
+    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+    let index = if (req.cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
+        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+    } else {
+        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
+    }
+    let (ordered, spans, profile) = decode_segments_profiled(
+        data, prep, mask, move req, snap_start, snap_end, max_workers, compiled, index, parse_start_ns,
+    )
     let merge_start_ns = std.perf.now_ns()
     let out = merge_segment_outs(prep, mask, max_workers, move ordered)?
     if out.c4_timer_seconds.is_none() {
@@ -7617,21 +7649,10 @@ priv fn parse_match_profiled_body(
     }
     let merge_ns = std.perf.now_ns() - merge_start_ns
 
-    let profile = bloodhound.profile.ParseProfile.zero()
     profile.prep_ns = prep_ns
     profile.keyframe_scan_ns = keyframe_scan_ns
-    profile.parse_ns = parse_ns
     profile.merge_ns = merge_ns
-    profile.worker_count = worker_count
-    profile.worker_min_ns = worker_min_ns
-    profile.worker_p50_ns = worker_p50_ns
-    profile.worker_max_ns = worker_max_ns
     profile.fallback_sequential = fallback_sequential
-    profile.input_bytes = data.len()
-    profile.decompressed_bytes = decompressed_bytes
-    profile.entity_updates = entity_updates
-    profile.fast_skips_limit0 = fast_skips_limit0
-    profile.peak_scratch_bytes = peak_scratch_bytes
 
     ParseTraceOut {
         data: move out,
