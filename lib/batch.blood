@@ -2160,6 +2160,8 @@ priv struct BatchProfileAcc {
     decompressed_bytes: u64
     entity_updates: u64
     fast_skips_limit0: u64
+    segment_heap_allocs: u64
+    segment_heap_bytes: u64
     peak_scratch_bytes: u64
 }
 
@@ -2174,6 +2176,8 @@ priv fn record_span(
     acc.decompressed_bytes += span.decompressed_bytes
     acc.entity_updates += span.entity_updates
     acc.fast_skips_limit0 += span.fast_skips_limit0
+    acc.segment_heap_allocs += span.heap_allocs
+    acc.segment_heap_bytes += span.heap_bytes
     if peak > acc.peak_scratch_bytes { acc.peak_scratch_bytes = peak }
 }
 
@@ -2298,6 +2302,7 @@ pub fn parse_batch_profiled(
     let acc = BatchProfileAcc {
         spans: [], raw_tids: [],
         decompressed_bytes: 0, entity_updates: 0, fast_skips_limit0: 0, peak_scratch_bytes: 0,
+        segment_heap_allocs: 0, segment_heap_bytes: 0,
     }
     let total = paths.len()
     if total == 0 {
@@ -2348,5 +2353,7 @@ pub fn parse_batch_profiled(
     pp.entity_updates = acc.entity_updates
     pp.fast_skips_limit0 = acc.fast_skips_limit0
     pp.peak_scratch_bytes = acc.peak_scratch_bytes
+    pp.segment_heap_allocs = acc.segment_heap_allocs
+    pp.segment_heap_bytes = acc.segment_heap_bytes
     (move results, pp, cache.profile())
 }

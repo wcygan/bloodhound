@@ -399,6 +399,36 @@ test "cached profiled parsing reuses schemas, isolates per-call counters and nor
     }
 }
 
+test "segment heap counts cover inline and split decodes with and without a trace" {
+    provide { std.tasks.PoolTasks } {
+        let d = build_synthetic_demo(14000, "test_map", "m_iHealth", "a", "b")
+        let opts = BatchOptions.default()
+        opts.snap_every = .Some(4)
+        let cache = SchemaCache.new()
+        for width in [1u64, 4, 18] {
+            opts.max_workers = width
+            let (tr, _) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
+            let expected = if width == 1 { 1u64 } else { 2u64 }
+            assert tr.spans.len() == expected
+            let count = 0u64
+            let requested = 0u64
+            for sp in tr.spans.view_of() {
+                assert sp.heap_allocs > 0 && sp.heap_bytes > 0
+                count += sp.heap_allocs
+                requested += sp.heap_bytes
+            }
+            assert tr.profile.segment_heap_allocs == count
+            assert tr.profile.segment_heap_bytes == requested
+            let (again, pp, _) = parse_match_cached_profiled(d.view_of(), mut cache, opts)?
+            assert pp.segment_heap_allocs == count && pp.segment_heap_bytes == requested
+            let normal = parse_match_cached(d.view_of(), mut cache, opts)?
+            let bytes = bloodhound.cache.encode_match(normal)
+            assert bytes_eq(bytes.view_of(), bloodhound.cache.encode_match(tr.data).view_of())
+            assert bytes_eq(bytes.view_of(), bloodhound.cache.encode_match(again).view_of())
+        }
+    }
+}
+
 test "cached profiled empty and selective queries preserve the schema on early return" {
     provide { std.tasks.PoolTasks } {
         let d = build_synthetic_demo(14000, "test_map", "m_iHealth", "a", "b")
@@ -409,12 +439,14 @@ test "cached profiled empty and selective queries preserve the schema on early r
         let (chat, cold) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
         assert chat.data.chat.len() == 2 && chat.spans.is_empty()
         assert chat.profile.worker_count == 0 && chat.profile.parse_ns == 0
+        assert chat.profile.segment_heap_allocs == 0 && chat.profile.segment_heap_bytes == 0
         assert cold.schema_cache_misses == 2 && cache.stats.plan_misses == 0
         opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
         opts.snap_start = 500
         opts.snap_end = 600
         let (empty, warm) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
         assert empty.spans.is_empty() && empty.data.snapshots.len() == 0
+        assert empty.profile.segment_heap_allocs == 0 && empty.profile.segment_heap_bytes == 0
         assert warm.schema_cache_hits == 2 && warm.schema_cache_misses == 0
         assert cache.entries[0].class_variants[0].schema.classes.len() == 1
         let (full, _, cp) = parse_match_cached_profiled(d.view_of(), mut cache, BatchOptions.default())?

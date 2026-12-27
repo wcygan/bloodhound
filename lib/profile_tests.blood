@@ -19,6 +19,14 @@ priv fn zero_alloc_profile_ops(mut buf: std.bytes.Bytes, mut durs: [u64]) -> u64
     pp.entity_updates = 123_456
     pp.fast_skips_limit0 = 98_765
     pp.peak_scratch_bytes = 524_288
+    let part = ParseProfile.zero()
+    let spn = WorkerSpan.zero()
+    spn.heap_allocs = std.perf.heap_allocs()
+    spn.heap_bytes = std.perf.heap_bytes()
+    part.segment_heap_allocs = spn.heap_allocs
+    part.segment_heap_bytes = spn.heap_bytes
+    pp.accumulate(part)
+    assert pp.segment_heap_allocs == spn.heap_allocs && pp.segment_heap_bytes == spn.heap_bytes
 
     let cp = CacheProfile.zero()
     cp.encode_ns = 1_200_000
@@ -91,6 +99,8 @@ test "profile JSON round-trips cleanly and contains zero PII fields" {
     pp.fast_skips_limit0 = 400_000
     pp.peak_scratch_bytes = 331_776
 
+    pp.segment_heap_allocs = 456
+    pp.segment_heap_bytes = 7890
     let pjson = pp.to_json()
     let cur = std.json.Cursor.new(pjson)
     assert cur.field("prep_ns")?.as_u64()? == 3_000_000
@@ -107,6 +117,8 @@ test "profile JSON round-trips cleanly and contains zero PII fields" {
     assert cur.field("entity_updates")?.as_u64()? == 500_000
     assert cur.field("fast_skips_limit0")?.as_u64()? == 400_000
     assert cur.field("peak_scratch_bytes")?.as_u64()? == 331_776
+    assert cur.field("segment_heap_allocs")?.as_u64()? == 456
+    assert cur.field("segment_heap_bytes")?.as_u64()? == 7890
     assert !pjson.contains("path")
     assert !pjson.contains("steamid")
     assert !pjson.contains("player")
@@ -153,9 +165,9 @@ test "profile JSON round-trips cleanly and contains zero PII fields" {
 
 test "normalize_worker_lanes and chrome trace produce valid Perfetto JSON" {
     let spans: Vec<WorkerSpan> = [
-        WorkerSpan { worker_id: 0, seg_idx: 0, start_ns: 10_000, dur_ns: 4_000, decompressed_bytes: 1000, entity_updates: 50, fast_skips_limit0: 40 },
-        WorkerSpan { worker_id: 0, seg_idx: 1, start_ns: 10_500, dur_ns: 6_000, decompressed_bytes: 2000, entity_updates: 80, fast_skips_limit0: 60 },
-        WorkerSpan { worker_id: 0, seg_idx: 2, start_ns: 14_500, dur_ns: 3_000, decompressed_bytes: 500, entity_updates: 20, fast_skips_limit0: 15 },
+        WorkerSpan { worker_id: 0, seg_idx: 0, start_ns: 10_000, dur_ns: 4_000, decompressed_bytes: 1000, entity_updates: 50, fast_skips_limit0: 40, heap_allocs: 40, heap_bytes: 1280 },
+        WorkerSpan { worker_id: 0, seg_idx: 1, start_ns: 10_500, dur_ns: 6_000, decompressed_bytes: 2000, entity_updates: 80, fast_skips_limit0: 60, heap_allocs: 60, heap_bytes: 1920 },
+        WorkerSpan { worker_id: 0, seg_idx: 2, start_ns: 14_500, dur_ns: 3_000, decompressed_bytes: 500, entity_updates: 20, fast_skips_limit0: 15, heap_allocs: 15, heap_bytes: 480 },
     ]
     let raw_tids: [u64; 3] = [9001, 9002, 9001]
     let (active, mn, p50, mx) = normalize_worker_lanes(mut spans.view_of_mut(), raw_tids)
@@ -188,6 +200,8 @@ test "normalize_worker_lanes and chrome trace produce valid Perfetto JSON" {
     assert trace.contains("\"worker 1\"")
     assert trace.contains("\"seg_0\"")
     assert trace.contains("\"seg_2\"")
+    assert trace.contains("\"heap_allocs\":40")
+    assert trace.contains("\"heap_bytes\":1280")
     assert trace.contains("\"prep\"")
     assert trace.contains("\"merge\"")
 

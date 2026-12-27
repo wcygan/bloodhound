@@ -188,6 +188,8 @@ test "parse_match_profiled matches parse_match and yields coherent profile" {
         assert pp.worker_min_ns <= pp.worker_p50_ns && pp.worker_p50_ns <= pp.worker_max_ns
         assert pp.peak_scratch_bytes > 0
         assert tr.spans.len() == 1
+        assert pp.segment_heap_allocs == tr.spans[0].heap_allocs && pp.segment_heap_allocs > 0
+        assert pp.segment_heap_bytes == tr.spans[0].heap_bytes && pp.segment_heap_bytes > 0
         assert tr.t0_ns <= tr.prep_start_ns
         assert tr.prep_start_ns <= tr.scan_start_ns
         assert tr.scan_start_ns <= tr.parse_start_ns
@@ -196,6 +198,8 @@ test "parse_match_profiled matches parse_match and yields coherent profile" {
         let (m2, pp2) = bloodhound.demo.parse_match_profiled(d.view_of(), mask, .Some(64), 1)?
         assert m2.map_name == reference.map_name && m2.chat.len() == reference.chat.len()
         assert pp2.input_bytes == d.len() && pp2.worker_count == 1
+        assert pp2.segment_heap_allocs == pp.segment_heap_allocs
+        assert pp2.segment_heap_bytes == pp.segment_heap_bytes
     }
 }
 
@@ -209,6 +213,7 @@ test "parse_batch_profiled empty batch returns zeroed profile and cache telemetr
         let (items, pp, cp) = bloodhound.batch.parse_batch_profiled(paths.view_of(), opts, mut cache)
         assert items.len() == 0
         assert pp.input_bytes == 0 && pp.worker_count == 0
+        assert pp.segment_heap_allocs == 0 && pp.segment_heap_bytes == 0
         assert cp.schema_cache_hits == 0 && cp.schema_cache_misses == 0
     }
 }
@@ -241,6 +246,7 @@ test "parse_batch_profiled parses synthetic demos and aggregates counters" {
         assert pp.prep_ns > 0 && pp.parse_ns > 0 && pp.merge_ns > 0
         assert pp.worker_count == 1
         assert pp.peak_scratch_bytes > 0
+        assert pp.segment_heap_allocs > 0 && pp.segment_heap_bytes > 0
         assert cp.schema_cache_misses >= 3
         assert cp.schema_compile_ns > 0
         dir.close()?
