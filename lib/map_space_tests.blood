@@ -309,6 +309,20 @@ test "nav-derived callout hulls tighten resolution and exact find_area lookup" {
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [249.0, 1.0, 0.0]) is .Some("area_20")
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [280.0, 150.0, 0.0]) is .Some("Coarse Site")
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [600.0, 600.0, 0.0]).is_none()
+
+    // A custom label for identical geometry can precede or follow the
+    // canonical name. The first matching entry wins in either order.
+    let custom = bloodhound.map_space.callouts_from_nav(nav)
+    custom[0].name = "Corner"
+    let named = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], move custom))
+    let first = named.with_nav_callouts(nav)
+    assert bloodhound.map_space.resolve_callout_with_nav(first, nav, [25.0, 30.0, 0.0]) is .Some("Corner")
+    let second = ms.with_nav_callouts(nav)
+    second.manifest.callouts.push(bloodhound.map_space.CalloutHull {
+        name: "Corner", min: hulls[0].min, max: hulls[0].max, priority: 999,
+    })
+    assert bloodhound.map_space.resolve_callout_with_nav(second, nav, [25.0, 30.0, 0.0]) is .Some("area_10")
+    assert bloodhound.map_space.resolve_callout_with_nav(ms, nav, [25.0, 30.0, 0.0]) is .Some("area_10")
 }
 
 priv fn wall_mesh_at_x(x0: f32, half_y: f32, half_z: f32) -> bloodhound.geometry.Mesh {

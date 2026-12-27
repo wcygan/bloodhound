@@ -554,21 +554,24 @@ pub fn resolve_callout_with_nav(
     let .Some(area_id) = nav.find_area(pos) else {
         return resolve_callout(ms, pos)
     }
+    // The stable label depends only on the area. Retain manifest order so
+    // an earlier custom name for the same geometry still wins.
+    let label = nav_area_callout_name(area_id)
     let .Some(idx) = nav.area_idx(area_id) else {
-        return .Some(nav_area_callout_name(area_id))
+        return .Some(move label)
     }
     let area = nav.areas[idx.to_u64()]
     for i in 0..ms.manifest.callouts.len() {
         let h = ms.manifest.callouts[i]
-        if h.name == nav_area_callout_name(area_id)
-            || (approx_f32(h.min[0], area.min_x) && approx_f32(h.max[0], area.max_x)
-                && approx_f32(h.min[1], area.min_y) && approx_f32(h.max[1], area.max_y)
-                && approx_f32(h.min[2], area.min_z - NAV_CALLOUT_Z_MARGIN)
-                && approx_f32(h.max[2], area.max_z + NAV_CALLOUT_Z_MARGIN)) {
+        if h.name == label { return .Some(move label) }
+        if approx_f32(h.min[0], area.min_x) && approx_f32(h.max[0], area.max_x)
+            && approx_f32(h.min[1], area.min_y) && approx_f32(h.max[1], area.max_y)
+            && approx_f32(h.min[2], area.min_z - NAV_CALLOUT_Z_MARGIN)
+            && approx_f32(h.max[2], area.max_z + NAV_CALLOUT_Z_MARGIN) {
             return .Some(h.name.clone())
         }
     }
-    .Some(nav_area_callout_name(area_id))
+    .Some(move label)
 }
 
 priv fn approx_f32(a: f32, b: f32) -> bool {
