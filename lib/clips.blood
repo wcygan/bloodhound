@@ -1,0 +1,258 @@
+namespace bloodhound.clips
+
+// Two-stage moment search and clip extraction across multi-demo batches (Issue #17).
+//
+// Stage 1: scan all demos via `bloodhound.batch.parse_batch_streaming` with
+//          `DS_SNAPSHOTS` and `DS_SNAP_INVENTORY` disabled.
+// Stage 2: extract dense snapshots + combat events ONLY for matching clip windows
+//          via `bloodhound.demo.parse_match_selective`.
+// Zero `unsafe`, zero host wiring inside `lib/`.
+
+/// Window request describing a clip around a trigger tick.
+pub struct ClipSpec {
+    pub demo_path: str
+    pub round_num: i32
+    pub trigger_tick: i32
+    pub pre_ticks: i32
+    pub post_ticks: i32
+    pub focus_steamid: Option<u64>
+    pub label: str
+}
+
+/// Extracted clip data with dense snapshots, combat events, and CS2 playback command.
+pub struct ClipResult {
+    pub demo_path: str
+    pub map_name: str
+    pub round_num: i32
+    pub start_tick: i32
+    pub trigger_tick: i32
+    pub end_tick: i32
+    pub duration_sec: f32
+    pub focus_steamid: Option<u64>
+    pub label: str
+    pub cs2_console_cmd: str
+    pub snapshots: bloodhound.datasets.PlayerTickSoA
+    pub kills: Vec<bloodhound.datasets.Kill>
+    pub damages: Vec<bloodhound.datasets.Damage>
+    pub shots: Vec<bloodhound.datasets.Shot>
+    pub bomb: Vec<bloodhound.datasets.BombEvent>
+}
+
+/// Format a CS2 console playback command to jump to `start_tick` and optionally spectate a player.
+pub fn format_cs2_console_cmd(start_tick: i32, focus_steamid: Option<u64>) -> str {
+    let t = if start_tick < 0 { 0 } else { start_tick }
+    match focus_steamid {
+        .Some(sid) => "demo_gototick ${t}; spec_player ${sid}"
+        .None => "demo_gototick ${t}"
+    }
+}
+
+priv fn clip_dataset_mask() -> bloodhound.datasets.DatasetMask {
+    bloodhound.datasets.DatasetMask.of(
+        bloodhound.datasets.DS_SNAPSHOTS
+        | bloodhound.datasets.DS_KILLS
+        | bloodhound.datasets.DS_DAMAGES
+        | bloodhound.datasets.DS_SHOTS
+        | bloodhound.datasets.DS_BOMB,
+    )
+}
+
+/// Stage-2 single-clip extractor reusing a pre-indexed `PreparedDemo`.
+pub fn extract_clip(
+    data: [u8],
+    prep: bloodhound.demo.PreparedDemo,
+    spec: ClipSpec,
+    tick_step: i32,
+) -> ClipResult needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let pre = if spec.pre_ticks < 0 { 0 } else { spec.pre_ticks }
+    let post = if spec.post_ticks < 0 { 0 } else { spec.post_ticks }
+    let start_tick: i32 = if spec.trigger_tick > pre { spec.trigger_tick - pre } else { 0 }
+    let end_tick_i64 = spec.trigger_tick.to_i64() + post.to_i64()
+    let end_tick: i32 = if end_tick_i64 > 2_147_483_647 {
+        2_147_483_647
+    } else if end_tick_i64 < start_tick.to_i64() {
+        start_tick
+    } else {
+        end_tick_i64.to_i32()
+    }
+    let step = if tick_step <= 0 { 1 } else { tick_step }
+    let workers = std.tasks.Tasks.width()
+    let parsed = bloodhound.demo.parse_match_selective(
+        data,
+        prep,
+        clip_dataset_mask(),
+        .Some(step),
+        Set.new(),
+        start_tick,
+        end_tick,
+        workers,
+    )?
+
+    let kills: Vec<bloodhound.datasets.Kill> = []
+    for k in move parsed.kills {
+        if k.tick >= start_tick && k.tick <= end_tick {
+            kills.push(move k)
+        }
+    }
+    let damages: Vec<bloodhound.datasets.Damage> = []
+    for d in move parsed.damages {
+        if d.tick >= start_tick && d.tick <= end_tick {
+            damages.push(move d)
+        }
+    }
+    let shots: Vec<bloodhound.datasets.Shot> = []
+    for s in move parsed.shots {
+        if s.tick >= start_tick && s.tick <= end_tick {
+            shots.push(move s)
+        }
+    }
+    let bomb: Vec<bloodhound.datasets.BombEvent> = []
+    for b in move parsed.bomb {
+        if b.tick >= start_tick && b.tick <= end_tick {
+            bomb.push(move b)
+        }
+    }
+
+    let tr = if parsed.tickrate > 0.0 { parsed.tickrate } else { bloodhound.demo.DEFAULT_TICKRATE }
+    let duration_sec = (end_tick - start_tick).to_f32() / tr
+    let cs2_console_cmd = format_cs2_console_cmd(start_tick, spec.focus_steamid)
+
+    ClipResult {
+        demo_path: spec.demo_path.clone(),
+        map_name: parsed.map_name,
+        round_num: spec.round_num,
+        start_tick,
+        trigger_tick: spec.trigger_tick,
+        end_tick,
+        duration_sec,
+        focus_steamid: spec.focus_steamid,
+        label: spec.label.clone(),
+        cs2_console_cmd,
+        snapshots: move parsed.snapshots,
+        kills: move kills,
+        damages: move damages,
+        shots: move shots,
+        bomb: move bomb,
+    }
+}
+
+/// Extract one or more clip windows from a single `.dem` file, mapping and indexing it once.
+pub fn extract_clips_from_file(
+    path: str,
+    specs: [ClipSpec],
+    tick_step: i32,
+) -> Vec<ClipResult> needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
+    if specs.is_empty() { return [] }
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "clips: open failed: ${path}" }
+    }
+    let res: Result<Vec<ClipResult>, bloodhound.error.Error> = try {
+        let data = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(data)?
+        let out: Vec<ClipResult> = Vec.with_capacity(specs.len())
+        for i in 0..specs.len() {
+            let s = specs[i]
+            let spec = ClipSpec {
+                demo_path: s.demo_path.clone(),
+                round_num: s.round_num,
+                trigger_tick: s.trigger_tick,
+                pre_ticks: s.pre_ticks,
+                post_ticks: s.post_ticks,
+                focus_steamid: s.focus_steamid,
+                label: s.label.clone(),
+            }
+            out.push(extract_clip(data, prep, spec, tick_step)?)
+        }
+        move out
+    }
+    let close_res = try std.ReadMap.close(move map)
+    match move res {
+        .Ok(v) => {
+            if close_res is .Err(_) {
+                fail bloodhound.error.Error.Io { detail: "clips: close failed: ${path}" }
+            }
+            move v
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Two-stage batch clip search:
+///   1. Scan `paths` via `bloodhound.batch.parse_batch_streaming` with snapshots OFF.
+///   2. Call `matcher(path, match_data)` on each successfully parsed demo.
+///   3. Extract dense clip windows ONLY for matching `ClipSpec`s via `extract_clips_from_file`.
+pub fn search_batch_clips(
+    paths: [str],
+    scan_mask: bloodhound.datasets.DatasetMask,
+    opts: bloodhound.batch.BatchOptions,
+    mut cache: bloodhound.batch.SchemaCache,
+    pre_ticks: i32,
+    post_ticks: i32,
+    extract_step: i32,
+    matcher: (str, bloodhound.datasets.MatchData) -> Vec<ClipSpec>,
+) -> (Vec<ClipResult>, bloodhound.batch.BatchStats) needs { std.sys.Fs, std.tasks.Tasks } {
+    let strip_mask = bloodhound.datasets.DS_SNAPSHOTS | bloodhound.datasets.DS_SNAP_INVENTORY
+    let stage1_opts = bloodhound.batch.BatchOptions {
+        mask: bloodhound.datasets.DatasetMask.of(scan_mask.bits & (strip_mask ^ 0xFFFF_FFFFu32)),
+        snap_every: .None,
+        snap_ticks: Set.new(),
+        snap_start: opts.snap_start,
+        snap_end: opts.snap_end,
+        window_size: opts.window_size,
+        max_workers: opts.max_workers,
+        selective: true,
+        fail_fast: opts.fail_fast,
+    }
+
+    let grouped_paths: Vec<str> = []
+    let grouped_specs: Vec<Vec<ClipSpec>> = []
+    let path_to_group: Map<str, u64> = Map.new()
+
+    let stats = bloodhound.batch.parse_batch_streaming(
+        paths,
+        stage1_opts,
+        mut cache,
+        { _idx, path, _bytes, res =>
+            if res is .Ok(m) {
+                let hits = matcher(path, m)
+                for h in move hits {
+                    let p = if h.demo_path.is_empty() { path.clone() } else { h.demo_path.clone() }
+                    let spec = ClipSpec {
+                        demo_path: p.clone(),
+                        round_num: h.round_num,
+                        trigger_tick: h.trigger_tick,
+                        pre_ticks: if h.pre_ticks > 0 { h.pre_ticks } else { pre_ticks },
+                        post_ticks: if h.post_ticks > 0 { h.post_ticks } else { post_ticks },
+                        focus_steamid: h.focus_steamid,
+                        label: move h.label,
+                    }
+                    if path_to_group.lookup(p) is .Some(gi) {
+                        grouped_specs[gi].push(move spec)
+                    } else {
+                        let gi = grouped_paths.len()
+                        path_to_group.insert(p.clone(), gi)
+                        grouped_paths.push(move p)
+                        let bucket: Vec<ClipSpec> = []
+                        bucket.push(move spec)
+                        grouped_specs.push(move bucket)
+                    }
+                }
+            }
+            true
+        },
+    )
+
+    let clips: Vec<ClipResult> = []
+    for gi in 0..grouped_paths.len() {
+        let p = grouped_paths[gi]
+        let specs = grouped_specs[gi].view_of()
+        let res = try extract_clips_from_file(p, specs, extract_step)
+        if res is .Ok(batch) {
+            for c in move batch {
+                clips.push(move c)
+            }
+        }
+    }
+
+    (move clips, stats)
+}

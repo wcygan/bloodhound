@@ -1,0 +1,852 @@
+namespace bloodhound.spatial_eval
+
+// Event-driven spatial evaluation and lineup impact analysis (Issue #15 Part B).
+//
+// Evaluates exact raycast, vision, and reachability map control at deduplicated
+// key ticks (freeze-end, smoke/fire lifecycle, kills, bomb plant/defuse, plus
+// optional heartbeat cadence) using `MapControlPvs` and `AllPairsDist` when safe.
+// Zero `unsafe`, zero host wiring inside `lib/`.
+
+pub const DEFAULT_HEARTBEAT_TICKS: i32 = 640
+pub const DEFAULT_SMOKE_RADIUS: f32 = 144.0
+pub const DEFAULT_FIRE_RADIUS: f32 = 150.0
+pub const DEFAULT_C4_TIMER_SEC: f32 = 40.0
+pub const DEFUSE_KIT_SEC: f32 = 5.0
+pub const DEFUSE_NO_KIT_SEC: f32 = 10.0
+pub const RUN_SPEED_UPS: f32 = 250.0
+
+// Status bit positions in `bloodhound.datasets.PlayerTick.status_bits`.
+const STATUS_HAS_DEFUSER: u16 = 1 << 1
+const STATUS_IS_CROUCHED: u16 = 1 << 3
+const STATUS_IS_BLINDED: u16 = 1 << 9
+
+/// A selected tick and its highest-priority trigger label.
+pub struct KeyTick {
+    pub tick: i32
+    pub round_num: i32
+    pub trigger: str
+}
+
+/// Decoupled utility occlusion/denial volume spanning `[start_tick, end_tick]`.
+///
+/// Works directly with `MatchData.smokes` / `MatchData.fires` via
+/// `utility_volumes_from_match`, or with exact `GrenadeThrow` + `CInferno`
+/// fire-cell nav area indices in `blocked_areas`.
+pub struct UtilityVolume {
+    pub start_tick: i32
+    pub end_tick: i32
+    pub pos: [f32; 3]
+    pub radius: f32
+    pub is_smoke: bool
+    pub blocked_areas: Vec<u32>
+}
+
+/// Per-tick spatial analytics summary emitted by `evaluate_ticks`.
+pub struct TickSpatialSummary {
+    pub tick: i32
+    pub round_num: i32
+    pub ct_alive: u32
+    pub t_alive: u32
+    pub active_smokes: u32
+    pub active_fires: u32
+    pub raycast_ct_frac: f32
+    pub raycast_t_frac: f32
+    pub raycast_contested_frac: f32
+    pub raycast_net_control: f32
+    pub vision_ct_frac: f32
+    pub vision_t_frac: f32
+    pub vision_contested_frac: f32
+    pub vision_net_control: f32
+    pub reach_ct_frac: f32
+    pub reach_t_frac: f32
+    pub reach_contested_frac: f32
+    pub reach_net_control: f32
+    pub t_min_travel_a_sec: Option<f32>
+    pub t_min_travel_b_sec: Option<f32>
+    pub ct_min_travel_a_sec: Option<f32>
+    pub ct_min_travel_b_sec: Option<f32>
+    pub t_max_lurk_isolation_u: Option<f32>
+    pub bomb_planted: bool
+    pub bomb_remaining_sec: Option<f32>
+    pub ct_best_retake_margin_sec: Option<f32>
+}
+
+/// Counterfactual impact of adding a single smoke or fire utility at `eval_tick`.
+@derive(Copy)
+pub struct LineupImpact {
+    pub eval_tick: i32
+    pub is_smoke: bool
+    pub base_net_control: f32
+    pub with_net_control: f32
+    pub delta_net_control: f32
+    pub base_ct_fraction: f32
+    pub with_ct_fraction: f32
+    pub base_t_fraction: f32
+    pub with_t_fraction: f32
+    pub sightlines_cut: u32
+    pub release_nav_area: Option<u32>
+    pub landing_nav_area: Option<u32>
+}
+
+priv struct RawTrigger {
+    tick: i32
+    round_num: i32
+    priority: u8
+    trigger: str
+}
+
+priv fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> i32 {
+    if rounds.is_empty() { return 0 }
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let start = r.live_start()
+        if tick >= start && tick <= r.end_tick {
+            return r.round_num
+        }
+    }
+    // Nearest round fallback for post-end utility tails.
+    let best_idx: u64 = 0
+    let best_dist: i64 = std.i64.MAX
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let d: i64 = if tick < r.live_start() {
+            r.live_start().to_i64() - tick.to_i64()
+        } else {
+            tick.to_i64() - r.end_tick.to_i64()
+        }
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+        }
+    }
+    rounds[best_idx].round_num
+}
+
+priv fn push_trigger(
+    mut out: Vec<RawTrigger>,
+    rounds: [bloodhound.datasets.Round],
+    tick: i32,
+    priority: u8,
+    trigger: str,
+) {
+    if tick < 0 { return }
+    out.push(RawTrigger { tick, round_num: round_for_tick(rounds, tick), priority, trigger: trigger.clone() })
+}
+
+/// Select deduplicated, sorted key ticks across a match for spatial evaluation.
+///
+/// Collects freeze-end, smoke start/end, fire start/end, kills, bomb plant/defuse,
+/// plus periodic heartbeat ticks every `heartbeat_ticks` (default 640 = 10 s at 64 tick).
+/// Passing `heartbeat_ticks <= 0` disables heartbeat ticks.
+pub fn select_key_ticks(m: bloodhound.datasets.MatchData, heartbeat_ticks: i32) -> Vec<KeyTick> {
+    let rounds = m.rounds.view_of()
+    let raw: Vec<RawTrigger> = Vec.with_capacity(
+        rounds.len() * 4 + m.smokes.len() * 2 + m.fires.len() * 2 + m.kills.len() + m.bomb.len(),
+    )
+
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        if r.is_knife_round { continue }
+        let start = match r.freeze_end_tick {
+            .Some(ft) => {
+                raw.push(RawTrigger { tick: ft, round_num: r.round_num, priority: 4, trigger: "freeze_end" })
+                ft
+            }
+            .None => r.live_start()
+        }
+        if heartbeat_ticks > 0 && r.end_tick > start {
+            let t = start + heartbeat_ticks
+            while t < r.end_tick {
+                raw.push(RawTrigger { tick: t, round_num: r.round_num, priority: 9, trigger: "heartbeat" })
+                t += heartbeat_ticks
+            }
+        }
+    }
+
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        push_trigger(mut raw, rounds, s.start_tick, 5, "smoke_start")
+        push_trigger(mut raw, rounds, s.end_tick, 7, "smoke_end")
+    }
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        push_trigger(mut raw, rounds, f.start_tick, 6, "fire_start")
+        push_trigger(mut raw, rounds, f.end_tick, 8, "fire_end")
+    }
+    for i in 0..m.kills.len() {
+        push_trigger(mut raw, rounds, m.kills[i].tick, 3, "kill")
+    }
+    for i in 0..m.bomb.len() {
+        let b = m.bomb[i]
+        if b.event == "planted" || b.event == "bomb_planted" {
+            push_trigger(mut raw, rounds, b.tick, 1, "bomb_planted")
+        } else if b.event == "defused" || b.event == "bomb_defused" {
+            push_trigger(mut raw, rounds, b.tick, 2, "bomb_defused")
+        }
+    }
+
+    if raw.is_empty() { return [] }
+    raw.sort_by { a, b =>
+        if a.tick < b.tick { Ordering.Less }
+        else if a.tick > b.tick { Ordering.Greater }
+        else if a.priority < b.priority { Ordering.Less }
+        else if a.priority > b.priority { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let out: Vec<KeyTick> = Vec.with_capacity(raw.len())
+    let prev_tick: i32 = -1
+    for i in 0..raw.len() {
+        let item = raw[i]
+        if !out.is_empty() && item.tick == prev_tick { continue }
+        prev_tick = item.tick
+        out.push(KeyTick { tick: item.tick, round_num: item.round_num, trigger: item.trigger })
+    }
+    out
+}
+
+/// Convert `MatchData.smokes` and `MatchData.fires` into decoupled `UtilityVolume` records.
+pub fn utility_volumes_from_match(m: bloodhound.datasets.MatchData) -> Vec<UtilityVolume> {
+    let out: Vec<UtilityVolume> = Vec.with_capacity(m.smokes.len() + m.fires.len())
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        out.push(UtilityVolume {
+            start_tick: s.start_tick,
+            end_tick: s.end_tick,
+            pos: [s.x, s.y, s.z],
+            radius: DEFAULT_SMOKE_RADIUS,
+            is_smoke: true,
+            blocked_areas: [],
+        })
+    }
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        out.push(UtilityVolume {
+            start_tick: f.start_tick,
+            end_tick: f.end_tick,
+            pos: [f.x, f.y, f.z],
+            radius: DEFAULT_FIRE_RADIUS,
+            is_smoke: false,
+            blocked_areas: [],
+        })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct AliveInfo {
+    observer: bloodhound.map_control.Observer
+    has_defuser: bool
+}
+
+priv fn collect_observers_at(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    rows: [u64],
+) -> Vec<AliveInfo> {
+    let out: Vec<AliveInfo> = Vec.with_capacity(rows.len())
+    for k in 0..rows.len() {
+        let r = rows[k]
+        let side = snaps.side[r]
+        if side != 2 && side != 3 { continue }
+        if snaps.health[r] <= 0 || !snaps.has_pos[r] { continue }
+        let team = if side == 3 {
+            bloodhound.map_control.Team.Ct
+        } else {
+            bloodhound.map_control.Team.T
+        }
+        let sb = snaps.status_bits[r]
+        out.push(AliveInfo {
+            observer: bloodhound.map_control.Observer {
+                pos: [snaps.x[r], snaps.y[r], snaps.z[r]],
+                team,
+                crouched: (sb & STATUS_IS_CROUCHED) != 0,
+                blind: (sb & STATUS_IS_BLINDED) != 0,
+                yaw: .Some(snaps.yaw[r]),
+            },
+            has_defuser: (sb & STATUS_HAS_DEFUSER) != 0,
+        })
+    }
+    out
+}
+
+priv fn build_tick_row_index(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    key_ticks: [KeyTick],
+) -> Vec<Vec<u64>> {
+    let tick_to_slot: Map<i32, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(key_ticks.len())
+    for i in 0..key_ticks.len() {
+        tick_to_slot.insert(key_ticks[i].tick, i)
+        buckets.push([])
+    }
+    let n = snaps.tick.len()
+    for r in 0..n {
+        if tick_to_slot.lookup(snaps.tick[r]) is .Some(slot) {
+            buckets[slot].push(r)
+        }
+    }
+    buckets
+}
+
+@derive(Copy)
+priv struct SiteAnchors {
+    a: Option<[f32; 3]>
+    b: Option<[f32; 3]>
+}
+
+priv fn derive_site_anchors(bomb: [bloodhound.datasets.BombEvent]) -> SiteAnchors {
+    let a: Option<[f32; 3]> = .None
+    let b: Option<[f32; 3]> = .None
+    for i in 0..bomb.len() {
+        let ev = bomb[i]
+        if ev.event != "planted" && ev.event != "bomb_planted" { continue }
+        let (.Some(x), .Some(y), .Some(z)) = (ev.x, ev.y, ev.z) else { continue }
+        if ev.bombsite is .Some(site) {
+            if a.is_none() && (site == "A" || site == "a" || site == "BombsiteA") {
+                a = .Some([x, y, z])
+            } else if b.is_none() && (site == "B" || site == "b" || site == "BombsiteB") {
+                b = .Some([x, y, z])
+            }
+        }
+    }
+    SiteAnchors { a, b }
+}
+
+@derive(Copy)
+priv struct BombState {
+    planted: bool
+    plant_tick: i32
+    pos: [f32; 3]
+}
+
+priv fn bomb_state_at(
+    rounds: [bloodhound.datasets.Round],
+    bomb: [bloodhound.datasets.BombEvent],
+    round_num: i32,
+    tick: i32,
+) -> BombState {
+    let r_start: i32 = 0
+    for i in 0..rounds.len() {
+        if rounds[i].round_num == round_num {
+            r_start = rounds[i].live_start()
+            break
+        }
+    }
+    let state = BombState { planted: false, plant_tick: 0, pos: [0.0, 0.0, 0.0] }
+    for i in 0..bomb.len() {
+        let ev = bomb[i]
+        if ev.tick < r_start { continue }
+        if ev.tick > tick { break }
+        if ev.event == "planted" || ev.event == "bomb_planted" {
+            let (.Some(x), .Some(y), .Some(z)) = (ev.x, ev.y, ev.z) else { continue }
+            state = BombState { planted: true, plant_tick: ev.tick, pos: [x, y, z] }
+        } else if ev.event == "defused" || ev.event == "bomb_defused"
+            || ev.event == "exploded" || ev.event == "bomb_exploded"
+        {
+            state.planted = false
+        }
+    }
+    state
+}
+
+priv fn collect_blocked_areas(
+    nav: bloodhound.nav.Nav,
+    fire_occs: [bloodhound.map_control.Occluder],
+    explicit_areas: [u32],
+) -> Vec<u32> {
+    let blocked: Vec<u32> = []
+    if fire_occs.is_empty() && explicit_areas.is_empty() { return blocked }
+    let n = nav.areas.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..explicit_areas.len() {
+        let idx = explicit_areas[i].to_u64()
+        if idx < n && !seen[idx] {
+            seen[idx] = true
+            blocked.push(explicit_areas[i])
+        }
+    }
+    if !fire_occs.is_empty() {
+        let areas = nav.areas.view_of()
+        for i in 0..n {
+            if seen[i] { continue }
+            let c = areas[i].centroid
+            for fi in 0..fire_occs.len() {
+                let f = fire_occs[fi]
+                let dx = c[0] - f.center[0]
+                let dy = c[1] - f.center[1]
+                let dz = c[2] - f.center[2]
+                if dx * dx + dy * dy + dz * dz <= f.radius * f.radius {
+                    seen[i] = true
+                    blocked.push(i.to_u32())
+                    break
+                }
+            }
+        }
+    }
+    blocked
+}
+
+priv fn reachability_with_blocked(
+    nav: bloodhound.nav.Nav,
+    obs: [bloodhound.map_control.Observer],
+    blocked: [u32],
+    params: bloodhound.map_control.Params,
+    mut sc_ct: bloodhound.nav.DijkstraScratch,
+    mut sc_t: bloodhound.nav.DijkstraScratch,
+) -> bloodhound.map_control.MapControl {
+    let nav_areas = nav.areas.view_of()
+    let n = nav_areas.len()
+    let ct_src: Vec<u32> = Vec.with_capacity(8)
+    let t_src: Vec<u32> = Vec.with_capacity(8)
+    for i in 0..obs.len() {
+        if nav.find_area_idx(obs[i].pos) is .Some(aidx) {
+            match obs[i].team {
+                .Ct => ct_src.push(aidx)
+                .T => t_src.push(aidx)
+            }
+        }
+    }
+    nav.multi_source_dense(ct_src.view_of(), bloodhound.nav.PathWeight.Distance, blocked, mut sc_ct)
+    nav.multi_source_dense(t_src.view_of(), bloodhound.nav.PathWeight.Distance, blocked, mut sc_t)
+
+    let g_ct = sc_ct.gen
+    let g_t = sc_t.gen
+    let has_blk = !blocked.is_empty()
+    let bg = sc_ct.blocked_gen
+    let margin = params.contest_margin
+
+    let areas: Vec<bloodhound.map_control.AreaControl> = Vec.with_capacity(n)
+    let ct_w: f32 = 0.0
+    let t_w: f32 = 0.0
+    let co_w: f32 = 0.0
+    let ne_w: f32 = 0.0
+    let total_w: f32 = 0.0
+    for i in 0..n {
+        let allowed = !has_blk || sc_ct.blocked[i] != bg
+        let has_c = allowed && sc_ct.seen[i] == g_ct
+        let has_t = allowed && sc_t.seen[i] == g_t
+        let (ct, t): (bool, bool) = if !has_c || !has_t {
+            (has_c, has_t)
+        } else if std.f64.abs(sc_ct.dist[i] - sc_t.dist[i]) <= margin {
+            (true, true)
+        } else {
+            (sc_ct.dist[i] < sc_t.dist[i], sc_t.dist[i] < sc_ct.dist[i])
+        }
+        let ctrl = bloodhound.map_control.Control.from_holds(ct, t)
+        let sz = nav_areas[i].area_size
+        total_w += sz
+        match ctrl {
+            .Ct => { ct_w += sz }
+            .T => { t_w += sz }
+            .Contested => { co_w += sz }
+            .Neutral => { ne_w += sz }
+        }
+        areas.push(bloodhound.map_control.AreaControl { area_id: nav_areas[i].area_id, control: ctrl, ct, t })
+    }
+    let denom = if total_w > 0.0 { total_w } else { 1.0 }
+    bloodhound.map_control.MapControl {
+        areas: move areas,
+        ct_fraction: ct_w / denom,
+        t_fraction: t_w / denom,
+        contested_fraction: co_w / denom,
+        neutral_fraction: ne_w / denom,
+        net_control: (ct_w - t_w) / denom,
+    }
+}
+
+priv fn min_travel_sec_to_pos(
+    nav: bloodhound.nav.Nav,
+    all_pairs_opt: Option<view bloodhound.nav.AllPairsDist>,
+    blocked: [u32],
+    alive: [AliveInfo],
+    team: bloodhound.map_control.Team,
+    target_pos: [f32; 3],
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> Option<f32> {
+    let .Some(dst_idx) = nav.find_area_idx(target_pos) else { return .None }
+    let dst_id = nav.areas[dst_idx.to_u64()].area_id
+    let best: Option<f32> = .None
+
+    let use_apd = blocked.is_empty() && all_pairs_opt.is_some()
+    for i in 0..alive.len() {
+        let info = alive[i]
+        if info.observer.team != team { continue }
+        let .Some(src_idx) = nav.find_area_idx(info.observer.pos) else { continue }
+        let sec_opt: Option<f32> = if use_apd {
+            let .Some(apd) = all_pairs_opt else { return .None }
+            let d = apd.dist[src_idx.to_u64() * apd.n + dst_idx.to_u64()]
+            if d < std.f64.INFINITY { .Some((d / RUN_SPEED_UPS.to_f64()).to_f32()) } else { .None }
+        } else if blocked.is_empty() {
+            let src_id = nav.areas[src_idx.to_u64()].area_id
+            match nav.travel_time(src_id, dst_id) {
+                .Some(t) => .Some(t.to_f32())
+                .None => .None
+            }
+        } else {
+            let srcs: [u32; 1] = [src_idx]
+            nav.multi_source_dense(srcs, bloodhound.nav.PathWeight.TravelTime, blocked, mut sc)
+            if sc.seen[dst_idx.to_u64()] == sc.gen {
+                .Some(sc.dist[dst_idx.to_u64()].to_f32())
+            } else {
+                .None
+            }
+        }
+        if sec_opt is .Some(s) {
+            best = match best {
+                .Some(cur) => .Some(if s < cur { s } else { cur })
+                .None => .Some(s)
+            }
+        }
+    }
+    best
+}
+
+priv fn best_ct_retake_margin(
+    nav: bloodhound.nav.Nav,
+    all_pairs_opt: Option<view bloodhound.nav.AllPairsDist>,
+    blocked: [u32],
+    alive: [AliveInfo],
+    bomb_pos: [f32; 3],
+    remaining_sec: f32,
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> Option<f32> {
+    let .Some(dst_idx) = nav.find_area_idx(bomb_pos) else { return .None }
+    let dst_id = nav.areas[dst_idx.to_u64()].area_id
+    let best: Option<f32> = .None
+    let use_apd = blocked.is_empty() && all_pairs_opt.is_some()
+    for i in 0..alive.len() {
+        let info = alive[i]
+        if info.observer.team != bloodhound.map_control.Team.Ct { continue }
+        let .Some(src_idx) = nav.find_area_idx(info.observer.pos) else { continue }
+        let travel_opt: Option<f32> = if use_apd {
+            let .Some(apd) = all_pairs_opt else { return .None }
+            let d = apd.dist[src_idx.to_u64() * apd.n + dst_idx.to_u64()]
+            if d < std.f64.INFINITY { .Some((d / RUN_SPEED_UPS.to_f64()).to_f32()) } else { .None }
+        } else if blocked.is_empty() {
+            let src_id = nav.areas[src_idx.to_u64()].area_id
+            match nav.travel_time(src_id, dst_id) {
+                .Some(t) => .Some(t.to_f32())
+                .None => .None
+            }
+        } else {
+            let srcs: [u32; 1] = [src_idx]
+            nav.multi_source_dense(srcs, bloodhound.nav.PathWeight.TravelTime, blocked, mut sc)
+            if sc.seen[dst_idx.to_u64()] == sc.gen {
+                .Some(sc.dist[dst_idx.to_u64()].to_f32())
+            } else {
+                .None
+            }
+        }
+        if travel_opt is .Some(travel_sec) {
+            let defuse_sec = if info.has_defuser { DEFUSE_KIT_SEC } else { DEFUSE_NO_KIT_SEC }
+            let margin = remaining_sec - (travel_sec + defuse_sec)
+            best = match best {
+                .Some(cur) => .Some(if margin > cur { margin } else { cur })
+                .None => .Some(margin)
+            }
+        }
+    }
+    best
+}
+
+priv fn compute_lurk_isolation(alive: [AliveInfo]) -> Option<f32> {
+    let t_count: u32 = 0
+    for i in 0..alive.len() {
+        if alive[i].observer.team == bloodhound.map_control.Team.T { t_count += 1 }
+    }
+    if t_count < 2 { return .None }
+    let max_min_d2: f32 = 0.0
+    for i in 0..alive.len() {
+        if alive[i].observer.team != bloodhound.map_control.Team.T { continue }
+        let pi = alive[i].observer.pos
+        let min_d2: f32 = std.f32.INFINITY
+        for j in 0..alive.len() {
+            if i == j || alive[j].observer.team != bloodhound.map_control.Team.T { continue }
+            let pj = alive[j].observer.pos
+            let dx = pi[0] - pj[0]
+            let dy = pi[1] - pj[1]
+            let dz = pi[2] - pj[2]
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < min_d2 { min_d2 = d2 }
+        }
+        if min_d2 < std.f32.INFINITY && min_d2 > max_min_d2 {
+            max_min_d2 = min_d2
+        }
+    }
+    .Some(std.f32.sqrt(max_min_d2))
+}
+
+priv fn evaluate_single_tick(
+    nav: bloodhound.nav.Nav,
+    vis: bloodhound.geometry.VisibilityMesh,
+    pvs_opt: Option<view bloodhound.map_control.MapControlPvs>,
+    all_pairs_opt: Option<view bloodhound.nav.AllPairsDist>,
+    tickrate: f32,
+    rounds: [bloodhound.datasets.Round],
+    bomb: [bloodhound.datasets.BombEvent],
+    anchors: SiteAnchors,
+    utils: [UtilityVolume],
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    rows: [u64],
+    kt: KeyTick,
+    params: bloodhound.map_control.Params,
+) -> TickSpatialSummary {
+    let alive = collect_observers_at(snaps, rows)
+    let obs: Vec<bloodhound.map_control.Observer> = Vec.with_capacity(alive.len())
+    let ct_alive: u32 = 0
+    let t_alive: u32 = 0
+    for i in 0..alive.len() {
+        let o = alive[i].observer
+        match o.team {
+            .Ct => { ct_alive += 1 }
+            .T => { t_alive += 1 }
+        }
+        obs.push(o)
+    }
+
+    let smoke_occs: Vec<bloodhound.map_control.Occluder> = []
+    let fire_occs: Vec<bloodhound.map_control.Occluder> = []
+    let explicit_fire_areas: Vec<u32> = []
+    let active_fires: u32 = 0
+    for i in 0..utils.len() {
+        let u = utils[i]
+        if kt.tick < u.start_tick || kt.tick > u.end_tick { continue }
+        if u.is_smoke {
+            smoke_occs.push(bloodhound.map_control.Occluder { center: u.pos, radius: u.radius })
+        } else {
+            active_fires += 1
+            if u.radius > 0.0 {
+                fire_occs.push(bloodhound.map_control.Occluder { center: u.pos, radius: u.radius })
+            }
+            for ai in 0..u.blocked_areas.len() {
+                explicit_fire_areas.push(u.blocked_areas[ai])
+            }
+        }
+    }
+
+    let obs_v = obs.view_of()
+    let smoke_v = smoke_occs.view_of()
+    let rc = match pvs_opt {
+        .Some(pvs) => bloodhound.map_control.raycast_control_pvs(nav, vis, pvs, obs_v, smoke_v, params)
+        .None => bloodhound.map_control.raycast_control(nav, vis, obs_v, smoke_v, params)
+    }
+    let vc = match pvs_opt {
+        .Some(pvs) => bloodhound.map_control.vision_control_pvs(nav, vis, pvs, obs_v, smoke_v, params)
+        .None => bloodhound.map_control.vision_control(nav, vis, obs_v, smoke_v, params)
+    }
+
+    let blocked = collect_blocked_areas(nav, fire_occs.view_of(), explicit_fire_areas.view_of())
+    let bv = blocked.view_of()
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(if bv.is_empty() { 0 } else { nav.areas.len() })
+    let sc_t = bloodhound.nav.DijkstraScratch.new(if bv.is_empty() { 0 } else { nav.areas.len() })
+    let reach = if bv.is_empty() && all_pairs_opt is .Some(apd) {
+        bloodhound.map_control.reachability_control_all_pairs(nav, apd, obs_v, [], params)
+    } else {
+        reachability_with_blocked(nav, obs_v, bv, params, mut sc_ct, mut sc_t)
+    }
+
+    let alive_v = alive.view_of()
+    let t_min_a: Option<f32> = match anchors.a {
+        .Some(p) => min_travel_sec_to_pos(nav, all_pairs_opt, bv, alive_v, bloodhound.map_control.Team.T, p, mut sc_ct)
+        .None => .None
+    }
+    let t_min_b: Option<f32> = match anchors.b {
+        .Some(p) => min_travel_sec_to_pos(nav, all_pairs_opt, bv, alive_v, bloodhound.map_control.Team.T, p, mut sc_ct)
+        .None => .None
+    }
+    let ct_min_a: Option<f32> = match anchors.a {
+        .Some(p) => min_travel_sec_to_pos(nav, all_pairs_opt, bv, alive_v, bloodhound.map_control.Team.Ct, p, mut sc_ct)
+        .None => .None
+    }
+    let ct_min_b: Option<f32> = match anchors.b {
+        .Some(p) => min_travel_sec_to_pos(nav, all_pairs_opt, bv, alive_v, bloodhound.map_control.Team.Ct, p, mut sc_ct)
+        .None => .None
+    }
+    let lurk_iso = compute_lurk_isolation(alive_v)
+
+    let bstate = bomb_state_at(rounds, bomb, kt.round_num, kt.tick)
+    let tr = if tickrate > 0.0 { tickrate } else { 64.0 }
+    let (bomb_rem, retake_margin): (Option<f32>, Option<f32>) = if bstate.planted {
+        let elapsed = (kt.tick - bstate.plant_tick).to_f32() / tr
+        let rem = DEFAULT_C4_TIMER_SEC - elapsed
+        let margin = best_ct_retake_margin(nav, all_pairs_opt, bv, alive_v, bstate.pos, rem, mut sc_ct)
+        (.Some(rem), margin)
+    } else {
+        (.None, .None)
+    }
+
+    TickSpatialSummary {
+        tick: kt.tick,
+        round_num: kt.round_num,
+        ct_alive,
+        t_alive,
+        active_smokes: smoke_occs.len().to_u32(),
+        active_fires,
+        raycast_ct_frac: rc.ct_fraction,
+        raycast_t_frac: rc.t_fraction,
+        raycast_contested_frac: rc.contested_fraction,
+        raycast_net_control: rc.net_control,
+        vision_ct_frac: vc.ct_fraction,
+        vision_t_frac: vc.t_fraction,
+        vision_contested_frac: vc.contested_fraction,
+        vision_net_control: vc.net_control,
+        reach_ct_frac: reach.ct_fraction,
+        reach_t_frac: reach.t_fraction,
+        reach_contested_frac: reach.contested_fraction,
+        reach_net_control: reach.net_control,
+        t_min_travel_a_sec: t_min_a,
+        t_min_travel_b_sec: t_min_b,
+        ct_min_travel_a_sec: ct_min_a,
+        ct_min_travel_b_sec: ct_min_b,
+        t_max_lurk_isolation_u: lurk_iso,
+        bomb_planted: bstate.planted,
+        bomb_remaining_sec: bomb_rem,
+        ct_best_retake_margin_sec: retake_margin,
+    }
+}
+
+/// Evaluate exact spatial control, travel times, lurk isolation, and post-plant
+/// retake feasibility in parallel across `key_ticks`.
+pub fn evaluate_ticks(
+    nav: bloodhound.nav.Nav,
+    vis: bloodhound.geometry.VisibilityMesh,
+    pvs_opt: Option<view bloodhound.map_control.MapControlPvs>,
+    all_pairs_opt: Option<view bloodhound.nav.AllPairsDist>,
+    m: bloodhound.datasets.MatchData,
+    utils: [UtilityVolume],
+    key_ticks: [KeyTick],
+    params: bloodhound.map_control.Params,
+) -> Vec<TickSpatialSummary> needs { std.tasks.Tasks } {
+    if key_ticks.is_empty() { return [] }
+    let snaps = m.snapshots.view_of()
+    let buckets = build_tick_row_index(snaps, key_ticks)
+    let bucket_view = buckets.view_of()
+    let anchors = derive_site_anchors(m.bomb.view_of())
+    let rounds = m.rounds.view_of()
+    let bomb = m.bomb.view_of()
+    let indices: Vec<u64> = Vec.with_capacity(key_ticks.len())
+    for i in 0..key_ticks.len() { indices.push(i) }
+
+    std.tasks.par_map_dynamic(indices.view_of(), 4, { i =>
+        evaluate_single_tick(
+            nav, vis, pvs_opt, all_pairs_opt, m.tickrate, rounds, bomb,
+            anchors, utils, snaps, bucket_view[i].view_of(), key_ticks[i], params,
+        )
+    })
+}
+
+priv fn count_area_holds_lost(
+    base: bloodhound.map_control.MapControl,
+    after: bloodhound.map_control.MapControl,
+) -> u32 {
+    let n = std.num.min(base.areas.len(), after.areas.len())
+    let cut: u32 = 0
+    for i in 0..n {
+        let b = base.areas[i]
+        let a = after.areas[i]
+        if b.ct && !a.ct { cut += 1 }
+        if b.t && !a.t { cut += 1 }
+    }
+    cut
+}
+
+/// Evaluate the counterfactual impact of adding a single smoke or fire utility
+/// at `eval_tick`, returning exact `delta_net_control`, `sightlines_cut`, and nav areas.
+pub fn evaluate_lineup_impact(
+    nav: bloodhound.nav.Nav,
+    vis: bloodhound.geometry.VisibilityMesh,
+    pvs_opt: Option<view bloodhound.map_control.MapControlPvs>,
+    m: bloodhound.datasets.MatchData,
+    eval_tick: i32,
+    landing_pos: [f32; 3],
+    fire_areas: [u32],
+    is_smoke: bool,
+    params: bloodhound.map_control.Params,
+) -> LineupImpact {
+    let snaps = m.snapshots.view_of()
+    let rows: Vec<u64> = []
+    for r in 0..snaps.tick.len() {
+        if snaps.tick[r] == eval_tick {
+            rows.push(r)
+        }
+    }
+    let alive = collect_observers_at(snaps, rows.view_of())
+    let obs: Vec<bloodhound.map_control.Observer> = Vec.with_capacity(alive.len())
+    for i in 0..alive.len() { obs.push(alive[i].observer) }
+    let obs_v = obs.view_of()
+
+    // Existing active smokes from the match at `eval_tick`.
+    let base_smokes: Vec<bloodhound.map_control.Occluder> = []
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        if eval_tick >= s.start_tick && eval_tick <= s.end_tick {
+            base_smokes.push(bloodhound.map_control.Occluder { center: [s.x, s.y, s.z], radius: DEFAULT_SMOKE_RADIUS })
+        }
+    }
+
+    let landing_nav_area = nav.find_area(landing_pos)
+    if is_smoke {
+        let with_smokes: Vec<bloodhound.map_control.Occluder> = base_smokes.clone()
+        with_smokes.push(bloodhound.map_control.Occluder { center: landing_pos, radius: DEFAULT_SMOKE_RADIUS })
+        let base_c = match pvs_opt {
+            .Some(pvs) => bloodhound.map_control.raycast_control_pvs(nav, vis, pvs, obs_v, base_smokes.view_of(), params)
+            .None => bloodhound.map_control.raycast_control(nav, vis, obs_v, base_smokes.view_of(), params)
+        }
+        let with_c = match pvs_opt {
+            .Some(pvs) => bloodhound.map_control.raycast_control_pvs(nav, vis, pvs, obs_v, with_smokes.view_of(), params)
+            .None => bloodhound.map_control.raycast_control(nav, vis, obs_v, with_smokes.view_of(), params)
+        }
+        let cut = count_area_holds_lost(base_c, with_c)
+        return LineupImpact {
+            eval_tick,
+            is_smoke: true,
+            base_net_control: base_c.net_control,
+            with_net_control: with_c.net_control,
+            delta_net_control: with_c.net_control - base_c.net_control,
+            base_ct_fraction: base_c.ct_fraction,
+            with_ct_fraction: with_c.ct_fraction,
+            base_t_fraction: base_c.t_fraction,
+            with_t_fraction: with_c.t_fraction,
+            sightlines_cut: cut,
+            release_nav_area: .None,
+            landing_nav_area,
+        }
+    }
+
+    // Fire / molotov counterfactual using reachability control.
+    let base_fire_occs: Vec<bloodhound.map_control.Occluder> = []
+    for i in 0..m.fires.len() {
+        let f = m.fires[i]
+        if eval_tick >= f.start_tick && eval_tick <= f.end_tick {
+            base_fire_occs.push(bloodhound.map_control.Occluder { center: [f.x, f.y, f.z], radius: DEFAULT_FIRE_RADIUS })
+        }
+    }
+    let base_blocked = collect_blocked_areas(nav, base_fire_occs.view_of(), [])
+    let with_blocked = if !fire_areas.is_empty() {
+        collect_blocked_areas(nav, base_fire_occs.view_of(), fire_areas)
+    } else {
+        let extra_occs = base_fire_occs.clone()
+        extra_occs.push(bloodhound.map_control.Occluder { center: landing_pos, radius: DEFAULT_FIRE_RADIUS })
+        collect_blocked_areas(nav, extra_occs.view_of(), [])
+    }
+
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    let sc_t = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    let base_r = reachability_with_blocked(nav, obs_v, base_blocked.view_of(), params, mut sc_ct, mut sc_t)
+    let with_r = reachability_with_blocked(nav, obs_v, with_blocked.view_of(), params, mut sc_ct, mut sc_t)
+    let denied = count_area_holds_lost(base_r, with_r)
+    LineupImpact {
+        eval_tick,
+        is_smoke: false,
+        base_net_control: base_r.net_control,
+        with_net_control: with_r.net_control,
+        delta_net_control: with_r.net_control - base_r.net_control,
+        base_ct_fraction: base_r.ct_fraction,
+        with_ct_fraction: with_r.ct_fraction,
+        base_t_fraction: base_r.t_fraction,
+        with_t_fraction: with_r.t_fraction,
+        sightlines_cut: denied,
+        release_nav_area: .None,
+        landing_nav_area,
+    }
+}

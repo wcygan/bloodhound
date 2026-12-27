@@ -1,0 +1,50 @@
+namespace bloodhound.clips_tests
+
+test "format_cs2_console_cmd" {
+    assert bloodhound.clips.format_cs2_console_cmd(12345, .Some(76561198000000001))
+        == "demo_gototick 12345; spec_player 76561198000000001"
+    assert bloodhound.clips.format_cs2_console_cmd(500, .None) == "demo_gototick 500"
+    assert bloodhound.clips.format_cs2_console_cmd(-20, .Some(42)) == "demo_gototick 0; spec_player 42"
+}
+
+test "extract_clips_from_file empty and missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let empty_res = try bloodhound.clips.extract_clips_from_file("/nonexistent/demo.dem", [], 1)
+        assert empty_res.is_ok()
+        if empty_res is .Ok(v) {
+            assert v.len() == 0
+        }
+
+        let spec = bloodhound.clips.ClipSpec {
+            demo_path: "/nonexistent/demo.dem",
+            round_num: 1,
+            trigger_tick: 1000,
+            pre_ticks: 128,
+            post_ticks: 128,
+            focus_steamid: .None,
+            label: "test",
+        }
+        let missing_res = try bloodhound.clips.extract_clips_from_file("/nonexistent/demo.dem", [spec], 1)
+        assert missing_res.is_err()
+    }
+}
+
+test "search_batch_clips empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts = bloodhound.batch.BatchOptions.default()
+        let cache = bloodhound.batch.SchemaCache.new()
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_KILLS | bloodhound.datasets.DS_SNAPSHOTS)
+        let (clips, stats) = bloodhound.clips.search_batch_clips(
+            [],
+            mask,
+            opts,
+            mut cache,
+            128,
+            128,
+            2,
+            { _path, _m => [] },
+        )
+        assert clips.len() == 0
+        assert stats.demos_total == 0
+    }
+}

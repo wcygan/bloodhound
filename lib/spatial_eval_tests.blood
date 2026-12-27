@@ -1,0 +1,277 @@
+namespace bloodhound.spatial_eval_tests
+
+priv fn make_quad_area(id: u32, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, move conns: Vec<u32>) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x0, y0, z],
+        [x1, y0, z],
+        [x1, y1, z],
+        [x0, y1, z],
+    ]
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, move conns, [], [])
+}
+
+priv fn make_corridor_nav() -> bloodhound.nav.Nav {
+    // 5 connected 250x250 areas along X: [0..250], [250..500], [500..750], [750..1000], [1000..1250].
+    // Area centers are 250 units apart (1.0 s run time per hop at 250 u/s).
+    let a0 = make_quad_area(10, 0.0, 0.0, 250.0, 250.0, 0.0, [11])
+    let a1 = make_quad_area(11, 250.0, 0.0, 500.0, 250.0, 0.0, [10, 12])
+    let a2 = make_quad_area(12, 500.0, 0.0, 750.0, 250.0, 0.0, [11, 13])
+    let a3 = make_quad_area(13, 750.0, 0.0, 1000.0, 250.0, 0.0, [12, 14])
+    let a4 = make_quad_area(14, 1000.0, 0.0, 1250.0, 250.0, 0.0, [13])
+    bloodhound.nav.Nav.from_areas([move a0, move a1, move a2, move a3, move a4])
+}
+
+priv fn push_player_snap(
+    mut s: bloodhound.datasets.PlayerTickSoA,
+    tick: i32,
+    steamid: u64,
+    side: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    health: i32,
+    status_bits: u16,
+) {
+    s.push(bloodhound.datasets.PlayerTick {
+        tick,
+        steamid,
+        has_steamid: true,
+        side,
+        has_pos: true,
+        x, y, z,
+        has_vel: false,
+        vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw,
+        health, armor: 100,
+        equipment_value: 0, equipment_value_round_start: 0, money: 0,
+        active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits,
+        flash_duration: 0.0,
+        name_idx: 0xFFFF,
+        inventory_mask: 0,
+    })
+}
+
+priv fn make_empty_vis() -> bloodhound.geometry.VisibilityMesh {
+    bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+}
+
+test "select_key_ticks dedup priority and heartbeat" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1,
+        start_tick: .Some(100),
+        freeze_end_tick: .Some(100),
+        end_tick: 1500,
+        official_end_tick: .Some(1500),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "bomb_defused",
+        is_knife_round: false,
+    })
+    // Knife round should be skipped for freeze_end & heartbeat.
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 0,
+        start_tick: .Some(10),
+        freeze_end_tick: .Some(10),
+        end_tick: 90,
+        official_end_tick: .Some(90),
+        winner: 2,
+        winner_side: "T",
+        reason: 0,
+        reason_name: "",
+        is_knife_round: true,
+    })
+    m.smokes.push(bloodhound.datasets.Smoke {
+        start_tick: 300, end_tick: 900,
+        thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        entity_id: 1, entity_serial: 1, x: 500.0, y: 125.0, z: 0.0,
+    })
+    m.fires.push(bloodhound.datasets.Fire {
+        start_tick: 400, end_tick: 800,
+        thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        fire_type: "molotov", entity_id: 2, entity_serial: 2, x: 600.0, y: 125.0, z: 0.0,
+    })
+    // Same tick as smoke_start: kill has higher priority than smoke_start.
+    m.kills.push(bloodhound.datasets.Kill {
+        tick: 300,
+        attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .None,
+        attacker_name: .None, attacker_side: .None, attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .None,
+        victim_name: .None, victim_side: .None, victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None, assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: true, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false, hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false,
+    })
+    // Bomb plant at 740 collides with heartbeat (100 + 640 = 740); bomb_planted wins.
+    m.bomb.push(bloodhound.datasets.BombEvent {
+        tick: 740, event: "bomb_planted", entity_id: .None, entity_serial: .None,
+        steamid: .None, name: .None, bombsite: .Some("A"),
+        x: .Some(1125.0), y: .Some(125.0), z: .Some(0.0),
+    })
+    m.bomb.push(bloodhound.datasets.BombEvent {
+        tick: 1200, event: "bomb_defused", entity_id: .None, entity_serial: .None,
+        steamid: .None, name: .None, bombsite: .Some("A"),
+        x: .Some(1125.0), y: .Some(125.0), z: .Some(0.0),
+    })
+
+    let kts = bloodhound.spatial_eval.select_key_ticks(m, bloodhound.spatial_eval.DEFAULT_HEARTBEAT_TICKS)
+    // Expected sorted deduplicated ticks: 100, 300, 400, 740, 800, 900, 1200, 1380
+    assert kts.len() == 8
+    assert kts[0].tick == 100
+    assert kts[0].trigger == "freeze_end"
+    assert kts[1].tick == 300
+    assert kts[1].trigger == "kill"
+    assert kts[2].tick == 400
+    assert kts[2].trigger == "fire_start"
+    assert kts[3].tick == 740
+    assert kts[3].trigger == "bomb_planted"
+    assert kts[4].tick == 800
+    assert kts[4].trigger == "fire_end"
+    assert kts[5].tick == 900
+    assert kts[5].trigger == "smoke_end"
+    assert kts[6].tick == 1200
+    assert kts[6].trigger == "bomb_defused"
+    assert kts[7].tick == 1380
+    assert kts[7].trigger == "heartbeat"
+}
+
+test "evaluate_ticks retake feasible and impossible" {
+    let nav = make_corridor_nav()
+    let vis = make_empty_vis()
+    let params = bloodhound.map_control.Params.default()
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1,
+        start_tick: .Some(0),
+        freeze_end_tick: .Some(0),
+        end_tick: 4000,
+        official_end_tick: .Some(4000),
+        winner: 3, winner_side: "CT", reason: 0, reason_name: "", is_knife_round: false,
+    })
+    // Bomb planted on area 14 (center x=1125) at tick 100.
+    m.bomb.push(bloodhound.datasets.BombEvent {
+        tick: 100, event: "bomb_planted", entity_id: .None, entity_serial: .None,
+        steamid: .None, name: .None, bombsite: .Some("A"),
+        x: .Some(1125.0), y: .Some(125.0), z: .Some(0.0),
+    })
+
+    // Tick 200: 38.4375 s remaining. CT at area 10 (4 hops = 4.0 s travel) with kit (5 s) => margin ~ +29.4 s.
+    push_player_snap(mut m.snapshots, 200, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 1 << 1)
+    push_player_snap(mut m.snapshots, 200, 2, 2, 1125.0, 125.0, 0.0, 180.0, 100, 0)
+
+    // Tick 2200: remaining = 40 - 2100/64 = 7.1875 s.
+    // Same CT WITHOUT kit (10 s defuse + 4 s travel = 14 s) => negative margin (~ -6.8 s).
+    push_player_snap(mut m.snapshots, 2200, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 0)
+    push_player_snap(mut m.snapshots, 2200, 2, 2, 1125.0, 125.0, 0.0, 180.0, 100, 0)
+
+    // Tick 2201: same remaining ~7.17 s, WITH kit (5 s defuse + 4 s travel = 9 s) => margin ~ -1.83 s,
+    // which is strictly +5.0 s better than without kit!
+    push_player_snap(mut m.snapshots, 2201, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 1 << 1)
+
+    let kts = [
+        bloodhound.spatial_eval.KeyTick { tick: 200, round_num: 1, trigger: "heartbeat" },
+        bloodhound.spatial_eval.KeyTick { tick: 2200, round_num: 1, trigger: "heartbeat" },
+        bloodhound.spatial_eval.KeyTick { tick: 2201, round_num: 1, trigger: "heartbeat" },
+    ]
+    provide { std.tasks.PoolTasks } {
+        let apd = bloodhound.nav.AllPairsDist.build(nav)
+        let res = bloodhound.spatial_eval.evaluate_ticks(nav, vis, .None, .Some(apd), m, [], kts, params)
+        assert res.len() == 3
+        assert res[0].bomb_planted
+        let .Some(m0) = res[0].ct_best_retake_margin_sec else { assert false; return }
+        assert m0 > 28.0 && m0 < 31.0
+        assert res[0].t_max_lurk_isolation_u.is_none()
+
+        let .Some(m1) = res[1].ct_best_retake_margin_sec else { assert false; return }
+        let .Some(m2) = res[2].ct_best_retake_margin_sec else { assert false; return }
+        assert m1 < -5.0
+        assert m2 < 0.0
+        let kit_diff = m2 - m1
+        assert kit_diff > 4.9 && kit_diff < 5.05
+    }
+}
+
+test "evaluate_ticks lurk smoke and fire" {
+    let nav = make_corridor_nav()
+    let vis = make_empty_vis()
+    let params = bloodhound.map_control.Params.default()
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(0), freeze_end_tick: .Some(0),
+        end_tick: 1000, official_end_tick: .Some(1000),
+        winner: 2, winner_side: "T", reason: 0, reason_name: "", is_knife_round: false,
+    })
+
+    // CT at area 0 looking +X (yaw 0), T1 at area 4 (x=1125), T2 at area 3 (x=875), T3 at area 2 (x=625)
+    //Wait: lurk isolation max min dist: T at 125 & T at 1125 => 1000 u.
+    push_player_snap(mut m.snapshots, 100, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 0)
+    push_player_snap(mut m.snapshots, 100, 2, 2, 875.0, 125.0, 0.0, 180.0, 100, 0)
+    push_player_snap(mut m.snapshots, 100, 3, 2, 1125.0, 125.0, 0.0, 180.0, 100, 0)
+
+    let smoke = bloodhound.spatial_eval.UtilityVolume {
+        start_tick: 50,
+        end_tick: 150,
+        pos: [625.0, 125.0, 46.0],
+        radius: 100.0,
+        is_smoke: true,
+        blocked_areas: [],
+    }
+    let fire = bloodhound.spatial_eval.UtilityVolume {
+        start_tick: 50,
+        end_tick: 150,
+        pos: [625.0, 125.0, 0.0],
+        radius: 100.0,
+        is_smoke: false,
+        blocked_areas: [2],
+    }
+    let kts = [bloodhound.spatial_eval.KeyTick { tick: 100, round_num: 1, trigger: "heartbeat" }]
+    provide { std.tasks.PoolTasks } {
+        let base = bloodhound.spatial_eval.evaluate_ticks(nav, vis, .None, .None, m, [], kts, params)
+        let with_util = bloodhound.spatial_eval.evaluate_ticks(nav, vis, .None, .None, m, [smoke, fire], kts, params)
+        assert base.len() == 1
+        assert with_util.len() == 1
+
+        // Lurk isolation between T at x=875 and T at x=1125 is 250 units.
+        let .Some(iso) = base[0].t_max_lurk_isolation_u else { assert false; return }
+        assert iso > 249.0 && iso < 251.0
+
+        // Smoke at x=625 cuts CT and T sightlines across middle of corridor.
+        assert with_util[0].active_smokes == 1
+        assert with_util[0].active_fires == 1
+        assert with_util[0].raycast_contested_frac < base[0].raycast_contested_frac
+        // Fire blocking area 2 reduces reachability coverage.
+        assert with_util[0].reach_ct_frac + with_util[0].reach_t_frac + with_util[0].reach_contested_frac
+            < base[0].reach_ct_frac + base[0].reach_t_frac + base[0].reach_contested_frac
+    }
+}
+
+test "evaluate_lineup_impact smoke and fire" {
+    let nav = make_corridor_nav()
+    let vis = make_empty_vis()
+    let params = bloodhound.map_control.Params.default()
+    let m = bloodhound.datasets.MatchData.empty()
+    push_player_snap(mut m.snapshots, 100, 1, 3, 125.0, 125.0, 0.0, 0.0, 100, 0)
+    push_player_snap(mut m.snapshots, 100, 2, 2, 1125.0, 125.0, 0.0, 180.0, 100, 0)
+
+    let smoke_imp = bloodhound.spatial_eval.evaluate_lineup_impact(
+        nav, vis, .None, m, 100, [625.0, 125.0, 46.0], [], true, params,
+    )
+    assert smoke_imp.is_smoke
+    assert smoke_imp.sightlines_cut > 0
+    assert smoke_imp.landing_nav_area == .Some(12)
+
+    let fire_imp = bloodhound.spatial_eval.evaluate_lineup_impact(
+        nav, vis, .None, m, 100, [625.0, 125.0, 0.0], [2], false, params,
+    )
+    assert !fire_imp.is_smoke
+    assert fire_imp.sightlines_cut > 0
+    assert fire_imp.landing_nav_area == .Some(12)
+}
