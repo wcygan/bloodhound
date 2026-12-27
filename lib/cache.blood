@@ -286,67 +286,85 @@ priv fn read_snap_record(data: [u8], off: u64) -> bloodhound.datasets.PlayerTick
 }
 
 // Transpose blocks of packed rows into columns. Limit each pass to a few
-// output streams while the source rows are still hot in cache.
+// output streams while the source rows are still hot in cache. The directory
+// gives the exact column length. Set it once to avoid 32 capacity checks and
+// length updates per row, leaving the optional extension columns empty.
 priv fn read_snapshots(data: [u8], n: u64) -> bloodhound.datasets.PlayerTickSoA {
-    let out = bloodhound.datasets.PlayerTickSoA.with_capacity(n)
+    let out = bloodhound.datasets.PlayerTickSoA {
+        tick: Vec.filled(n, 0), steamid: Vec.filled(n, 0),
+        has_steamid: Vec.filled(n, false), side: Vec.filled(n, 0), has_pos: Vec.filled(n, false),
+        x: Vec.filled(n, 0.0f32), y: Vec.filled(n, 0.0f32), z: Vec.filled(n, 0.0f32),
+        has_vel: Vec.filled(n, false), vx: Vec.filled(n, 0.0f32), vy: Vec.filled(n, 0.0f32),
+        vz: Vec.filled(n, 0.0f32), velocity: Vec.filled(n, 0.0f32),
+        pitch: Vec.filled(n, 0.0f32), yaw: Vec.filled(n, 0.0f32),
+        health: Vec.filled(n, 0), armor: Vec.filled(n, 0),
+        equipment_value: Vec.filled(n, 0), equipment_value_round_start: Vec.filled(n, 0),
+        money: Vec.filled(n, 0), active_weapon: Vec.filled(n, 0),
+        primary_weapon: Vec.filled(n, 0), secondary_weapon: Vec.filled(n, 0),
+        status_bits: Vec.filled(n, 0), he_grenades: Vec.filled(n, 0),
+        flashbangs: Vec.filled(n, 0), smoke_grenades: Vec.filled(n, 0),
+        fire_grenades: Vec.filled(n, 0), decoy_grenades: Vec.filled(n, 0),
+        flash_duration: Vec.filled(n, 0.0f32), name_idx: Vec.filled(n, 0), inventory_mask: Vec.filled(n, 0),
+        inv_dict: [], inv_idx: [], snap_clip_ammo: [],
+    }
     let lo: u64 = 0
     while lo < n {
         let hi = std.num.min(lo + SNAP_BLOCK_ROWS, n)
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.tick.push(s.tick)
-            out.steamid.push(s.steamid)
-            out.has_steamid.push(s.has_steamid)
-            out.side.push(s.side)
+            out.tick[i] = s.tick
+            out.steamid[i] = s.steamid
+            out.has_steamid[i] = s.has_steamid
+            out.side[i] = s.side
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.has_pos.push(s.has_pos)
-            out.x.push(s.x)
-            out.y.push(s.y)
-            out.z.push(s.z)
+            out.has_pos[i] = s.has_pos
+            out.x[i] = s.x
+            out.y[i] = s.y
+            out.z[i] = s.z
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.has_vel.push(s.has_vel)
-            out.vx.push(s.vx)
-            out.vy.push(s.vy)
-            out.vz.push(s.vz)
+            out.has_vel[i] = s.has_vel
+            out.vx[i] = s.vx
+            out.vy[i] = s.vy
+            out.vz[i] = s.vz
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.velocity.push(s.velocity)
-            out.pitch.push(s.pitch)
-            out.yaw.push(s.yaw)
-            out.health.push(s.health)
+            out.velocity[i] = s.velocity
+            out.pitch[i] = s.pitch
+            out.yaw[i] = s.yaw
+            out.health[i] = s.health
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.armor.push(s.armor)
-            out.equipment_value.push(s.equipment_value)
-            out.equipment_value_round_start.push(s.equipment_value_round_start)
-            out.money.push(s.money)
+            out.armor[i] = s.armor
+            out.equipment_value[i] = s.equipment_value
+            out.equipment_value_round_start[i] = s.equipment_value_round_start
+            out.money[i] = s.money
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.active_weapon.push(s.active_weapon)
-            out.primary_weapon.push(s.primary_weapon)
-            out.secondary_weapon.push(s.secondary_weapon)
-            out.status_bits.push(s.status_bits)
+            out.active_weapon[i] = s.active_weapon
+            out.primary_weapon[i] = s.primary_weapon
+            out.secondary_weapon[i] = s.secondary_weapon
+            out.status_bits[i] = s.status_bits
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.he_grenades.push(s.he_grenades)
-            out.flashbangs.push(s.flashbangs)
-            out.smoke_grenades.push(s.smoke_grenades)
-            out.fire_grenades.push(s.fire_grenades)
-            out.decoy_grenades.push(s.decoy_grenades)
+            out.he_grenades[i] = s.he_grenades
+            out.flashbangs[i] = s.flashbangs
+            out.smoke_grenades[i] = s.smoke_grenades
+            out.fire_grenades[i] = s.fire_grenades
         }
         for i in lo..hi {
             let s = read_snap_record(data, i * SNAP_RECORD_BYTES)
-            out.flash_duration.push(s.flash_duration)
-            out.name_idx.push(s.name_idx)
-            out.inventory_mask.push(s.inventory_mask)
+            out.decoy_grenades[i] = s.decoy_grenades
+            out.flash_duration[i] = s.flash_duration
+            out.name_idx[i] = s.name_idx
+            out.inventory_mask[i] = s.inventory_mask
         }
         lo = hi
     }
