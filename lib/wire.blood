@@ -979,7 +979,27 @@ pub fn decode_fire_bullets(body: [u8]) -> FireBulletsWire fails { bloodhound.err
             8 if wt == 5 => { res.recoil_index = cur.read_f32_le()? }
             9 if wt == 5 => { res.spread = cur.read_f32_le()? }
             11 if wt == 0 => { res.item_def_index = cur.read_uvarint64()?.to_u32() }
-            18 if wt == 0 => { res.tick = cur.read_uvarint64()?.to_i32() }
+            16 if wt == 2 => {
+                let n = cur.read_uvarint64()?
+                let (a, b) = cur.read_span(n)?
+                let ecur = bloodhound.bits.ByteCursor.new(body[a..b])
+                while !ecur.is_empty() {
+                    let etag = ecur.read_uvarint64()?
+                    let ef = etag >> 3
+                    let ewt = etag & 7
+                    match ef {
+                        1 if ewt == 2 => {
+                            let vn = ecur.read_uvarint64()?
+                            let (va, vb) = ecur.read_span(vn)?
+                            res.aim_punch = decode_msg_vec3(body[a + va..a + vb])?
+                        }
+                        3 if ewt == 5 => { res.attack_tick_frac = ecur.read_f32_le()? }
+                        5 if ewt == 5 => { res.render_tick_frac = ecur.read_f32_le()? }
+                        _ => skip_field(mut ecur, ewt)?
+                    }
+                }
+            }
+            18 | 19 if wt == 0 => { res.tick = cur.read_uvarint64()?.to_i32() }
             19 if wt == 2 => {
                 let n = cur.read_uvarint64()?
                 let (a, b) = cur.read_span(n)?
@@ -1015,6 +1035,8 @@ pub struct BulletHitWire {
     pub penetrated: i32
     pub thrusmoke: bool
     pub hitgroup: i32
+    pub damage: i32
+    pub killed: bool
 }
 
 pub fn decode_bullet_hit(body: [u8]) -> BulletHitWire fails { bloodhound.error.Error } {
@@ -1026,6 +1048,8 @@ pub fn decode_bullet_hit(body: [u8]) -> BulletHitWire fails { bloodhound.error.E
         penetrated: 0,
         thrusmoke: false,
         hitgroup: 0,
+        damage: 0,
+        killed: false,
     }
     while !cur.is_empty() {
         let tag = cur.read_uvarint64()?
@@ -1039,9 +1063,11 @@ pub fn decode_bullet_hit(body: [u8]) -> BulletHitWire fails { bloodhound.error.E
                 let (a, b) = cur.read_span(n)?
                 res.pos = decode_msg_vec3(body[a..b])?
             }
-            4 if wt == 0 => { res.penetrated = cur.read_uvarint64()?.to_i32() }
-            5 if wt == 0 => { res.thrusmoke = cur.read_uvarint64()? != 0 }
-            6 if wt == 0 => { res.hitgroup = cur.read_uvarint64()?.to_i32() }
+            4 if wt == 0 => { res.hitgroup = cur.read_uvarint64()?.to_i32() }
+            5 if wt == 0 => { res.damage = cur.read_uvarint64()?.to_i32() }
+            6 if wt == 0 => { res.penetrated = cur.read_uvarint64()?.to_i32() }
+            7 if wt == 0 => { res.killed = cur.read_uvarint64()? != 0 }
+            8 if wt == 0 => { res.thrusmoke = cur.read_uvarint64()? != 0 }
             _ => skip_field(mut cur, wt)?
         }
     }

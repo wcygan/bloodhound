@@ -223,6 +223,65 @@ test "stitch_matches deduplicates overlapping GOTV splits and remaps rounds & di
     assert merged.snapshots.inventory_at(0) == "ak47" && merged.snapshots.inventory_at(1) == "m4a1"
 }
 
+test "stitch_matches deterministically merges c4_timer_seconds, defuse_events, item sidecars, refund_events, and snap_clip_ammo" {
+    let p1 = bloodhound.datasets.MatchData.empty()
+    p1.map_name = "de_nuke"
+    p1.c4_timer_seconds = .Some(40.0)
+    p1.player_names = ["alice"]
+    let (t1, _) = sample_tick(100, 0, 0)
+    p1.snapshots.push(t1)
+    p1.snapshots.snap_clip_ammo.push(30)
+    p1.defuse_events.push(bloodhound.datasets.DefuseEvent { tick: 120, event: "begin_defuse", steamid: .Some(1), has_kit: true, site: .Some("A") })
+    p1.item_events.push(bloodhound.datasets.ItemEvent {
+        tick: 110, entity_id: .Some(1), entity_serial: .Some(1), action: "purchase",
+        steamid: .Some(1), name: .Some("alice"), side: .Some("counter-terrorist"), item: "m4a1_silencer",
+        x: .None, y: .None, z: .None, original_owner_steamid: .Some(1), cost: .Some(2900), near_buy_zone: .None,
+    })
+    p1.item_entity_ids.push(.Some(401))
+    p1.item_refunds.push(false)
+    p1.refund_events.push(bloodhound.datasets.RefundEvent {
+        tick: 115, entity_id: .Some(1), weapon_entity_id: .Some(401), steamid: .Some(1),
+        name: .Some("alice"), side: .Some("counter-terrorist"), item: "m4a1_silencer", amount: 2900,
+    })
+
+    let p2 = bloodhound.datasets.MatchData.empty()
+    p2.player_names = ["bob"]
+    let (t2a, _) = sample_tick(110, 0, 0) // overlapped (<= 120), dropped
+    let (t2b, _) = sample_tick(200, 0, 0) // kept
+    p2.snapshots.push(t2a); p2.snapshots.snap_clip_ammo.push(25)
+    p2.snapshots.push(t2b); p2.snapshots.snap_clip_ammo.push(19)
+    p2.defuse_events.push(bloodhound.datasets.DefuseEvent { tick: 120, event: "begin_defuse", steamid: .Some(1), has_kit: true, site: .Some("A") }) // overlapped
+    p2.defuse_events.push(bloodhound.datasets.DefuseEvent { tick: 210, event: "abort_defuse", steamid: .Some(2), has_kit: false, site: .Some("B") })
+    p2.item_events.push(bloodhound.datasets.ItemEvent {
+        tick: 110, entity_id: .Some(1), entity_serial: .Some(1), action: "purchase",
+        steamid: .Some(1), name: .Some("alice"), side: .Some("counter-terrorist"), item: "m4a1_silencer",
+        x: .None, y: .None, z: .None, original_owner_steamid: .Some(1), cost: .Some(2900), near_buy_zone: .None,
+    })
+    p2.item_entity_ids.push(.Some(401)); p2.item_refunds.push(false)
+    p2.item_events.push(bloodhound.datasets.ItemEvent {
+        tick: 220, entity_id: .Some(2), entity_serial: .Some(1), action: "drop",
+        steamid: .Some(2), name: .Some("bob"), side: .Some("terrorist"), item: "ak47",
+        x: .None, y: .None, z: .None, original_owner_steamid: .Some(2), cost: .None, near_buy_zone: .Some(true),
+    })
+    p2.item_entity_ids.push(.Some(402)); p2.item_refunds.push(true)
+    p2.refund_events.push(bloodhound.datasets.RefundEvent {
+        tick: 230, entity_id: .Some(2), weapon_entity_id: .Some(403), steamid: .Some(2),
+        name: .Some("bob"), side: .Some("terrorist"), item: "awp", amount: 4750,
+    })
+
+    let merged = bloodhound.demo_meta.stitch_matches([move p1, move p2])
+    assert merged.c4_timer_seconds == .Some(40.0)
+    assert merged.defuse_events.len() == 2
+    assert merged.defuse_events[0].tick == 120 && merged.defuse_events[0].event == "begin_defuse"
+    assert merged.defuse_events[1].tick == 210 && merged.defuse_events[1].event == "abort_defuse" && merged.defuse_events[1].site == .Some("B")
+    assert merged.item_events.len() == 2 && merged.item_entity_ids.len() == 2 && merged.item_refunds.len() == 2
+    assert merged.item_entity_ids[0] == .Some(401) && !merged.item_refunds[0]
+    assert merged.item_entity_ids[1] == .Some(402) && merged.item_refunds[1]
+    assert merged.refund_events.len() == 2 && merged.refund_events[0].amount == 2900 && merged.refund_events[1].amount == 4750
+    assert merged.snapshots.len() == 2 && merged.snapshots.has_clip_ammo()
+    assert merged.snapshots.clip_ammo_at(0) == 30 && merged.snapshots.clip_ammo_at(1) == 19
+}
+
 priv fn put_bits_meta(mut bytes: [u8], pos: u64, value: u64, len: u64) {
     for i in 0..len {
         if ((value >> i) & 1) != 0 {

@@ -90,28 +90,33 @@ test "fire_bullets and bullet_hit wire decoders parse all fields including extra
     pb_tag(mut fb, 3, 0); pb_varint(mut fb, 7)
     pb_tag(mut fb, 5, 0); pb_varint(mut fb, 42)
     pb_tag(mut fb, 6, 5); fb.push_u32_le(4)
-    pb_tag(mut fb, 18, 0); pb_varint(mut fb, 512)
-    pb_bytes(mut fb, 19, extra.view_of())
+    pb_tag(mut fb, 11, 0); pb_varint(mut fb, 61)
+    pb_bytes(mut fb, 16, extra.view_of())
+    pb_tag(mut fb, 19, 0); pb_varint(mut fb, 512)
 
     let wfb = bloodhound.wire.decode_fire_bullets(fb.view_of())?
     assert wfb.origin[0] == 100.0 && wfb.origin[1] == -200.0 && wfb.origin[2] == 64.0
     assert wfb.angles[0] == -2.0 && wfb.angles[1] == 90.0
-    assert wfb.weapon_id == 7 && wfb.seed == 42 && wfb.player == 4 && wfb.tick == 512
+    assert wfb.weapon_id == 7 && wfb.item_def_index == 61 && wfb.seed == 42 && wfb.player == 4 && wfb.tick == 512
     assert wfb.aim_punch[0] == -1.5 && wfb.aim_punch[1] == 0.25
     assert wfb.attack_tick_frac == 0.375 && wfb.render_tick_frac == 0.625
 
+    // Calibrated CS2 2026 CMsgTEPlayerBulletHit wire fields:
+    // 1=attacker, 2=victim, 3=pos, 4=hitgroup, 5=damage, 6=penetrated, 7=killed, 8=thrusmoke
     let bh = std.bytes.Bytes.new()
     pb_tag(mut bh, 1, 0); pb_varint(mut bh, 2)
     pb_tag(mut bh, 2, 0); pb_varint(mut bh, 7)
     pb_vec3(mut bh, 3, [10.0, 20.0, 30.0])
     pb_tag(mut bh, 4, 0); pb_varint(mut bh, 1)
-    pb_tag(mut bh, 5, 0); pb_varint(mut bh, 1)
+    pb_tag(mut bh, 5, 0); pb_varint(mut bh, 125)
     pb_tag(mut bh, 6, 0); pb_varint(mut bh, 1)
+    pb_tag(mut bh, 7, 0); pb_varint(mut bh, 1)
+    pb_tag(mut bh, 8, 0); pb_varint(mut bh, 1)
 
     let wbh = bloodhound.wire.decode_bullet_hit(bh.view_of())?
     assert wbh.attacker == 2 && wbh.victim == 7
     assert wbh.pos[0] == 10.0 && wbh.pos[1] == 20.0 && wbh.pos[2] == 30.0
-    assert wbh.penetrated == 1 && wbh.thrusmoke && wbh.hitgroup == 1
+    assert wbh.hitgroup == 1 && wbh.damage == 125 && wbh.penetrated == 1 && wbh.killed && wbh.thrusmoke
 }
 
 test "VoiceIndex contiguous blob, append_move rebase, speakers, and filtered merge" {
