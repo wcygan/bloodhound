@@ -1804,3 +1804,31 @@ test "flash round keys exclude warmup and give shared boundaries to the new roun
     assert flash_round(rounds.view_of(), 300) == 2
     assert flash_round(rounds.view_of(), 301) == 0
 }
+
+priv fn scalar_voxel_pairs(data: [u8]) -> Vec<u8> {
+    let pairs: Vec<u8> = []
+    for byte in data {
+        let n = pairs.len()
+        if n != 0 && pairs[n - 1] == byte && pairs[n - 2] < 255 {
+            pairs[n - 2] += 1
+        } else {
+            pairs.push(1)
+            pairs.push(byte)
+        }
+    }
+    pairs
+}
+
+test "voxel RLE matches scalar pairs across vector boundaries and long runs" {
+    let data = Vec.filled(8193, 0u8)
+    for run in [1u64, 2, 3, 15, 16, 17, 254, 255, 256, 510, 511, 8193] {
+        for i in 0..data.len() { data[i] = ((i / run) % 256).to_u8() }
+        for n in [0u64, 1, 2, 15, 16, 17, 31, 32, 33, 254, 255, 256, 511, 3072, 4096, 4097, 8193] {
+            let raw = data.view_of()[0..n]
+            let enc = bloodhound.datasets.rle_encode_voxels(raw)
+            assert std.bytes.eq(enc.view_of(), scalar_voxel_pairs(raw).view_of())
+            let decoded = bloodhound.datasets.rle_decode_voxels(enc.view_of())
+            assert std.bytes.eq(decoded.view_of(), raw)
+        }
+    }
+}
