@@ -28,11 +28,11 @@ const ANGLE_PROBE_MAX_DEG: f32 = 60.0
 const BVH_LEAF_FLAG: u32 = 0x8000_0000
 const BVH_EMPTY_CHILD: u32 = 0xFFFF_FFFF
 
-/// Penetration budget unit: a wall of thickness
-/// `penetration_power * penetration_modifier * PENETRATION_UNIT` consumes the
-/// full remaining budget. 100 Hammer units keeps typical 16-unit walls well
-/// inside the penetrable range for rifles. Calibrate against CS2 weapon data.
-const PENETRATION_UNIT: f32 = 100.0
+/// CS2 `HandleBulletPenetration` wall-cost constants:
+/// `cost = thickness^2 / (24 * pen_mod) + 3 / pen_mod`, scaled against weapon
+/// `penetration_power` (CS2 rifle values are ~200).
+const THICKNESS_PENALTY_SCALE: f32 = 24.0
+const SURFACE_ENTRY_COST: f32 = 3.0
 const RANGE_DECAY_UNIT: f32 = 500.0
 
 pub const HITGROUP_HEAD: i32 = 1
@@ -217,9 +217,16 @@ pub fn segment_capsule(a: [f32; 3], b: [f32; 3], capsule: Capsule) -> RayCapsule
 
 // ── Canonical multi-capsule player rig ──
 
+/// CS2 player hull and eye dimensions in Hammer units.
+pub const BODY_HEIGHT_STANDING: f32 = 72.0
+pub const BODY_HEIGHT_CROUCHED: f32 = 54.0
+pub const BODY_EYE_HEIGHT_STANDING: f32 = 64.0
+pub const BODY_EYE_HEIGHT_CROUCHED: f32 = 46.0
+
 /// Player body anchor. `origin` is the feet position; `yaw` is in degrees
-/// (CS2 yaw convention: 0 faces +X). `crouched` compresses vertical layout
-/// to 0.75x while preserving limb radii.
+/// (CS2 yaw convention: 0 faces +X). `crouched` compresses torso/limb vertical
+/// layout to 0.75x (54u hull) while the head capsule sits at CS2's 46u crouched
+/// eye height; the standing head capsule is centered at 64u with top at 72u.
 @derive(Copy)
 pub struct BodyRig {
     pub origin: [f32; 3]
@@ -265,9 +272,13 @@ pub fn BodyRig.capsules(rig: BodyRig) -> [Capsule; 7] {
     let s: f32 = if rig.crouched { 0.75 } else { 1.0 }
     let o = rig.origin
 
+    // Head capsule: standing 61..67 + r5 => center 64, top 72u;
+    // crouched 43..49 + r5 => center 46, top 54u.
+    let head_z0 = if rig.crouched { 43.0 } else { 61.0 }
+    let head_z1 = if rig.crouched { 49.0 } else { 67.0 }
     let head = Capsule.new(
-        rig_point(o, cy, sy, 0.0, 0.0, 64.0, s),
-        rig_point(o, cy, sy, 0.0, 0.0, 68.0, s),
+        rig_point(o, cy, sy, 0.0, 0.0, head_z0, 1.0),
+        rig_point(o, cy, sy, 0.0, 0.0, head_z1, 1.0),
         5.0, HITGROUP_HEAD,
     )
     let chest = Capsule.new(
@@ -438,6 +449,9 @@ pub const SURFACE_DIRT: u16 = 8
 pub const SURFACE_SAND: u16 = 9
 pub const SURFACE_PLASTIC: u16 = 10
 pub const SURFACE_FLESH: u16 = 11
+pub const SURFACE_METAL_THIN: u16 = 12
+pub const SURFACE_WOOD_CRATE: u16 = 13
+pub const SURFACE_CARDBOARD: u16 = 14
 
 pub const MATERIAL_NAME_BYTES: u64 = 32
 
@@ -454,14 +468,16 @@ pub fn SurfaceMaterial.new(move name: str, penetration_modifier: f32, damage_mod
     SurfaceMaterial { name, penetration_modifier, damage_modifier }
 }
 
-/// Canonical material table matching the `SURFACE_*` surface ids above.
+/// Canonical material table matching the `SURFACE_*` surface ids above,
+/// calibrated to Valve CS2 `surfaceproperties_game.txt` penetration/damage
+/// modifiers.
 pub fn default_surface_materials() -> Vec<SurfaceMaterial> {
     [
         SurfaceMaterial.new("default", 0.25, 0.50),
         SurfaceMaterial.new("concrete", 0.25, 0.50),
         SurfaceMaterial.new("metal", 0.25, 0.50),
         SurfaceMaterial.new("wood", 0.40, 0.75),
-        SurfaceMaterial.new("glass", 0.60, 0.75),
+        SurfaceMaterial.new("glass", 0.60, 0.85),
         SurfaceMaterial.new("brick", 0.25, 0.50),
         SurfaceMaterial.new("tile", 0.20, 0.50),
         SurfaceMaterial.new("plaster", 0.50, 0.75),
@@ -469,6 +485,9 @@ pub fn default_surface_materials() -> Vec<SurfaceMaterial> {
         SurfaceMaterial.new("sand", 0.35, 0.50),
         SurfaceMaterial.new("plastic", 0.35, 0.60),
         SurfaceMaterial.new("flesh", 0.50, 0.90),
+        SurfaceMaterial.new("metal_thin", 0.65, 0.80),
+        SurfaceMaterial.new("wood_crate", 0.50, 0.80),
+        SurfaceMaterial.new("cardboard", 0.70, 0.85),
     ]
 }
 
@@ -995,8 +1014,9 @@ pub struct WeaponPenetrationParams {
 }
 
 pub fn WeaponPenetrationParams.default() -> WeaponPenetrationParams {
+    // CS2 AK-47-class defaults: penetration power ~200, 36 damage, 0.98 range modifier.
     WeaponPenetrationParams {
-        penetration_power: 1.5,
+        penetration_power: 200.0,
         base_damage: 36.0,
         range_modifier: 0.98,
     }
@@ -1020,11 +1040,15 @@ pub struct WallbangResult {
 
 /// Simulate damage attenuation across every solid wall interval between `a` and `b`.
 ///
-/// Range falloff: `base_damage * range_modifier^(distance / 500)`.
-/// Per wall: `cost = thickness / (penetration_power * pen_modifier * 100)`.
-/// A wall with `cost >= 1` stops the bullet. Otherwise remaining damage is
-/// multiplied by `(1 - cost) * damage_modifier`. The entry surface material is
-/// used for the wall.
+/// Matches CS2's `HandleBulletPenetration` damage-loss model:
+/// - Range falloff: `base_damage * range_modifier^(distance / 500)`.
+/// - Per wall, entry and exit surface modifiers are averaged:
+///   `avg_pen = (enter_pen + exit_pen) * 0.5`, `avg_dmg = (enter_dmg + exit_dmg) * 0.5`.
+/// - Wall cost: `thickness^2 / (24 * avg_pen) + 3 / avg_pen`.
+/// - Weapon `penetration_power` is the remaining penetration budget; a wall
+///   with `cost >= remaining_power` stops the bullet, otherwise damage is
+///   multiplied by `(1 - cost / remaining_power) * avg_dmg` and the remaining
+///   power is reduced by `cost`.
 pub fn simulate_wallbang(
     pen_mesh: PenetrationMesh,
     mesh: bloodhound.geometry.VisibilityMesh,
@@ -1045,6 +1069,7 @@ pub fn simulate_wallbang(
     let damage = weapon.base_damage * range_factor
     let can_penetrate = true
     let total_thickness: f32 = 0.0
+    let remaining_power = weapon.penetration_power
 
     for i in 0..spans.len() {
         let s = spans[i]
@@ -1056,22 +1081,27 @@ pub fn simulate_wallbang(
             thickness,
         })
         if !can_penetrate { continue }
-        let sid = pen_mesh.surface_id(s.entry_tri)
-        let pen_mod = pen_mesh.penetration_modifier(sid)
-        let dmg_mod = pen_mesh.damage_modifier(sid)
-        let eff = weapon.penetration_power * pen_mod
-        if eff <= 0.0 || thickness <= 0.0 {
+        let enter_sid = pen_mesh.surface_id(s.entry_tri)
+        let exit_sid = pen_mesh.surface_id(s.exit_tri)
+        let avg_pen = (pen_mesh.penetration_modifier(enter_sid)
+            + pen_mesh.penetration_modifier(exit_sid)) * 0.5
+        let avg_dmg = (pen_mesh.damage_modifier(enter_sid)
+            + pen_mesh.damage_modifier(exit_sid)) * 0.5
+        if avg_pen <= 0.0 || thickness <= 0.0 || remaining_power <= 0.0 {
             damage = 0.0
             can_penetrate = false
             continue
         }
-        let cost = thickness / (eff * PENETRATION_UNIT)
-        if cost >= 1.0 {
+        let cost = thickness * thickness / (THICKNESS_PENALTY_SCALE * avg_pen)
+            + SURFACE_ENTRY_COST / avg_pen
+        if cost >= remaining_power {
             damage = 0.0
             can_penetrate = false
             continue
         }
-        damage = damage * (1.0 - cost) * dmg_mod
+        let damage_fraction = 1.0 - cost / remaining_power
+        remaining_power -= cost
+        damage = damage * damage_fraction * avg_dmg
         if damage <= 0.0 {
             damage = 0.0
             can_penetrate = false

@@ -14,10 +14,17 @@ const DEG_TO_RAD: f64 = PI_F64 / 180.0
 const RAD_TO_DEG: f64 = 180.0 / PI_F64
 const AREA_EPS: f64 = 1e-9
 const CHOKEPOINT_MIN_OVERLAP: f32 = 0.5
+/// Default vertical tolerance (Hammer units) for matching fire/smoke cells to
+/// nav areas. Prevents multi-floor maps (Nuke/Vertigo) from attributing a fire
+/// at one level to nav areas an entire story above/below.
+pub const FIRE_Z_TOLERANCE_DEFAULT: f32 = 96.0
 
+/// CS2 empirical 4-band flash facing curve:
+/// Full 0-53 deg, Half 53-72 deg, Side 72-100 deg, Away >100 deg.
 @derive(Copy, Eq)
 pub enum FlashFacingBand {
     Full
+    Half
     Side
     Away
 }
@@ -26,14 +33,16 @@ pub enum FlashFacingBand {
 pub struct FlashProbeParams {
     pub probe_offset: f32
     pub full_max_deg: f32
+    pub half_max_deg: f32
     pub away_min_deg: f32
 }
 
 pub fn FlashProbeParams.default() -> FlashProbeParams {
     FlashProbeParams {
         probe_offset: 32.0,
-        full_max_deg: 50.0,
-        away_min_deg: 110.0,
+        full_max_deg: 53.0,
+        half_max_deg: 72.0,
+        away_min_deg: 100.0,
     }
 }
 
@@ -50,6 +59,7 @@ pub struct FlashTiming {
 @derive(Copy)
 pub struct FlashCurveParams {
     pub full_band_s: f32
+    pub half_band_s: f32
     pub side_band_s: f32
     pub away_band_s: f32
     pub probe_only_scale: f32
@@ -57,11 +67,15 @@ pub struct FlashCurveParams {
     pub distance_zero_s: f32
 }
 
+/// CS2 empirical 4-band angle curve: full 0-53 deg ~4.8 s max, half 53-72 deg
+/// ~3.4 s, side 72-100 deg ~1.9 s, turned away >100 deg ~0.9 s, scaled by
+/// distance and occlusion clearance.
 pub fn FlashCurveParams.default() -> FlashCurveParams {
     FlashCurveParams {
-        full_band_s: 2.5,
-        side_band_s: 1.4,
-        away_band_s: 0.5,
+        full_band_s: 4.8,
+        half_band_s: 3.4,
+        side_band_s: 1.9,
+        away_band_s: 0.9,
         probe_only_scale: 0.45,
         distance_full_s: 512.0,
         distance_zero_s: 2048.0,
@@ -135,6 +149,7 @@ priv fn view_dir(view_yaw_deg: f32, view_pitch_deg: f32) -> [f64; 3] {
 @inline(always)
 priv fn facing_band_for(angle_deg: f32, params: FlashProbeParams) -> FlashFacingBand {
     if angle_deg <= params.full_max_deg { FlashFacingBand.Full }
+    else if angle_deg <= params.half_max_deg { FlashFacingBand.Half }
     else if angle_deg >= params.away_min_deg { FlashFacingBand.Away }
     else { FlashFacingBand.Side }
 }
@@ -157,6 +172,7 @@ pub fn estimate_flash_blind(probe: FlashProbeResult, curve: FlashCurveParams) ->
     if probe.clear_count == 0 { return .None }
     let base = match probe.facing_band {
         .Full => curve.full_band_s
+        .Half => curve.half_band_s
         .Side => curve.side_band_s
         .Away => curve.away_band_s
     }
@@ -336,8 +352,15 @@ priv struct YBranch {
     branch: Branch
 }
 
-priv fn circle_of_cell(cell: FireCell, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Option<Circle2> {
+priv fn circle_of_cell(
+    cell: FireCell,
+    min_x: f64, max_x: f64,
+    min_y: f64, max_y: f64,
+    min_z: f64, max_z: f64,
+    z_tol: f64,
+) -> Option<Circle2> {
     if cell.radius <= 0.0 { return .None }
+    if !z_within_tolerance(cell.pos[2], min_z, max_z, z_tol) { return .None }
     let cx = cell.pos[0].to_f64()
     let cy = cell.pos[1].to_f64()
     let r = cell.radius.to_f64()
@@ -345,8 +368,15 @@ priv fn circle_of_cell(cell: FireCell, min_x: f64, max_x: f64, min_y: f64, max_y
     .Some(Circle2 { cx, cy, r })
 }
 
-priv fn circle_of_smoke(smoke: bloodhound.map_control.Occluder, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Option<Circle2> {
+priv fn circle_of_smoke(
+    smoke: bloodhound.map_control.Occluder,
+    min_x: f64, max_x: f64,
+    min_y: f64, max_y: f64,
+    min_z: f64, max_z: f64,
+    z_tol: f64,
+) -> Option<Circle2> {
     if smoke.radius <= 0.0 { return .None }
+    if !z_within_tolerance(smoke.center[2], min_z, max_z, z_tol) { return .None }
     let cx = smoke.center[0].to_f64()
     let cy = smoke.center[1].to_f64()
     let r = smoke.radius.to_f64()
@@ -533,6 +563,24 @@ priv fn polygon_bounds_xy(corners: [[f32; 3]]) -> (f64, f64, f64, f64) {
     (min_x, max_x, min_y, max_y)
 }
 
+priv fn polygon_bounds_z(corners: [[f32; 3]]) -> (f64, f64) {
+    let min_z = std.f64.INFINITY
+    let max_z = std.f64.NEG_INFINITY
+    for i in 0..corners.len() {
+        let z = corners[i][2].to_f64()
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+    }
+    (min_z, max_z)
+}
+
+@inline(always)
+priv fn z_within_tolerance(z: f32, min_z: f64, max_z: f64, z_tol: f64) -> bool {
+    if z_tol < 0.0 { return true }
+    let zf = z.to_f64()
+    zf >= min_z - z_tol && zf <= max_z + z_tol
+}
+
 /// Integrate the area of `(union_fire ∩ polygon)` and optionally
 /// `(union_fire ∩ union_smoke ∩ polygon)` over the area using exact
 /// vertical-slab integration with critical x-breakpoints.
@@ -540,22 +588,24 @@ priv fn overlap_areas_for_polygon(
     corners: [[f32; 3]],
     fire_cells: [FireCell],
     smokes: [bloodhound.map_control.Occluder],
+    z_tolerance: f64,
 ) -> (f64, f64) {
     let n = corners.len()
     if n < 3 { return (0.0, 0.0) }
     let (min_x, max_x, min_y, max_y) = polygon_bounds_xy(corners)
     if max_x <= min_x { return (0.0, 0.0) }
+    let (min_z, max_z) = polygon_bounds_z(corners)
 
     let fire_c: Vec<Circle2> = []
     for i in 0..fire_cells.len() {
-        if circle_of_cell(fire_cells[i], min_x, max_x, min_y, max_y) is .Some(c) {
+        if circle_of_cell(fire_cells[i], min_x, max_x, min_y, max_y, min_z, max_z, z_tolerance) is .Some(c) {
             fire_c.push(c)
         }
     }
     if fire_c.is_empty() { return (0.0, 0.0) }
     let smoke_c: Vec<Circle2> = []
     for i in 0..smokes.len() {
-        if circle_of_smoke(smokes[i], min_x, max_x, min_y, max_y) is .Some(c) {
+        if circle_of_smoke(smokes[i], min_x, max_x, min_y, max_y, min_z, max_z, z_tolerance) is .Some(c) {
             smoke_c.push(c)
         }
     }
@@ -650,6 +700,18 @@ pub fn evaluate_fire_denial(
     fire_cells: [FireCell],
     smokes: [bloodhound.map_control.Occluder],
 ) -> FireDenialResult {
+    evaluate_fire_denial_with(nav, fire_cells, smokes, FIRE_Z_TOLERANCE_DEFAULT)
+}
+
+/// Fire denial with an explicit vertical matching tolerance (`z_tolerance` in
+/// Hammer units). A negative tolerance disables vertical filtering.
+pub fn evaluate_fire_denial_with(
+    nav: bloodhound.nav.Nav,
+    fire_cells: [FireCell],
+    smokes: [bloodhound.map_control.Occluder],
+    z_tolerance: f32,
+) -> FireDenialResult {
+    let z_tol = z_tolerance.to_f64()
     let denied_area_ids: Vec<u32> = []
     let denied_area_fractions: Vec<f32> = []
     let denied_dense: Vec<u32> = []
@@ -665,7 +727,7 @@ pub fn evaluate_fire_denial(
             let poly_area = polygon_area_xy(corners)
             if poly_area <= 0.0 { continue }
             total_nav_area += poly_area
-            let (area_fire_raw, area_smoke_raw) = overlap_areas_for_polygon(corners, fire_cells, smokes)
+            let (area_fire_raw, area_smoke_raw) = overlap_areas_for_polygon(corners, fire_cells, smokes, z_tol)
             let area_fire = std.num.min(poly_area, std.num.max(0.0, area_fire_raw))
             let area_smoke = std.num.min(area_fire, std.num.max(0.0, area_smoke_raw))
             let frac = (area_fire / poly_area).to_f32()

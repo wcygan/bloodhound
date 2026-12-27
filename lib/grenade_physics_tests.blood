@@ -33,9 +33,9 @@ test "throw mode scales directions and practice commands" {
     let lmb = ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
     let rmb = ThrowMode.new(Stance.Standing, ThrowStrength.Rmb)
     let both = ThrowMode.new(Stance.Crouched, ThrowStrength.Both)
-    assert near(lmb.speed_scale(), 1.0, 1e-6)
-    assert near(rmb.speed_scale(), 0.67, 1e-6)
-    assert near(both.speed_scale(), 0.83, 1e-6)
+    assert near(lmb.speed_scale(), 0.9, 1e-6)
+    assert near(rmb.speed_scale(), 0.45, 1e-6)
+    assert near(both.speed_scale(), 0.70, 1e-6)
     assert near(lmb.eye_height(), 64.0, 1e-6)
     assert near(both.eye_height(), 46.0, 1e-6)
     assert both.as_str() == "crouched_both"
@@ -55,13 +55,22 @@ test "throw mode scales directions and practice commands" {
     let up = throw_direction(-90.0, 0.0)
     assert near(up[2], 1.0, 1e-5)
 
+    assert near(calibrated_throw_pitch(0.0), -10.0, 1e-5)
+    assert near(calibrated_throw_pitch(45.0), 40.0, 1e-5)
+    assert near(calibrated_throw_pitch(-45.0), -50.0, 1e-5)
+    assert near(calibrated_throw_pitch(90.0), 90.0, 1e-5)
+
     let params = GrenadeSimParams.default()
+    let lifted = throw_direction(calibrated_throw_pitch(0.0), 0.0)
+    assert near(lifted[0], 0.98480775, 1e-5)
+    assert near(lifted[2], 0.17364818, 1e-5)
     let vel_lmb = throw_velocity(params, lmb, 0.0, 0.0)
-    assert near(vel_lmb[0], params.throw_speed, 1e-2)
+    assert near(vel_lmb[0], params.throw_speed * 0.9 * lifted[0], 1e-2)
+    assert near(vel_lmb[2], params.throw_speed * 0.9 * lifted[2], 1e-2)
     let vel_rmb = throw_velocity(params, rmb, 0.0, 0.0)
-    assert near(vel_rmb[0], params.throw_speed * 0.67, 1e-2)
+    assert near(vel_rmb[0], params.throw_speed * 0.45 * lifted[0], 1e-2)
     let vel_both = throw_velocity(params, both, 0.0, 0.0)
-    assert near(vel_both[0], params.throw_speed * 0.83, 1e-2)
+    assert near(vel_both[0], params.throw_speed * 0.70 * lifted[0], 1e-2)
 
     let stand_cmd = practice_command([10.0, 20.0, 30.0], -5.0, 15.0, lmb)
     assert stand_cmd.contains("setpos 10.0 20.0 30.0")
@@ -87,6 +96,11 @@ test "free flight semi implicit integration and fuse detonation" {
         max_bounces: 16,
         surface_friction: 0.85,
         kind: GrenadeKind.Smoke,
+        detonate_on_rest: false,
+        rest_speed_threshold: 0.1,
+        detonate_on_floor: false,
+        floor_normal_z: 0.7,
+        player_vel: [0.0, 0.0, 0.0],
     }
     let traj = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [100.0, 0.0, 0.0], params)
     assert traj.detonated
@@ -151,12 +165,18 @@ test "integrate step elasticity friction swept radius and free gravity" {
         max_bounces: 16,
         surface_friction: 0.85,
         kind: GrenadeKind.Smoke,
+        detonate_on_rest: false,
+        rest_speed_threshold: 0.1,
+        detonate_on_floor: false,
+        floor_normal_z: 0.7,
+        player_vel: [0.0, 0.0, 0.0],
     }
     let wall = integrate_step(empty_vis(), scene2, [-10.0, 0.0, 50.0], [640.0, 0.0, 0.0], zero_g, 1.0 / 64.0)
     assert wall.bounced
     assert near(wall.bounce_normal[0], -1.0, 1e-3)
     assert near(wall.pos[0], -1.0 - 2.05, 1e-3)
     assert near(wall.vel[0], -640.0 * 0.45, 1e-2)
+    assert !wall.hit_ground
 }
 
 @budget(max_heap_allocs: 0)
@@ -224,6 +244,8 @@ test "inverse lineup solver converges and replays to target" {
     let mesh = empty_vis()
     let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
     let params = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    // Use a short fuse for solver tractability; Smoke's real fallback fuse is 18s.
+    params.detonate_time = 1.6
     let mode = ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
     let stand: [f32; 3] = [125.0, 125.0, 0.0]
     let eye: [f32; 3] = [stand[0], stand[1], stand[2] + mode.eye_height()]
@@ -275,7 +297,10 @@ test "inverse lineup solver returns empty when unreachable" {
     let nav = bloodhound.nav.Nav.from_areas([move area])
     let mesh = empty_vis()
     let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let fast = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    fast.detonate_time = 1.6
     let query = InverseLineupQuery.new([100000.0, 100000.0, 0.0], 1.0, GrenadeKind.Smoke)
+    query.sim_params = fast
     query.launch_areas.push(10)
     query.throw_modes.push(ThrowMode.new(Stance.Standing, ThrowStrength.Lmb))
     query.coarse_step_deg = 12.0
@@ -284,4 +309,111 @@ test "inverse lineup solver returns empty when unreachable" {
         solve_inverse_lineups(nav, mesh, scene, query)
     }
     assert candidates.is_empty()
+}
+
+
+test "cs2 per-kind grenade calibration fusion and floor thresholds" {
+    let smoke = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    assert near(smoke.gravity, 320.0, 1e-6)
+    assert near(smoke.detonate_time, 18.0, 1e-6)
+    assert smoke.detonate_on_rest
+    assert near(smoke.rest_speed_threshold, 0.1, 1e-6)
+    assert !smoke.detonate_on_floor
+
+    let flash = GrenadeSimParams.for_kind(GrenadeKind.Flash)
+    assert near(flash.detonate_time, 1.5, 1e-6)
+    assert !flash.detonate_on_rest && !flash.detonate_on_floor
+
+    let he = GrenadeSimParams.for_kind(GrenadeKind.He)
+    assert near(he.detonate_time, 1.6, 1e-6)
+    assert !he.detonate_on_rest && !he.detonate_on_floor
+
+    let mol = GrenadeSimParams.for_kind(GrenadeKind.Molotov)
+    assert near(mol.detonate_time, 2.0, 1e-6)
+    assert mol.detonate_on_floor && !mol.detonate_on_rest
+    assert near(mol.floor_normal_z, 0.7, 1e-6)
+    let inc = GrenadeSimParams.for_kind(GrenadeKind.Incendiary)
+    assert near(inc.detonate_time, 2.0, 1e-6)
+    assert inc.detonate_on_floor && near(inc.floor_normal_z, 0.7, 1e-6)
+
+    let decoy = GrenadeSimParams.for_kind(GrenadeKind.Decoy)
+    assert near(decoy.detonate_time, 15.0, 1e-6)
+    assert decoy.detonate_on_rest && !decoy.detonate_on_floor
+    assert near(decoy.rest_speed_threshold, 0.1, 1e-6)
+}
+
+test "fuse detonation times match cs2 in free flight" {
+    let mesh = empty_vis()
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let flash = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0],
+        GrenadeSimParams.for_kind(GrenadeKind.Flash))
+    assert flash.detonated && near(flash.final_time_s, 1.5, 1e-3)
+    let he = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0],
+        GrenadeSimParams.for_kind(GrenadeKind.He))
+    assert he.detonated && near(he.final_time_s, 1.6, 1e-2)
+    let mol = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0],
+        GrenadeSimParams.for_kind(GrenadeKind.Molotov))
+    assert mol.detonated && near(mol.final_time_s, 2.0, 1e-3)
+    let smoke = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0],
+        GrenadeSimParams.for_kind(GrenadeKind.Smoke))
+    assert smoke.detonated && near(smoke.final_time_s, 18.0, 1e-3)
+    let decoy = simulate_grenade(mesh, scene, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0],
+        GrenadeSimParams.for_kind(GrenadeKind.Decoy))
+    assert decoy.detonated && near(decoy.final_time_s, 15.0, 1e-3)
+}
+
+test "smoke and decoy detonate on rest while molotov requires flat floor" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(floor_mesh())
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+
+    // Thrown smoke rolls and settles well before its 18 s fallback fuse.
+    let smoke_params = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    let smoke = simulate_grenade(mesh, scene, [0.0, 0.0, 30.0], [180.0, 0.0, 0.0], smoke_params)
+    assert smoke.detonated
+    assert smoke.final_time_s < 18.0
+    assert smoke.bounce_count >= 2
+    assert smoke.final_pos[2] > smoke_params.radius - 0.1
+
+    let decoy_params = GrenadeSimParams.for_kind(GrenadeKind.Decoy)
+    let decoy = simulate_grenade(mesh, scene, [0.0, 0.0, 30.0], [180.0, 0.0, 0.0], decoy_params)
+    assert decoy.detonated && decoy.final_time_s < 15.0
+
+    // Molotov hitting a vertical wall does not detonate on that impact.
+    let wall_scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    wall_scene.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(
+        77, [50.0, 0.0, 50.0], [1.0, 200.0, 200.0], bloodhound.dynamic_scene.DynamicKind.Door))
+    let mol_params = GrenadeSimParams.for_kind(GrenadeKind.Molotov)
+    mol_params.gravity = 0.0
+    let hit_wall = simulate_grenade(empty_vis(), wall_scene, [0.0, 0.0, 50.0], [500.0, 0.0, 0.0], mol_params)
+    assert hit_wall.bounce_count >= 1
+    assert hit_wall.detonated
+    // Detonation came from the 2 s airburst fuse, not the vertical impact.
+    assert near(hit_wall.final_time_s, 2.0, 1e-3)
+}
+
+test "player velocity inheritance adds 1.25x at release" {
+    let params = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    let mode = ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
+    let base = throw_velocity(params, mode, 0.0, 0.0)
+    let inherited = throw_velocity_with_player_vel(params, mode, 0.0, 0.0, [100.0, 20.0, -5.0])
+    assert near(inherited[0], base[0] + 125.0, 1e-3)
+    assert near(inherited[1], base[1] + 25.0, 1e-3)
+    assert near(inherited[2], base[2] - 6.25, 1e-3)
+
+    let moving = GrenadeSimParams.for_kind(GrenadeKind.Smoke)
+    moving.player_vel = [40.0, 0.0, 0.0]
+    let via_params = throw_velocity(moving, mode, 0.0, 0.0)
+    assert near(via_params[0], base[0] + 50.0, 1e-3)
+
+    // Speed magnitudes follow CS2 throw-strength ratios at the same pitch.
+    for mode in 0..3 {
+        let m = match mode {
+            0 => ThrowMode.new(Stance.Standing, ThrowStrength.Lmb)
+            1 => ThrowMode.new(Stance.Standing, ThrowStrength.Rmb)
+            _ => ThrowMode.new(Stance.Standing, ThrowStrength.Both)
+        }
+        let v = throw_velocity(params, m, -20.0, 0.0)
+        let speed = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        assert near(speed, params.throw_speed * m.speed_scale(), 1e-2)
+    }
 }

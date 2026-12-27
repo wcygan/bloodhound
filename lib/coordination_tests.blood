@@ -380,3 +380,168 @@ test "retake feasibility reports exact slack, kit timing, and unreachable player
     assert r_zero.remaining_s == 0.0 && !r_zero.any_feasible
     assert coord_opt_near(r_zero.best_slack_s, -5.0, 1e-5)
 }
+
+test "observer_in_fov respects yaw, fov cone edges, wide fov, and unrestricted fallbacks" {
+    let params = coord_zero_params()
+    params.fov = 90.0
+
+    // Facing +X (yaw = 0): directly ahead inside, behind outside, +/-45 deg edges included.
+    let o0 = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .Some(0.0))
+    assert observer_in_fov(o0, [100.0, 0.0, 0.0], params)
+    assert observer_in_fov(o0, [100.0, 100.0, 0.0], params)
+    assert observer_in_fov(o0, [100.0, -100.0, 0.0], params)
+    assert !observer_in_fov(o0, [99.0, 100.0, 0.0], params)
+    assert !observer_in_fov(o0, [-100.0, 0.0, 0.0], params)
+    // Horizontally coincident target (even at different Z) is always inside FOV.
+    assert observer_in_fov(o0, [0.0, 0.0, 120.0], params)
+
+    // Diagonal facing (yaw = 45, fov = 90) includes both cardinal cone edges.
+    let o45 = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .Some(45.0))
+    assert observer_in_fov(o45, [100.0, 0.0, 0.0], params)
+    assert observer_in_fov(o45, [0.0, 100.0, 0.0], params)
+    assert !observer_in_fov(o45, [100.0, -2.0, 0.0], params)
+    assert !observer_in_fov(o45, [-2.0, 100.0, 0.0], params)
+
+    // Negative and wrapped yaws behave identically (-90 == 270).
+    let o_neg = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .Some(-90.0))
+    let o_pos = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .Some(270.0))
+    assert observer_in_fov(o_neg, [0.0, -100.0, 0.0], params)
+    assert observer_in_fov(o_pos, [0.0, -100.0, 0.0], params)
+    assert !observer_in_fov(o_neg, [0.0, 100.0, 0.0], params)
+    assert !observer_in_fov(o_pos, [0.0, 100.0, 0.0], params)
+
+    // Wide FOV > 180 degrees (270 deg => half-angle 135 deg).
+    params.fov = 270.0
+    assert observer_in_fov(o0, [-100.0, 110.0, 0.0], params)
+    assert !observer_in_fov(o0, [-100.0, 50.0, 0.0], params)
+    assert !observer_in_fov(o0, [-100.0, 0.0, 0.0], params)
+
+    // Unrestricted FOV (>= 360) accepts targets behind the observer.
+    params.fov = 360.0
+    assert observer_in_fov(o0, [-100.0, 0.0, 0.0], params)
+    params.fov = 400.0
+    assert observer_in_fov(o0, [-100.0, 0.0, 0.0], params)
+
+    // Degenerate non-positive FOV rejects yawed observers.
+    params.fov = 0.0
+    assert !observer_in_fov(o0, [100.0, 0.0, 0.0], params)
+    params.fov = -10.0
+    assert !observer_in_fov(o0, [100.0, 0.0, 0.0], params)
+
+    // Missing yaw remains unrestricted 360-degree vision.
+    params.fov = 90.0
+    let o_none = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .None)
+    assert observer_in_fov(o_none, [-100.0, 0.0, 0.0], params)
+    assert observer_in_fov(o_none, [0.0, -100.0, 0.0], params)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn observer_in_fov_zero_alloc_check(
+    o: bloodhound.map_control.Observer,
+    target: [f32; 3],
+    params: bloodhound.map_control.Params,
+) -> bool {
+    observer_in_fov(o, target, params)
+}
+
+test "observer_in_fov runs with zero heap allocations" {
+    let params = coord_zero_params()
+    params.fov = 90.0
+    let o = coord_observer(0.0, 0.0, bloodhound.map_control.Team.Ct, .Some(0.0))
+    assert observer_in_fov_zero_alloc_check(o, [100.0, 20.0, 0.0], params)
+    assert !observer_in_fov_zero_alloc_check(o, [-100.0, 20.0, 0.0], params)
+}
+
+test "crossfire vision gates overlap and angles by observer yaw and fov while pure LOS ignores yaw" {
+    let nav = coord_single_nav()
+    let mesh = coord_empty_mesh()
+    let params = coord_zero_params()
+    params.fov = 90.0
+
+    // o0 at (100, 0) looking -X (yaw = 180) and o1 at (0, 100) looking -Y (yaw = -90) both see (0, 0).
+    let o0 = coord_observer(100.0, 0.0, bloodhound.map_control.Team.Ct, .Some(180.0))
+    let o1 = coord_observer(0.0, 100.0, bloodhound.map_control.Team.Ct, .Some(-90.0))
+    let r_vis = evaluate_crossfire_vision(nav, mesh, [o0, o1], params)
+    assert r_vis.overlap_area_ids.len() == 1 && r_vis.overlap_area_ids[0] == 1
+    assert coord_approx(r_vis.area_angles_deg[0], 90.0, 1e-3)
+    assert coord_opt_near(r_vis.min_angle, 90.0, 1e-3)
+    assert coord_opt_near(r_vis.max_angle, 90.0, 1e-3)
+    assert coord_opt_near(r_vis.mean_angle, 90.0, 1e-3)
+
+    // Turn o1 away (looking +Y, yaw = 90): vision crossfire vanishes, pure LOS still sees 90 deg.
+    let o1_away = coord_observer(0.0, 100.0, bloodhound.map_control.Team.Ct, .Some(90.0))
+    let r_vis_away = evaluate_crossfire_vision(nav, mesh, [o0, o1_away], params)
+    assert r_vis_away.overlap_area_ids.is_empty()
+    assert r_vis_away.area_angles_deg.is_empty()
+    assert r_vis_away.min_angle.is_none() && r_vis_away.max_angle.is_none() && r_vis_away.mean_angle.is_none()
+
+    let r_los_away = evaluate_crossfire(nav, mesh, [o0, o1_away], params)
+    assert r_los_away.overlap_area_ids.len() == 1
+    assert coord_approx(r_los_away.area_angles_deg[0], 90.0, 1e-3)
+
+    // Third observer diametrically opposite at (-100, 0) but looking away (-X, yaw = 180):
+    // vision keeps only the 90-degree pair (o0, o1), whereas pure LOS picks the 180-degree pair (o0, o2).
+    let o2_away = coord_observer(-100.0, 0.0, bloodhound.map_control.Team.Ct, .Some(180.0))
+    let r_vis_3 = evaluate_crossfire_vision(nav, mesh, [o0, o1, o2_away], params)
+    assert r_vis_3.overlap_area_ids.len() == 1
+    assert coord_approx(r_vis_3.area_angles_deg[0], 90.0, 1e-3)
+    let r_los_3 = evaluate_crossfire(nav, mesh, [o0, o1, o2_away], params)
+    assert r_los_3.overlap_area_ids.len() == 1
+    assert coord_approx(r_los_3.area_angles_deg[0], 180.0, 1e-3)
+
+    // Observer with yaw == .None stays 360-degree in vision mode.
+    let o1_none = coord_observer(0.0, 100.0, bloodhound.map_control.Team.Ct, .None)
+    let r_vis_none = evaluate_crossfire_vision(nav, mesh, [o0, o1_none], params)
+    assert r_vis_none.overlap_area_ids.len() == 1
+    assert coord_approx(r_vis_none.area_angles_deg[0], 90.0, 1e-3)
+
+    // params.fov >= 360.0 reduces vision mode to pure LOS even when facing away.
+    let params_360 = coord_zero_params()
+    params_360.fov = 360.0
+    let r_vis_360 = evaluate_crossfire_vision(nav, mesh, [o0, o1_away], params_360)
+    assert r_vis_360.overlap_area_ids.len() == 1
+    assert coord_approx(r_vis_360.area_angles_deg[0], 90.0, 1e-3)
+
+    // Blind observer facing the area is still skipped in vision mode.
+    let o1_blind = coord_observer(0.0, 100.0, bloodhound.map_control.Team.Ct, .Some(-90.0))
+    o1_blind.blind = true
+    let r_vis_blind = evaluate_crossfire_vision(nav, mesh, [o0, o1_blind], params)
+    assert r_vis_blind.overlap_area_ids.is_empty()
+}
+
+test "crossfire vision escape times treat areas outside observer FOV as safe and reuse scratch" {
+    let nav = coord_line3_nav()
+    let mesh = coord_empty_mesh()
+    let params = bloodhound.map_control.Params.default()
+    params.fov = 90.0
+
+    // Areas are at x = 0, 100, 200 (y = 0). Place observers at (50, -100) facing +Y (yaw = 90)
+    // and (50, +100) facing -Y (yaw = -90). Half-FOV is 45 deg:
+    // - Area 1 (0, 0) and Area 2 (100, 0) are +/-26.57 deg off facing -> inside FOV.
+    // - Area 3 (200, 0) is 56.31 deg off facing -> outside FOV of both observers.
+    let o0 = coord_observer(50.0, -100.0, bloodhound.map_control.Team.Ct, .Some(90.0))
+    let o1 = coord_observer(50.0, 100.0, bloodhound.map_control.Team.Ct, .Some(-90.0))
+
+    // Pure LOS sees all 3 areas -> no safe escape area exists.
+    let r_los = evaluate_crossfire(nav, mesh, [o0, o1], params)
+    assert r_los.overlap_area_ids.len() == 3
+    assert r_los.min_escape_time_s.is_none() && r_los.max_escape_time_s.is_none()
+
+    // Vision mode restricts overlap to areas 1 & 2, leaving area 3 outside the sightline union.
+    let r_vis = evaluate_crossfire_vision(nav, mesh, [o0, o1], params)
+    assert r_vis.overlap_area_ids.len() == 2
+    assert r_vis.overlap_area_ids[0] == 1 && r_vis.overlap_area_ids[1] == 2
+    assert r_vis.escape_times_s.len() == 2
+    assert coord_opt_near(r_vis.escape_times_s[0], 0.8, 1e-4)
+    assert coord_opt_near(r_vis.escape_times_s[1], 0.4, 1e-4)
+    assert coord_opt_near(r_vis.min_escape_time_s, 0.4, 1e-4)
+    assert coord_opt_near(r_vis.max_escape_time_s, 0.8, 1e-4)
+
+    // Reusing DijkstraScratch through evaluate_crossfire_vision_with matches across repeated calls.
+    let sc = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    let r_w1 = evaluate_crossfire_vision_with(nav, mesh, [o0, o1], params, mut sc)
+    let r_w2 = evaluate_crossfire_vision_with(nav, mesh, [o0, o1], params, mut sc)
+    assert r_w1.overlap_area_ids.len() == 2 && r_w2.overlap_area_ids.len() == 2
+    assert coord_opt_near(r_w1.min_escape_time_s, 0.4, 1e-4)
+    assert coord_opt_near(r_w2.max_escape_time_s, 0.8, 1e-4)
+}

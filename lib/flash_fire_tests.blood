@@ -105,9 +105,9 @@ test "flash probe facing bands and pitch angle" {
     assert ff_approx(pitched.view_angle_deg, 45.0, 1e-3)
     assert pitched.facing_band == FlashFacingBand.Full
 
-    let tight = FlashProbeParams { probe_offset: 32.0, full_max_deg: 40.0, away_min_deg: 100.0 }
+    let tight = FlashProbeParams { probe_offset: 32.0, full_max_deg: 40.0, half_max_deg: 70.0, away_min_deg: 100.0 }
     let tighter = probe_flash(mesh, [100.0, 0.0, 64.0], eye, 0.0, 45.0, tight)
-    assert tighter.facing_band == FlashFacingBand.Side
+    assert tighter.facing_band == FlashFacingBand.Half
 }
 
 test "flash timing and parameterized blind curve separate geometry from calibration" {
@@ -115,6 +115,7 @@ test "flash timing and parameterized blind curve separate geometry from calibrat
     let params = FlashProbeParams.default()
     let curve = FlashCurveParams {
         full_band_s: 2.0,
+        half_band_s: 1.5,
         side_band_s: 1.0,
         away_band_s: 0.5,
         probe_only_scale: 0.6,
@@ -146,6 +147,7 @@ test "probe-only visibility scales the blind estimate by the probe fraction" {
     let params = FlashProbeParams.default()
     let curve = FlashCurveParams {
         full_band_s: 2.0,
+        half_band_s: 1.5,
         side_band_s: 1.0,
         away_band_s: 0.5,
         probe_only_scale: 0.6,
@@ -292,4 +294,95 @@ test "fire denial identifies articulation chokepoints but not leaf areas" {
     let none: [FireCell; 0] = []
     let r_none = evaluate_fire_denial(nav, none, [])
     assert r_none.denied_area_ids.is_empty() && !r_none.chokepoint_blocked
+}
+
+
+priv fn ff_square_area_at_z(id: u32, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x0, y0, z],
+        [x1, y0, z],
+        [x1, y1, z],
+        [x0, y1, z],
+    ]
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, [], [], [])
+}
+
+test "flash calibrated curve uses cs2 four-band angles durations and thresholds" {
+    let curve = FlashCurveParams.default()
+    assert ff_approx(curve.full_band_s, 4.8, 1e-6)
+    assert ff_approx(curve.half_band_s, 3.4, 1e-6)
+    assert ff_approx(curve.side_band_s, 1.9, 1e-6)
+    assert ff_approx(curve.away_band_s, 0.9, 1e-6)
+
+    let probe_params = FlashProbeParams.default()
+    assert ff_approx(probe_params.full_max_deg, 53.0, 1e-6)
+    assert ff_approx(probe_params.half_max_deg, 72.0, 1e-6)
+    assert ff_approx(probe_params.away_min_deg, 100.0, 1e-6)
+    let mesh = ff_empty_mesh()
+    let eye: [f32; 3] = [0.0, 0.0, 64.0]
+    let timing = FlashTiming { first_visible_tick: .Some(0), detonate_tick: 64, tickrate: 64.0 }
+
+    // Angle 0 -> Full 4.8s.
+    let full = probe_flash_with(mesh, [100.0, 0.0, 64.0], eye, 0.0, 0.0, probe_params, timing, curve)
+    assert full.facing_band == FlashFacingBand.Full
+    assert ff_approx(full.estimated_blind_s ?? -1.0, 4.8, 1e-3)
+
+    // Angle 60 (53..72) -> Half 3.4s.
+    let x60 = 100.0 * std.f32.cos(60.0 * 3.14159265 / 180.0)
+    let y60 = 100.0 * std.f32.sin(60.0 * 3.14159265 / 180.0)
+    let half = probe_flash_with(mesh, [x60, y60, 64.0], eye, 0.0, 0.0, probe_params, timing, curve)
+    assert half.facing_band == FlashFacingBand.Half
+    assert ff_approx(half.estimated_blind_s ?? -1.0, 3.4, 1e-3)
+
+    // Angle 90 (72..100) -> Side 1.9s.
+    let side = probe_flash_with(mesh, [0.0, 100.0, 64.0], eye, 0.0, 0.0, probe_params, timing, curve)
+    assert side.facing_band == FlashFacingBand.Side
+    assert ff_approx(side.estimated_blind_s ?? -1.0, 1.9, 1e-3)
+
+    // Angle 120 (>100) -> Away 0.9s.
+    let x120 = 100.0 * std.f32.cos(120.0 * 3.14159265 / 180.0)
+    let y120 = 100.0 * std.f32.sin(120.0 * 3.14159265 / 180.0)
+    let away = probe_flash_with(mesh, [x120, y120, 64.0], eye, 0.0, 0.0, probe_params, timing, curve)
+    assert away.facing_band == FlashFacingBand.Away
+    assert ff_approx(away.estimated_blind_s ?? -1.0, 0.9, 1e-3)
+}
+
+test "fire denial vertical tolerance separates multi-floor nav areas" {
+    let nav = bloodhound.nav.Nav.from_areas([
+        ff_square_area_at_z(1, -100.0, 100.0, -100.0, 100.0, 0.0),
+        ff_square_area_at_z(2, -100.0, 100.0, -100.0, 100.0, -192.0),
+    ])
+    let ground_fire: [FireCell; 1] = [FireCell.new([0.0, 0.0, 0.0], 50.0)]
+    let default_r = evaluate_fire_denial(nav, ground_fire, [])
+    assert default_r.denied_area_ids.len() == 1
+    assert default_r.denied_area_ids[0] == 1
+    assert ff_approx(default_r.denied_area_fractions[0], 0.19634954, 1e-5)
+
+    // Explicit wide tolerance attributes the same fire to both floors.
+    let wide = evaluate_fire_denial_with(nav, ground_fire, [], 300.0)
+    assert wide.denied_area_ids.len() == 2
+    assert wide.denied_area_ids[0] == 1 && wide.denied_area_ids[1] == 2
+    assert ff_approx(wide.denied_area_fractions[1], 0.19634954, 1e-5)
+
+    // Fire on the lower floor only denies the lower area.
+    let lower_fire: [FireCell; 1] = [FireCell.new([0.0, 0.0, -192.0], 50.0)]
+    let lower = evaluate_fire_denial(nav, lower_fire, [])
+    assert lower.denied_area_ids.len() == 1 && lower.denied_area_ids[0] == 2
+    assert ff_approx(lower.denied_area_fractions[0], 0.19634954, 1e-5)
+
+    // Smoke extinguish also respects vertical separation.
+    let far_smoke: [bloodhound.map_control.Occluder; 1] = [
+        bloodhound.map_control.Occluder { center: [0.0, 0.0, -192.0], radius: 50.0 },
+    ]
+    let separated = evaluate_fire_denial(nav, ground_fire, far_smoke)
+    assert separated.smoke_extinguish_overlap_fraction == 0.0
+    let same_floor_smoke: [bloodhound.map_control.Occluder; 1] = [
+        bloodhound.map_control.Occluder { center: [0.0, 0.0, 0.0], radius: 50.0 },
+    ]
+    let extinguished = evaluate_fire_denial(nav, ground_fire, same_floor_smoke)
+    assert ff_approx(extinguished.smoke_extinguish_overlap_fraction, 1.0, 1e-4)
+
+    // Negative tolerance disables vertical filtering.
+    let disabled = evaluate_fire_denial_with(nav, ground_fire, [], -1.0)
+    assert disabled.denied_area_ids.len() == 2
 }
