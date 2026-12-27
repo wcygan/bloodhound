@@ -542,13 +542,16 @@ priv fn sample_tier1_v3_match() -> bloodhound.datasets.MatchData {
     m.bullet_hits.push(bloodhound.datasets.BulletHitEvent {
         tick: 1500, attacker: 1, victim: 2,
         pos: [210.0, 220.0, 64.0], penetrated: 1, thrusmoke: true, hitgroup: 1,
+        damage: 88, killed: true,
     })
     m.player_pings.push(bloodhound.datasets.PingEvent {
         tick: 1510, entity_id: .Some(1), steamid: .Some(76561198000000001u64),
         name: .Some("alice"), ping: 24, loss: 0,
+        x: .Some(100.0), y: .Some(-200.0), z: .Some(32.0), urgent: true,
     })
     m.player_pings.push(bloodhound.datasets.PingEvent {
         tick: 1511, entity_id: .None, steamid: .None, name: .None, ping: 0, loss: 1,
+        x: .None, y: .None, z: .None, urgent: false,
     })
     m.player_radio.push(bloodhound.datasets.RadioEvent {
         tick: 1520, entity_id: .Some(2), steamid: .Some(76561198000000002u64),
@@ -609,7 +612,10 @@ test "BHND v3 round-trips Tier 1 TLV tags 6..11 and preserves +16B DS_ALL overhe
 
     assert restored.fire_bullets.len() == 1 && restored.fire_bullets[0].seed == 42u32
     assert restored.bullet_hits.len() == 1 && restored.bullet_hits[0].thrusmoke
+    assert restored.bullet_hits[0].damage == 88 && restored.bullet_hits[0].killed
     assert restored.player_pings.len() == 2 && restored.player_pings[0].ping == 24 && restored.player_pings[1].steamid.is_none()
+    assert restored.player_pings[0].x == .Some(100.0) && restored.player_pings[0].y == .Some(-200.0) && restored.player_pings[0].z == .Some(32.0) && restored.player_pings[0].urgent
+    assert restored.player_pings[1].x.is_none() && restored.player_pings[1].y.is_none() && restored.player_pings[1].z.is_none() && !restored.player_pings[1].urgent
     assert restored.player_radio.len() == 1 && restored.player_radio[0].msg == "Roger that"
 
     assert encode_match(restored) == bytes

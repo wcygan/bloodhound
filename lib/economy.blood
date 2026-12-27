@@ -305,6 +305,7 @@ priv struct PurchaseRec {
     steamid: u64
     item: str
     cost: i32
+    weapon_entity_id: Option<i32>
     refunded: bool
 }
 
@@ -314,6 +315,7 @@ priv struct DropRec {
     side: u8
     item: str
     original_owner: Option<u64>
+    weapon_entity_id: Option<i32>
     near_buy_zone: bool
     has_pos: bool
     x: f32
@@ -406,8 +408,48 @@ priv fn get_or_add_pacc(
 
 priv struct RoundItemBucket {
     items: Vec<u64>
+    refunds: Vec<u64>
     kills: Vec<u64>
     shots: Vec<u64>
+}
+
+priv fn find_matching_purchase(
+    purchases: [PurchaseRec],
+    sid: u64,
+    item: str,
+    weapon_eid: Option<i32>,
+    max_tick: i32,
+) -> Option<u64> {
+    if weapon_eid is .Some(weid) {
+        let k = purchases.len()
+        while k > 0 {
+            k -= 1
+            let pr = purchases[k]
+            if !pr.refunded && pr.steamid == sid && pr.weapon_entity_id == .Some(weid) && pr.tick <= max_tick {
+                return .Some(k)
+            }
+        }
+    }
+    let k = purchases.len()
+    while k > 0 {
+        k -= 1
+        let pr = purchases[k]
+        if !pr.refunded && pr.steamid == sid && pr.item == item && pr.tick <= max_tick {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn is_weapon_eid_already_refunded(purchases: [PurchaseRec], sid: u64, weapon_eid: Option<i32>) -> bool {
+    let .Some(weid) = weapon_eid else { return false }
+    for k in 0..purchases.len() {
+        let pr = purchases[k]
+        if pr.refunded && pr.steamid == sid && pr.weapon_entity_id == .Some(weid) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn clone_drop_edges(edges: [WeaponDropEdge]) -> Vec<WeaponDropEdge> {
@@ -460,10 +502,10 @@ pub fn build_round_buy_states_with(
         }
     }
 
-    // Bucket item_events, kills, and grenade shots by round in chronological order.
+    // Bucket item_events, refund_events, kills, and grenade shots by round in chronological order.
     let buckets: Vec<RoundItemBucket> = Vec.with_capacity(nr)
     for _ in 0..nr {
-        buckets.push(RoundItemBucket { items: [], kills: [], shots: [] })
+        buckets.push(RoundItemBucket { items: [], refunds: [], kills: [], shots: [] })
     }
 
     let ie_order: Vec<u64> = Vec.with_capacity(m.item_events.len())
@@ -483,6 +525,26 @@ pub fn build_round_buy_states_with(
         let ii = ie_order[oi]
         if round_index_for_tick(m.item_events[ii].tick, sview, oeview) is .Some(r) {
             buckets[r].items.push(ii)
+        }
+    }
+
+    let ref_order: Vec<u64> = Vec.with_capacity(m.refund_events.len())
+    let ref_sorted = true
+    for i in 0..m.refund_events.len() {
+        ref_order.push(i)
+        if i > 0 && m.refund_events[i].tick < m.refund_events[i - 1].tick { ref_sorted = false }
+    }
+    if !ref_sorted {
+        ref_order.sort_by { a, b =>
+            let ta = m.refund_events[a].tick
+            let tb = m.refund_events[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+    }
+    for oi in 0..ref_order.len() {
+        let ri = ref_order[oi]
+        if round_index_for_tick(m.refund_events[ri].tick, sview, oeview) is .Some(r) {
+            buckets[r].refunds.push(ri)
         }
     }
 
@@ -525,6 +587,14 @@ pub fn build_round_buy_states_with(
             let ie = m.item_events[ritems[ii_pos]]
             if ie.steamid is .Some(sid) {
                 let sc = side_code_opt(ie.side)
+                if sc == 2 || sc == 3 { smap.insert(sid, sc) }
+            }
+        }
+        let rrefs = buckets[r].refunds.view_of()
+        for ri_pos in 0..rrefs.len() {
+            let re = m.refund_events[rrefs[ri_pos]]
+            if re.steamid is .Some(sid) {
+                let sc = side_code_opt(re.side)
                 if sc == 2 || sc == 3 { smap.insert(sid, sc) }
             }
         }
@@ -731,12 +801,15 @@ pub fn build_round_buy_states_with(
 
         let ritems = buckets[r].items.view_of()
         for ii_pos in 0..ritems.len() {
-            let ie = m.item_events[ritems[ii_pos]]
+            let item_idx = ritems[ii_pos]
+            let ie = m.item_events[item_idx]
             let .Some(sid) = ie.steamid else { continue }
             let sc = side_code_opt(ie.side)
             let pside = if sc == 2 || sc == 3 { sc } else { round_sides[r].lookup(sid) ?? 0 }
             let pi = get_or_add_pacc(mut paccs, mut p_idx, sid, pside)
             let eff_side = paccs[pi].side
+            let weapon_eid: Option<i32> = if item_idx < m.item_entity_ids.len() { m.item_entity_ids[item_idx] } else { .None }
+            let is_refund_flag = item_idx < m.item_refunds.len() && m.item_refunds[item_idx]
 
             if ie.action == "purchase" {
                 let cost = match ie.cost {
@@ -750,23 +823,27 @@ pub fn build_round_buy_states_with(
                     steamid: sid,
                     item: ie.item.clone(),
                     cost,
+                    weapon_entity_id: weapon_eid,
                     refunded: false,
                 })
-            } else if ie.action == "refund" {
+            } else if ie.action == "refund" || (ie.action == "drop" && is_refund_flag) {
+                let matched_p = find_matching_purchase(purchases.view_of(), sid, ie.item, weapon_eid, ie.tick)
                 let cost = match ie.cost {
                     .Some(c) if c > 0 => c
-                    _ => item_cost_estimate(ie.item)
+                    _ => match matched_p {
+                        .Some(pk) if purchases[pk].cost > 0 => purchases[pk].cost
+                        _ => item_cost_estimate(ie.item)
+                    }
                 }
                 paccs[pi].items_refunded.push(ie.item.clone())
                 paccs[pi].refunded_amount += cost
-                // Mark most recent matching unrefunded purchase if present
-                let k = purchases.len()
-                while k > 0 {
-                    k -= 1
-                    if !purchases[k].refunded && purchases[k].steamid == sid && purchases[k].item == ie.item {
-                        purchases[k].refunded = true
-                        break
-                    }
+                if matched_p is .Some(pk) {
+                    purchases[pk].refunded = true
+                }
+                if snap_summaries.lookup(sid) is .Some(sum) && sum.buy_win_money_gain > 0 {
+                    let upd = sum
+                    upd.buy_win_money_gain = clamp_nonneg(upd.buy_win_money_gain - cost)
+                    snap_summaries.insert(sid, upd)
                 }
             } else if ie.action == "drop" {
                 if !is_non_drop_item(ie.item) {
@@ -777,6 +854,7 @@ pub fn build_round_buy_states_with(
                         side: eff_side,
                         item: ie.item.clone(),
                         original_owner: ie.original_owner_steamid,
+                        weapon_entity_id: weapon_eid,
                         near_buy_zone: ie.near_buy_zone ?? false,
                         has_pos: d_has_pos,
                         x: dx,
@@ -788,10 +866,10 @@ pub fn build_round_buy_states_with(
             } else if ie.action == "pickup" {
                 if is_non_drop_item(ie.item) { continue }
                 // Match to the best unmatched teammate drop of the same item within window,
-                // prioritizing exact original_owner match, then spatial proximity + closest-in-time.
+                // prioritizing exact weapon_entity_id match, then original_owner, then proximity + time.
                 let (p_has_pos, px, py, pz) = resolve_item_pos(ie, sid, snap_pos)
                 let best_drop: Option<u64> = .None
-                let best_tier: u8 = 2
+                let best_tier: u8 = 3
                 let best_both_pos = false
                 let best_score: f32 = std.f32.INFINITY
                 let best_dt: i32 = std.i32.MAX
@@ -803,9 +881,13 @@ pub fn build_round_buy_states_with(
                     if eff_side != 0 && d.side != 0 && d.side != eff_side { continue }
                     let dt = ie.tick - d.tick
                     if dt < 0 || dt > opts.drop_match_window_ticks { continue }
+                    if weapon_eid is .Some(peid) && d.weapon_entity_id is .Some(deid) && peid != deid {
+                        continue
+                    }
+                    let eid_match = weapon_eid is .Some(peid) && d.weapon_entity_id == .Some(peid)
                     let owner_match = ie.original_owner_steamid is .Some(oo)
                         && (d.steamid == oo || d.original_owner == .Some(oo))
-                    let tier: u8 = if owner_match { 0 } else { 1 }
+                    let tier: u8 = if eid_match { 0 } else if owner_match { 1 } else { 2 }
                     let both_pos = p_has_pos && d.has_pos
                     let score: f32 = if both_pos {
                         dist_3d(px, py, pz, d.x, d.y, d.z) + DROP_TIME_WEIGHT * dt.to_f32()
@@ -886,6 +968,35 @@ pub fn build_round_buy_states_with(
                     }
                     out_drops.push(move edge)
                 }
+            }
+        }
+
+        // 3b. Ingest explicit buy-zone sell-back `m.refund_events` when populated.
+        let rrefs = buckets[r].refunds.view_of()
+        for ri_pos in 0..rrefs.len() {
+            let re = m.refund_events[rrefs[ri_pos]]
+            let .Some(sid) = re.steamid else { continue }
+            if is_weapon_eid_already_refunded(purchases.view_of(), sid, re.weapon_entity_id) { continue }
+            let sc = side_code_opt(re.side)
+            let pside = if sc == 2 || sc == 3 { sc } else { round_sides[r].lookup(sid) ?? 0 }
+            let pi = get_or_add_pacc(mut paccs, mut p_idx, sid, pside)
+            let matched_p = find_matching_purchase(purchases.view_of(), sid, re.item, re.weapon_entity_id, re.tick)
+            let cost = if re.amount > 0 {
+                re.amount
+            } else if matched_p is .Some(pk) && purchases[pk].cost > 0 {
+                purchases[pk].cost
+            } else {
+                item_cost_estimate(re.item)
+            }
+            paccs[pi].items_refunded.push(re.item.clone())
+            paccs[pi].refunded_amount += cost
+            if matched_p is .Some(pk) {
+                purchases[pk].refunded = true
+            }
+            if snap_summaries.lookup(sid) is .Some(sum) && sum.buy_win_money_gain > 0 {
+                let upd = sum
+                upd.buy_win_money_gain = clamp_nonneg(upd.buy_win_money_gain - cost)
+                snap_summaries.insert(sid, upd)
             }
         }
 

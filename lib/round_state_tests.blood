@@ -456,3 +456,35 @@ test "round_state: clean c4_timer_seconds override via with_c4_timer, from_conva
     bad_cv.insert("mp_c4timer", "not_a_number")
     assert bloodhound.round_state.RoundStateOptions.from_convars(bad_cv).c4_timer_seconds == 40.0
 }
+
+test "round_state: honors MatchData.c4_timer_seconds and ingests MatchData.defuse_events" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.c4_timer_seconds = .Some(35.0)
+    m.rounds.push(make_round(1, 0, 20, 900, 960, T, "target_bombed"))
+    m.bomb.push(make_bomb(500, "finish_plant", .Some("A"), 11))
+    m.defuse_events.push(bloodhound.datasets.DefuseEvent {
+        tick: 610, event: "begin_defuse", steamid: .Some(1), has_kit: true, site: .Some("A"),
+    })
+    m.defuse_events.push(bloodhound.datasets.DefuseEvent {
+        tick: 670, event: "abort_defuse", steamid: .Some(1), has_kit: true, site: .Some("A"),
+    })
+
+    // Default options honor m.c4_timer_seconds (35s * 64 = 2240 ticks).
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let .Some(iv_plant) = tl.state_at(1, 550) else { assert false; return }
+    assert iv_plant.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv_plant.bomb_ticks_remaining == .Some(2240)
+    let .Some(iv_def) = tl.state_at(1, 630) else { assert false; return }
+    assert iv_def.phase == bloodhound.round_state.RoundPhase.Defusing
+    assert iv_def.start_tick == 610
+    let .Some(iv_ab) = tl.state_at(1, 700) else { assert false; return }
+    assert iv_ab.phase == bloodhound.round_state.RoundPhase.Planted
+    assert iv_ab.start_tick == 670
+
+    // Explicit non-default caller option overrides MatchData.c4_timer_seconds.
+    let tl_override = bloodhound.round_state.build_round_state_timeline_with(
+        m, bloodhound.round_state.RoundStateOptions.with_c4_timer(45.0),
+    )
+    let .Some(iv_ov) = tl_override.state_at(1, 550) else { assert false; return }
+    assert iv_ov.bomb_ticks_remaining == .Some(2880)
+}

@@ -501,3 +501,58 @@ test "extract_feature_frame_with_ammo_into hot loop has zero heap allocations" {
     let b9 = 9 * bloodhound.ml_features.FEATURE_PLAYER_STRIDE
     assert approx(feats[b9 + bloodhound.ml_features.FEAT_AMMO_CLIP], 29.0)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn extract_frame_soa_ammo_zero_alloc_loop(
+    view: bloodhound.datasets.PlayerTickSoAView,
+    row_end: u64,
+    mut feats: [f32],
+    mut valid: [u8],
+) -> u64 {
+    let total: u64 = 0
+    for i in 0..64 {
+        total += bloodhound.ml_features.extract_feature_frame_into(
+            view, 0, row_end, .Some([100.0, 200.0, 0.0]), i.to_f32(),
+            mut feats, mut valid,
+        )
+    }
+    total
+}
+
+test "extract_feature_frame_into forwards PlayerTickSoAView.snap_clip_ammo with zero heap allocs" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    soa.push(make_tick(
+        100, 1001, true, 2, true,
+        10.0, 20.0, 30.0, 1.0, 0.0, 0.0, 0.0, 45.0,
+        100, 100, 4200, 7, 0, 0.0,
+    ))
+    soa.push(make_tick(
+        100, 1002, true, 3, true,
+        50.0, 60.0, 30.0, 0.0, 0.0, 0.0, 0.0, 180.0,
+        90, 50, 1200, 4, 0, 0.0,
+    ))
+    let feats: Vec<f32> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_FLOATS)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_FLOATS { feats.push(0.0) }
+    let valid: Vec<u8> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES { valid.push(0) }
+
+    // Empty snap_clip_ammo emits MISSING_FEATURE (-1.0).
+    let w0 = bloodhound.ml_features.extract_feature_frame_into(
+        soa.view_of(), 0, soa.len(), .None, 10.0,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert w0 == 2
+    let b1 = bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+
+    // Populated snap_clip_ammo emits real clip ammo with 0 heap allocations.
+    soa.snap_clip_ammo.push(27)
+    soa.snap_clip_ammo.push(-1)
+    let total = extract_frame_soa_ammo_zero_alloc_loop(
+        soa.view_of(), soa.len(), mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert total == 128
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], 27.0)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+}

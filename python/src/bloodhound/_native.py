@@ -2091,7 +2091,7 @@ def utility_effect_ledger(
     backend: Backend = "pyarrow",
     lib_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute utility throw effects and 10x10 player pairwise matrix (``effects``, ``pairwise_matrix``)."""
+    """Compute utility throw effects and N x N player pairwise matrix (``effects``, ``pairwise_matrix``)."""
     lib = _load(lib_path)
     pbytes = _encode_path(path)
     out_len = ctypes.c_uint64(0)

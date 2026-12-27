@@ -2101,6 +2101,8 @@ pub fn bullet_hits_schema() -> arrow.Schema {
         f_i32("penetrated", false),
         f_bool("thrusmoke", false),
         f_i32("hitgroup", false),
+        f_i32("damage", false),
+        f_bool("killed", false),
     ])
 }
 
@@ -2115,15 +2117,19 @@ pub fn bullet_hits_batch(rows: [bloodhound.datasets.BulletHitEvent]) -> arrow.Re
     let c_pen = arrow.Int32Builder.with_capacity(n)
     let c_ts = arrow.BooleanBuilder.with_capacity(n)
     let c_hg = arrow.Int32Builder.with_capacity(n)
+    let c_dmg = arrow.Int32Builder.with_capacity(n)
+    let c_kill = arrow.BooleanBuilder.with_capacity(n)
     for r in rows {
         c_tick.append(r.tick); c_att.append(r.attacker); c_vic.append(r.victim)
         c_x.append(r.pos[0]); c_y.append(r.pos[1]); c_z.append(r.pos[2])
         c_pen.append(r.penetrated); c_ts.append(r.thrusmoke); c_hg.append(r.hitgroup)
+        c_dmg.append(r.damage); c_kill.append(r.killed)
     }
     arrow.RecordBatch.new(bullet_hits_schema(), [
         c_tick.finish(), c_att.finish(), c_vic.finish(),
         c_x.finish(), c_y.finish(), c_z.finish(),
         c_pen.finish(), c_ts.finish(), c_hg.finish(),
+        c_dmg.finish(), c_kill.finish(),
     ])?
 }
 
@@ -2141,6 +2147,10 @@ pub fn player_pings_schema() -> arrow.Schema {
         f_utf8("name", true),
         f_i32("ping", false),
         f_i32("loss", false),
+        f_f32("x", true),
+        f_f32("y", true),
+        f_f32("z", true),
+        f_bool("urgent", false),
     ])
 }
 
@@ -2152,15 +2162,25 @@ pub fn player_pings_batch(rows: [bloodhound.datasets.PingEvent]) -> arrow.Record
     let c_nm = arrow.StringBuilder.with_capacity(n, n * 16u64)
     let c_ping = arrow.Int32Builder.with_capacity(n)
     let c_loss = arrow.Int32Builder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
+    let c_urg = arrow.BooleanBuilder.with_capacity(n)
     for r in rows {
         c_tick.append(r.tick)
         ext_push_opt_i32(mut c_eid, r.entity_id)
         ext_push_opt_u64(mut c_sid, r.steamid)
         ext_push_opt_str(mut c_nm, r.name)?
         c_ping.append(r.ping); c_loss.append(r.loss)
+        ext_push_opt_f32(mut c_x, r.x)
+        ext_push_opt_f32(mut c_y, r.y)
+        ext_push_opt_f32(mut c_z, r.z)
+        c_urg.append(r.urgent)
     }
     arrow.RecordBatch.new(player_pings_schema(), [
-        c_tick.finish(), c_eid.finish(), c_sid.finish(), c_nm.finish(), c_ping.finish(), c_loss.finish(),
+        c_tick.finish(), c_eid.finish(), c_sid.finish(), c_nm.finish(),
+        c_ping.finish(), c_loss.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(), c_urg.finish(),
     ])?
 }
 
@@ -2741,6 +2761,7 @@ pub fn shot_outcomes_schema() -> arrow.Schema {
         f_u32("shot_in_burst", false),
         f_bool("hit", false),
         f_bool("kill", false),
+        f_u32("kill_count", false),
         f_bool("headshot", false),
         f_i32("total_dmg_health", false),
         f_i32("total_dmg_armor", false),
@@ -2764,6 +2785,7 @@ pub fn shot_outcomes_batch(rows: [bloodhound.shot_ledger.ShotOutcome]) -> arrow.
     let c_sb = arrow.UInt32Builder.with_capacity(n)
     let c_ht = arrow.BooleanBuilder.with_capacity(n)
     let c_kl = arrow.BooleanBuilder.with_capacity(n)
+    let c_kc = arrow.UInt32Builder.with_capacity(n)
     let c_hs = arrow.BooleanBuilder.with_capacity(n)
     let c_dh = arrow.Int32Builder.with_capacity(n)
     let c_da = arrow.Int32Builder.with_capacity(n)
@@ -2777,14 +2799,14 @@ pub fn shot_outcomes_batch(rows: [bloodhound.shot_ledger.ShotOutcome]) -> arrow.
         c_rn.append(r.round_num); c_tk.append(r.tick)
         ext_push_opt_u64(mut c_ss, r.shooter_steamid); c_wp.append(r.weapon)?
         c_bi.append(r.burst_id); c_sb.append(r.shot_in_burst)
-        c_ht.append(r.hit); c_kl.append(r.kill); c_hs.append(r.headshot)
+        c_ht.append(r.hit); c_kl.append(r.kill); c_kc.append(r.kill_count); c_hs.append(r.headshot)
         c_dh.append(r.total_dmg_health); c_da.append(r.total_dmg_armor); c_hc.append(r.hit_count)
         c_mp.append(r.ambiguous_multi_pellet); c_st.append(r.same_tick_ambiguous)
         ext_push_opt_u64(mut c_vs, r.victim_steamid); ext_push_opt_i32(mut c_hg, r.hitgroup)
     }
     arrow.RecordBatch.new(shot_outcomes_schema(), [
         c_si.finish(), c_ci.finish(), c_rn.finish(), c_tk.finish(), c_ss.finish(), c_wp.finish(),
-        c_bi.finish(), c_sb.finish(), c_ht.finish(), c_kl.finish(), c_hs.finish(),
+        c_bi.finish(), c_sb.finish(), c_ht.finish(), c_kl.finish(), c_kc.finish(), c_hs.finish(),
         c_dh.finish(), c_da.finish(), c_hc.finish(), c_mp.finish(), c_st.finish(),
         c_vs.finish(), c_hg.finish(),
     ])?
@@ -2857,6 +2879,9 @@ pub fn spotted_intervals_schema() -> arrow.Schema {
         f_f32("min_angle_error_deg", false),
         f_bool("observer_flashed_at_enter", false),
         f_bool("smoke_occluded_at_exit", false),
+        f_f32("x", false),
+        f_f32("y", false),
+        f_f32("z", false),
     ])
 }
 
@@ -2875,17 +2900,22 @@ pub fn spotted_intervals_batch(rows: [bloodhound.spotted.SpottedInterval]) -> ar
     let c_ma = arrow.Float32Builder.with_capacity(n)
     let c_fl = arrow.BooleanBuilder.with_capacity(n)
     let c_sm = arrow.BooleanBuilder.with_capacity(n)
+    let c_x = arrow.Float32Builder.with_capacity(n)
+    let c_y = arrow.Float32Builder.with_capacity(n)
+    let c_z = arrow.Float32Builder.with_capacity(n)
     for r in rows {
         c_rn.append(r.round_num); c_ob.append(r.observer_steamid); c_tg.append(r.target_steamid)
         c_en.append(r.enter_tick); c_ex.append(r.exit_tick); c_du.append(r.duration_ticks)
         c_er.append(r.enter_reason.as_str())?; c_xr.append(r.exit_reason.as_str())?
         c_md.append(r.min_dist); c_ia.append(r.initial_angle_error_deg); c_ma.append(r.min_angle_error_deg)
         c_fl.append(r.observer_flashed_at_enter); c_sm.append(r.smoke_occluded_at_exit)
+        c_x.append(r.pos[0]); c_y.append(r.pos[1]); c_z.append(r.pos[2])
     }
     arrow.RecordBatch.new(spotted_intervals_schema(), [
         c_rn.finish(), c_ob.finish(), c_tg.finish(), c_en.finish(), c_ex.finish(), c_du.finish(),
         c_er.finish(), c_xr.finish(), c_md.finish(), c_ia.finish(), c_ma.finish(),
         c_fl.finish(), c_sm.finish(),
+        c_x.finish(), c_y.finish(), c_z.finish(),
     ])?
 }
 
@@ -2996,18 +3026,23 @@ pub fn pairwise_matrix_schema() -> arrow.Schema {
 }
 
 pub fn pairwise_matrix_batch(pm: bloodhound.utility_ledger.PairwiseMatrix) -> arrow.RecordBatch fails { arrow.Error } {
-    let np = std.num.min(pm.players.len(), 10u64)
-    let total = np * np
+    let np = std.num.min(pm.dim, pm.players.len())
+    let max_cells = std.num.min(
+        std.num.min(pm.flash_blind_seconds.len(), pm.flash_assists.len()),
+        std.num.min(pm.duel_kills.len(), pm.damage_dealt.len()),
+    )
+    let dim = if np * np <= max_cells { np } else { 0u64 }
+    let total = dim * dim
     let c_att = arrow.UInt64Builder.with_capacity(total)
     let c_vic = arrow.UInt64Builder.with_capacity(total)
     let c_fbs = arrow.Float32Builder.with_capacity(total)
     let c_fa = arrow.UInt32Builder.with_capacity(total)
     let c_dk = arrow.UInt32Builder.with_capacity(total)
     let c_dd = arrow.Int32Builder.with_capacity(total)
-    for i in 0..np {
+    for i in 0..dim {
         let att = pm.players[i]
-        for j in 0..np {
-            let cell = i * 10u64 + j
+        for j in 0..dim {
+            let cell = i * pm.dim + j
             c_att.append(att)
             c_vic.append(pm.players[j])
             c_fbs.append(pm.flash_blind_seconds[cell])

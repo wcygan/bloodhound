@@ -825,7 +825,7 @@ class TestNativeLibrary(unittest.TestCase):
             # 1. Tier 1 v3 CacheView decode + Arrow C Data Interface streams (including Binary columns!)
             with bloodhound.CacheView.open(bhc_path) as view:
                 t1_tables = view.decode(
-                    ["dynamic_occluders", "smoke_voxels", "voice_packets", "fire_bullets", "custom_props"],
+                    ["dynamic_occluders", "smoke_voxels", "voice_packets", "fire_bullets", "bullet_hits", "player_pings", "custom_props"],
                     backend="pyarrow",
                 )
                 self.assertEqual(t1_tables["dynamic_occluders"].num_rows, 1)
@@ -840,6 +840,8 @@ class TestNativeLibrary(unittest.TestCase):
                     [b"\xde\xad\xbe\xef"],
                 )
                 self.assertEqual(t1_tables["fire_bullets"].num_rows, 0)
+                self.assertTrue({"damage", "killed"}.issubset(set(t1_tables["bullet_hits"].column_names)))
+                self.assertTrue({"x", "y", "z", "urgent"}.issubset(set(t1_tables["player_pings"].column_names)))
                 self.assertEqual(t1_tables["custom_props"].num_rows, 0)
 
                 with view.arrow_stream("smoke_voxels") as sv_stream:
@@ -870,6 +872,7 @@ class TestNativeLibrary(unittest.TestCase):
                 # alpha (x=125, yaw=0) and bravo (x=225, yaw=180) have clear LOS (wall is at x=75)
                 spots = bloodhound.spotted_intervals(bhc_path, mesh, backend="pyarrow")
                 self.assertGreater(spots.num_rows, 0)
+                self.assertTrue({"x", "y", "z"}.issubset(set(spots.column_names)))
 
                 # 5. raycast_field using persistent VisibilityMesh handle (looking +X toward wall at x=75 from x=25)
                 depths = mesh.raycast_field((25.0, 0.0, 0.0), yaw=0.0, pitch=0.0, n_az=4, n_el=2, fov_h=40.0, fov_v=20.0, max_dist=500.0)
@@ -910,7 +913,8 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertEqual(ms["map_name"], "de_mirage")
             self.assertIn("query", ms)
             self.assertEqual(len(ms["query"]["radar"]), 2)
-            self.assertAlmostEqual(ms["query"]["c4_damage"], 200.0, places=3)
+            expected_c4 = 0.5 * 450.7 * math.exp(-(((100.0 - 75.68) / 789.2) ** 2))
+            self.assertAlmostEqual(ms["query"]["c4_damage"], expected_c4, places=3)
             with self.assertRaises(bloodhound.BloodhoundError):
                 bloodhound.map_space_info("de_nonexistent_map")
 

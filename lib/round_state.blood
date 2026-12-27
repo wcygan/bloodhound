@@ -304,6 +304,7 @@ priv struct RoundRoster {
     kills: Vec<u64>
     damages: Vec<u64>
     bomb_events: Vec<u64>
+    defuse_events: Vec<u64>
     defuse_triggers: Vec<u64>
 }
 
@@ -530,6 +531,7 @@ priv fn build_rosters(
             kills: [],
             damages: [],
             bomb_events: [],
+            defuse_events: [],
             defuse_triggers: [],
         })
     }
@@ -620,6 +622,12 @@ priv fn build_rosters(
         let b = m.bomb[bi]
         if round_index_for_tick(b.tick, starts, official_ends) is .Some(r) {
             rdata[r].bomb_events.push(bi)
+        }
+    }
+    for di in 0..m.defuse_events.len() {
+        let de = m.defuse_events[di]
+        if round_index_for_tick(de.tick, starts, official_ends) is .Some(r) {
+            rdata[r].defuse_events.push(di)
         }
     }
     for ii in 0..m.item_events.len() {
@@ -721,7 +729,14 @@ pub fn build_round_state_timeline_with(
     }
 
     let tr = valid_tickrate(m.tickrate)
-    let c4_secs = valid_c4_timer(opts.c4_timer_seconds)
+    let c4_secs = if opts.c4_timer_seconds == DEFAULT_C4_TIMER_S {
+        match m.c4_timer_seconds {
+            .Some(t) if std.f32.is_finite(t) && t > 0.0 => t
+            _ => valid_c4_timer(opts.c4_timer_seconds)
+        }
+    } else {
+        valid_c4_timer(opts.c4_timer_seconds)
+    }
     let c4_ticks = std.f32.round(c4_secs * tr).to_i32()
 
     let starts: Vec<i32> = Vec.with_capacity(nr)
@@ -810,6 +825,26 @@ pub fn build_round_state_timeline_with(
                 seq += 1
                 has_explicit_defuse = true
             }
+        }
+
+        // Ingest explicit defuse start/abort stream from `m.defuse_events` when present.
+        let has_defuse_stream = false
+        for di_pos in 0..rdata[r].defuse_events.len() {
+            let di = rdata[r].defuse_events[di_pos]
+            let de = m.defuse_events[di]
+            if de.tick > r_end { continue }
+            if is_defuse_begin_cue(de.event) {
+                events.push(TimelineEvent { tick: de.tick, kind: EV_DEFUSE_START, seq, payload_idx: di })
+                seq += 1
+                has_defuse_stream = true
+            } else if is_defuse_abort_cue(de.event) {
+                events.push(TimelineEvent { tick: de.tick, kind: EV_DEFUSE_ABORT, seq, payload_idx: di })
+                seq += 1
+                has_defuse_stream = true
+            }
+        }
+        if has_defuse_stream {
+            has_explicit_defuse = true
         }
 
         // Ingest defuse start/abort cues from `m.round_triggers` when present.

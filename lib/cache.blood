@@ -45,8 +45,8 @@ const GRENADE_PHYSICS_BYTES: u64 = 73
 const INFERNO_DETAIL_BYTES: u64 = 57
 const VOICE_PACKET_MIN_BYTES: u64 = 57
 const FIRE_BULLET_BYTES: u64 = 60
-const BULLET_HIT_BYTES: u64 = 33
-const PING_EVENT_MIN_BYTES: u64 = 15
+const BULLET_HIT_BYTES: u64 = 38
+const PING_EVENT_MIN_BYTES: u64 = 19
 const RADIO_EVENT_MIN_BYTES: u64 = 15
 
 const SEC_ROUNDS: u64 = 0
@@ -1223,6 +1223,8 @@ priv fn write_bullet_events(
         put_i32(mut b, h.penetrated)
         put_bool(mut b, h.thrusmoke)
         put_i32(mut b, h.hitgroup)
+        put_i32(mut b, h.damage)
+        put_bool(mut b, h.killed)
     }
     put_u32(mut b, pings.len().to_u32())
     for i in 0..pings.len() {
@@ -1233,6 +1235,10 @@ priv fn write_bullet_events(
         put_opt_str(mut b, p.name)
         put_i32(mut b, p.ping)
         put_i32(mut b, p.loss)
+        put_opt_f32(mut b, p.x)
+        put_opt_f32(mut b, p.y)
+        put_opt_f32(mut b, p.z)
+        put_bool(mut b, p.urgent)
     }
     put_u32(mut b, radios.len().to_u32())
     for i in 0..radios.len() {
@@ -1281,8 +1287,10 @@ priv fn read_bullet_events(data: [u8], off: u64, len: u64) -> BulletEventsSectio
         let penetrated = r.i32()?
         let thrusmoke = r.bool()?
         let hitgroup = r.i32()?
+        let damage = r.i32()?
+        let killed = r.bool()?
         bullet_hits.push(bloodhound.datasets.BulletHitEvent {
-            tick, attacker, victim, pos, penetrated, thrusmoke, hitgroup,
+            tick, attacker, victim, pos, penetrated, thrusmoke, hitgroup, damage, killed,
         })
     }
     let np = r.u32()?.to_u64()
@@ -1297,8 +1305,12 @@ priv fn read_bullet_events(data: [u8], off: u64, len: u64) -> BulletEventsSectio
         let name = r.opt_str()?
         let ping = r.i32()?
         let loss = r.i32()?
+        let x = r.opt_f32()?
+        let y = r.opt_f32()?
+        let z = r.opt_f32()?
+        let urgent = r.bool()?
         player_pings.push(bloodhound.datasets.PingEvent {
-            tick, entity_id, steamid, name, ping, loss,
+            tick, entity_id, steamid, name, ping, loss, x, y, z, urgent,
         })
     }
     let nr = r.u32()?.to_u64()
@@ -1343,7 +1355,7 @@ priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
     }
     n += m.fire_bullets.len() * FIRE_BULLET_BYTES
     n += m.bullet_hits.len() * BULLET_HIT_BYTES
-    n += m.player_pings.len() * 32
+    n += m.player_pings.len() * 48
     n += m.player_radio.len() * 48
     n
 }

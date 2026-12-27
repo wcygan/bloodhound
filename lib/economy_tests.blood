@@ -404,3 +404,64 @@ test "economy: disambiguates simultaneous same-weapon drops by spatial proximity
     assert led4.drop_edges.len() == 1
     assert led4.drop_edges[0].from_steamid == 11 && led4.drop_edges[0].to_steamid == 13
 }
+
+test "economy: exact item_entity_ids drop matching, item_refunds flags, and refund_events stream" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 0, 64, 400))
+
+    // 1. Two AK drops: Player 12 is closer spatially to Player 13, but Player 13 picks up
+    //    weapon entity 501 dropped by Player 11 -> exact item_entity_ids wins over proximity!
+    m.item_events.push(make_item_event_pos(20, "drop", 11, T, "ak47", 900.0, 0.0, 0.0))
+    m.item_entity_ids.push(.Some(501))
+    m.item_refunds.push(false)
+
+    m.item_events.push(make_item_event_pos(20, "drop", 12, T, "ak47", 10.0, 0.0, 0.0))
+    m.item_entity_ids.push(.Some(502))
+    m.item_refunds.push(false)
+
+    m.item_events.push(make_item_event_pos(24, "pickup", 13, T, "ak47", 15.0, 0.0, 0.0))
+    m.item_entity_ids.push(.Some(501))
+    m.item_refunds.push(false)
+
+    // Unrelated pickup of weapon entity 999 must NOT match Player 12's drop (502).
+    m.item_events.push(make_item_event_pos(25, "pickup", 14, T, "ak47", 12.0, 0.0, 0.0))
+    m.item_entity_ids.push(.Some(999))
+    m.item_refunds.push(false)
+
+    // 2. Player 15 buys an AWP (eid 601) and sells it back via item_refunds flag on drop,
+    //    and buys an AK (eid 602) and sells it back via MatchData.refund_events (entity destroyed).
+    m.item_events.push(make_item_event(10, "purchase", 15, T, "awp", .Some(15), .Some(4750), .None))
+    m.item_entity_ids.push(.Some(601))
+    m.item_refunds.push(false)
+
+    m.item_events.push(make_item_event(14, "drop", 15, T, "awp", .Some(15), .None, .Some(true)))
+    m.item_entity_ids.push(.Some(601))
+    m.item_refunds.push(true)
+
+    m.item_events.push(make_item_event(16, "purchase", 15, T, "ak47", .Some(15), .Some(2700), .None))
+    m.item_entity_ids.push(.Some(602))
+    m.item_refunds.push(false)
+
+    m.refund_events.push(bloodhound.datasets.RefundEvent {
+        tick: 22, entity_id: .Some(5), weapon_entity_id: .Some(602),
+        steamid: .Some(15), name: .Some("p15"), side: .Some(T),
+        item: "ak47", amount: 2700,
+    })
+
+    let led = bloodhound.economy.build_round_buy_states(m)
+    // Only 11 -> 13 drop edge (exact eid 501); 999 did not falsely match 502; 601 refund did not emit drop.
+    assert led.drop_edges.len() == 1
+    assert led.drop_edges[0].from_steamid == 11 && led.drop_edges[0].to_steamid == 13
+
+    let found_p15 = false
+    for p in led.players {
+        if p.steamid == 15 {
+            found_p15 = true
+            assert p.gross_spent == 7450
+            assert p.refunded_amount == 7450
+            assert p.net_spent == 0
+            assert p.items_refunded.len() == 2
+        }
+    }
+    assert found_p15
+}

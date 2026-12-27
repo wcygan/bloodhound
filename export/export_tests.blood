@@ -802,7 +802,7 @@ test "Tier 1 telemetry streams round-trip through Arrow IPC without changing all
 
     let bhs: Vec<bloodhound.datasets.BulletHitEvent> = [bloodhound.datasets.BulletHitEvent {
         tick: 400, attacker: 1, victim: 2, pos: [100.0, 100.0, 64.0],
-        penetrated: 0, thrusmoke: false, hitgroup: 1,
+        penetrated: 0, thrusmoke: false, hitgroup: 1, damage: 92, killed: true,
     }]
     let .Ok(b_bh) = try encode_bullet_hits_ipc(bhs.view_of(), opts) else { assert(false); return }
     assert_ipc_roundtrip(b_bh, bullet_hits_schema(), 1u64)
@@ -810,6 +810,7 @@ test "Tier 1 telemetry streams round-trip through Arrow IPC without changing all
     let pings: Vec<bloodhound.datasets.PingEvent> = [bloodhound.datasets.PingEvent {
         tick: 410, entity_id: .Some(1), steamid: .Some(76561198000000001u64),
         name: .Some("alice"), ping: 22, loss: 0,
+        x: .Some(128.0), y: .Some(-64.0), z: .Some(16.0), urgent: true,
     }]
     let .Ok(b_pg) = try encode_player_pings_ipc(pings.view_of(), opts) else { assert(false); return }
     assert_ipc_roundtrip(b_pg, player_pings_schema(), 1u64)
@@ -868,6 +869,7 @@ test "Tier 2-4 analytics tables round-trip through Arrow IPC" {
         enter_reason: .LosOpened, exit_reason: .TargetDied,
         min_dist: 350.0, initial_angle_error_deg: 5.0, min_angle_error_deg: 0.5,
         observer_flashed_at_enter: false, smoke_occluded_at_exit: false,
+        pos: [150.0, 200.0, 64.0],
     }]
     let .Ok(b_sp) = try encode_spotted_intervals_ipc(spots.view_of(), opts) else { assert(false); return }
     assert_ipc_roundtrip(b_sp, spotted_intervals_schema(), 1u64)
@@ -877,7 +879,7 @@ test "Tier 2-4 analytics tables round-trip through Arrow IPC" {
     assert_ipc_roundtrip(b_ue, utility_effects_schema(), ue.throws.len())
     let pm = bloodhound.utility_ledger.build_pairwise_matrix(m)
     let .Ok(b_pm) = try encode_pairwise_matrix_ipc(pm, opts) else { assert(false); return }
-    let pm_n = std.num.min(pm.players.len(), 10u64)
+    let pm_n = pm.dim
     assert_ipc_roundtrip(b_pm, pairwise_matrix_schema(), pm_n * pm_n)
 
     let q = bloodhound.moments.MomentQuery.new(
