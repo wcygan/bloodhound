@@ -253,6 +253,16 @@ test "credit_graph_spatial: nav travel times, LOS at death vs behind wall -> pee
     let opts = bloodhound.credit_graph.KillCreditOptions.default()
     let cg = bloodhound.credit_graph.build_credit_graph_spatial(m, tl, nav, vis, opts)
 
+    let (copy, evidence) = bloodhound.credit_graph.build_credit_graph_spatial_with_evidence(m, tl, nav, vis, opts)
+    assert evidence.len() == 2 && copy.death_responses.len() == 2
+    for i in 0..evidence.len() {
+        let e = cg.death_responses[i]
+        assert evidence[i].death_kill_idx == e.death_kill_idx && evidence[i].teammate_steamid == e.teammate_steamid
+        assert evidence[i].teammate_sample_tick == .Some(100)
+        assert evidence[i].victim_position == .KillEvent && evidence[i].killer_position == .KillEvent
+        assert copy.death_responses[i].nav_time_to_killer_s == e.nav_time_to_killer_s
+        assert copy.death_responses[i].had_los_to_killer_at_death == e.had_los_to_killer_at_death
+    }
     assert cg.death_responses.len() == 2
 
     // CT 2 (behind wall at death, swings to Area 2 at tick 160):
@@ -369,4 +379,116 @@ test "credit_graph_spatial: teammate stays behind wall (no LOS in window), world
     assert e.had_los_to_killer_at_death == .Some(false)
     assert e.had_los_during_window == .Some(false)
     assert e.nav_time_to_los_killer_s is .Some(tlos) && approx_eq(tlos, 0.8, 0.02)
+}
+
+test "death response evidence distinguishes equal distances on either side of a lag cutoff" {
+    for tick in [95i32, 96, 100] {
+        let m = bloodhound.datasets.MatchData.empty()
+        m.tickrate = 32.0
+        m.rounds.push(make_round(1, 1, 20, 400))
+        m.kills.push(make_kill(100, 2, CT, 3, T, .None, .None, .None, .Some(20.0), .Some(30.0), .Some(40.0)))
+        push_snap_pos(mut m.snapshots, 90, 3, 2, 0.0, 0.0, 0.0, 100, 0, 0.0)
+        push_snap_pos(mut m.snapshots, 92, 2, 3, 20.0, 30.0, 40.0, 100, 0, 0.0)
+        push_snap_pos(mut m.snapshots, tick, 4, 2, 23.0, 34.0, 40.0, 100, 0, 0.0)
+        push_snap_pos(mut m.snapshots, 101, 4, 2, 40.0, 50.0, 60.0, 100, 0, 0.0)
+        let tl = bloodhound.round_state.build_round_state_timeline(m)
+        let opts = bloodhound.credit_graph.KillCreditOptions.default()
+        let (g, sources) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+        assert g.death_responses.len() == 1 && sources.len() == 1
+        let e = g.death_responses[0]
+        assert e.dist_to_victim == .Some(5.0) && e.dist_to_killer == .Some(5.0)
+        let src = sources[0]
+        assert src.death_kill_idx == e.death_kill_idx && src.teammate_steamid == 4
+        assert src.victim_position == .KillEvent && src.killer_position == .Snapshot(92)
+        let .Some(t) = src.teammate_sample_tick else { assert false; return }
+        assert t == tick && (e.death_tick - t <= 4) == (tick != 95)
+    }
+}
+
+test "death positions require a complete observation in the current round" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400))
+    m.rounds.push(make_round(2, 450, 470, 800))
+    m.kills.push(make_kill(100, 2, CT, 3, T, .Some(0.0), .Some(0.0), .Some(0.0), .Some(50.0), .None, .Some(0.0)))
+    m.kills.push(make_kill(500, 2, CT, 3, T, .None, .None, .None, .None, .None, .None))
+    push_snap_pos(mut m.snapshots, 80, 2, 3, 9.0, 9.0, 9.0, 100, 0, 0.0)
+    push_snap_pos(mut m.snapshots, 85, 3, 2, 3.0, 4.0, 0.0, 100, 0, 0.0)
+    push_snap_pos(mut m.snapshots, 90, 4, 2, 6.0, 8.0, 0.0, 100, 0, 0.0)
+    push_snap_pos(mut m.snapshots, 490, 4, 2, 3.0, 4.0, 0.0, 100, 0, 0.0)
+    m.snapshots.has_pos[3] = false
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let (g, src) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+    assert g.death_responses.len() == 2 && src.len() == 2
+    assert src[0].victim_position == .Snapshot(85) && src[0].killer_position == .KillEvent
+    assert g.death_responses[0].dist_to_victim == .Some(5.0) && g.death_responses[0].dist_to_killer == .Some(10.0)
+    assert src[1].victim_position == .Missing && src[1].killer_position == .Missing
+    assert src[1].teammate_sample_tick.is_none()
+    assert g.death_responses[1].dist_to_victim.is_none() && g.death_responses[1].dist_to_killer.is_none()
+    let empty = bloodhound.datasets.MatchData.empty()
+    let (_, rows) = bloodhound.credit_graph.build_credit_graph_with_evidence(empty, tl, opts)
+    assert rows.is_empty()
+}
+
+test "death response evidence shares one output allocation across a full team" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400))
+    let k = make_kill(100, 1, CT, 1, CT, .Some(4.0), .Some(5.0), .Some(6.0), .None, .None, .None)
+    m.kills.push(move k)
+    for id in 1..6 {
+        push_snap_pos(mut m.snapshots, 98, id, 3, 1.0, 2.0, 3.0, 100, 0, 0.0)
+    }
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let a = std.perf.heap_allocs()
+    let plain = bloodhound.credit_graph.build_credit_graph(m, tl, opts)
+    let b = std.perf.heap_allocs()
+    let (g, src) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+    let c = std.perf.heap_allocs()
+    assert c - b <= b - a + 1
+    assert src.len() == 4 && g.death_responses.len() == 4
+    for i in 0..src.len() {
+        assert src[i].teammate_steamid == plain.death_responses[i].teammate_steamid
+        assert src[i].victim_position == .Snapshot(98) && src[i].killer_position == .Missing
+        assert g.death_responses[i].dist_to_killer.is_none()
+    }
+}
+
+test "death response samples preserve duplicate order and damage across sparse frames" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 1, 20, 400))
+    for (tick, vic) in [(100i32, 1u64), (100, 2), (120, 3), (140, 4)] {
+        m.kills.push(make_kill(tick, 10, T, vic, CT, .None, .None, .None, .Some(0.0), .Some(0.0), .Some(0.0)))
+    }
+    push_snap_pos(mut m.snapshots, 97, 7, 3, 1.0, 0.0, 0.0, 100, 0, 0.0)
+    push_snap_pos(mut m.snapshots, 97, 7, 3, 3.0, 4.0, 0.0, 100, 0, 0.0)
+    m.damages.push(make_dmg(99, 10, T, 7, CT, 30, 100, 70))
+    // Cross a long gap in the teammate's samples. Neither the second
+    // death at 100 nor the gap should undo the damage at 99.
+    for tick in 101..120 {
+        for sid in [10u64, 11, 12] {
+            push_snap_pos(mut m.snapshots, tick.to_i32(), sid, 2, 0.0, 0.0, 0.0, 100, 0, 0.0)
+        }
+    }
+    let i = m.snapshots.tick.len()
+    push_snap_pos(mut m.snapshots, 130, 7, 3, 1.0, 0.0, 0.0, 90, 0, 0.0)
+    m.snapshots.has_pos[i] = false
+    push_snap_pos(mut m.snapshots, 141, 7, 3, 1.0, 0.0, 0.0, 80, 0, 0.0)
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    let (g, src) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+    let count: u64 = 0
+    for j in 0..g.death_responses.len() {
+        let e = g.death_responses[j]
+        if e.teammate_steamid != 7 { continue }
+        count += 1
+        if e.death_tick == 140 {
+            assert e.teammate_hp == 90 && e.dist_to_victim.is_none()
+            assert src[j].teammate_sample_tick.is_none()
+        } else {
+            assert e.teammate_hp == 70 && e.dist_to_victim == .Some(5.0)
+            assert src[j].teammate_sample_tick == .Some(97)
+        }
+    }
+    assert count == 4
 }

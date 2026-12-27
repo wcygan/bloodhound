@@ -95,6 +95,30 @@ pub struct DeathResponseEdge {
     pub revenge_delay_ticks: Option<i32>
 }
 
+/// Source of a complete position used for a death response distance.
+@derive(Copy, Eq, Show)
+pub enum PositionSource {
+    Missing
+    KillEvent
+    Snapshot(i32)
+}
+
+/// One row per death response in the same order. A missing teammate
+/// position has no sample tick. The consumer chooses its own age limit.
+@derive(Copy, Eq)
+pub struct DeathResponseEvidence {
+    pub death_kill_idx: u64
+    pub teammate_steamid: u64
+    pub teammate_sample_tick: Option<i32>
+    pub victim_position: PositionSource
+    pub killer_position: PositionSource
+}
+
+priv struct PositionEvidence {
+    enabled: bool
+    rows: Vec<DeathResponseEvidence>
+}
+
 /// Complete causal kill credit graph and death response edges for a match.
 pub struct CreditGraph {
     pub kills: Vec<KillCreditNode>
@@ -203,6 +227,7 @@ priv fn insert_sorted_unique_u64(mut xs: Vec<u64>, v: u64) {
 
 @derive(Copy)
 priv struct SnapSample {
+    through: u64
     valid: bool
     has_pos: bool
     x: f32
@@ -215,8 +240,23 @@ priv struct SnapSample {
     tick: i32
 }
 
+@budget(max_heap_allocs: 0)
+@inline(always)
+priv fn death_position(
+    x: Option<f32>, y: Option<f32>, z: Option<f32>, snap: SnapSample,
+) -> (Option<[f32; 3]>, PositionSource) {
+    if x is .Some(px) && y is .Some(py) && z is .Some(pz) {
+        return (.Some([px, py, pz]), .KillEvent)
+    }
+    if snap.valid && snap.has_pos {
+        return (.Some([snap.x, snap.y, snap.z]), .Snapshot(snap.tick))
+    }
+    (.None, .Missing)
+}
+
 priv fn empty_snap_sample() -> SnapSample {
     SnapSample {
+        through: 0,
         valid: false,
         has_pos: false,
         x: 0.0, y: 0.0, z: 0.0,
@@ -226,6 +266,64 @@ priv fn empty_snap_sample() -> SnapSample {
         flash_duration: 0.0,
         tick: std.i32.MIN,
     }
+}
+
+priv fn read_sample(snaps: bloodhound.datasets.PlayerTickSoAView, i: u64, through: u64) -> SnapSample {
+    SnapSample {
+        through, valid: true, has_pos: snaps.has_pos[i],
+        x: snaps.x[i], y: snaps.y[i], z: snaps.z[i],
+        hp: if snaps.health[i] > 0 { snaps.health[i] } else { 0 },
+        weapon_id: snaps.active_weapon[i],
+        crouched: (snaps.status_bits[i] & (1 << 3)) != 0,
+        flash_duration: snaps.flash_duration[i], tick: snaps.tick[i],
+    }
+}
+
+// A missing player should not force a full scan for every teammate. Fill
+// the remaining window once, newest row first. An observation or damage
+// override already resolved through a row takes priority over that row.
+@inline(never)
+priv fn fill_sample_gap(
+    snaps: bloodhound.datasets.PlayerTickSoAView, lo: u64, hi: u64,
+    mut state: Map<u64, SnapSample>,
+) {
+    let i = hi
+    while i > lo {
+        i -= 1
+        if !snaps.has_steamid[i] { continue }
+        let sid = snaps.steamid[i]
+        if state.lookup(sid) is .Some(prev) && prev.through > i { continue }
+        state.insert(sid, read_sample(snaps, i, hi))
+    }
+}
+
+// Most players are in the latest frame. Search a bounded suffix first,
+// falling back to the same last observation for older or absent players.
+priv fn latest_sample(
+    snaps: bloodhound.datasets.PlayerTickSoAView, mut lo: u64, hi: u64, sid: u64,
+    mut state: Map<u64, SnapSample>,
+) -> SnapSample {
+    let sample = state.lookup(sid) ?? empty_snap_sample()
+    let seen = if sample.through > lo { sample.through } else { lo }
+    if seen >= hi { return sample }
+    let stop = if hi - seen > 32 { hi - 32 } else { seen }
+    let i = hi
+    while i > stop {
+        i -= 1
+        if snaps.has_steamid[i] && snaps.steamid[i] == sid {
+            let found = read_sample(snaps, i, hi)
+            state.insert(sid, found)
+            return found
+        }
+    }
+    if stop > seen {
+        fill_sample_gap(snaps, lo, hi, mut state)
+        lo = hi
+        return state.lookup(sid) ?? empty_snap_sample()
+    }
+    sample.through = hi
+    state.insert(sid, sample)
+    sample
 }
 
 @derive(Copy)
@@ -395,6 +493,7 @@ priv fn build_credit_graph_impl(
     nav_opt: Option<view bloodhound.nav.Nav>,
     mesh_opt: Option<view bloodhound.geometry.VisibilityMesh>,
     opts: KillCreditOptions,
+    mut evidence: PositionEvidence,
 ) -> CreditGraph {
     let nr = m.rounds.len()
     if nr == 0 || m.kills.is_empty() {
@@ -503,6 +602,11 @@ priv fn build_credit_graph_impl(
 
     let out_kills: Vec<KillCreditNode> = Vec.with_capacity(m.kills.len())
     let out_edges: Vec<DeathResponseEdge> = []
+    if evidence.enabled {
+        // Four possible teammates per victim in a five-player side.
+        // Larger rosters can still grow the buffer.
+        evidence.rows = Vec.with_capacity(m.kills.len() * 4)
+    }
 
     // Reusable per-round maps
     let killer_round_kills: Map<u64, i32> = Map.new()
@@ -563,6 +667,7 @@ priv fn build_credit_graph_impl(
         let snap_lo = lower_bound_i32(snap_v.tick, r_start)
         let snap_hi = bloodhound.datasets.partition_point_i32(snap_v.tick, r_off_end)
         let snap_cursor = snap_lo
+        let has_samples = snap_lo < snap_hi
         let dmg_cursor: u64 = 0
         let has_opening = false
 
@@ -571,25 +676,11 @@ priv fn build_credit_graph_impl(
             let k = m.kills[ki]
             let ktick = k.tick
 
-            // Advance snapshots up to ktick
-            while snap_cursor < snap_hi && snap_v.tick[snap_cursor] <= ktick {
-                if snap_v.has_steamid[snap_cursor] {
-                    let sid = snap_v.steamid[snap_cursor]
-                    let sb = snap_v.status_bits[snap_cursor]
-                    snap_state.insert(sid, SnapSample {
-                        valid: true,
-                        has_pos: snap_v.has_pos[snap_cursor],
-                        x: snap_v.x[snap_cursor],
-                        y: snap_v.y[snap_cursor],
-                        z: snap_v.z[snap_cursor],
-                        hp: if snap_v.health[snap_cursor] > 0 { snap_v.health[snap_cursor] } else { 0 },
-                        weapon_id: snap_v.active_weapon[snap_cursor],
-                        crouched: (sb & (1 << 3)) != 0,
-                        flash_duration: snap_v.flash_duration[snap_cursor],
-                        tick: snap_v.tick[snap_cursor],
-                    })
-                }
-                snap_cursor += 1
+            // Advance the inclusive sample window once. Rows on a tied
+            // tick keep input order, and a prior HP override survives until
+            // the player has another observation.
+            if snap_cursor < snap_hi && snap_v.tick[snap_cursor] <= ktick {
+                snap_cursor += bloodhound.datasets.partition_point_i32(snap_v.tick[snap_cursor..snap_hi], ktick)
             }
 
             // Advance damages up to ktick
@@ -599,15 +690,11 @@ priv fn build_credit_graph_impl(
                 if de.has_victim {
                     let prev_tot = dmg_totals_by_victim.lookup(de.victim) ?? 0
                     dmg_totals_by_victim.insert(de.victim, prev_tot + de.hp_capped)
-                    if snap_state.lookup(de.victim) is .Some(st) {
-                        let upd = st
-                        upd.hp = de.health_post
-                        snap_state.insert(de.victim, upd)
-                    } else {
-                        let st = empty_snap_sample()
-                        st.hp = de.health_post
-                        snap_state.insert(de.victim, st)
-                    }
+                    let st = if has_samples {
+                        latest_sample(snap_v, mut snap_lo, snap_cursor, de.victim, mut snap_state)
+                    } else { empty_snap_sample() }
+                    st.hp = de.health_post
+                    snap_state.insert(de.victim, st)
                     if de.is_enemy && de.has_attacker {
                         let pair = (de.victim, de.attacker)
                         let prev = dmg_by_pair.lookup(pair) ?? (0i32, 0i32)
@@ -750,11 +837,10 @@ priv fn build_credit_graph_impl(
             if after_id >= timeline.intervals.len() { continue }
 
             // Resolve victim & killer 3D positions at death_tick
-            let vic_snap = snap_state.lookup(vic_sid) ?? empty_snap_sample()
-            let vic_pos_opt: Option<[f32; 3]> = match (k.victim_x, k.victim_y, k.victim_z) {
-                (.Some(vx), .Some(vy), .Some(vz)) => .Some([vx, vy, vz])
-                _ => if vic_snap.valid && vic_snap.has_pos { .Some([vic_snap.x, vic_snap.y, vic_snap.z]) } else { .None }
-            }
+            let vic_snap = if has_samples {
+                latest_sample(snap_v, mut snap_lo, snap_cursor, vic_sid, mut snap_state)
+            } else { empty_snap_sample() }
+            let (vic_pos_opt, vic_source) = death_position(k.victim_x, k.victim_y, k.victim_z, vic_snap)
 
             let killer_is_enemy = match k.attacker_steamid {
                 .Some(ka) => ka != vic_sid && is_enemy_sides(k.attacker_side, k.victim_side)
@@ -762,15 +848,12 @@ priv fn build_credit_graph_impl(
             }
             let killer_sid_opt: Option<u64> = if killer_is_enemy { k.attacker_steamid } else { .None }
             let killer_snap = match killer_sid_opt {
-                .Some(ks) => snap_state.lookup(ks) ?? empty_snap_sample()
-                .None => empty_snap_sample()
+                .Some(ks) if has_samples => latest_sample(snap_v, mut snap_lo, snap_cursor, ks, mut snap_state)
+                _ => empty_snap_sample()
             }
-            let killer_pos_opt: Option<[f32; 3]> = if killer_is_enemy {
-                match (k.attacker_x, k.attacker_y, k.attacker_z) {
-                    (.Some(ax), .Some(ay), .Some(az)) => .Some([ax, ay, az])
-                    _ => if killer_snap.valid && killer_snap.has_pos { .Some([killer_snap.x, killer_snap.y, killer_snap.z]) } else { .None }
-                }
-            } else { .None }
+            let (killer_pos_opt, killer_source): (Option<[f32; 3]>, PositionSource) = if killer_is_enemy {
+                death_position(k.attacker_x, k.attacker_y, k.attacker_z, killer_snap)
+            } else { (.None, .Missing) }
 
             let resp_end_64 = ktick.to_i64() + opts.response_window_ticks.to_i64()
             let resp_end: i32 = if resp_end_64 > r_end.to_i64() { r_end } else { resp_end_64.to_i32() }
@@ -795,7 +878,7 @@ priv fn build_credit_graph_impl(
                 let tm_sid = teammates[ti]
                 if tm_sid == vic_sid { continue }
 
-                let tm_snap = snap_state.lookup(tm_sid) ?? empty_snap_sample()
+                let tm_snap = latest_sample(snap_v, mut snap_lo, snap_cursor, tm_sid, mut snap_state)
                 let tm_pos_opt: Option<[f32; 3]> = if tm_snap.valid && tm_snap.has_pos {
                     .Some([tm_snap.x, tm_snap.y, tm_snap.z])
                 } else { .None }
@@ -913,6 +996,15 @@ priv fn build_credit_graph_impl(
                     bloodhound.tables.weapon_name_by_id(tm_snap.weapon_id)
                 } else { "" }
 
+                if evidence.enabled {
+                    evidence.rows.push(DeathResponseEvidence {
+                        death_kill_idx: ki,
+                        teammate_steamid: tm_sid,
+                        teammate_sample_tick: if tm_pos_opt.is_some() { .Some(tm_snap.tick) } else { .None },
+                        victim_position: vic_source,
+                        killer_position: killer_source,
+                    })
+                }
                 out_edges.push(DeathResponseEdge {
                     death_kill_idx: ki,
                     round_num: round.round_num,
@@ -950,7 +1042,8 @@ pub fn build_credit_graph(
     timeline: bloodhound.round_state.RoundStateTimeline,
     opts: KillCreditOptions,
 ) -> CreditGraph {
-    build_credit_graph_impl(m, timeline, .None, .None, opts)
+    let evidence = PositionEvidence { enabled: false, rows: [] }
+    build_credit_graph_impl(m, timeline, .None, .None, opts, mut evidence)
 }
 
 /// Build the full spatial kill credit graph and death response edges using `Nav` and `VisibilityMesh`.
@@ -961,5 +1054,32 @@ pub fn build_credit_graph_spatial(
     mesh: bloodhound.geometry.VisibilityMesh,
     opts: KillCreditOptions,
 ) -> CreditGraph {
-    build_credit_graph_impl(m, timeline, .Some(nav), .Some(mesh), opts)
+    let evidence = PositionEvidence { enabled: false, rows: [] }
+    build_credit_graph_impl(m, timeline, .Some(nav), .Some(mesh), opts, mut evidence)
+}
+
+/// Build the geometry-free graph with the position sources selected during
+/// the same round replay. Row i describes graph.death_responses[i].
+pub fn build_credit_graph_with_evidence(
+    m: bloodhound.datasets.MatchData,
+    timeline: bloodhound.round_state.RoundStateTimeline,
+    opts: KillCreditOptions,
+) -> (CreditGraph, Vec<DeathResponseEvidence>) {
+    let evidence = PositionEvidence { enabled: true, rows: [] }
+    let graph = build_credit_graph_impl(m, timeline, .None, .None, opts, mut evidence)
+    (move graph, move evidence.rows)
+}
+
+/// Build the spatial graph with the same position evidence and row ordering
+/// as build_credit_graph_with_evidence.
+pub fn build_credit_graph_spatial_with_evidence(
+    m: bloodhound.datasets.MatchData,
+    timeline: bloodhound.round_state.RoundStateTimeline,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: KillCreditOptions,
+) -> (CreditGraph, Vec<DeathResponseEvidence>) {
+    let evidence = PositionEvidence { enabled: true, rows: [] }
+    let graph = build_credit_graph_impl(m, timeline, .Some(nav), .Some(mesh), opts, mut evidence)
+    (move graph, move evidence.rows)
 }
