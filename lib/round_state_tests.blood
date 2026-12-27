@@ -583,3 +583,32 @@ test "the final freeze death needs a matching identity and side before live play
     let .Some(late) = tl.state_at(1, 22) else { assert false; return }
     assert late.t_alive == 0
 }
+
+test "post-result switches cannot change the live roster or discard exit events" {
+    for include_snapshots in [true, false] {
+        let m = bloodhound.datasets.MatchData.empty()
+        m.rounds.push(make_round(1, 1, 20, 400, 440, CT, ""))
+        // Player 2 is CT through the result, then changes sides and dies.
+        m.kills.push(make_kill(70, 2, CT, 5, T))
+        m.kills.push(make_kill(100, 4, T, 1, CT))
+        m.kills.push(make_kill(421, 2, T, 2, T))
+        m.damages.push(make_dmg(421, 2, T, 2, T, 100, 100, 0))
+        if include_snapshots {
+            push_snap(mut m.snapshots, 20, 2, 3, 100, 0, 0, 0)
+            push_snap(mut m.snapshots, 422, 2, 2, 0, 0, 0, 0)
+        }
+        let tl = bloodhound.round_state.build_round_state_timeline(m)
+        let .Some(iv) = tl.state_at(1, 100) else { assert false; return }
+        assert iv.ct_alive == 1 && iv.ct_alive_ids[0] == 2 && iv.t_alive == 1
+        let g = bloodhound.credit_graph.build_credit_graph(m, tl, bloodhound.credit_graph.KillCreditOptions.default())
+        let responses: i32 = 0
+        for e in g.death_responses.view_of() {
+            if e.death_kill_idx == 1 {
+                assert e.teammate_steamid == 2
+                responses += 1
+            }
+        }
+        assert responses == 1 && tl.kill_state_ids(2).is_some()
+        assert m.kills[2].victim_side == .Some(T) && m.damages[0].victim_side == .Some(T)
+    }
+}
