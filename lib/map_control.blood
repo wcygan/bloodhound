@@ -90,6 +90,56 @@ pub struct MapControl {
     pub net_control: f32
 }
 
+/// Create an empty reusable `MapControl` output buffer.
+pub fn MapControl.empty() -> MapControl {
+    MapControl {
+        areas: [],
+        ct_fraction: 0.0,
+        t_fraction: 0.0,
+        contested_fraction: 0.0,
+        neutral_fraction: 0.0,
+        net_control: 0.0,
+    }
+}
+
+/// Create a reusable `MapControl` output buffer sized for `n_areas` navigation areas.
+pub fn MapControl.with_capacity(n_areas: u64) -> MapControl {
+    MapControl {
+        areas: Vec.with_capacity(n_areas),
+        ct_fraction: 0.0,
+        t_fraction: 0.0,
+        contested_fraction: 0.0,
+        neutral_fraction: 0.0,
+        net_control: 0.0,
+    }
+}
+
+/// Reusable working storage for single-tick `vision_control_into` and
+/// `reachability_control_into` queries. Reserve once per map; buffers grow on
+/// demand for larger inputs and retain capacity across smaller ones.
+pub struct MapControlScratch {
+    targets: Vec<Target>
+    flags: Vec<u8>
+    blocked: Vec<u32>
+    ct_src: Vec<u32>
+    t_src: Vec<u32>
+    sc_ct: bloodhound.nav.DijkstraScratch
+    sc_t: bloodhound.nav.DijkstraScratch
+}
+
+/// Allocate reusable scratch storage sized for a map with `n_areas` navigation areas.
+pub fn MapControlScratch.new(n_areas: u64) -> MapControlScratch {
+    MapControlScratch {
+        targets: Vec.with_capacity(n_areas),
+        flags: Vec.with_capacity_u8(n_areas),
+        blocked: Vec.with_capacity(n_areas),
+        ct_src: Vec.with_capacity(8),
+        t_src: Vec.with_capacity(8),
+        sc_ct: bloodhound.nav.DijkstraScratch.new(n_areas),
+        sc_t: bloodhound.nav.DijkstraScratch.new(n_areas),
+    }
+}
+
 @derive(Copy)
 priv struct ControlTally {
     ct: f32
@@ -117,16 +167,26 @@ priv fn ControlTally.add(mut tally: ControlTally, area: bloodhound.nav.NavArea, 
     AreaControl { area_id: area.area_id, control, ct, t }
 }
 
-priv fn ControlTally.finish(tally: ControlTally, move areas: Vec<AreaControl>) -> MapControl {
+priv fn ControlTally.finish_into(tally: ControlTally, mut out: MapControl) {
     let denom = if tally.total > 0.0 { tally.total } else { 1.0 }
-    MapControl {
+    out.ct_fraction = tally.ct / denom
+    out.t_fraction = tally.t / denom
+    out.contested_fraction = tally.contested / denom
+    out.neutral_fraction = tally.neutral / denom
+    out.net_control = (tally.ct - tally.t) / denom
+}
+
+priv fn ControlTally.finish(tally: ControlTally, move areas: Vec<AreaControl>) -> MapControl {
+    let out = MapControl {
         areas: move areas,
-        ct_fraction: tally.ct / denom,
-        t_fraction: tally.t / denom,
-        contested_fraction: tally.contested / denom,
-        neutral_fraction: tally.neutral / denom,
-        net_control: (tally.ct - tally.t) / denom,
+        ct_fraction: 0.0,
+        t_fraction: 0.0,
+        contested_fraction: 0.0,
+        neutral_fraction: 0.0,
+        net_control: 0.0,
     }
+    tally.finish_into(mut out)
+    out
 }
 
 @derive(Copy)
@@ -208,20 +268,52 @@ priv struct SightLines {
     half_cos: Option<f32>
 }
 
-priv fn prepare_sight_lines(nav: bloodhound.nav.Nav, params: Params, vision: bool) -> SightLines {
+priv fn fill_sight_targets(nav: bloodhound.nav.Nav, params: Params, mut targets: Vec<Target>) {
+    let nav_areas = nav.areas.view_of()
     let order = nav.morton_order.view_of()
-    let targets: Vec<Target> = Vec.with_capacity(order.len())
+    targets.clear()
+    targets.reserve(order.len())
     for i in 0..order.len() {
         let area = order[i]
-        let c = nav.areas[area.to_u64()].centroid
+        let c = nav_areas[area.to_u64()].centroid
         targets.push(Target { area, pos: [c[0], c[1], c[2] + params.target_height] })
     }
+}
+
+@inline(always)
+priv fn sight_filter(params: Params, vision: bool) -> (Option<f32>, Option<f32>) {
     let half_cos: Option<f32> = if vision && params.fov < 360.0 {
         let c = std.f64.cos((params.fov * DEG_TO_RAD * 0.5).to_f64())
         .Some(c.to_f32())
     } else { .None }
     let max_dist2: Option<f32> = if params.max_distance is .Some(d) { .Some(d * d) } else { .None }
+    (max_dist2, half_cos)
+}
+
+priv fn prepare_sight_lines(nav: bloodhound.nav.Nav, params: Params, vision: bool) -> SightLines {
+    let targets: Vec<Target> = []
+    fill_sight_targets(nav, params, mut targets)
+    let (max_dist2, half_cos) = sight_filter(params, vision)
     SightLines { targets: move targets, max_dist2, half_cos }
+}
+
+priv fn trace_eye_targets(
+    targets: [Target],
+    max_dist2: Option<f32>,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    mut flags: [u8],
+) {
+    if targets.len() < 128 {
+        let cache: [bloodhound.geometry.ShadowCache; 1] = [bloodhound.geometry.ShadowCache.empty()]
+        trace_target_slice(targets, max_dist2, mesh, eye, half_cos, smokes, mask, mut flags, mut cache)
+    } else {
+        let cache: [bloodhound.geometry.ShadowCache; 64] = [bloodhound.geometry.ShadowCache.empty(); 64]
+        trace_target_slice(targets, max_dist2, mesh, eye, half_cos, smokes, mask, mut flags, mut cache)
+    }
 }
 
 priv fn trace_eye(
@@ -233,13 +325,7 @@ priv fn trace_eye(
     mask: u8,
     mut flags: [u8],
 ) {
-    if lines.targets.len() < 128 {
-        let cache: [bloodhound.geometry.ShadowCache; 1] = [bloodhound.geometry.ShadowCache.empty()]
-        trace_targets(lines, mesh, eye, half_cos, smokes, mask, mut flags, mut cache)
-    } else {
-        let cache: [bloodhound.geometry.ShadowCache; 64] = [bloodhound.geometry.ShadowCache.empty(); 64]
-        trace_targets(lines, mesh, eye, half_cos, smokes, mask, mut flags, mut cache)
-    }
+    trace_eye_targets(lines.targets.view_of(), lines.max_dist2, mesh, eye, half_cos, smokes, mask, mut flags)
 }
 
 priv fn trace_eye_profiled(
@@ -262,8 +348,9 @@ priv fn trace_eye_profiled(
 }
 
 @inline(always)
-priv fn trace_targets(
-    lines: SightLines,
+priv fn trace_target_slice(
+    targets: [Target],
+    max_dist2: Option<f32>,
     mesh: bloodhound.geometry.VisibilityMesh,
     eye: PreparedEye,
     half_cos: Option<f32>,
@@ -272,7 +359,6 @@ priv fn trace_targets(
     mut flags: [u8],
     mut cache: [bloodhound.geometry.ShadowCache],
 ) {
-    let targets = lines.targets.view_of()
     for i in 0..targets.len() {
         let idx = targets[i].area.to_u64()
         if (flags[idx] & mask) != 0 { continue }
@@ -280,7 +366,7 @@ priv fn trace_targets(
         if half_cos is .Some(c) && !within_fov(eye, target, c) { continue }
         let dx = target[0] - eye.pos[0]
         let dy = target[1] - eye.pos[1]
-        if lines.max_dist2 is .Some(d2) {
+        if max_dist2 is .Some(d2) {
             let dz = target[2] - eye.pos[2]
             if dx * dx + dy * dy + dz * dz > d2 { continue }
         }
@@ -405,6 +491,57 @@ pub fn raycast_control(
     los_control_impl(nav, mesh, observers, smokes, params, prepare_sight_lines(nav, params, false), [], [], [])
 }
 
+priv fn los_control_into(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+    vision: bool,
+    mut scratch: MapControlScratch,
+    mut out: MapControl,
+) {
+    let nav_areas = nav.areas.view_of()
+    let n = nav_areas.len()
+    // Rebuild targets in retained storage every call so map switches (including
+    // distinct maps with equal area counts) never observe stale data.
+    fill_sight_targets(nav, params, mut scratch.targets)
+    let (max_dist2, half_cos) = sight_filter(params, vision)
+    scratch.flags.clear()
+    scratch.flags.resize_u8(n, 0)
+    let targets = scratch.targets.view_of()
+    for i in 0..observers.len() {
+        let o = observers[i]
+        if o.blind { continue }
+        let mask: u8 = if o.team == Team.Ct { 1 } else { 2 }
+        trace_eye_targets(
+            targets, max_dist2, mesh, prepare_eye(o, params), half_cos, smokes, mask, mut scratch.flags.view_of_mut(),
+        )
+    }
+    out.areas.clear()
+    out.areas.reserve(n)
+    let tally = ControlTally.new()
+    for i in 0..n {
+        out.areas.push(tally.add(nav_areas[i], (scratch.flags[i] & 1) != 0, (scratch.flags[i] & 2) != 0))
+    }
+    tally.finish_into(mut out)
+}
+
+/// Compute single-tick vision map control into caller-owned storage.
+/// Rebuilds targets in retained storage every call so map switches (including
+/// distinct maps with equal area counts) never observe stale data.
+pub fn vision_control_into(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+    mut scratch: MapControlScratch,
+    mut out: MapControl,
+) {
+    los_control_into(nav, mesh, observers, smokes, params, true, mut scratch, mut out)
+}
+
 pub fn vision_control(
     nav: bloodhound.nav.Nav,
     mesh: bloodhound.geometry.VisibilityMesh,
@@ -482,6 +619,70 @@ priv fn holds_by_distance(has_c: bool, has_t: bool, dc: f64, dt: f64, margin: f6
     if !has_c || !has_t { return (has_c, has_t) }
     if std.f64.abs(dc - dt) <= margin { return (true, true) }
     (dc < dt, dt < dc)
+}
+
+/// Compute single-tick reachability map control into caller-owned storage.
+pub fn reachability_control_into(
+    nav: bloodhound.nav.Nav,
+    observers: [Observer],
+    fires: [Occluder],
+    params: Params,
+    mut scratch: MapControlScratch,
+    mut out: MapControl,
+) {
+    let nav_areas = nav.areas.view_of()
+    let n = nav_areas.len()
+    scratch.blocked.clear()
+    if !fires.is_empty() {
+        scratch.blocked.reserve(n)
+        for i in 0..n {
+            let c = nav_areas[i].centroid
+            for fi in 0..fires.len() {
+                let f = fires[fi]
+                let dx = c[0] - f.center[0]
+                let dy = c[1] - f.center[1]
+                let dz = c[2] - f.center[2]
+                if dx * dx + dy * dy + dz * dz <= f.radius * f.radius {
+                    scratch.blocked.push(i.to_u32())
+                    break
+                }
+            }
+        }
+    }
+
+    scratch.ct_src.clear()
+    scratch.t_src.clear()
+    for i in 0..observers.len() {
+        let o = observers[i]
+        if nav.find_area_idx(o.pos) is .Some(aidx) {
+            match o.team {
+                .Ct => scratch.ct_src.push(aidx)
+                .T => scratch.t_src.push(aidx)
+            }
+        }
+    }
+
+    let bview = scratch.blocked.view_of()
+    nav.multi_source_dense(scratch.ct_src.view_of(), bloodhound.nav.PathWeight.Distance, bview, mut scratch.sc_ct)
+    nav.multi_source_dense(scratch.t_src.view_of(), bloodhound.nav.PathWeight.Distance, bview, mut scratch.sc_t)
+
+    let g_ct = scratch.sc_ct.gen
+    let g_t = scratch.sc_t.gen
+    let has_blk = !scratch.blocked.is_empty()
+    let bg = scratch.sc_ct.blocked_gen
+    let margin = params.contest_margin
+
+    out.areas.clear()
+    out.areas.reserve(n)
+    let tally = ControlTally.new()
+    for i in 0..n {
+        let allowed = !has_blk || scratch.sc_ct.blocked[i] != bg
+        let has_c = allowed && scratch.sc_ct.seen[i] == g_ct
+        let has_t = allowed && scratch.sc_t.seen[i] == g_t
+        let (ct, t) = holds_by_distance(has_c, has_t, scratch.sc_ct.dist[i], scratch.sc_t.dist[i], margin)
+        out.areas.push(tally.add(nav_areas[i], ct, t))
+    }
+    tally.finish_into(mut out)
 }
 
 pub fn reachability_control(

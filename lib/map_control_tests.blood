@@ -321,3 +321,299 @@ test "volumetric PVS matches brute-force control, handles fallbacks, and caches 
         )
     }
 }
+
+priv fn same_control_bits(a: MapControl, b: MapControl) -> bool {
+    if a.areas.len() != b.areas.len()
+        || std.f32.to_bits(a.ct_fraction) != std.f32.to_bits(b.ct_fraction)
+        || std.f32.to_bits(a.t_fraction) != std.f32.to_bits(b.t_fraction)
+        || std.f32.to_bits(a.contested_fraction) != std.f32.to_bits(b.contested_fraction)
+        || std.f32.to_bits(a.neutral_fraction) != std.f32.to_bits(b.neutral_fraction)
+        || std.f32.to_bits(a.net_control) != std.f32.to_bits(b.net_control) {
+        return false
+    }
+    for i in 0..a.areas.len() {
+        let x = a.areas[i]
+        let y = b.areas[i]
+        if x.area_id != y.area_id || x.control != y.control || x.ct != y.ct || x.t != y.t { return false }
+    }
+    true
+}
+
+// Distinct topology, area IDs, sizes, centroids, and Morton order for any `n`.
+priv fn alt_control_nav(n: u64, offset_x: f32, offset_y: f32, id_base: u32) -> bloodhound.nav.Nav {
+    let areas: Vec<bloodhound.nav.NavArea> = []
+    for i in 0..n {
+        // Reverse grid ordering so Morton order and centroid positions differ from control_nav.
+        let r = if n > 0 { (n - 1) - i } else { 0 }
+        let x = offset_x + (r % 11).to_f32() * 64.0
+        let y = offset_y + (r / 11).to_f32() * 64.0
+        let w = 10.0 + (i % 5).to_f32()
+        let corners: Vec<[f32; 3]> = [
+            [x - w, y - w, 0.0], [x + w, y - w, 0.0],
+            [x + w, y + w, 0.0], [x - w, y + w, 0.0],
+        ]
+        let id = id_base + i.to_u32()
+        let edges: Vec<u32> = []
+        if i >= 2 && i < n { edges.push(id - 2) }
+        if i + 2 < n { edges.push(id + 2) }
+        if i == 0 && n > 1 { edges.push(id + 1) }
+        if i == 1 && n > 1 { edges.push(id - 1) }
+        areas.push(bloodhound.nav.NavArea.new(id, 0, 0, move corners, move edges, [], []))
+    }
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vision_into_without_allocations(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+    mut scratch: MapControlScratch,
+    mut out: MapControl,
+) {
+    vision_control_into(nav, mesh, observers, smokes, params, mut scratch, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reachability_into_without_allocations(
+    nav: bloodhound.nav.Nav,
+    observers: [Observer],
+    fires: [Occluder],
+    params: Params,
+    mut scratch: MapControlScratch,
+    mut out: MapControl,
+) {
+    reachability_control_into(nav, observers, fires, params, mut scratch, mut out)
+}
+
+test "vision_control_into matches vision_control across transitions, growth, and equal-sized maps" {
+    let nav_a = control_nav()
+    let nav_b = alt_control_nav(nav_a.areas.len(), 500.0, 200.0, 1000)
+    let nav_small = alt_control_nav(5, 0.0, 0.0, 5000)
+    let nav_empty = bloodhound.nav.Nav.from_areas([])
+    assert nav_a.areas.len() == nav_b.areas.len()
+
+    let mesh_a = control_wall()
+    let mesh_b = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+
+    let p_fov = Params.default()
+    p_fov.max_distance = .Some(200.0)
+    let p_tall = p_fov
+    p_tall.target_height = 68.0
+    let p_wide = Params.default()
+    p_wide.fov = 360.0
+
+    let ct0 = control_observer(64.0, 0.0, Team.Ct, .Some(0.0))
+    let t0 = control_observer(192.0, 64.0, Team.T, .Some(180.0))
+    t0.crouched = true
+    let blind = control_observer(0.0, 0.0, Team.Ct, .None)
+    blind.blind = true
+    let obs_b_ct = control_observer(564.0, 200.0, Team.Ct, .Some(45.0))
+    let obs_b_t = control_observer(756.0, 264.0, Team.T, .Some(225.0))
+
+    let smoke0: [Occluder; 1] = [Occluder { center: [128.0, 0.0, 48.0], radius: 32.0 }]
+    let both: [Observer; 3] = [ct0, t0, blind]
+    let ct_only: [Observer; 1] = [ct0]
+    let t_only: [Observer; 1] = [t0]
+    let obs_b: [Observer; 2] = [obs_b_ct, obs_b_t]
+
+    // Start from zero capacity to verify safe dynamic growth.
+    let scratch = MapControlScratch.new(0)
+    let out = MapControl.empty()
+
+    vision_control_into(nav_a, mesh_a, both, smoke0, p_fov, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, both, smoke0, p_fov))
+
+    // Empty observers with smoke, then completely empty.
+    vision_control_into(nav_a, mesh_a, [], smoke0, p_fov, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, [], smoke0, p_fov))
+    vision_control_into(nav_a, mesh_a, [], [], p_fov, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, [], [], p_fov))
+
+    // Single-team alternations and target_height change on the same nav.
+    vision_control_into(nav_a, mesh_a, ct_only, [], p_fov, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, ct_only, [], p_fov))
+    vision_control_into(nav_a, mesh_a, t_only, smoke0, p_tall, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, t_only, smoke0, p_tall))
+    vision_control_into(nav_a, mesh_a, both, [], p_wide, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, both, [], p_wide))
+
+    // Switch to a distinct nav with the exact same area count.
+    vision_control_into(nav_b, mesh_b, obs_b, [], p_fov, mut scratch, mut out)
+    let ref_b = vision_control(nav_b, mesh_b, obs_b, [], p_fov)
+    assert same_control_bits(out, ref_b)
+    assert out.areas[0].area_id == 1000
+
+    // Switch to smaller and empty navs (no leftover rows or stale aggregates).
+    let obs_small: [Observer; 1] = [control_observer(0.0, 0.0, Team.Ct, .None)]
+    vision_control_into(nav_small, mesh_b, obs_small, [], p_wide, mut scratch, mut out)
+    assert out.areas.len() == 5
+    assert same_control_bits(out, vision_control(nav_small, mesh_b, obs_small, [], p_wide))
+
+    vision_control_into(nav_empty, mesh_b, obs_small, [], p_fov, mut scratch, mut out)
+    assert out.areas.len() == 0
+    assert same_control_bits(out, vision_control(nav_empty, mesh_b, obs_small, [], p_fov))
+
+    // Switch back to nav_a and verify no stale targets remain.
+    vision_control_into(nav_a, mesh_a, both, smoke0, p_fov, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, both, smoke0, p_fov))
+}
+
+test "reachability_control_into matches reachability_control across transitions, growth, and equal-sized maps" {
+    let nav_a = control_nav()
+    let nav_b = alt_control_nav(nav_a.areas.len(), 500.0, 200.0, 2000)
+    let nav_small = alt_control_nav(5, 0.0, 0.0, 6000)
+    let nav_empty = bloodhound.nav.Nav.from_areas([])
+    assert nav_a.areas.len() == nav_b.areas.len()
+
+    let params = Params.default()
+    params.contest_margin = 64.0
+    let p_tight = params
+    p_tight.contest_margin = 8.0
+
+    let ct0 = control_observer(0.0, 0.0, Team.Ct, .None)
+    let ct1 = control_observer(128.0, 0.0, Team.Ct, .None)
+    let t0 = control_observer(320.0, 64.0, Team.T, .None)
+    let off = control_observer(-999.0, -999.0, Team.T, .None)
+    let both: [Observer; 4] = [ct0, ct1, t0, off]
+    let ct_only: [Observer; 1] = [ct0]
+    let t_only: [Observer; 1] = [t0]
+    let obs_b: [Observer; 2] = [
+        control_observer(500.0, 200.0, Team.Ct, .None),
+        control_observer(1140.0, 904.0, Team.T, .None),
+    ]
+
+    let fire_a: [Occluder; 1] = [Occluder { center: [256.0, 0.0, 0.0], radius: 32.0 }]
+    let fire_b: [Occluder; 1] = [Occluder { center: [64.0, 0.0, 0.0], radius: 48.0 }]
+    let fire_nav_b: [Occluder; 1] = [Occluder { center: [628.0, 200.0, 0.0], radius: 40.0 }]
+
+    // Start from zero capacity to verify safe dynamic growth.
+    let scratch = MapControlScratch.new(0)
+    let out = MapControl.empty()
+
+    reachability_control_into(nav_a, both, fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, both, fire_a, params))
+
+    // Remove fire and verify previously blocked areas become reachable again.
+    reachability_control_into(nav_a, both, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, both, [], params))
+
+    // Move fire to a different area.
+    reachability_control_into(nav_a, both, fire_b, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, both, fire_b, params))
+
+    // Alternate single-team and empty observer/fire combinations.
+    reachability_control_into(nav_a, ct_only, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, ct_only, [], params))
+    reachability_control_into(nav_a, t_only, fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, t_only, fire_a, params))
+    reachability_control_into(nav_a, [], fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, [], fire_a, params))
+    reachability_control_into(nav_a, [], [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, [], [], params))
+
+    // More than 8 observers per team forces ct_src / t_src growth past initial capacity.
+    let crowd: Vec<Observer> = []
+    for i in 0..12 {
+        crowd.push(control_observer((i % 7).to_f32() * 64.0, 0.0, Team.Ct, .None))
+        crowd.push(control_observer((i % 7).to_f32() * 64.0, 64.0, Team.T, .None))
+    }
+    reachability_control_into(nav_a, crowd.view_of(), fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, crowd.view_of(), fire_a, params))
+
+    // Switch to a distinct nav with the exact same area count.
+    reachability_control_into(nav_b, obs_b, fire_nav_b, params, mut scratch, mut out)
+    assert out.areas[0].area_id == 2000
+    assert same_control_bits(out, reachability_control(nav_b, obs_b, fire_nav_b, params))
+    reachability_control_into(nav_b, obs_b, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_b, obs_b, [], params))
+
+    // Switch to smaller and empty navs (no leftover rows or stale aggregates).
+    let obs_small: [Observer; 1] = [control_observer(0.0, 0.0, Team.Ct, .None)]
+    reachability_control_into(nav_small, obs_small, [], params, mut scratch, mut out)
+    assert out.areas.len() == 5
+    assert same_control_bits(out, reachability_control(nav_small, obs_small, [], params))
+    reachability_control_into(nav_empty, obs_small, fire_a, params, mut scratch, mut out)
+    assert out.areas.len() == 0
+    assert same_control_bits(out, reachability_control(nav_empty, obs_small, fire_a, params))
+
+    // Back to nav_a with tighter contest margin matches both existing entry points.
+    reachability_control_into(nav_a, both, fire_a, p_tight, mut scratch, mut out)
+    let ref_a = reachability_control(nav_a, both, fire_a, p_tight)
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(nav_a.areas.len())
+    let sc_t = bloodhound.nav.DijkstraScratch.new(nav_a.areas.len())
+    let ref_with = reachability_control_with(nav_a, both, fire_a, p_tight, mut sc_ct, mut sc_t)
+    assert same_control_bits(out, ref_a)
+    assert same_control_bits(out, ref_with)
+}
+
+test "single-tick vision_control_into and reachability_control_into allocate nothing after warmup" {
+    let nav_a = control_nav()
+    let nav_b = alt_control_nav(nav_a.areas.len(), 500.0, 200.0, 3000)
+    let nav_small = alt_control_nav(5, 0.0, 0.0, 7000)
+    let nav_empty = bloodhound.nav.Nav.from_areas([])
+    let mesh_a = control_wall()
+    let mesh_b = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+
+    let params = Params.default()
+    params.contest_margin = 64.0
+    params.max_distance = .Some(200.0)
+
+    let both_a: [Observer; 2] = [
+        control_observer(64.0, 0.0, Team.Ct, .Some(0.0)),
+        control_observer(192.0, 64.0, Team.T, .Some(180.0)),
+    ]
+    let ct_only_a: [Observer; 1] = [control_observer(0.0, 0.0, Team.Ct, .None)]
+    let t_only_a: [Observer; 1] = [control_observer(320.0, 64.0, Team.T, .None)]
+    let both_b: [Observer; 2] = [
+        control_observer(500.0, 200.0, Team.Ct, .Some(0.0)),
+        control_observer(1140.0, 904.0, Team.T, .Some(180.0)),
+    ]
+    let obs_small: [Observer; 1] = [control_observer(0.0, 0.0, Team.Ct, .None)]
+    let smoke_a: [Occluder; 1] = [Occluder { center: [128.0, 0.0, 48.0], radius: 32.0 }]
+    let fire_a: [Occluder; 1] = [Occluder { center: [256.0, 0.0, 0.0], radius: 32.0 }]
+    let fire_b: [Occluder; 1] = [Occluder { center: [628.0, 200.0, 0.0], radius: 40.0 }]
+
+    let scratch = MapControlScratch.new(nav_a.areas.len())
+    let out = MapControl.with_capacity(nav_a.areas.len())
+
+    // Warm both paths once (including fires so blocked/Dijkstra buffers are sized).
+    vision_control_into(nav_a, mesh_a, both_a, smoke_a, params, mut scratch, mut out)
+    reachability_control_into(nav_a, both_a, fire_a, params, mut scratch, mut out)
+
+    // Zero-allocation vision sequence across empty/populated/team/map switches.
+    vision_into_without_allocations(nav_a, mesh_a, both_a, smoke_a, params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, both_a, smoke_a, params))
+    vision_into_without_allocations(nav_a, mesh_a, [], [], params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, [], [], params))
+    vision_into_without_allocations(nav_a, mesh_a, ct_only_a, [], params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, ct_only_a, [], params))
+    vision_into_without_allocations(nav_a, mesh_a, t_only_a, smoke_a, params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_a, mesh_a, t_only_a, smoke_a, params))
+    vision_into_without_allocations(nav_b, mesh_b, both_b, [], params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_b, mesh_b, both_b, [], params))
+    vision_into_without_allocations(nav_small, mesh_b, obs_small, [], params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_small, mesh_b, obs_small, [], params))
+    vision_into_without_allocations(nav_empty, mesh_b, obs_small, [], params, mut scratch, mut out)
+    assert same_control_bits(out, vision_control(nav_empty, mesh_b, obs_small, [], params))
+
+    // Zero-allocation reachability sequence across empty/populated/team/fire/map switches.
+    reachability_into_without_allocations(nav_a, both_a, fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, both_a, fire_a, params))
+    reachability_into_without_allocations(nav_a, both_a, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, both_a, [], params))
+    reachability_into_without_allocations(nav_a, [], fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, [], fire_a, params))
+    reachability_into_without_allocations(nav_a, ct_only_a, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, ct_only_a, [], params))
+    reachability_into_without_allocations(nav_a, t_only_a, fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_a, t_only_a, fire_a, params))
+    reachability_into_without_allocations(nav_b, both_b, fire_b, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_b, both_b, fire_b, params))
+    reachability_into_without_allocations(nav_small, obs_small, [], params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_small, obs_small, [], params))
+    reachability_into_without_allocations(nav_empty, obs_small, fire_a, params, mut scratch, mut out)
+    assert same_control_bits(out, reachability_control(nav_empty, obs_small, fire_a, params))
+}

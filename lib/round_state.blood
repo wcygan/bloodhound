@@ -976,9 +976,10 @@ pub fn build_round_state_timeline_with(
             mut states, mut ct_clutch, mut t_clutch, r_end,
         )
 
+        let terminal_freeze_surrender = bloodhound.datasets.is_terminal_freeze_surrender(m.rounds.view_of(), r)
         let init_phase: RoundPhase = if round.is_knife_round {
             RoundPhase.Knife
-        } else if has_freeze {
+        } else if has_freeze || terminal_freeze_surrender {
             RoundPhase.Freeze
         } else {
             RoundPhase.Live

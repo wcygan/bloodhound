@@ -220,7 +220,29 @@ test "normalize_worker_lanes and chrome trace produce valid Perfetto JSON" {
 
 @budget(max_heap_allocs: 0)
 priv fn write_trace_heap(mut b: std.bytes.Bytes, span: WorkerSpan) {
-    push_complete_event(mut b, "segment", "worker", 1, 1000, 2000, .Some(span.trace_heap()))
+    push_complete_event(mut b, "segment", "worker", 1, 1000, 2000, .Some(span.trace_heap()), TraceCounters.empty())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_trace_counters_and_heap(mut b: std.bytes.Bytes, span: WorkerSpan, cs: TraceCounters) {
+    push_complete_event(mut b, "frame", "render", 0, 1000, 8_333_000, .Some(span.trace_heap()), cs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_trace_unannotated(mut b: std.bytes.Bytes) {
+    push_complete_event(mut b, "commit", "host", 0, 0, 1000, .None, TraceCounters.empty())
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let nlen = needle.len()
+    while pos <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound => break }
+        count += 1
+        pos = found + nlen
+    }
+    count
 }
 
 test "generic trace retains measured allocation counts and distinguishes unknown from zero" {
@@ -245,6 +267,183 @@ test "generic trace retains measured allocation counts and distinguishes unknown
     assert trace.contains("\"args\":{\"heap_allocs\":11,\"heap_bytes\":4294967298}")
 }
 
+test "trace event counters preserve byte-identical legacy output and merge into single args" {
+    // 1. Unannotated event is byte-for-byte identical (no "args").
+    let ubuf = std.bytes.Bytes.with_capacity(128)
+    write_trace_unannotated(mut ubuf)
+    let unannotated = std.bytes.Bytes.into_str_lossy(move ubuf)
+    assert unannotated == ",{\"name\":\"commit\",\"cat\":\"host\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":0.000,\"dur\":1.000}"
+    assert !unannotated.contains("\"args\"")
+
+    // 2. Counters-only event emits a single "args" object with explicit zero and absent omitted.
+    let frame_cs = TraceCounters.from_pairs([
+        ("thread_cpu_ns", 946_000),
+        ("fog_of_war_ns", 120_000),
+        ("smoke_sim_ns", 0),
+        ("rss_mib", 359),
+        ("vram_mib", 256),
+        ("hiz_tested", 512),
+        ("hiz_culled", 0),
+        ("dropped_frames", 0),
+    ])?
+    assert frame_cs.len() == 8
+    assert !frame_cs.is_empty()
+    assert frame_cs.contains("smoke_sim_ns")
+    assert frame_cs.get("smoke_sim_ns") is .Some(v) && v == 0
+    assert frame_cs.get("thread_cpu_ns") is .Some(v2) && v2 == 946_000
+    assert frame_cs.get("absent_counter") is .None
+
+    let co_buf = std.bytes.Bytes.with_capacity(512)
+    push_complete_event(mut co_buf, "frame", "render", 0, 2000, 8_333_000, .None, frame_cs)
+    let counters_only = std.bytes.Bytes.into_str_lossy(move co_buf)
+    assert counters_only == ",{\"name\":\"frame\",\"cat\":\"render\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":2.000,\"dur\":8333.000,\"args\":{\"thread_cpu_ns\":946000,\"fog_of_war_ns\":120000,\"smoke_sim_ns\":0,\"rss_mib\":359,\"vram_mib\":256,\"hiz_tested\":512,\"hiz_culled\":0,\"dropped_frames\":0}}"
+    assert count_substr(counters_only, "\"args\"") == 1
+    assert !counters_only.contains("heap_allocs")
+    assert !counters_only.contains("heap_bytes")
+    assert !counters_only.contains("absent_counter")
+
+    // Parse counters-only JSON object via std.json.Cursor (strip leading ',').
+    let co_cur = std.json.Cursor.new(counters_only[1..counters_only.len()])
+    let co_args = co_cur.field("args")?
+    assert co_args.field("thread_cpu_ns")?.as_u64()? == 946_000
+    assert co_args.field("fog_of_war_ns")?.as_u64()? == 120_000
+    assert co_args.field("smoke_sim_ns")?.as_u64()? == 0
+    assert co_args.field("rss_mib")?.as_u64()? == 359
+    assert co_args.field("vram_mib")?.as_u64()? == 256
+    assert co_args.field("hiz_tested")?.as_u64()? == 512
+    assert co_args.field("hiz_culled")?.as_u64()? == 0
+    assert co_args.field("dropped_frames")?.as_u64()? == 0
+
+    // 3. Heap + counters combined merges into ONE "args" object with zero heap allocs.
+    let sp = WorkerSpan.zero()
+    sp.heap_allocs = 7
+    sp.heap_bytes = 2048
+    let comb_buf = std.bytes.Bytes.with_capacity(512)
+    write_trace_counters_and_heap(mut comb_buf, sp, frame_cs)
+    let combined = std.bytes.Bytes.into_str_lossy(move comb_buf)
+    assert combined == ",{\"name\":\"frame\",\"cat\":\"render\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":1.000,\"dur\":8333.000,\"args\":{\"heap_allocs\":7,\"heap_bytes\":2048,\"thread_cpu_ns\":946000,\"fog_of_war_ns\":120000,\"smoke_sim_ns\":0,\"rss_mib\":359,\"vram_mib\":256,\"hiz_tested\":512,\"hiz_culled\":0,\"dropped_frames\":0}}"
+    assert count_substr(combined, "\"args\"") == 1
+    assert count_substr(combined, "\"heap_allocs\"") == 1
+    assert count_substr(combined, "\"heap_bytes\"") == 1
+
+    let cb_cur = std.json.Cursor.new(combined[1..combined.len()])
+    let cb_args = cb_cur.field("args")?
+    assert cb_args.field("heap_allocs")?.as_u64()? == 7
+    assert cb_args.field("heap_bytes")?.as_u64()? == 2048
+    assert cb_args.field("thread_cpu_ns")?.as_u64()? == 946_000
+    assert cb_args.field("dropped_frames")?.as_u64()? == 0
+
+    // 4. Full Chrome trace with all four event shapes parses cleanly via std.json.
+    let evs: Vec<TraceEvent> = [
+        TraceEvent { name: "commit", cat: "host", tid: 0, start_ns: 1000, dur_ns: 1000 },
+        TraceEvent { name: "segment", cat: "worker", tid: 1, start_ns: 2000, dur_ns: 2000, heap: .Some(sp.trace_heap()) },
+        TraceEvent { name: "frame_only", cat: "render", tid: 0, start_ns: 3000, dur_ns: 8_333_000, counters: frame_cs.clone() },
+        TraceEvent { name: "frame_both", cat: "render", tid: 0, start_ns: 12_000, dur_ns: 8_333_000, heap: .Some(sp.trace_heap()), counters: frame_cs },
+    ]
+    let lanes: Vec<(u32, str)> = [(0, "render"), (1, "worker")]
+    let trace = encode_chrome_trace_events(evs.view_of(), lanes.view_of(), 1000)
+    let tcur = std.json.Cursor.new(trace)
+    let _ = tcur.field("traceEvents")?
+    assert tcur.field("displayTimeUnit")?.as_str()? == "ms"
+    assert trace.contains(unannotated)
+    assert trace.contains("\"name\":\"segment\",\"cat\":\"worker\",\"ph\":\"X\",\"pid\":1,\"tid\":1,\"ts\":1.000,\"dur\":2.000,\"args\":{\"heap_allocs\":7,\"heap_bytes\":2048}")
+    assert trace.contains("\"name\":\"frame_only\",\"cat\":\"render\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":2.000,\"dur\":8333.000,\"args\":{\"thread_cpu_ns\":946000,")
+    assert trace.contains("\"name\":\"frame_both\",\"cat\":\"render\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":11.000,\"dur\":8333.000,\"args\":{\"heap_allocs\":7,\"heap_bytes\":2048,\"thread_cpu_ns\":946000,")
+    // 3 meta events + 3 events with args = 6 total "args" objects.
+    assert count_substr(trace, "\"args\"") == 6
+}
+
+priv fn expect_counter_err(mut cs: TraceCounters, key: str, value: u64, expected: TraceCounterError) {
+    let err: Option<TraceCounterError> = .None
+    try {
+        cs.push(key, value)?
+    } catch {
+        e => { err = .Some(e) }
+    }
+    assert err == .Some(expected)
+}
+
+test "trace counter validation enforces key safety, no collisions, no duplicates, and capacity" {
+    let cs = TraceCounters.empty()
+    assert cs.is_empty()
+    assert cs.len() == 0
+
+    // Empty and overlong keys.
+    expect_counter_err(mut cs, "", 1, .EmptyKey)
+    expect_counter_err(mut cs, "abcdefghijklmnopqrstuvwxyz012345", 1, .KeyTooLong) // 32 bytes
+
+    // Invalid JSON/path/control characters.
+    expect_counter_err(mut cs, "bad\"quote", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "bad\\slash", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "path/seg", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "has space", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "k:v", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "a-b", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "a\nb", 1, .InvalidKeyChar)
+    expect_counter_err(mut cs, "café", 1, .InvalidKeyChar)
+
+    // Reserved heap keys cannot collide with TraceHeap.
+    expect_counter_err(mut cs, "heap_allocs", 1, .ReservedKey)
+    expect_counter_err(mut cs, "heap_bytes", 1, .ReservedKey)
+
+    // Max valid key length (31 bytes) and max u64 value succeed.
+    let key31 = "abcdefghijklmnopqrstuvwxyz01234"
+    assert key31.len() == MAX_TRACE_COUNTER_KEY_LEN
+    cs.push(key31, std.u64.MAX)?
+    assert cs.len() == 1
+    assert cs.get(key31) is .Some(mx) && mx == std.u64.MAX
+
+    // Duplicate key rejected (both via push and from_pairs).
+    expect_counter_err(mut cs, key31, 0, .DuplicateKey)
+    let dup_err: Option<TraceCounterError> = .None
+    try {
+        let _ = TraceCounters.from_pairs([("hiz_tested", 10), ("hiz_tested", 20)])?
+    } catch {
+        e => { dup_err = .Some(e) }
+    }
+    assert dup_err == .Some(.DuplicateKey)
+
+    // Fill to MAX_TRACE_COUNTERS (16).
+    let fill_keys: [str; 15] = [
+        "c01", "c02", "c03", "c04", "c05",
+        "c06", "c07", "c08", "c09", "c10",
+        "c11", "c12", "c13", "c14", "c15",
+    ]
+    for i in 0..fill_keys.len() {
+        cs.push(fill_keys[i], i)?
+    }
+    assert cs.len() == MAX_TRACE_COUNTERS
+
+    // Invalid/reserved/duplicate still report their specific error when full.
+    expect_counter_err(mut cs, "", 1, .EmptyKey)
+    expect_counter_err(mut cs, "heap_allocs", 1, .ReservedKey)
+    expect_counter_err(mut cs, "c01", 99, .DuplicateKey)
+
+    // 17th unique valid key is rejected with Full.
+    expect_counter_err(mut cs, "overflow_17", 1, .Full)
+    assert cs.len() == MAX_TRACE_COUNTERS
+    assert cs.get("overflow_17") is .None
+
+    // Encoding a max-capacity event with max-width values + heap fits in a single allocation and parses cleanly.
+    let sp = WorkerSpan.zero()
+    sp.heap_allocs = std.u64.MAX
+    sp.heap_bytes = std.u64.MAX
+    let evs: Vec<TraceEvent> = [
+        TraceEvent { name: "full", cat: "bench", tid: 0, start_ns: 0, dur_ns: 1000, heap: .Some(sp.trace_heap()), counters: cs },
+    ]
+    let a0 = std.perf.heap_allocs()
+    let full_trace = encode_chrome_trace_events(evs.view_of(), [], 0)
+    let a1 = std.perf.heap_allocs()
+    assert a1 - a0 == 1
+    let fcur = std.json.Cursor.new(full_trace)
+    let _ = fcur.field("traceEvents")?
+    assert fcur.field("displayTimeUnit")?.as_str()? == "ms"
+    assert full_trace.contains("\"heap_allocs\":18446744073709551615,\"heap_bytes\":18446744073709551615,\"${key31}\":18446744073709551615")
+    assert full_trace.contains("\"c01\":0")
+    assert full_trace.contains("\"c15\":14")
+    assert !full_trace.contains("overflow_17")
+}
+
 @budget(max_heap_allocs: 0)
 priv fn push_widest_cache_profile(mut buf: std.bytes.Bytes) {
     let p = CacheProfile.zero()
@@ -262,4 +461,16 @@ test "cache profile fits full-width tag counters without allocating" {
     let buf = std.bytes.Bytes.with_capacity(544)
     push_widest_cache_profile(mut buf)
     assert buf.len() == 544
+}
+
+test "TraceCounters stays compact on TraceEvent and allocates nothing when empty" {
+    assert std.mem.size_of<TraceCounters>() == 24
+    assert std.mem.size_of<TraceEvent>() == 120
+    let a0 = std.perf.heap_allocs()
+    let cs = TraceCounters.empty()
+    let ev = TraceEvent { name: "commit", cat: "host", tid: 0, start_ns: 0, dur_ns: 1000 }
+    let a1 = std.perf.heap_allocs()
+    assert cs.is_empty()
+    assert ev.counters.is_empty()
+    assert a1 - a0 == 0
 }

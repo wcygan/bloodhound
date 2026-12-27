@@ -1687,6 +1687,20 @@ pub fn trade_pairs(kills: [Kill], window_ticks: i32) -> Vec<(u64, u64)> {
     move pairs
 }
 
+/// Match traded deaths and revenge kills across a caller-selected subset of
+/// kill indices, returning `(death_idx, revenge_idx)` pairs in original `kills`
+/// indices. Out-of-bounds indices are ignored and duplicate indices are
+/// deduplicated after sorting by `(tick, original_index)`.
+pub fn trade_pairs_selected(
+    kills: [Kill],
+    indices: [u64],
+    window_ticks: i32,
+) -> Vec<(u64, u64)> {
+    if indices.len() < 2 { return [] }
+    let (_, pairs) = ordered_trades_selected(kills, indices, window_ticks)
+    move pairs
+}
+
 /// Return kill indices sorted by (tick, original index) and trades in
 /// original indices. Player statistics need the same order for opening
 /// kills and clutches. Demo rows generally arrive in tick order already.
@@ -1704,12 +1718,75 @@ pub fn ordered_trades(kills: [Kill], window_ticks: i32) -> (Vec<u64>, Vec<(u64, 
             if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
         }
     }
+    pair_ordered_trades(kills, move order, window_ticks)
+}
 
-    let n = kills.len()
+/// Return selected kill indices sorted by `(tick, original index)` and trades
+/// in original source indices. Out-of-bounds indices are ignored and duplicate
+/// indices are deduplicated after sorting. Preserves strict
+/// `revenge_tick > death_tick`, inclusive `window_ticks`, single-use revenge
+/// semantics, and full `i64` tick math.
+pub fn ordered_trades_selected(
+    kills: [Kill],
+    indices: [u64],
+    window_ticks: i32,
+) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let klen = kills.len()
+    let m = indices.len()
+    let order: Vec<u64> = Vec.with_capacity(m)
+    let sorted = true
+    let has_dup = false
+    for p in 0..m {
+        let idx = indices[p]
+        if idx >= klen { continue }
+        let olen = order.len()
+        if olen != 0 {
+            let prev = order[olen - 1]
+            let pt = kills[prev].tick
+            let ct = kills[idx].tick
+            if ct < pt || (ct == pt && idx < prev) {
+                sorted = false
+            } else if idx == prev {
+                has_dup = true
+            }
+        }
+        order.push(idx)
+    }
+    let n = order.len()
+    if !sorted {
+        order.sort_by { a, b =>
+            let ta = kills[a].tick
+            let tb = kills[b].tick
+            if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { a.cmp(b) }
+        }
+        has_dup = false
+        for p in 1..n {
+            if order[p] == order[p - 1] {
+                has_dup = true
+                break
+            }
+        }
+    }
+    if has_dup {
+        let unique: Vec<u64> = Vec.with_capacity(n)
+        unique.push(order[0])
+        for p in 1..n {
+            if order[p] != order[p - 1] { unique.push(order[p]) }
+        }
+        order = move unique
+    }
+    pair_ordered_trades(kills, move order, window_ticks)
+}
+
+priv fn pair_ordered_trades(
+    kills: [Kill],
+    move order: Vec<u64>,
+    window_ticks: i32,
+) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let n = order.len()
     let pairs: Vec<(u64, u64)> = []
-    if n < 2 { return (move order, move pairs) }
-    let used: Vec<bool> = Vec.with_capacity(n)
-    for _ in 0..n { used.push(false) }
+    if n < 2 || window_ticks <= 0 { return (move order, move pairs) }
+    let used: Vec<bool> = Vec.filled(n, false)
     for pos in 0..n {
         let i = order[pos]
         let .Some(killer) = kills[i].attacker_steamid else { continue }
@@ -1720,10 +1797,10 @@ pub fn ordered_trades(kills: [Kill], window_ticks: i32) -> (Vec<u64>, Vec<(u64, 
             let j = order[pos2]
             let rtick = kills[j].tick
             if rtick.to_i64() > deadline { break }
-            if !used[j] && rtick > dtick {
+            if !used[pos2] && rtick > dtick {
                 if kills[j].victim_steamid is .Some(rv) && rv == killer {
                     if kills[j].attacker_side is .Some(ras) && ras == vside {
-                        used[j] = true
+                        used[pos2] = true
                         pairs.push((i, j))
                         break
                     }

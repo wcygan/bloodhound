@@ -173,3 +173,511 @@ test "overtime rounds keep continuous numbering, economy, and player stats beyon
     assert rows[1].rounds_played == 30 && rows[1].kills == 15 && rows[1].deaths == 15
     assert rows[1].adr == 50.0
 }
+
+priv fn iv(start: i32, end: i32) -> bloodhound.stats.TickInterval {
+    bloodhound.stats.TickInterval { start_tick: start, end_tick: end }
+}
+
+priv fn in_any_interval(tick: i32, intervals: [bloodhound.stats.TickInterval]) -> bool {
+    for i in 0..intervals.len() {
+        let w = intervals[i]
+        if w.start_tick <= w.end_tick && w.start_tick <= tick && tick <= w.end_tick {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_kill(k: bloodhound.datasets.Kill) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick: k.tick,
+        attacker_entity_id: k.attacker_entity_id,
+        attacker_entity_serial: k.attacker_entity_serial,
+        attacker_steamid: k.attacker_steamid,
+        attacker_name: k.attacker_name.clone(),
+        attacker_side: k.attacker_side.clone(),
+        attacker_x: k.attacker_x, attacker_y: k.attacker_y, attacker_z: k.attacker_z,
+        victim_entity_id: k.victim_entity_id,
+        victim_entity_serial: k.victim_entity_serial,
+        victim_steamid: k.victim_steamid,
+        victim_name: k.victim_name.clone(),
+        victim_side: k.victim_side.clone(),
+        victim_x: k.victim_x, victim_y: k.victim_y, victim_z: k.victim_z,
+        assister_entity_id: k.assister_entity_id,
+        assister_entity_serial: k.assister_entity_serial,
+        assister_steamid: k.assister_steamid,
+        assister_name: k.assister_name.clone(),
+        assister_side: k.assister_side.clone(),
+        assister_x: k.assister_x, assister_y: k.assister_y, assister_z: k.assister_z,
+        weapon: k.weapon.clone(),
+        headshot: k.headshot,
+        assist_flash: k.assist_flash,
+        dominated: k.dominated,
+        noscope: k.noscope,
+        penetrated: k.penetrated,
+        revenge: k.revenge,
+        thrusmoke: k.thrusmoke,
+        hitgroup: k.hitgroup,
+        hitgroup_name: k.hitgroup_name.clone(),
+        is_trade: k.is_trade,
+        traded_death_tick: k.traded_death_tick,
+        traded_steamid: k.traded_steamid,
+        victim_traded: k.victim_traded,
+    }
+}
+
+priv fn clone_damage(d: bloodhound.datasets.Damage) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick: d.tick,
+        attacker_entity_id: d.attacker_entity_id,
+        attacker_entity_serial: d.attacker_entity_serial,
+        attacker_steamid: d.attacker_steamid,
+        attacker_name: d.attacker_name.clone(),
+        attacker_side: d.attacker_side.clone(),
+        attacker_x: d.attacker_x, attacker_y: d.attacker_y, attacker_z: d.attacker_z,
+        victim_entity_id: d.victim_entity_id,
+        victim_entity_serial: d.victim_entity_serial,
+        victim_steamid: d.victim_steamid,
+        victim_name: d.victim_name.clone(),
+        victim_side: d.victim_side.clone(),
+        victim_x: d.victim_x, victim_y: d.victim_y, victim_z: d.victim_z,
+        weapon: d.weapon.clone(),
+        dmg_health: d.dmg_health, dmg_armor: d.dmg_armor,
+        hitgroup: d.hitgroup, hitgroup_name: d.hitgroup_name.clone(),
+        health_pre: d.health_pre, health_post: d.health_post,
+        armor_pre: d.armor_pre, armor_post: d.armor_post,
+    }
+}
+
+priv fn clone_blind(b: bloodhound.datasets.Blind) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick: b.tick,
+        attacker_entity_id: b.attacker_entity_id,
+        attacker_entity_serial: b.attacker_entity_serial,
+        attacker_steamid: b.attacker_steamid,
+        attacker_name: b.attacker_name.clone(),
+        attacker_side: b.attacker_side.clone(),
+        attacker_x: b.attacker_x, attacker_y: b.attacker_y, attacker_z: b.attacker_z,
+        victim_entity_id: b.victim_entity_id,
+        victim_entity_serial: b.victim_entity_serial,
+        victim_steamid: b.victim_steamid,
+        victim_name: b.victim_name.clone(),
+        victim_side: b.victim_side.clone(),
+        victim_x: b.victim_x, victim_y: b.victim_y, victim_z: b.victim_z,
+        duration: b.duration,
+    }
+}
+
+priv fn clone_shot(s: bloodhound.datasets.Shot) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick: s.tick,
+        entity_id: s.entity_id, entity_serial: s.entity_serial,
+        steamid: s.steamid, name: s.name.clone(), side: s.side.clone(),
+        x: s.x, y: s.y, z: s.z, pitch: s.pitch, yaw: s.yaw,
+        weapon: s.weapon.clone(), scoped: s.scoped,
+        inaccuracy: s.inaccuracy, num_bullets_remaining: s.num_bullets_remaining,
+    }
+}
+
+priv fn assert_player_stats_eq(
+    actual: [bloodhound.stats.PlayerStats],
+    expected: [bloodhound.stats.PlayerStats],
+) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        let a = actual[i]
+        let e = expected[i]
+        assert a.steamid == e.steamid
+        assert a.name == e.name
+        assert a.rounds_played == e.rounds_played
+        assert a.kills == e.kills
+        assert a.deaths == e.deaths
+        assert a.assists == e.assists
+        assert a.flash_assists == e.flash_assists
+        assert a.headshot_kills == e.headshot_kills
+        assert a.headshot_pct == e.headshot_pct
+        assert a.opening_kills == e.opening_kills
+        assert a.opening_deaths == e.opening_deaths
+        assert a.traded_deaths == e.traded_deaths
+        assert a.multikill_2k == e.multikill_2k
+        assert a.multikill_3k == e.multikill_3k
+        assert a.multikill_4k == e.multikill_4k
+        assert a.multikill_5k == e.multikill_5k
+        assert a.kast == e.kast
+        assert a.adr == e.adr
+        assert a.clutches_played == e.clutches_played
+        assert a.clutches_won == e.clutches_won
+        assert a.clutch_1v1 == e.clutch_1v1
+        assert a.clutch_1v2 == e.clutch_1v2
+        assert a.clutch_1v3 == e.clutch_1v3
+        assert a.clutch_1v4 == e.clutch_1v4
+        assert a.clutch_1v5 == e.clutch_1v5
+        assert a.utility_damage == e.utility_damage
+        assert a.flashes_thrown == e.flashes_thrown
+        assert a.enemies_flashed == e.enemies_flashed
+        assert a.flash_duration_dealt == e.flash_duration_dealt
+    }
+}
+
+priv fn prefiltered_stats_and_trades(
+    m: bloodhound.datasets.MatchData,
+    trade_window: i32,
+    exclude_knife_rounds: bool,
+    tickrate: f32,
+    intervals: [bloodhound.stats.TickInterval],
+) -> (Vec<bloodhound.stats.PlayerStats>, Vec<(u64, u64)>) {
+    let fk: Vec<bloodhound.datasets.Kill> = []
+    let kmap: Vec<u64> = []
+    for i in 0..m.kills.len() {
+        if in_any_interval(m.kills[i].tick, intervals) {
+            fk.push(clone_kill(m.kills[i]))
+            kmap.push(i)
+        }
+    }
+    let fd: Vec<bloodhound.datasets.Damage> = []
+    for i in 0..m.damages.len() {
+        if in_any_interval(m.damages[i].tick, intervals) {
+            fd.push(clone_damage(m.damages[i]))
+        }
+    }
+    let fb: Vec<bloodhound.datasets.Blind> = []
+    for i in 0..m.blinds.len() {
+        if in_any_interval(m.blinds[i].tick, intervals) {
+            fb.push(clone_blind(m.blinds[i]))
+        }
+    }
+    let fs: Vec<bloodhound.datasets.Shot> = []
+    for i in 0..m.shots.len() {
+        if in_any_interval(m.shots[i].tick, intervals) {
+            fs.push(clone_shot(m.shots[i]))
+        }
+    }
+    let players = bloodhound.stats.player_stats(
+        fk.view_of(), fd.view_of(), fb.view_of(), fs.view_of(),
+        m.rounds.view_of(), trade_window, exclude_knife_rounds, tickrate,
+    )
+    let raw_pairs = bloodhound.datasets.trade_pairs(fk.view_of(), trade_window)
+    let mapped_pairs: Vec<(u64, u64)> = Vec.with_capacity(raw_pairs.len())
+    for i in 0..raw_pairs.len() {
+        mapped_pairs.push((kmap[raw_pairs[i].0], kmap[raw_pairs[i].1]))
+    }
+    (move players, move mapped_pairs)
+}
+
+priv fn find_player_idx(rows: [bloodhound.stats.PlayerStats], sid: u64) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].steamid == sid { return .Some(i) }
+    }
+    .None
+}
+
+test "freeze death at 199 cannot steal live trade 220->240 across all permutations" {
+    let perms: [[u64; 3]; 6] = [
+        [0, 1, 2], [0, 2, 1], [1, 0, 2],
+        [1, 2, 0], [2, 0, 1], [2, 1, 0],
+    ]
+    let live_ivs: [bloodhound.stats.TickInterval; 1] = [iv(200, 500)]
+    for pi in 0..perms.len() {
+        let p = perms[pi]
+        let base: Vec<bloodhound.datasets.Kill> = [
+            kill(199, 2, 10, T),  // canonical 0: freeze death (must be ignored)
+            kill(220, 2, 11, T),  // canonical 1: live death (must be traded)
+            kill(240, 12, 2, CT), // canonical 2: revenge kill
+        ]
+        let m = bloodhound.datasets.MatchData.empty()
+        m.rounds.push(bloodhound.datasets.Round {
+            round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+            end_tick: 500, official_end_tick: .Some(520),
+            winner: 3, winner_side: CT, reason: 0, reason_name: "", is_knife_round: false,
+        })
+        let idx_199: u64 = 0
+        let idx_220: u64 = 0
+        let idx_240: u64 = 0
+        for pos in 0..3 {
+            let c = p[pos]
+            if c == 0 { idx_199 = pos }
+            else if c == 1 { idx_220 = pos }
+            else { idx_240 = pos }
+            m.kills.push(clone_kill(base[c]))
+        }
+
+        // Legacy player_stats pairs before filtering, so tick 199 steals tick 240.
+        let legacy = bloodhound.stats.player_stats(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+            m.rounds.view_of(), 320, true, 64.0,
+        )
+        let .Some(leg_v11) = find_player_idx(legacy.view_of(), 11) else { assert false; return }
+        assert legacy[leg_v11].traded_deaths == 0
+
+        // Both .None (no extra intervals) and .Some([200..500]) must pair only 220->240.
+        let sel_none = bloodhound.stats.player_stats_selected(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+            m.rounds.view_of(), 320, true, 64.0, .None,
+        )
+        assert sel_none.trade_pairs.len() == 1
+        assert sel_none.trade_pairs[0] == (idx_220, idx_240)
+        assert sel_none.trade_pairs[0].0 != idx_199
+        assert find_player_idx(sel_none.players.view_of(), 10).is_none()
+        let .Some(v11_none) = find_player_idx(sel_none.players.view_of(), 11) else { assert false; return }
+        assert sel_none.players[v11_none].traded_deaths == 1 && sel_none.players[v11_none].kast == 100.0
+
+        let sel_iv = bloodhound.stats.player_stats_selected(
+            m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+            m.rounds.view_of(), 320, true, 64.0, .Some(live_ivs),
+        )
+        assert sel_iv.trade_pairs.len() == 1
+        assert sel_iv.trade_pairs[0] == (idx_220, idx_240)
+
+        let (exp_players, exp_pairs) = prefiltered_stats_and_trades(m, 320, true, 64.0, live_ivs)
+        assert_player_stats_eq(sel_none.players.view_of(), exp_players.view_of())
+        assert_player_stats_eq(sel_iv.players.view_of(), exp_players.view_of())
+        assert sel_iv.trade_pairs.len() == exp_pairs.len()
+        assert sel_iv.trade_pairs[0] == exp_pairs[0]
+    }
+}
+
+test "player_stats_selected matches prefiltered parity across intervals, ties, HP, blinds and shots" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_at(100, CT))
+    m.rounds.push(round_at(200, T))
+    m.rounds.push(round_at(300, CT))
+
+    // Out-of-order kills with equal ticks, inclusive window, strict >, single-use revenge, and gap events.
+    m.kills.push(kill(120, 2, 11, T))   // idx 0: equal tick 120, earlier source idx -> paired first with idx 2
+    m.kills.push(kill(120, 2, 13, T))   // idx 1: equal tick 120, later source idx -> untraded
+    m.kills.push(kill(136, 12, 2, CT))  // idx 2: revenge exactly +16 ticks (inclusive window)
+    m.kills.push(kill(120, 12, 2, CT))  // idx 3: equal tick revenge MUST NOT trade (strict >)
+    m.kills.push(kill(150, 2, 14, T))   // idx 4: excluded gap kill (must not steal trade or opening)
+    m.kills.push(kill(166, 15, 2, CT))  // idx 5: included revenge for idx 4 if gap weren't excluded
+    m.kills.push(kill(210, 3, 20, T))   // idx 6: round 2 kill
+    m.kills.push(kill(227, 21, 3, CT))  // idx 7: +17 ticks (outside window 16)
+    m.kills[0].headshot = true
+    m.kills[2].assister_steamid = .Some(14)
+    m.kills[2].assister_side = .Some(CT)
+
+    // Damage in excluded gap (tick 150) would otherwise lower victim HP from 100 to 30 before tick 160.
+    m.damages.push(damage(150, 70, 30))
+    m.damages.push(damage(160, 80, 0))
+    m.damages[1].weapon = "ak47"
+    m.damages.push(damage(215, 40, 60))
+
+    // Blind in excluded gap (tick 145) would otherwise grant a flash assist on kill idx 4/5 or 166.
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 145, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(16),
+        attacker_name: .Some("GapFlash"), attacker_side: .Some(CT), attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(2),
+        victim_name: .None, victim_side: .Some(T), victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 2.0,
+    })
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 125, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(17),
+        attacker_name: .Some("LiveFlash"), attacker_side: .Some(CT), attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(2),
+        victim_name: .None, victim_side: .Some(T), victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 1.5,
+    })
+
+    // Flashbang shot in excluded gap vs included span.
+    let gap_flash = shot(152, 16, CT)
+    gap_flash.weapon = "flashbang"
+    m.shots.push(gap_flash)
+    let live_flash = shot(212, 17, CT)
+    live_flash.weapon = "flashbang"
+    m.shots.push(live_flash)
+
+    // Unsorted, overlapping, adjacent, and inverted intervals covering [105..140], [160..199], [205..299].
+    let messy_ivs: [bloodhound.stats.TickInterval; 6] = [
+        iv(250, 299),
+        iv(105, 130),
+        iv(131, 140),
+        iv(180, 170), // inverted: ignored
+        iv(205, 260), // overlaps [250, 299]
+        iv(160, 199),
+    ]
+    let sel = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .Some(messy_ivs),
+    )
+    let (exp_players, exp_pairs) = prefiltered_stats_and_trades(m, 16, true, 64.0, messy_ivs)
+    assert_player_stats_eq(sel.players.view_of(), exp_players.view_of())
+    assert sel.trade_pairs.len() == 1 && sel.trade_pairs[0] == (0, 2)
+    assert sel.trade_pairs.len() == exp_pairs.len() && sel.trade_pairs[0] == exp_pairs[0]
+
+    // Excluded flasher 16 must not appear at all; live flasher 17 gets 1 flash thrown, 1 enemy flashed, and 2 flash assists (kills idx 2 and 5).
+    assert find_player_idx(sel.players.view_of(), 16).is_none()
+    let .Some(f17) = find_player_idx(sel.players.view_of(), 17) else { assert false; return }
+    assert sel.players[f17].flashes_thrown == 1 && sel.players[f17].enemies_flashed == 1 && sel.players[f17].flash_assists == 2
+
+    // Excluded damage at 150 must not cap damage at 160 to 30; attacker 1 gets full 80 + 40 = 120 over 3 rounds.
+    let .Some(d1) = find_player_idx(sel.players.view_of(), 1) else { assert false; return }
+    assert sel.players[d1].adr == 40.0 && sel.players[d1].utility_damage == 40
+
+    // Explicitly empty selection and inverted-only selection return empty results.
+    let empty_ivs: [bloodhound.stats.TickInterval] = []
+    let sel_empty = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .Some(empty_ivs),
+    )
+    assert sel_empty.players.is_empty() && sel_empty.trade_pairs.is_empty()
+    let (exp_empty, _) = prefiltered_stats_and_trades(m, 16, true, 64.0, empty_ivs)
+    assert_player_stats_eq(sel_empty.players.view_of(), exp_empty.view_of())
+
+    let inv_only: [bloodhound.stats.TickInterval; 1] = [iv(300, 100)]
+    let sel_inv = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .Some(inv_only),
+    )
+    assert sel_inv.players.is_empty() && sel_inv.trade_pairs.is_empty()
+
+    // .None with no freeze/knife steals matches prefiltered covering all ticks.
+    let all_ivs: [bloodhound.stats.TickInterval; 1] = [iv(0, 1000)]
+    let sel_all = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .None,
+    )
+    let (exp_all, exp_all_pairs) = prefiltered_stats_and_trades(m, 16, true, 64.0, all_ivs)
+    assert_player_stats_eq(sel_all.players.view_of(), exp_all.view_of())
+    assert sel_all.trade_pairs.len() == exp_all_pairs.len()
+    for i in 0..exp_all_pairs.len() {
+        assert sel_all.trade_pairs[i] == exp_all_pairs[i]
+    }
+}
+
+test "knife round boundary and terminal freeze surrender do not leak into live trades or stats" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_at(0, CT))
+    m.rounds[0].is_knife_round = true
+    m.rounds.push(round_at(100, CT))
+    // Terminal freeze surrender round (#69): no freeze_end_tick, no official_end_tick.
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 3, start_tick: .Some(200), freeze_end_tick: .None,
+        end_tick: 300, official_end_tick: .None,
+        winner: 3, winner_side: CT, reason: 17, reason_name: "t_surrender", is_knife_round: false,
+    })
+    assert bloodhound.datasets.is_terminal_freeze_surrender(m.rounds.view_of(), 2)
+
+    m.kills.push(kill(50, 2, 10, T))    // idx 0: knife round kill
+    m.kills[0].weapon = "knife"
+    m.kills.push(kill(110, 2, 11, T))   // idx 1: live death
+    m.kills.push(kill(130, 12, 2, CT))  // idx 2: live revenge
+    m.kills.push(kill(220, 2, 13, T))   // idx 3: post-surrender death
+    m.kills.push(kill(240, 2, 14, T))   // idx 4: post-surrender death
+
+    // exclude_knife_rounds = true: knife kill 0 cannot steal revenge 2 even under .None or [0..199].
+    let live_only_ivs: [bloodhound.stats.TickInterval; 1] = [iv(105, 199)]
+    let sel_no_knife = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 320, true, 64.0, .Some(live_only_ivs),
+    )
+    assert sel_no_knife.trade_pairs.len() == 1 && sel_no_knife.trade_pairs[0] == (1, 2)
+    assert find_player_idx(sel_no_knife.players.view_of(), 10).is_none()
+    assert find_player_idx(sel_no_knife.players.view_of(), 13).is_none()
+    assert find_player_idx(sel_no_knife.players.view_of(), 14).is_none()
+    let (exp_live, exp_live_pairs) = prefiltered_stats_and_trades(m, 320, true, 64.0, live_only_ivs)
+    assert_player_stats_eq(sel_no_knife.players.view_of(), exp_live.view_of())
+    assert sel_no_knife.trade_pairs[0] == exp_live_pairs[0]
+
+    // With .None and exclude_knife_rounds = true, knife kill 0 still cannot steal revenge 2.
+    let sel_none_knife = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 320, true, 64.0, .None,
+    )
+    assert sel_none_knife.trade_pairs.len() == 1 && sel_none_knife.trade_pairs[0] == (1, 2)
+
+    // With exclude_knife_rounds = false over [0..199], knife kill 0 IS eligible and matches player_stats.
+    let inc_knife_ivs: [bloodhound.stats.TickInterval; 1] = [iv(0, 199)]
+    let sel_inc_knife = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 320, false, 64.0, .Some(inc_knife_ivs),
+    )
+    let (exp_inc_knife, exp_inc_pairs) = prefiltered_stats_and_trades(m, 320, false, 64.0, inc_knife_ivs)
+    assert_player_stats_eq(sel_inc_knife.players.view_of(), exp_inc_knife.view_of())
+    assert sel_inc_knife.trade_pairs.len() == exp_inc_pairs.len()
+    assert sel_inc_knife.trade_pairs[0] == (0, 2) && sel_inc_knife.trade_pairs[0] == exp_inc_pairs[0]
+}
+
+test "excluded events do not leak into clutch rosters" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_at(100, T))
+    m.rounds.push(round_at(200, T))
+    // Live players in round 0: T={1, 2}, CT={3, 4}. Kill 3->1 leaves T 2 in 1v2.
+    m.kills.push(kill(120, 3, 1, CT))
+    m.shots.push(shot(110, 2, T))
+    m.shots.push(shot(111, 4, CT))
+    // Excluded events in gap [141, 199] would add extra CT 5 and extra T 6 to round 0.
+    m.shots.push(shot(150, 5, CT))
+    m.shots.push(shot(155, 6, T))
+    m.shots.push(shot(210, 5, CT))
+
+    let with_gap_ivs: [bloodhound.stats.TickInterval; 2] = [iv(105, 140), iv(205, 299)]
+    let sel = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .Some(with_gap_ivs),
+    )
+    let (exp_players, exp_pairs) = prefiltered_stats_and_trades(m, 16, true, 64.0, with_gap_ivs)
+    assert_player_stats_eq(sel.players.view_of(), exp_players.view_of())
+    assert sel.trade_pairs.len() == exp_pairs.len()
+
+    // With gap excluded, T 2 plays a 1v2 clutch (CT={3, 4}, NOT {3, 4, 5}), and T 6 is not in round 0.
+    let .Some(p2_sel) = find_player_idx(sel.players.view_of(), 2) else { assert false; return }
+    assert sel.players[p2_sel].clutches_played == 1 && sel.players[p2_sel].clutches_won == 1 && sel.players[p2_sel].clutch_1v2 == 1
+    assert find_player_idx(sel.players.view_of(), 6).is_none()
+
+    // Confirm excluded T 6 shot WOULD have suppressed T 2's clutch if included (so T 2 has no stats entry at all).
+    let sel_all = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .None,
+    )
+    assert find_player_idx(sel_all.players.view_of(), 2).is_none()
+
+    // Confirm excluded CT 5 shot alone (with T 6 omitted) WOULD have inflated T 2's clutch to 1v3.
+    let ct5_ivs: [bloodhound.stats.TickInterval; 2] = [iv(105, 152), iv(205, 299)]
+    let sel_ct5 = bloodhound.stats.player_stats_selected(
+        m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(), m.shots.view_of(),
+        m.rounds.view_of(), 16, true, 64.0, .Some(ct5_ivs),
+    )
+    let .Some(p2_ct5) = find_player_idx(sel_ct5.players.view_of(), 2) else { assert false; return }
+    assert sel_ct5.players[p2_ct5].clutches_played == 1 && sel_ct5.players[p2_ct5].clutch_1v3 == 1
+    assert sel_ct5.players[p2_ct5].clutch_1v2 == 0
+}
+
+test "ordered_trades_selected sorts, deduplicates, handles boundaries and full i32 ticks" {
+    let kills: Vec<bloodhound.datasets.Kill> = [
+        kill(100, 1, 2, T),            // 0: excluded
+        kill(110, 1, 4, T),            // 1: equal tick, earlier idx
+        kill(110, 1, 5, T),            // 2: equal tick, later idx
+        kill(126, 3, 1, CT),           // 3: revenge +16
+        kill(std.i32.MIN, 1, 2, T),    // 4: full signed range
+        kill(std.i32.MAX - 1, 1, 4, T),// 5
+        kill(std.i32.MAX, 3, 1, CT),   // 6
+    ]
+    // Unsorted with duplicate index 1.
+    let idxs: [u64; 4] = [3, 2, 1, 1]
+    let (ord, pairs) = bloodhound.datasets.ordered_trades_selected(kills.view_of(), idxs, 16)
+    assert ord.len() == 3 && ord[0] == 1 && ord[1] == 2 && ord[2] == 3
+    assert pairs.len() == 1 && pairs[0] == (1, 3)
+
+    // Zero and negative windows never pair.
+    assert bloodhound.datasets.trade_pairs_selected(kills.view_of(), idxs, 0).is_empty()
+    assert bloodhound.datasets.trade_pairs_selected(kills.view_of(), idxs, -10).is_empty()
+
+    // Full signed tick range.
+    let range_idxs: [u64; 3] = [6, 4, 5]
+    let range_pairs = bloodhound.datasets.trade_pairs_selected(kills.view_of(), range_idxs, std.i32.MAX)
+    assert range_pairs.len() == 1 && range_pairs[0] == (5, 6)
+
+    // Out-of-bounds indices are ignored safely alongside valid, unsorted, duplicate indices.
+    let oob_only: [u64; 2] = [7, std.u64.MAX]
+    let (oob_ord, oob_pairs) = bloodhound.datasets.ordered_trades_selected(kills.view_of(), oob_only, 16)
+    assert oob_ord.is_empty() && oob_pairs.is_empty()
+    assert bloodhound.datasets.trade_pairs_selected(kills.view_of(), oob_only, 16).is_empty()
+
+    let mixed_idxs: [u64; 6] = [99, 3, std.u64.MAX, 2, 1, 1]
+    let (mixed_ord, mixed_pairs) = bloodhound.datasets.ordered_trades_selected(kills.view_of(), mixed_idxs, 16)
+    assert mixed_ord.len() == 3 && mixed_ord[0] == 1 && mixed_ord[1] == 2 && mixed_ord[2] == 3
+    assert mixed_pairs.len() == 1 && mixed_pairs[0] == (1, 3)
+
+    let single_oob: [u64; 1] = [999]
+    let (single_ord, single_pairs) = bloodhound.datasets.ordered_trades_selected(kills.view_of(), single_oob, 16)
+    assert single_ord.is_empty() && single_pairs.is_empty()
+}

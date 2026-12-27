@@ -1484,15 +1484,22 @@ priv fn Nav.distance_labels_profiled(
     true
 }
 
+priv fn reconstruct_into(nav: Nav, e_idx: u32, sc: DijkstraScratch, mut out: Vec<u32>) -> bool {
+    out.clear()
+    if sc.seen[e_idx.to_u64()] != sc.gen { return false }
+    let curr = e_idx
+    while curr != NO_NEXT {
+        out.push(nav.areas[curr.to_u64()].area_id)
+        curr = sc.pred[curr.to_u64()]
+    }
+    out.reverse()
+    true
+}
+
 priv fn reconstruct(nav: Nav, e_idx: u32, sc: DijkstraScratch) -> Vec<u32> {
     if sc.seen[e_idx.to_u64()] != sc.gen { return [] }
     let path: Vec<u32> = Vec.with_capacity(32)
-    let curr = e_idx
-    while curr != NO_NEXT {
-        path.push(nav.areas[curr.to_u64()].area_id)
-        curr = sc.pred[curr.to_u64()]
-    }
-    path.reverse()
+    let _ = reconstruct_into(nav, e_idx, sc, mut path)
     path
 }
 
@@ -1811,7 +1818,7 @@ priv fn Nav.sole_edge(nav: Nav, source: u32, target: u32, weight: PathWeight) ->
     .Some(first)
 }
 
-priv fn Nav.path_between(nav: Nav, s: u32, t: u32, weight: PathWeight, mut sc: DijkstraScratch) -> Vec<u32> {
+priv fn Nav.search_between(nav: Nav, s: u32, t: u32, weight: PathWeight, mut sc: DijkstraScratch) {
     if weight == PathWeight.Hops {
         ensure_scratch(mut sc, nav.area_count())
         hop_search(nav, s, t, mut sc)
@@ -1819,7 +1826,65 @@ priv fn Nav.path_between(nav: Nav, s: u32, t: u32, weight: PathWeight, mut sc: D
         let sources: [u32; 1] = [s]
         nav.search(sources, t, [], weight, mut sc)
     }
+}
+
+priv fn Nav.path_between(nav: Nav, s: u32, t: u32, weight: PathWeight, mut sc: DijkstraScratch) -> Vec<u32> {
+    nav.search_between(s, t, weight, mut sc)
     reconstruct(nav, t, sc)
+}
+
+/// Compute the shortest path into caller-owned `out`, reusing `sc`.
+/// Always replaces `out`: empty for invalid or unreachable endpoints,
+/// `[start_id]` for identical valid endpoints. Returns `.Some(cost)` under
+/// `weight` (explicitly `0.0` for identical valid endpoints), or `.None`
+/// when an endpoint is invalid or unreachable.
+///
+/// When this returns `.Some(cost)`, `sc.seen[e_idx] == sc.gen`,
+/// `sc.dist[e_idx] == cost`, and `sc.pred` holds the predecessor chain from
+/// `e_idx` back to `s_idx` (`sc.pred[s_idx] == NO_NEXT`). For unreachable
+/// valid endpoints `sc.seen[e_idx] != sc.gen`. For invalid endpoints `sc` is
+/// left unchanged.
+pub fn Nav.find_path_into(
+    nav: Nav,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut out: Vec<u32>,
+) -> Option<f64> {
+    out.clear()
+    let .Some(s_idx) = nav.area_idx(start_id) else { return .None }
+    let .Some(e_idx) = nav.area_idx(end_id) else { return .None }
+    if s_idx == e_idx {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        sc.seen[s] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.dist[s] = 0.0
+        out.push(start_id)
+        return .Some(0.0)
+    }
+    if nav.sole_edge(s_idx, e_idx, weight) is .Some(edge) {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        let t = e_idx.to_u64()
+        let cost: f64 = if weight == PathWeight.Hops { 1.0 } else { 0.0 + edge_weights(nav, weight)[edge] }
+        sc.seen[s] = sc.gen
+        sc.seen[t] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.pred[t] = s_idx
+        sc.dist[s] = 0.0
+        sc.dist[t] = cost
+        out.push(start_id)
+        out.push(end_id)
+        return .Some(cost)
+    }
+    nav.search_between(s_idx, e_idx, weight, mut sc)
+    if reconstruct_into(nav, e_idx, sc, mut out) {
+        .Some(sc.dist[e_idx.to_u64()])
+    } else {
+        .None
+    }
 }
 
 /// Return the shortest path, reusing scratch space for search state.
