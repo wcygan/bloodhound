@@ -656,3 +656,57 @@ test "BHND v3 round-trips Tier 1 TLV tags 6..11 and preserves +16B DS_ALL overhe
         assert (try decode_match(b_trunc)).is_err()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_inspect_cache_profile(data: [u8]) -> bloodhound.profile.CacheProfile fails { bloodhound.error.Error } {
+    inspect_cache_profile(data)?
+}
+
+test "encode_match_profiled and decode_match_profiled report exact byte counts and ext_bytes_by_tag" {
+    let m = sample_tier1_v3_match()
+    let expected = encode_match(m)
+    let (encoded, enc_prof) = encode_match_profiled(m)
+    assert encoded == expected
+    assert enc_prof.total_bytes == expected.len()
+    assert enc_prof.ext_bytes_by_tag[0] == 0
+    for tag in 1u64..12 {
+        assert enc_prof.ext_bytes_by_tag[tag] > 0
+    }
+    assert enc_prof.ext_total_bytes() > 0
+    assert enc_prof.ext_total_bytes() < enc_prof.total_bytes
+
+    let (decoded, dec_prof) = decode_match_profiled(encoded.view_of())?
+    assert encode_match(decoded) == expected
+    assert dec_prof.total_bytes == expected.len()
+    assert dec_prof.ext_bytes_by_tag == enc_prof.ext_bytes_by_tag
+
+    // Partial extensions: only populated tags are non-zero.
+    let partial = bloodhound.datasets.MatchData.empty()
+    partial.map_name = "de_mirage"
+    partial.place_names.push("Mid")
+    partial.shot_contexts.push(sample_v3_match().shot_contexts[0].clone())
+    let (pbytes, pprof) = encode_match_profiled(partial)
+    assert pprof.total_bytes == pbytes.len()
+    assert pprof.ext_bytes_by_tag[0] == 0
+    assert pprof.ext_bytes_by_tag[EXT_TAG_PLACE_NAMES.to_u64()] > 0
+    assert pprof.ext_bytes_by_tag[EXT_TAG_SHOT_CONTEXTS.to_u64()] > 0
+    assert pprof.ext_bytes_by_tag[EXT_TAG_GRENADE_THROWS.to_u64()] == 0
+    assert pprof.ext_bytes_by_tag[EXT_TAG_BULLET_EVENTS.to_u64()] == 0
+}
+
+test "CacheView.profile matches inspect_cache_profile and allocates zero heap memory" {
+    let m = sample_tier1_v3_match()
+    let bytes = encode_match(m)
+    let prof = zero_alloc_inspect_cache_profile(bytes.view_of())?
+    assert prof.total_bytes == bytes.len()
+    assert prof.ext_bytes_by_tag[EXT_TAG_PLACE_NAMES.to_u64()] > 0
+    assert prof.ext_bytes_by_tag[EXT_TAG_BULLET_EVENTS.to_u64()] > 0
+
+    provide { std.sys.MemFs } {
+        save_file("/profile_v3.bhc", m)?
+        let view = CacheView.open("/profile_v3.bhc")?
+        defer CacheView.close(move view)?
+        let vprof = view.profile()
+        assert vprof == prof
+    }
+}

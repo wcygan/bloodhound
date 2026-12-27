@@ -42,7 +42,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
             .Spatial { cmd } => run_spatial(cmd)?
             .Batch { opts } => run_batch(opts, def_w)?
             .Find { opts } => run_find(opts, def_w)?
-            .Bench { path, workers, iters, cold } => run_bench(path, workers ?? def_w, iters, cold)?
+            .Bench { path, workers, iters, cold, profile_json, trace_path } => {
+                if trace_path is .Some(tp) {
+                    let inputs: [str; 1] = [path.clone()]
+                    if !separate_output(tp, inputs)? {
+                        std.sys.Stdio.eprintln("use a separate file for --trace")
+                        return 2
+                    }
+                }
+                run_bench(path, workers ?? def_w, iters, cold, profile_json, trace_path)?
+            }
             .BenchSingle { path, which, workers } => run_bench_single(path, which, workers ?? def_w)?
             .BenchQuery { path, mode, check } => {
                 if check is .Some(dest) {
@@ -59,20 +68,33 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
                 let target = if out_dir == "__DEFAULT_DUMP__" { default_tmp_path("bloodhound-dump") } else { out_dir }
                 run_dump(path, target, workers ?? def_w)?
             }
-            .BenchSpatial { path, nav, mesh, check } => {
+            .BenchSpatial { path, nav, mesh, check, profile_json, trace_path } => {
                 if check is .Some(dest) {
                     let inputs: [str; 3] = [path.clone(), nav.clone(), mesh.clone()]
                     if !separate_output(dest, inputs)? {
                         std.sys.Stdio.eprintln("use a separate file for spatial checks")
                         return 2
                     }
-                    return run_bench_spatial(path, nav, mesh, .Some(dest))?
                 }
-                run_bench_spatial(path, nav, mesh, .None)?
+                if trace_path is .Some(tp) {
+                    let inputs: [str; 3] = [path.clone(), nav.clone(), mesh.clone()]
+                    if !separate_output(tp, inputs)? {
+                        std.sys.Stdio.eprintln("use a separate file for --trace")
+                        return 2
+                    }
+                }
+                run_bench_spatial(path, nav, mesh, check, profile_json, trace_path)?
             }
-            .BenchCache { path, cache_path } => {
+            .BenchCache { path, cache_path, profile_json, trace_path } => {
                 let target = if cache_path == "__DEFAULT_CACHE__" { default_tmp_path("bloodhound_match.bhc") } else { cache_path }
-                run_bench_cache(path, target)?
+                if trace_path is .Some(tp) {
+                    let inputs: [str; 1] = [path.clone()]
+                    if !separate_output(tp, inputs)? {
+                        std.sys.Stdio.eprintln("use a separate file for --trace")
+                        return 2
+                    }
+                }
+                run_bench_cache(path, target, profile_json, trace_path)?
             }
         }
     }

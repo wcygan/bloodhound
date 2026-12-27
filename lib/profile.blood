@@ -1,0 +1,551 @@
+namespace bloodhound.profile
+
+// Zero-allocation, PII-free phase and engine-counter profile structs plus
+// Perfetto / Chrome Trace JSON serialization for Bloodhound core paths.
+//
+// Privacy by construction:
+// - None of `ParseProfile`, `CacheProfile`, `SpatialProfile`, `WorkerSpan`, or
+//   Chrome Trace helpers accept or store file paths, demo filenames, player
+//   names, or SteamIDs.
+
+/// Per-match (or aggregate batch) parse phase timings, parallelism health,
+/// and decode work counters.
+@derive(Eq)
+pub struct ParseProfile {
+    // Phase split (nanoseconds)
+    pub prep_ns: u64
+    pub keyframe_scan_ns: u64
+    pub parse_ns: u64
+    pub merge_ns: u64
+    pub stats_ns: u64
+    pub l2_ns: u64
+    // Parallelism health
+    pub worker_count: u64
+    pub worker_min_ns: u64
+    pub worker_p50_ns: u64
+    pub worker_max_ns: u64
+    pub fallback_sequential: bool
+    // Work & memory counters
+    pub input_bytes: u64
+    pub decompressed_bytes: u64
+    pub entity_updates: u64
+    pub fast_skips_limit0: u64
+    pub peak_scratch_bytes: u64
+}
+
+pub fn ParseProfile.zero() -> ParseProfile {
+    ParseProfile {
+        prep_ns: 0,
+        keyframe_scan_ns: 0,
+        parse_ns: 0,
+        merge_ns: 0,
+        stats_ns: 0,
+        l2_ns: 0,
+        worker_count: 0,
+        worker_min_ns: 0,
+        worker_p50_ns: 0,
+        worker_max_ns: 0,
+        fallback_sequential: false,
+        input_bytes: 0,
+        decompressed_bytes: 0,
+        entity_updates: 0,
+        fast_skips_limit0: 0,
+        peak_scratch_bytes: 0,
+    }
+}
+
+/// Straggler ratio `worker_max_ns / worker_p50_ns` (0.0 when `worker_p50_ns == 0`).
+pub fn ParseProfile.straggler_ratio(p: ParseProfile) -> f64 {
+    if p.worker_p50_ns == 0 {
+        0.0
+    } else {
+        p.worker_max_ns.to_f64() / p.worker_p50_ns.to_f64()
+    }
+}
+
+/// Total wall time across non-overlapping top-level phases (`prep + parse + merge + stats + l2`).
+/// Note: `keyframe_scan_ns` is a sub-phase inside `prep_ns` and is not double-counted.
+pub fn ParseProfile.total_ns(p: ParseProfile) -> u64 {
+    p.prep_ns + p.parse_ns + p.merge_ns + p.stats_ns + p.l2_ns
+}
+
+/// Effective input throughput in GB/s (`bytes / ns == GB/s`).
+pub fn ParseProfile.throughput_gb_s(p: ParseProfile) -> f64 {
+    let tot = p.total_ns()
+    if tot == 0 { 0.0 } else { p.input_bytes.to_f64() / tot.to_f64() }
+}
+
+/// Accumulate another `ParseProfile` into `p` (for batch rollups).
+pub fn ParseProfile.accumulate(mut p: ParseProfile, other: ParseProfile) {
+    p.prep_ns += other.prep_ns
+    p.keyframe_scan_ns += other.keyframe_scan_ns
+    p.parse_ns += other.parse_ns
+    p.merge_ns += other.merge_ns
+    p.stats_ns += other.stats_ns
+    p.l2_ns += other.l2_ns
+    if other.worker_count > p.worker_count { p.worker_count = other.worker_count }
+    if other.worker_min_ns > 0 && (p.worker_min_ns == 0 || other.worker_min_ns < p.worker_min_ns) {
+        p.worker_min_ns = other.worker_min_ns
+    }
+    if other.worker_max_ns > p.worker_max_ns { p.worker_max_ns = other.worker_max_ns }
+    if other.fallback_sequential { p.fallback_sequential = true }
+    p.input_bytes += other.input_bytes
+    p.decompressed_bytes += other.decompressed_bytes
+    p.entity_updates += other.entity_updates
+    p.fast_skips_limit0 += other.fast_skips_limit0
+    if other.peak_scratch_bytes > p.peak_scratch_bytes {
+        p.peak_scratch_bytes = other.peak_scratch_bytes
+    }
+}
+
+/// BHND v3 binary cache and cross-demo `SchemaCache` profile counters.
+@derive(Eq)
+pub struct CacheProfile {
+    pub encode_ns: u64
+    pub decode_ns: u64
+    pub total_bytes: u64
+    /// Extension section byte sizes indexed directly by `EXT_TAG_*` (1..11; index 0 is 0).
+    pub ext_bytes_by_tag: [u64; 12]
+    pub schema_cache_hits: u64
+    pub schema_cache_misses: u64
+    pub schema_compile_ns: u64
+}
+
+pub fn CacheProfile.zero() -> CacheProfile {
+    CacheProfile {
+        encode_ns: 0,
+        decode_ns: 0,
+        total_bytes: 0,
+        ext_bytes_by_tag: [0; 12],
+        schema_cache_hits: 0,
+        schema_cache_misses: 0,
+        schema_compile_ns: 0,
+    }
+}
+
+/// Sum of all extension section payload bytes across tags `1..11`.
+pub fn CacheProfile.ext_total_bytes(p: CacheProfile) -> u64 {
+    let sum: u64 = 0
+    for i in 0..12 {
+        sum += p.ext_bytes_by_tag[i]
+    }
+    sum
+}
+
+/// Merge another `CacheProfile` into `p`.
+pub fn CacheProfile.merge(mut p: CacheProfile, other: CacheProfile) {
+    p.encode_ns += other.encode_ns
+    p.decode_ns += other.decode_ns
+    if other.total_bytes > p.total_bytes { p.total_bytes = other.total_bytes }
+    for i in 0..12 {
+        if other.ext_bytes_by_tag[i] > 0 {
+            p.ext_bytes_by_tag[i] += other.ext_bytes_by_tag[i]
+        }
+    }
+    p.schema_cache_hits += other.schema_cache_hits
+    p.schema_cache_misses += other.schema_cache_misses
+    p.schema_compile_ns += other.schema_compile_ns
+}
+
+/// Spatial engine counters across BVH4 visibility, dynamic scene OBBs/smoke DDA,
+/// and nav Dijkstra/ALT pathfinding.
+@derive(Copy, Eq)
+pub struct SpatialProfile {
+    pub bvh_nodes_visited: u64
+    pub tri_quads_tested: u64
+    pub shadow_cache_hits: u64
+    pub shadow_cache_misses: u64
+    pub dynamic_obb_tests: u64
+    pub smoke_dda_cells: u64
+    pub dijkstra_pops: u64
+    pub alt_pruned_count: u64
+}
+
+pub fn SpatialProfile.zero() -> SpatialProfile {
+    SpatialProfile {
+        bvh_nodes_visited: 0,
+        tri_quads_tested: 0,
+        shadow_cache_hits: 0,
+        shadow_cache_misses: 0,
+        dynamic_obb_tests: 0,
+        smoke_dda_cells: 0,
+        dijkstra_pops: 0,
+        alt_pruned_count: 0,
+    }
+}
+
+/// Accumulate another `SpatialProfile` into `p`.
+pub fn SpatialProfile.add(mut p: SpatialProfile, other: SpatialProfile) {
+    p.bvh_nodes_visited += other.bvh_nodes_visited
+    p.tri_quads_tested += other.tri_quads_tested
+    p.shadow_cache_hits += other.shadow_cache_hits
+    p.shadow_cache_misses += other.shadow_cache_misses
+    p.dynamic_obb_tests += other.dynamic_obb_tests
+    p.smoke_dda_cells += other.smoke_dda_cells
+    p.dijkstra_pops += other.dijkstra_pops
+    p.alt_pruned_count += other.alt_pruned_count
+}
+
+/// Shadow cache hit fraction (`hits / (hits + misses)`), or 0.0 when no cached rays ran.
+pub fn SpatialProfile.shadow_hit_rate(p: SpatialProfile) -> f64 {
+    let total = p.shadow_cache_hits + p.shadow_cache_misses
+    if total == 0 { 0.0 } else { p.shadow_cache_hits.to_f64() / total.to_f64() }
+}
+
+/// One segment decode span recorded by a worker lane in profiled/traced parse mode.
+@derive(Copy, Eq)
+pub struct WorkerSpan {
+    pub worker_id: u32
+    pub seg_idx: u32
+    pub start_ns: u64
+    pub dur_ns: u64
+    pub decompressed_bytes: u64
+    pub entity_updates: u64
+    pub fast_skips_limit0: u64
+}
+
+pub fn WorkerSpan.zero() -> WorkerSpan {
+    WorkerSpan {
+        worker_id: 0,
+        seg_idx: 0,
+        start_ns: 0,
+        dur_ns: 0,
+        decompressed_bytes: 0,
+        entity_updates: 0,
+        fast_skips_limit0: 0,
+    }
+}
+
+/// Generic Chrome Trace complete (`"X"`) event for CLI/C ABI traces.
+/// Never store file paths, demo names, player names, or SteamIDs in `name` or `cat`.
+pub struct TraceEvent {
+    pub name: str
+    pub cat: str
+    pub tid: u32
+    pub start_ns: u64
+    pub dur_ns: u64
+}
+
+// ── Zero-alloc JSON encoding into caller-owned `std.bytes.Bytes` ────────
+
+priv fn push_f64_3dp(mut b: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        b.push_str("0.0")
+        return
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = (mag * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    if neg && scaled > 0 { b.push_byte('-') }
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 100 { b.push_byte('0') }
+    if frac < 10 { b.push_byte('0') }
+    b.push_u64(frac)
+}
+
+/// Append compact PII-free JSON representation of `ParseProfile` to `b`.
+/// Zero heap allocations when `b` has >= 512 bytes of spare capacity.
+pub fn ParseProfile.push_json(p: ParseProfile, mut b: std.bytes.Bytes) {
+    b.push_str("{\"prep_ns\":"); b.push_u64(p.prep_ns)
+    b.push_str(",\"keyframe_scan_ns\":"); b.push_u64(p.keyframe_scan_ns)
+    b.push_str(",\"parse_ns\":"); b.push_u64(p.parse_ns)
+    b.push_str(",\"merge_ns\":"); b.push_u64(p.merge_ns)
+    b.push_str(",\"stats_ns\":"); b.push_u64(p.stats_ns)
+    b.push_str(",\"l2_ns\":"); b.push_u64(p.l2_ns)
+    b.push_str(",\"worker_count\":"); b.push_u64(p.worker_count)
+    b.push_str(",\"worker_min_ns\":"); b.push_u64(p.worker_min_ns)
+    b.push_str(",\"worker_p50_ns\":"); b.push_u64(p.worker_p50_ns)
+    b.push_str(",\"worker_max_ns\":"); b.push_u64(p.worker_max_ns)
+    b.push_str(",\"straggler_ratio\":"); push_f64_3dp(mut b, p.straggler_ratio())
+    b.push_str(",\"fallback_sequential\":"); b.push_str(if p.fallback_sequential { "true" } else { "false" })
+    b.push_str(",\"input_bytes\":"); b.push_u64(p.input_bytes)
+    b.push_str(",\"decompressed_bytes\":"); b.push_u64(p.decompressed_bytes)
+    b.push_str(",\"entity_updates\":"); b.push_u64(p.entity_updates)
+    b.push_str(",\"fast_skips_limit0\":"); b.push_u64(p.fast_skips_limit0)
+    b.push_str(",\"peak_scratch_bytes\":"); b.push_u64(p.peak_scratch_bytes)
+    b.push_byte('}')
+}
+
+pub fn ParseProfile.to_json(p: ParseProfile) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    p.push_json(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Append compact PII-free JSON representation of `CacheProfile` to `b`.
+/// Zero heap allocations when `b` has >= 384 bytes of spare capacity.
+pub fn CacheProfile.push_json(p: CacheProfile, mut b: std.bytes.Bytes) {
+    b.push_str("{\"encode_ns\":"); b.push_u64(p.encode_ns)
+    b.push_str(",\"decode_ns\":"); b.push_u64(p.decode_ns)
+    b.push_str(",\"total_bytes\":"); b.push_u64(p.total_bytes)
+    b.push_str(",\"ext_bytes_by_tag\":[")
+    for i in 0..12 {
+        if i > 0 { b.push_byte(',') }
+        b.push_u64(p.ext_bytes_by_tag[i])
+    }
+    b.push_str("],\"schema_cache_hits\":"); b.push_u64(p.schema_cache_hits)
+    b.push_str(",\"schema_cache_misses\":"); b.push_u64(p.schema_cache_misses)
+    b.push_str(",\"schema_compile_ns\":"); b.push_u64(p.schema_compile_ns)
+    b.push_byte('}')
+}
+
+pub fn CacheProfile.to_json(p: CacheProfile) -> str {
+    let b = std.bytes.Bytes.with_capacity(384)
+    p.push_json(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Append compact PII-free JSON representation of `SpatialProfile` to `b`.
+/// Zero heap allocations when `b` has >= 320 bytes of spare capacity.
+pub fn SpatialProfile.push_json(p: SpatialProfile, mut b: std.bytes.Bytes) {
+    b.push_str("{\"bvh_nodes_visited\":"); b.push_u64(p.bvh_nodes_visited)
+    b.push_str(",\"tri_quads_tested\":"); b.push_u64(p.tri_quads_tested)
+    b.push_str(",\"shadow_cache_hits\":"); b.push_u64(p.shadow_cache_hits)
+    b.push_str(",\"shadow_cache_misses\":"); b.push_u64(p.shadow_cache_misses)
+    b.push_str(",\"dynamic_obb_tests\":"); b.push_u64(p.dynamic_obb_tests)
+    b.push_str(",\"smoke_dda_cells\":"); b.push_u64(p.smoke_dda_cells)
+    b.push_str(",\"dijkstra_pops\":"); b.push_u64(p.dijkstra_pops)
+    b.push_str(",\"alt_pruned_count\":"); b.push_u64(p.alt_pruned_count)
+    b.push_byte('}')
+}
+
+pub fn SpatialProfile.to_json(p: SpatialProfile) -> str {
+    let b = std.bytes.Bytes.with_capacity(320)
+    p.push_json(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ── Worker percentile & lane normalization helpers ──────────────────────
+
+/// Sort `durations` in place (zero allocations) and return `(min_ns, p50_ns, max_ns)`.
+pub fn compute_worker_percentiles_in_place(mut durations: [u64]) -> (u64, u64, u64) {
+    let n = durations.len()
+    if n == 0 { return (0, 0, 0) }
+    // Shell sort in place: O(N log^2 N) worst-case, 0 heap allocations.
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let key = durations[i]
+            let j = i
+            while j >= gap && durations[j - gap] > key {
+                durations[j] = durations[j - gap]
+                j -= gap
+            }
+            durations[j] = key
+        }
+        gap >>= 1
+    }
+    let min_v = durations[0]
+    let max_v = durations[n - 1]
+    let p50_v = if (n & 1) == 1 {
+        durations[n >> 1]
+    } else {
+        (durations[(n >> 1) - 1] + durations[n >> 1]) >> 1
+    }
+    (min_v, p50_v, max_v)
+}
+
+/// Compute `(min_ns, p50_ns, max_ns)` without mutating the caller's slice.
+pub fn compute_worker_percentiles(durations: [u64]) -> (u64, u64, u64) {
+    let n = durations.len()
+    if n == 0 { return (0, 0, 0) }
+    let copy: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { copy.push(durations[i]) }
+    compute_worker_percentiles_in_place(mut copy.view_of_mut())
+}
+
+/// Normalize raw OS thread IDs on `spans` into compact 0-based `worker_id` lanes,
+/// aggregate total active nanoseconds per worker lane, and return
+/// `(active_workers, worker_min_ns, worker_p50_ns, worker_max_ns)`.
+pub fn normalize_worker_lanes(mut spans: [WorkerSpan], raw_tids: [u64]) -> (u64, u64, u64, u64) {
+    let n = spans.len()
+    if n == 0 { return (0, 0, 0, 0) }
+    let unique_tids: Vec<u64> = []
+    let lane_totals: Vec<u64> = []
+    for i in 0..n {
+        let tid = if i < raw_tids.len() { raw_tids[i] } else { spans[i].worker_id.to_u64() }
+        let found: i64 = -1
+        for u in 0..unique_tids.len() {
+            if unique_tids[u] == tid {
+                found = u.to_i64()
+                break
+            }
+        }
+        let lane: u64 = if found >= 0 {
+            found.to_u64()
+        } else {
+            let idx = unique_tids.len()
+            unique_tids.push(tid)
+            lane_totals.push(0)
+            idx
+        }
+        spans[i].worker_id = lane.to_u32()
+        lane_totals[lane] += spans[i].dur_ns
+    }
+    let active = lane_totals.len()
+    let (mn, p50, mx) = compute_worker_percentiles_in_place(mut lane_totals.view_of_mut())
+    (active, mn, p50, mx)
+}
+
+// ── Perfetto / Chrome Trace Event Format (JSON) ─────────────────────────
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn push_us_from_ns(mut b: std.bytes.Bytes, ns: u64) {
+    let whole = ns / 1000
+    let frac = ns % 1000
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 100 { b.push_byte('0') }
+    if frac < 10 { b.push_byte('0') }
+    b.push_u64(frac)
+}
+
+priv fn push_meta_process(mut b: std.bytes.Bytes, name: str, first: bool) {
+    if !first { b.push_byte(',') }
+    b.push_str("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"tid\":0,\"args\":{\"name\":")
+    push_json_str(mut b, name)
+    b.push_str("}}")
+}
+
+priv fn push_meta_thread(mut b: std.bytes.Bytes, tid: u32, name: str) {
+    b.push_str(",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":")
+    b.push_u64(tid.to_u64())
+    b.push_str(",\"args\":{\"name\":")
+    push_json_str(mut b, name)
+    b.push_str("}}")
+}
+
+priv fn push_complete_event(mut b: std.bytes.Bytes, name: str, cat: str, tid: u32, rel_start_ns: u64, dur_ns: u64) {
+    b.push_str(",{\"name\":")
+    push_json_str(mut b, name)
+    b.push_str(",\"cat\":")
+    push_json_str(mut b, cat)
+    b.push_str(",\"ph\":\"X\",\"pid\":1,\"tid\":")
+    b.push_u64(tid.to_u64())
+    b.push_str(",\"ts\":")
+    push_us_from_ns(mut b, rel_start_ns)
+    b.push_str(",\"dur\":")
+    push_us_from_ns(mut b, dur_ns)
+    b.push_byte('}')
+}
+
+/// Serialize a parse run (`ParseProfile` + per-worker `WorkerSpan`s) into
+/// Perfetto / Chrome Trace JSON (`{"traceEvents":[...]}`).
+///
+/// Lane layout:
+/// - `pid: 1` (`"bloodhound"`)
+/// - `tid: 0` (`"main"`): `prep`, `keyframe_scan`, `parse`, `merge`, `stats`, `l2`
+/// - `tid: 1..W` (`"worker 0"` .. `"worker W-1"`): per-segment decode spans
+///
+/// Strictly PII-free: contains no file paths, demo names, player names, or SteamIDs.
+pub fn encode_chrome_trace_parse(
+    profile: ParseProfile,
+    spans: [WorkerSpan],
+    t0_ns: u64,
+    prep_start_ns: u64,
+    scan_start_ns: u64,
+    parse_start_ns: u64,
+    merge_start_ns: u64,
+    stats_start_ns: u64,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024 + spans.len() * 192)
+    b.push_str("{\"traceEvents\":[")
+    push_meta_process(mut b, "bloodhound", true)
+    push_meta_thread(mut b, 0, "main")
+
+    let max_wid: u32 = 0
+    let has_spans = !spans.is_empty()
+    for i in 0..spans.len() {
+        if spans[i].worker_id > max_wid { max_wid = spans[i].worker_id }
+    }
+    let n_lanes: u64 = if has_spans {
+        std.num.max(profile.worker_count, max_wid.to_u64() + 1)
+    } else {
+        profile.worker_count
+    }
+    for w in 0..n_lanes {
+        push_meta_thread(mut b, (w + 1).to_u32(), "worker ${w}")
+    }
+
+    if profile.prep_ns > 0 {
+        let rel = if prep_start_ns >= t0_ns { prep_start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, "prep", "phase", 0, rel, profile.prep_ns)
+    }
+    if profile.keyframe_scan_ns > 0 {
+        let rel = if scan_start_ns >= t0_ns { scan_start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, "keyframe_scan", "phase", 0, rel, profile.keyframe_scan_ns)
+    }
+    if profile.parse_ns > 0 {
+        let rel = if parse_start_ns >= t0_ns { parse_start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, "parse", "phase", 0, rel, profile.parse_ns)
+    }
+    if profile.merge_ns > 0 {
+        let rel = if merge_start_ns >= t0_ns { merge_start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, "merge", "phase", 0, rel, profile.merge_ns)
+    }
+    if profile.stats_ns > 0 {
+        let rel = if stats_start_ns >= t0_ns { stats_start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, "stats", "phase", 0, rel, profile.stats_ns)
+    }
+    if profile.l2_ns > 0 {
+        let rel = if stats_start_ns >= t0_ns { (stats_start_ns - t0_ns) + profile.stats_ns } else { 0 }
+        push_complete_event(mut b, "l2", "phase", 0, rel, profile.l2_ns)
+    }
+
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let rel = if sp.start_ns >= t0_ns { sp.start_ns - t0_ns } else { 0 }
+        b.push_str(",{\"name\":\"seg_")
+        b.push_u64(sp.seg_idx.to_u64())
+        b.push_str("\",\"cat\":\"worker\",\"ph\":\"X\",\"pid\":1,\"tid\":")
+        b.push_u64(sp.worker_id.to_u64() + 1)
+        b.push_str(",\"ts\":")
+        push_us_from_ns(mut b, rel)
+        b.push_str(",\"dur\":")
+        push_us_from_ns(mut b, sp.dur_ns)
+        b.push_str(",\"args\":{\"seg_idx\":")
+        b.push_u64(sp.seg_idx.to_u64())
+        b.push_str(",\"decompressed_bytes\":")
+        b.push_u64(sp.decompressed_bytes)
+        b.push_str(",\"entity_updates\":")
+        b.push_u64(sp.entity_updates)
+        b.push_str(",\"fast_skips_limit0\":")
+        b.push_u64(sp.fast_skips_limit0)
+        b.push_str("}}")
+    }
+
+    b.push_str("],\"displayTimeUnit\":\"ms\"}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Serialize a list of generic `TraceEvent` spans (for spatial/cache benchmarks)
+/// into Perfetto / Chrome Trace JSON (`{"traceEvents":[...]}`).
+pub fn encode_chrome_trace_events(
+    events: [TraceEvent],
+    lane_names: [(u32, str)],
+    t0_ns: u64,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(512 + events.len() * 144)
+    b.push_str("{\"traceEvents\":[")
+    push_meta_process(mut b, "bloodhound", true)
+    if lane_names.is_empty() {
+        push_meta_thread(mut b, 0, "main")
+    } else {
+        for i in 0..lane_names.len() {
+            push_meta_thread(mut b, lane_names[i].0, lane_names[i].1)
+        }
+    }
+    for i in 0..events.len() {
+        let ev = events[i]
+        let rel = if ev.start_ns >= t0_ns { ev.start_ns - t0_ns } else { 0 }
+        push_complete_event(mut b, ev.name, ev.cat, ev.tid, rel, ev.dur_ns)
+    }
+    b.push_str("],\"displayTimeUnit\":\"ms\"}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}

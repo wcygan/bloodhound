@@ -1354,6 +1354,136 @@ priv fn Nav.distance_labels(
     true
 }
 
+// Profiled mirror of `distance_labels` for opt-in `*_profiled` entry points.
+// Counts each popped bucket entry (including stale entries) as a pop.
+@inline(always)
+priv fn Nav.distance_labels_profiled(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    bg: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    let n = nav.areas.len()
+    let g = sc.gen
+    let buckets: [u32; 512] = [NO_NEXT; 512]
+    if n >= TIED.to_u64() / 2 { return false }
+    let use_goal = e_idx != NO_NEXT
+    let astar = use_goal && weight == PathWeight.Distance
+    let goal: [f32; 3] = if astar { nav.areas[e_idx.to_u64()].centroid } else { [0.0; 3] }
+    for i in 0..sources.len() {
+        let u = sources[i].to_u64()
+        if u < n && (bg == 0 || sc.blocked[u] != bg) && sc.seen[u] != g {
+            sc.seen[u] = g
+            sc.dist[u] = 0.0
+            if use_goal {
+                sc.pred[u] = NO_NEXT
+                let at = sc.queue.len().to_u32()
+                sc.next[u] = at
+                sc.queue.push(QueueNode { vertex: sources[i], next: buckets[0] })
+                buckets[0] = at
+            } else {
+                sc.next[u] = buckets[0]
+                buckets[0] = sources[i]
+            }
+        }
+    }
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+    let goal_scale: f64 = 1.0 / 24.0
+    let lower_scale = goal_scale * (1.0 - 1.0 / 1048576.0)
+    let scale: f64 = match weight {
+        .Distance => if use_goal { lower_scale } else { 1.0 / 32.0 }
+        .Hops => 1.0
+        .Size => 1.0 / 2048.0
+        .TravelTime => 8.0
+    }
+    let ties: u64 = 0
+    let scanned: u64 = 0
+    let blocks = 1u64
+    let cur: u64 = 0
+    let limit = BUCKET_COUNT - 1
+    while cur <= limit {
+        let head = buckets[cur]
+        if head == NO_NEXT {
+            cur = next_bucket(cur, mut blocks)
+            continue
+        }
+        prof.dijkstra_pops += 1
+        let u = if use_goal {
+            let entry = sc.queue[head.to_u64()]
+            buckets[cur] = entry.next
+            if sc.next[entry.vertex.to_u64()] & (~TIED) != head || entry.vertex == e_idx { continue }
+            entry.vertex
+        } else {
+            buckets[cur] = sc.next[head.to_u64()]
+            sc.next[head.to_u64()] = POPPED
+            head
+        }
+        let ui = u.to_u64()
+        let d = sc.dist[ui]
+        let lo = adj_off[ui].to_u64()
+        let hi = adj_off[ui + 1].to_u64()
+        scanned += hi - lo
+        if scanned > 2 * adj_dst.len() { return false }
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            if bg != 0 && sc.blocked[vi] == bg { continue }
+            let ng = if weight == PathWeight.Hops { d + 1.0 } else { d + weights[e] }
+            let fresh = sc.seen[vi] != g
+            if !fresh && ng >= sc.dist[vi] {
+                if use_goal && ng == sc.dist[vi] && sc.pred[vi] != u {
+                    sc.next[vi] |= TIED
+                    ties += 1
+                    if ties >= 8 { return false }
+                }
+                continue
+            }
+            let f = if astar { ng + dist3_f64(nav.areas[vi].centroid, goal) } else { ng }
+            if !std.f64.is_finite(f) || ng < d { return false }
+            if !use_goal && !fresh && sc.next[vi] != POPPED {
+                sc.dist[vi] = ng
+                continue
+            }
+            let bin = bucket_index(f, scale, cur)
+            if use_goal && bin > limit { continue }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            blocks |= 1u64 << (bin >> 3)
+            if use_goal {
+                if v == e_idx {
+                    limit = if astar { bucket_index(ng, goal_scale, cur) } else { bin }
+                }
+                sc.pred[vi] = u
+                let at = sc.queue.len()
+                if at >= n * 2 { return false }
+                sc.next[vi] = at.to_u32()
+                sc.queue.push(QueueNode { vertex: v, next: buckets[bin] })
+                buckets[bin] = at.to_u32()
+            } else {
+                sc.next[vi] = buckets[bin]
+                buckets[bin] = v
+            }
+        }
+    }
+    if !use_goal || sc.seen[e_idx.to_u64()] != g { return true }
+
+    let goal_cost = sc.dist[e_idx.to_u64()]
+    let v = e_idx
+    while v != sources[0] {
+        if (sc.next[v.to_u64()] & TIED) != 0 { return false }
+        let u = sc.pred[v.to_u64()]
+        let d = sc.dist[u.to_u64()]
+        if d > goal_cost || (v != e_idx && d == goal_cost) { return false }
+        v = u
+    }
+    true
+}
+
 priv fn reconstruct(nav: Nav, e_idx: u32, sc: DijkstraScratch) -> Vec<u32> {
     if sc.seen[e_idx.to_u64()] != sc.gen { return [] }
     let path: Vec<u32> = Vec.with_capacity(32)
@@ -1420,6 +1550,50 @@ priv fn hop_targets(nav: Nav, start: u32, target: u32, pending_count: u64, mut s
     }
 }
 
+priv fn hop_search_profiled(
+    nav: Nav,
+    start: u32,
+    target: u32,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let gen = sc.gen
+    let off = nav.adj_off.view_of()
+    let dst = nav.adj_dst.view_of()
+    sc.dist[start.to_u64()] = 0.0
+    sc.pred[start.to_u64()] = NO_NEXT
+    sc.seen[start.to_u64()] = gen
+    sc.queue.push(QueueNode { vertex: start, next: 0 })
+    while !sc.queue.is_empty() {
+        let item = sc.queue[0]
+        let last = try { sc.queue.pop()? } catch { std.NotFound { .. } => item }
+        prof.dijkstra_pops += 1
+        let len = sc.queue.len()
+        if len != 0 {
+            let i = 0u64
+            while i * 2 + 1 < len {
+                let c = i * 2 + 1
+                if c + 1 < len && sc.queue[c + 1].next <= sc.queue[c].next { c += 1 }
+                if last.next < sc.queue[c].next { break }
+                sc.queue[i] = sc.queue[c]
+                i = c
+            }
+            sc.queue[i] = last
+        }
+        let next = item.next + 1
+        let u = item.vertex.to_u64()
+        for e in off[u].to_u64()..off[u + 1].to_u64() {
+            let v = dst[e].to_u64()
+            if sc.seen[v] == gen { continue }
+            sc.seen[v] = gen
+            sc.pred[v] = item.vertex
+            sc.dist[v] = next.to_f64()
+            if v == target.to_u64() { return }
+            sc.queue.push(QueueNode { vertex: v.to_u32(), next })
+        }
+    }
+}
+
 priv fn heap_search(
     nav: Nav,
     sources: [u32],
@@ -1480,6 +1654,66 @@ priv fn heap_search(
     }
 }
 
+priv fn heap_search_profiled(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    bg: u32,
+    weight: PathWeight,
+    pending_count: u64,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let g = sc.gen
+    let pending = pending_count
+    let record = e_idx != NO_NEXT || pending != 0
+    for i in 0..sources.len() {
+        let s = sources[i]
+        let su = s.to_u64()
+        if su < nav.areas.len() && (bg == 0 || sc.blocked[su] != bg) && sc.seen[su] != g {
+            sc.seen[su] = g
+            sc.dist[su] = 0.0
+            if record { sc.pred[su] = NO_NEXT }
+            heap_push(mut sc.heap, HeapNode { g: 0.0, node: s })
+        }
+    }
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+    while !sc.heap.is_empty() {
+        let cur = heap_pop(mut sc.heap)
+        prof.dijkstra_pops += 1
+        let u = cur.node
+        if u == e_idx { break }
+        if cur.g > sc.dist[u.to_u64()] { continue }
+        if pending != 0 && sc.blocked[u.to_u64()] == 1 {
+            pending -= 1
+            if pending == 0 { break }
+        }
+        let lo = adj_off[u.to_u64()].to_u64()
+        let hi = adj_off[u.to_u64() + 1].to_u64()
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            if bg != 0 && sc.blocked[vi] == bg { continue }
+            let ng: f64 = if weight == PathWeight.Hops {
+                if sc.seen[vi] == g { continue }
+                cur.g + 1.0
+            } else {
+                let cost = cur.g + weights[e]
+                let prior = if sc.seen[vi] == g { sc.dist[vi] } else { std.f64.INFINITY }
+                if !(cost < prior) { continue }
+                cost
+            }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            if record { sc.pred[vi] = u }
+            let item = HeapNode { g: ng, node: v }
+            if weight == PathWeight.Hops { sc.heap.push(item) } else { heap_push(mut sc.heap, item) }
+        }
+    }
+}
+
 // For a goal close to the source, the heap stops before a crowded bucket
 // can force a graph-wide sweep. Use the heap too if checking two hops
 // would scan more than 64 edges around a high-degree vertex.
@@ -1531,6 +1765,38 @@ priv fn Nav.search(
         for stamp in mut sc.seen { stamp = 0 }
     }
     heap_search(nav, sources, e_idx, bg, weight, 0, mut sc)
+}
+
+@inline(always)
+priv fn Nav.search_profiled(
+    nav: Nav,
+    sources: [u32],
+    e_idx: u32,
+    blocked_idxs: [u32],
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    ensure_scratch(mut sc, nav.areas.len())
+    let bg: u32 = 0
+    if !blocked_idxs.is_empty() {
+        sc.blocked_gen = sc.blocked_gen.wrapping_add(1)
+        if sc.blocked_gen == 0 {
+            for stamp in mut sc.blocked { stamp = 0 }
+            sc.blocked_gen = 1
+        }
+        bg = sc.blocked_gen
+        for i in 0..blocked_idxs.len() {
+            sc.blocked[blocked_idxs[i].to_u64()] = bg
+        }
+    }
+
+    if nav.area_count() > 64 && (e_idx == NO_NEXT ||
+        (weight != PathWeight.Hops && !nav.prefer_heap_for_goal(sources[0], e_idx))) {
+        if nav.distance_labels_profiled(sources, e_idx, bg, weight, mut sc, mut prof) { return }
+        for stamp in mut sc.seen { stamp = 0 }
+    }
+    heap_search_profiled(nav, sources, e_idx, bg, weight, 0, mut sc, mut prof)
 }
 
 // Only a sole outgoing edge guarantees that the goal is the next heap pop.
@@ -1589,6 +1855,67 @@ pub fn Nav.find_path(nav: Nav, start_id: u32, end_id: u32, weight: PathWeight) -
     if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
     let sc = DijkstraScratch.new(nav.areas.len())
     nav.path_between(s, t, weight, mut sc)
+}
+
+priv fn Nav.path_between_profiled(
+    nav: Nav,
+    s: u32,
+    t: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    if weight == PathWeight.Hops {
+        ensure_scratch(mut sc, nav.area_count())
+        hop_search_profiled(nav, s, t, mut sc, mut prof)
+    } else {
+        let sources: [u32; 1] = [s]
+        nav.search_profiled(sources, t, [], weight, mut sc, mut prof)
+    }
+    reconstruct(nav, t, sc)
+}
+
+/// Profiled mirror of `find_path_with`: same path with opt-in work counters.
+pub fn Nav.find_path_with_profiled(
+    nav: Nav,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    let .Some(s_idx) = nav.area_idx(start_id) else { return [] }
+    let .Some(e_idx) = nav.area_idx(end_id) else { return [] }
+    if s_idx == e_idx { return [start_id] }
+    if nav.sole_edge(s_idx, e_idx, weight) is .Some(edge) {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        let t = e_idx.to_u64()
+        sc.seen[s] = sc.gen
+        sc.seen[t] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.pred[t] = s_idx
+        sc.dist[s] = 0.0
+        sc.dist[t] = if weight == PathWeight.Hops { 1.0 } else { 0.0 + edge_weights(nav, weight)[edge] }
+        return [start_id, end_id]
+    }
+    nav.path_between_profiled(s_idx, e_idx, weight, mut sc, mut prof)
+}
+
+/// Profiled mirror of `find_path`: same path with opt-in work counters.
+pub fn Nav.find_path_profiled(
+    nav: Nav,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    let .Some(s) = nav.area_idx(start_id) else { return [] }
+    let .Some(t) = nav.area_idx(end_id) else { return [] }
+    if s == t { return [start_id] }
+    if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
+    let sc = DijkstraScratch.new(nav.areas.len())
+    nav.path_between_profiled(s, t, weight, mut sc, mut prof)
 }
 
 priv fn Nav.fill_direct(
@@ -1754,6 +2081,60 @@ pub fn Nav.find_paths_par(
         nav.fill_paths(pairs[lo..lo + paths.len()], weight, mut paths)
     })
     out
+}
+
+/// Profiled mirror of `find_paths_par`: same paths with summed work counters.
+pub fn Nav.find_paths_par_profiled(
+    nav: Nav,
+    pairs: [(u32, u32)],
+    weight: PathWeight,
+) -> (Vec<Vec<u32>>, bloodhound.profile.SpatialProfile) needs { std.tasks.Tasks } {
+    let total = pairs.len()
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    if total == 0 {
+        let empty: Vec<Vec<u32>> = []
+        return (move empty, prof)
+    }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(total)
+    for _ in 0..total { out.push([]) }
+    let w = std.tasks.Tasks.width()
+    let first = if w <= 1 || total <= 2048 {
+        nav.fill_direct(pairs, weight, mut out.view_of_mut())
+    } else { 0 }
+    if first == total { return (move out, prof) }
+    let remaining = total - first
+    if w <= 1 || remaining < 16 {
+        let sc = DijkstraScratch.new(nav.areas.len())
+        for k in first..total {
+            out[k] = nav.find_path_with_profiled(pairs[k].0, pairs[k].1, weight, mut sc, mut prof)
+        }
+        return (move out, prof)
+    }
+    let chunk = std.num.max(4u64, (remaining - 1) / (w * 8) + 1)
+    let n_chunks = (remaining - 1) / chunk + 1
+    let starts: Vec<u64> = Vec.with_capacity(n_chunks)
+    for c in 0..n_chunks { starts.push(first + c * chunk) }
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { lo =>
+        let hi = std.num.min(lo + chunk, total)
+        let paths: Vec<Vec<u32>> = Vec.with_capacity(hi - lo)
+        let sc = DijkstraScratch.new(nav.areas.len())
+        let part_prof = bloodhound.profile.SpatialProfile.zero()
+        for k in lo..hi {
+            let p = pairs[k]
+            paths.push(nav.find_path_with_profiled(p.0, p.1, weight, mut sc, mut part_prof))
+        }
+        (move paths, part_prof)
+    })
+    let idx = first
+    let total_prof = prof
+    for part in move parts {
+        total_prof.add(part.1)
+        for path in move part.0 {
+            out[idx] = move path
+            idx += 1
+        }
+    }
+    (move out, total_prof)
 }
 
 pub fn Nav.travel_time(nav: Nav, start_id: u32, end_id: u32) -> Option<f64> {
@@ -2844,6 +3225,137 @@ priv fn astar_alt_search(
     true
 }
 
+priv fn astar_alt_search_profiled(
+    nav: Nav,
+    alt: AltTables,
+    s_idx: u32,
+    e_idx: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    let n = nav.areas.len()
+    if alt.n != n || alt.num_landmarks == 0 { return false }
+    let inf = std.f64.INFINITY
+    let inf32 = std.f32.INFINITY
+    let si = s_idx.to_u64()
+    let gi = e_idx.to_u64()
+    let tbl = alt.table.view_of()
+    let pad_k = alt.pad_k
+    let stride = alt.stride
+    let exact_reach = alt.exact_reach
+
+    let h0 = alt_h_generic(tbl, pad_k, stride, si, gi)
+    if h0 == inf && exact_reach {
+        return true
+    }
+
+    let g = sc.gen
+    let is_hops = weight == PathWeight.Hops
+    let adj_off = nav.adj_off.view_of()
+    let adj_dst = nav.adj_dst.view_of()
+    let weights = edge_weights(nav, weight)
+
+    let fast8 = pad_k == 8
+    let zero = std.simd.f32x4.splat(0.0)
+    let vinf = std.simd.f32x4.splat(inf32)
+    let vlo = std.simd.f32x4.splat(ALT_F32_LO)
+    let vhi = std.simd.f32x4.splat(ALT_F32_HI)
+    let gs8 = gi * 16
+    let fg0_lo = if fast8 { std.simd.f32x4.load_slice(tbl, gs8) * vlo } else { zero }
+    let fg1_lo = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 4) * vlo } else { zero }
+    let tg0_hi = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 8) * vhi } else { zero }
+    let tg1_hi = if fast8 { std.simd.f32x4.load_slice(tbl, gs8 + 12) * vhi } else { zero }
+
+    sc.seen[si] = g
+    sc.dist[si] = 0.0
+    sc.pred[si] = NO_NEXT
+    sc.next[si] = 0
+    heap4_push(mut sc.heap, HeapNode { g: 0.0, node: s_idx })
+
+    let found = false
+    while !sc.heap.is_empty() {
+        let cur = heap4_pop(mut sc.heap)
+        prof.dijkstra_pops += 1
+        let u = cur.node
+        let ui = u.to_u64()
+        let flags = sc.next[ui]
+        if (flags & ALT_POPPED) != 0 { continue }
+        sc.next[ui] = flags | ALT_POPPED
+        if u == e_idx {
+            found = true
+            break
+        }
+        let d = sc.dist[ui]
+        let lo = adj_off[ui].to_u64()
+        let hi = adj_off[ui + 1].to_u64()
+        for e in lo..hi {
+            let v = adj_dst[e]
+            let vi = v.to_u64()
+            let ng = if is_hops { d + 1.0 } else { d + weights[e] }
+            let fresh = sc.seen[vi] != g
+            if !fresh {
+                let prev_d = sc.dist[vi]
+                if ng > prev_d { continue }
+                if ng == prev_d {
+                    if sc.pred[vi] != u { sc.next[vi] |= TIED }
+                    continue
+                }
+            }
+            if !std.f64.is_finite(ng) || ng < d { return false }
+            let h: f64 = if v == e_idx {
+                0.0
+            } else if fast8 {
+                let hv = alt_h8_preloaded(tbl, vi, fg0_lo, fg1_lo, tg0_hi, tg1_hi, vlo, vhi, vinf, zero)
+                if hv == inf32 {
+                    if exact_reach {
+                        prof.alt_pruned_count += 1
+                        continue
+                    }
+                    0.0
+                } else {
+                    hv.to_f64()
+                }
+            } else {
+                let hv = alt_h_generic(tbl, pad_k, stride, vi, gi)
+                if hv == inf {
+                    if exact_reach {
+                        prof.alt_pruned_count += 1
+                        continue
+                    }
+                    0.0
+                } else {
+                    hv
+                }
+            }
+            let f = ng + h * ALT_DISCOUNT
+            if !std.f64.is_finite(f) { return false }
+            if sc.seen[gi] == g && f > sc.dist[gi] {
+                prof.alt_pruned_count += 1
+                continue
+            }
+            sc.seen[vi] = g
+            sc.dist[vi] = ng
+            sc.pred[vi] = u
+            sc.next[vi] = 0
+            heap4_push(mut sc.heap, HeapNode { g: f, node: v })
+        }
+    }
+
+    if !found {
+        return true
+    }
+    if !sc.heap.is_empty() && sc.heap[0].g <= sc.dist[gi] {
+        return false
+    }
+    let v = e_idx
+    while v != s_idx {
+        if (sc.next[v.to_u64()] & TIED) != 0 { return false }
+        v = sc.pred[v.to_u64()]
+    }
+    true
+}
+
 priv fn Nav.path_between_alt(
     nav: Nav,
     alt: NavAlt,
@@ -2873,6 +3385,33 @@ priv fn Nav.path_between_alt(
     nav.path_between(s, t, weight, mut sc)
 }
 
+priv fn Nav.path_between_alt_profiled(
+    nav: Nav,
+    alt: NavAlt,
+    s: u32,
+    t: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    if weight == PathWeight.Hops {
+        ensure_scratch(mut sc, nav.areas.len())
+        hop_search_profiled(nav, s, t, mut sc, mut prof)
+        return reconstruct(nav, t, sc)
+    }
+    if alt.tables_for(weight) is .Some(tab) {
+        ensure_scratch(mut sc, nav.areas.len())
+        if astar_alt_search_profiled(nav, tab, s, t, weight, mut sc, mut prof) {
+            return reconstruct(nav, t, sc)
+        }
+        ensure_scratch(mut sc, nav.areas.len())
+        let sources: [u32; 1] = [s]
+        heap_search_profiled(nav, sources, t, 0, weight, 0, mut sc, mut prof)
+        return reconstruct(nav, t, sc)
+    }
+    nav.path_between_profiled(s, t, weight, mut sc, mut prof)
+}
+
 /// Shortest path using precomputed directed ALT tables with exact parity fallback.
 pub fn Nav.find_path_alt_with(
     nav: Nav,
@@ -2900,6 +3439,34 @@ pub fn Nav.find_path_alt_with(
     nav.path_between_alt(alt, s_idx, e_idx, weight, mut sc)
 }
 
+/// Profiled mirror of `find_path_alt_with`: same path with opt-in work counters.
+pub fn Nav.find_path_alt_with_profiled(
+    nav: Nav,
+    alt: NavAlt,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut sc: DijkstraScratch,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    let .Some(s_idx) = nav.area_idx(start_id) else { return [] }
+    let .Some(e_idx) = nav.area_idx(end_id) else { return [] }
+    if s_idx == e_idx { return [start_id] }
+    if nav.sole_edge(s_idx, e_idx, weight) is .Some(edge) {
+        ensure_scratch(mut sc, nav.areas.len())
+        let s = s_idx.to_u64()
+        let t = e_idx.to_u64()
+        sc.seen[s] = sc.gen
+        sc.seen[t] = sc.gen
+        sc.pred[s] = NO_NEXT
+        sc.pred[t] = s_idx
+        sc.dist[s] = 0.0
+        sc.dist[t] = if weight == PathWeight.Hops { 1.0 } else { 0.0 + edge_weights(nav, weight)[edge] }
+        return [start_id, end_id]
+    }
+    nav.path_between_alt_profiled(alt, s_idx, e_idx, weight, mut sc, mut prof)
+}
+
 pub fn Nav.find_path_alt(
     nav: Nav,
     alt: NavAlt,
@@ -2913,6 +3480,23 @@ pub fn Nav.find_path_alt(
     if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
     let sc = DijkstraScratch.new(nav.areas.len())
     nav.path_between_alt(alt, s, t, weight, mut sc)
+}
+
+/// Profiled mirror of `find_path_alt`: same path with opt-in work counters.
+pub fn Nav.find_path_alt_profiled(
+    nav: Nav,
+    alt: NavAlt,
+    start_id: u32,
+    end_id: u32,
+    weight: PathWeight,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> Vec<u32> {
+    let .Some(s) = nav.area_idx(start_id) else { return [] }
+    let .Some(t) = nav.area_idx(end_id) else { return [] }
+    if s == t { return [start_id] }
+    if nav.sole_edge(s, t, weight).is_some() { return [start_id, end_id] }
+    let sc = DijkstraScratch.new(nav.areas.len())
+    nav.path_between_alt_profiled(alt, s, t, weight, mut sc, mut prof)
 }
 
 /// Batch shortest paths in input order using precomputed directed ALT tables.
@@ -2944,6 +3528,56 @@ pub fn Nav.find_paths_alt_par(
         }
     })
     out
+}
+
+/// Profiled mirror of `find_paths_alt_par`: same paths with summed work counters.
+pub fn Nav.find_paths_alt_par_profiled(
+    nav: Nav,
+    alt: NavAlt,
+    pairs: [(u32, u32)],
+    weight: PathWeight,
+) -> (Vec<Vec<u32>>, bloodhound.profile.SpatialProfile) needs { std.tasks.Tasks } {
+    let total = pairs.len()
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    if total == 0 {
+        let empty: Vec<Vec<u32>> = []
+        return (move empty, prof)
+    }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(total)
+    for _ in 0..total { out.push([]) }
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || total < 16 {
+        let sc = DijkstraScratch.new(nav.areas.len())
+        for k in 0..total {
+            out[k] = nav.find_path_alt_with_profiled(alt, pairs[k].0, pairs[k].1, weight, mut sc, mut prof)
+        }
+        return (move out, prof)
+    }
+    let chunk = std.num.max(4u64, (total - 1) / (w * 8) + 1)
+    let n_chunks = (total - 1) / chunk + 1
+    let starts: Vec<u64> = Vec.with_capacity(n_chunks)
+    for c in 0..n_chunks { starts.push(c * chunk) }
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { lo =>
+        let hi = std.num.min(lo + chunk, total)
+        let paths: Vec<Vec<u32>> = Vec.with_capacity(hi - lo)
+        let sc = DijkstraScratch.new(nav.areas.len())
+        let part_prof = bloodhound.profile.SpatialProfile.zero()
+        for k in lo..hi {
+            let p = pairs[k]
+            paths.push(nav.find_path_alt_with_profiled(alt, p.0, p.1, weight, mut sc, mut part_prof))
+        }
+        (move paths, part_prof)
+    })
+    let idx = 0u64
+    let total_prof = prof
+    for part in move parts {
+        total_prof.add(part.1)
+        for path in move part.0 {
+            out[idx] = move path
+            idx += 1
+        }
+    }
+    (move out, total_prof)
 }
 
 /// Fastest travel time in seconds using directed ALT tables (falls back to exact search).

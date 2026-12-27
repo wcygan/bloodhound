@@ -6801,3 +6801,842 @@ pub fn read_round(
     }
     read_range(data, prep, idx, mask, tlo, thi, snap_every, max_workers)?
 }
+
+// ── Opt-in profiled parse pipeline (issue #22) ──────────────────────────
+
+pub struct ParseTraceOut {
+    pub data: bloodhound.datasets.MatchData
+    pub profile: bloodhound.profile.ParseProfile
+    pub spans: Vec<bloodhound.profile.WorkerSpan>
+    pub t0_ns: u64
+    pub prep_start_ns: u64
+    pub scan_start_ns: u64
+    pub parse_start_ns: u64
+    pub merge_start_ns: u64
+}
+
+priv enum ProfiledPrepPart {
+    Signon { res: Result<SignonOut, bloodhound.error.Error> }
+    Scan { res: Result<(IndexScanOut, u64, bool), bloodhound.error.Error> }
+}
+
+priv fn scan_demo_index_fast_profiled(
+    data: [u8],
+    signon_end_offset: u64,
+    playback_ticks: i32,
+) -> (IndexScanOut, u64, bool) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let t0 = std.perf.now_ns()
+    let n = data.len()
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || n <= signon_end_offset + 4_000_000 {
+        let out = scan_demo_index_seq(data, signon_end_offset)?
+        return (move out, std.perf.now_ns() - t0, true)
+    }
+
+    // Find candidate starts and immediately walk four command streams per
+    // task, overlapping independent header loads. Two tasks per core let
+    // faster workers take over the tail. No packet payload is trusted yet.
+    let groups = (if workers > 18 { 18u64 } else { workers }) * 2
+    let lanes = groups * 4
+    let span = n - signon_end_offset
+    let max_tick: i32 = if playback_ticks > 0 { playback_ticks + 100_000 } else { 2_000_000 }
+    let batches = std.tasks.run_workers(groups, { wi =>
+        let starts: [u64; 5] = [0; 5]
+        let count = 0u64
+        let first = wi * 4
+        let last = first + 4
+        // Neighbouring tasks find their shared edge independently, so
+        // a worker can start walking before all anchors have been found.
+        for ci in first..last + 1 {
+            let lo = signon_end_offset + span * ci / lanes
+            let anchor: Option<u64> = if ci == 0 || ci == lanes {
+                .Some(lo)
+            } else {
+                let hi = signon_end_offset + span * (ci + 1) / lanes
+                find_chunk_anchor(data, lo, hi, max_tick)
+            }
+            if anchor is .Some(a) {
+                starts[count] = a
+                count += 1
+            } else if ci == last {
+                // No candidate. Scan through the cut and verify where we land.
+                starts[count] = lo
+                count += 1
+            }
+        }
+        scan_chunk_group(data, starts[0..count])
+    })
+    let chunks: Vec<ChunkScanOut> = Vec.with_capacity(lanes)
+    for batch in move batches { chunks.append_move(move batch) }
+    let valid_chunks = verified_chunks(chunks.view_of(), signon_end_offset, n)
+    if valid_chunks == 0 {
+        let out = scan_demo_index_seq(data, signon_end_offset)?
+        return (move out, std.perf.now_ns() - t0, true)
+    }
+
+    // Merge verified chunks in O(N_ticks) with exact tick/pre_tick_offset continuity
+    let tot_kfs: u64 = 0
+    let tot_ticks: u64 = 0
+    for c in 0..valid_chunks {
+        tot_kfs += chunks[c].keyframes.len()
+        tot_ticks += chunks[c].distinct_ticks.len()
+    }
+    let keyframes: Vec<KeyframePos> = Vec.with_capacity(tot_kfs)
+    let raw_kfs: Vec<RawKfSpan> = Vec.with_capacity(tot_kfs)
+    let distinct_ticks: Vec<i32> = Vec.with_capacity(tot_ticks)
+    let has_schema_changes = false
+    let stop_offset: u64 = n
+    let carry_last_tick: i32 = -2_147_483_648
+    let carry_tick_start_off: u64 = signon_end_offset
+
+    for c in 0..valid_chunks {
+        let ch = chunks[c]
+        let ch_lo = ch.start
+        if ch.has_schema_changes { has_schema_changes = true }
+        if ch.hit_stop { stop_offset = ch.stop_offset }
+
+        let kfs_v = ch.keyframes.view_of()
+        for ki in 0..kfs_v.len() {
+            let kf = kfs_v[ki]
+            if kf.tick == carry_last_tick && kf.pre_tick_offset == ch_lo {
+                kf.pre_tick_offset = carry_tick_start_off
+            }
+            keyframes.push(kf)
+        }
+        raw_kfs.append_copy(ch.raw_kfs)
+
+        if !ch.distinct_ticks.is_empty() && ch.first_tick == carry_last_tick && ch.first_tick >= 0 {
+            for ti in 1..ch.distinct_ticks.len() { distinct_ticks.push(ch.distinct_ticks[ti]) }
+        } else {
+            distinct_ticks.append_copy(ch.distinct_ticks)
+        }
+
+        if ch.has_any_cmd {
+            if !(ch.all_same_tick && ch.first_tick == carry_last_tick) {
+                carry_last_tick = ch.last_tick
+                carry_tick_start_off = ch.last_tick_start_off
+            }
+        }
+    }
+
+    let kf_string_tables = decompress_kf_tables_par(data, raw_kfs.view_of())?
+    let out = IndexScanOut { keyframes, kf_string_tables, distinct_ticks, has_schema_changes, stop_offset }
+    (move out, std.perf.now_ns() - t0, false)
+}
+
+priv fn prepare_demo_par_profiled(data: [u8]) -> (PreparedDemo, u64, u64, u64, u64, bool) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let prep_start_ns = std.perf.now_ns()
+    verify_magic(data)?
+    let finfo_res = try read_file_info(data)
+    let finfo = match finfo_res {
+        .Ok(v) => v
+        .Err(_) => bloodhound.wire.DemoFileInfo { playback_time: 0.0, playback_ticks: 0, playback_frames: 0, has_time: false, has_ticks: false }
+    }
+    let tickrate: f32 = if finfo.has_ticks && finfo.has_time && finfo.playback_time > 0.0 {
+        let r = finfo.playback_ticks.to_f32() / finfo.playback_time
+        if std.f32.is_finite(r) && r > 0.0 { r } else { DEFAULT_TICKRATE }
+    } else { DEFAULT_TICKRATE }
+
+    // Locate DEM_SYNC_TICK using only command headers.
+    let signon_end_offset: u64 = data.len()
+    let scur = bloodhound.bits.ByteCursor.new(data[HEADER_SIZE..data.len()])
+    while !scur.is_empty() {
+        let hdr = bloodhound.wire.read_cmd_header(mut scur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP {
+            signon_end_offset = HEADER_SIZE + scur.pos
+            break
+        }
+        scur.skip(hdr.body_size.to_u64())?
+        if hdr.cmd == bloodhound.wire.DEM_SYNC_TICK {
+            signon_end_offset = HEADER_SIZE + scur.pos
+            break
+        }
+    }
+
+    let pb_ticks = finfo.playback_ticks
+    let scan_start_ns = std.perf.now_ns()
+    let parts = std.tasks.run_workers(2, { wid =>
+        if wid == 0 {
+            ProfiledPrepPart.Signon { res: try parse_signon_range(data, signon_end_offset) }
+        } else {
+            ProfiledPrepPart.Scan { res: try scan_demo_index_fast_profiled(data, signon_end_offset, pb_ticks) }
+        }
+    })
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
+    let (scan_part, keyframe_scan_ns, fallback_sequential) = match move p_scan {
+        .Scan { res } => match move res {
+            .Ok((o, sn, fb)) => (move o, sn, fb),
+            .Err(e) => fail e,
+        }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+    let signon_part = match move p_signon {
+        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+
+    // Carry unchanged instance baselines across keyframes in one pass.
+    let running_tables = signon_part.signon_tables.clone()
+    let kf_tables_pre: Vec<(u64, bloodhound.string_table.StringTables)> = Vec.with_capacity(scan_part.kf_string_tables.len())
+    for ki in 0..scan_part.kf_string_tables.len() {
+        let off = scan_part.kf_string_tables[ki].0
+        running_tables.apply_full_tables(scan_part.kf_string_tables[ki].1.view_of())?
+        kf_tables_pre.push((off, running_tables.clone()))
+    }
+
+    let prep = PreparedDemo {
+        header: move signon_part.header,
+        file_info: finfo,
+        tickrate,
+        tick_interval: signon_part.tick_interval,
+        schema: move signon_part.schema,
+        events: move signon_part.events,
+        fpt: move signon_part.fpt,
+        signon_tables: move signon_part.signon_tables,
+        kf_string_tables: move scan_part.kf_string_tables,
+        kf_tables_pre: move kf_tables_pre,
+        signon_end_offset,
+        stop_offset: scan_part.stop_offset,
+        keyframes: move scan_part.keyframes,
+        distinct_ticks: move scan_part.distinct_ticks,
+        has_schema_changes: scan_part.has_schema_changes,
+    }
+    let prep_ns = std.perf.now_ns() - prep_start_ns
+    (move prep, prep_start_ns, prep_ns, scan_start_ns, keyframe_scan_ns, fallback_sequential)
+}
+
+pub fn decode_segment_worker_profiled(
+    data: [u8],
+    seg: SegmentPlan,
+    prep: PreparedDemo,
+    compiled: bloodhound.entity.CompiledPlan,
+    index: bloodhound.field_path.FieldPathIndex,
+    mask: bloodhound.datasets.DatasetMask,
+    sampled_bits: [u64],
+    snap_all_in_window: bool,
+    snap_start: i32,
+    snap_end: i32,
+    snap_reserve: u64,
+    last_tick: i32,
+) -> (SegmentOut, bloodhound.profile.WorkerSpan, u64, u64) fails { bloodhound.error.Error } {
+    let t_start = std.perf.now_ns()
+    let raw_tid = std.perf.thread_id()
+    let decompressed_bytes: u64 = 0
+    let ent_counters = bloodhound.entity.EntityDecodeCounters.zero()
+    // Start from the last table snapshot strictly before this keyframe.
+    let tables = if seg.is_first {
+        prep.signon_tables.clone()
+    } else {
+        let ktp = prep.kf_tables_pre.view_of()
+        let found: i64 = -1
+        for ki in 0..ktp.len() {
+            if ktp[ki].0 < seg.kf_offset {
+                found = ki.to_i64()
+            } else {
+                break
+            }
+        }
+        if found >= 0 { ktp[found.to_u64()].1.clone() } else { prep.signon_tables.clone() }
+    }
+    let decoder = bloodhound.entity.SegmentDecoder.new(compiled, prep.schema, index)
+    let events_reg = prep.events.by_id.view_of()
+    let cmd_scratch = std.bytes.Bytes.with_capacity(262_144)
+    let pkt_scratch = std.bytes.Bytes.with_capacity(65_536)
+    let empty_slice = data[0..0]
+
+    let want_rounds = mask.has(bloodhound.datasets.DS_ROUNDS) || mask.has(bloodhound.datasets.DS_ECONOMY)
+    let want_kills = mask.has(bloodhound.datasets.DS_KILLS)
+
+    let st = SegState {
+        is_first: seg.is_first,
+        want_rounds,
+        want_players: mask.has(bloodhound.datasets.DS_PLAYERS),
+        want_kills,
+        want_damages: mask.has(bloodhound.datasets.DS_DAMAGES),
+        want_bomb: mask.has(bloodhound.datasets.DS_BOMB),
+        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS),
+        want_shots: mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE),
+        full_shots: mask.has(bloodhound.datasets.DS_SHOTS),
+        want_shot_ctx: mask.has(bloodhound.datasets.DS_SHOT_CONTEXT),
+        want_subtick: mask.has(bloodhound.datasets.DS_SUBTICK),
+        want_grenades: mask.has(bloodhound.datasets.DS_GRENADES),
+        want_fires: mask.has(bloodhound.datasets.DS_FIRES),
+        want_smokes: mask.has(bloodhound.datasets.DS_SMOKES),
+        want_items: mask.has(bloodhound.datasets.DS_ITEM_EVENTS),
+        want_chat: mask.has(bloodhound.datasets.DS_CHAT),
+        want_snaps: mask.has(bloodhound.datasets.DS_SNAPSHOTS),
+        want_snap_inv: mask.has(bloodhound.datasets.DS_SNAP_INVENTORY),
+        want_snap_clip_ammo: mask.has(bloodhound.datasets.DS_SHOT_CONTEXT) || mask.has(bloodhound.datasets.DS_SNAP_INVENTORY),
+        want_econ: mask.has(bloodhound.datasets.DS_ECONOMY),
+        want_grenade_throws: mask.has(bloodhound.datasets.DS_GRENADE_THROWS),
+        want_round_triggers: mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS),
+        want_defuse: mask.has(bloodhound.datasets.DS_BOMB) || mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS),
+        want_voice: mask.has(bloodhound.datasets.DS_VOICE),
+        want_bullet_events: mask.has(bloodhound.datasets.DS_BULLET_EVENTS),
+        want_dynamic_occluders: mask.has(bloodhound.datasets.DS_DYNAMIC_OCCLUDERS),
+        want_smoke_voxels: mask.has(bloodhound.datasets.DS_SMOKE_VOXELS),
+        want_grenade_physics: mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS),
+        want_inferno_detail: mask.has(bloodhound.datasets.DS_INFERNO_DETAIL),
+        need_knife_kills: want_rounds && !want_kills,
+
+        world: bloodhound.entity.EntityWorld.new(prep.tick_interval),
+        first_tick: .None,
+        rounds_seg: [],
+
+        clans: Map.new(),
+        seen_players: Map.new(),
+        player_init: false,
+
+        kills: [], damages: [], bomb: [], blinds: [], shots: [],
+        grenades: [], fires: [], smokes: [], item_events: [], chat: [],
+        snapshots: bloodhound.datasets.PlayerTickSoA.with_capacity(if seg.end_offset > seg.pre_tick_offset { snap_reserve } else { 0 }),
+        econ_samples: [],
+        name_map: Map.new(),
+        // A tick contributes up to 64 actors before the next flush.
+        snapshot_rows: Vec.with_capacity(std.num.min(snap_reserve, SNAPSHOT_BLOCK + 64)),
+        player_names: [],
+        inv_map: Map.new(),
+        snap_inv_cache: [],
+
+        prev_flash: Map.new(),
+        last_weapon: Map.new(),
+        pending_damage_weapons: [],
+
+        proj_throwers: Map.new(),
+        active_traj: Map.new(),
+        traj_ends: Map.new(),
+        proj_events: [],
+        active_fire_windows: Map.new(),
+        active_smoke_windows: Map.new(),
+        fire_rows_by_key: Map.new(),
+        smoke_rows_by_key: Map.new(),
+        seen_fire_start: Set.new(),
+        seen_smoke_start: Set.new(),
+        seen_fire_expire: Set.new(),
+        seen_smoke_expire: Set.new(),
+        orphan_projs: Map.new(),
+
+        inventories: Map.new(),
+        prev_money: Map.new(),
+        initial_pawn_items: [],
+
+        tick_events: Vec.with_capacity(32),
+        ev_arena: std.bytes.Bytes.with_capacity(4096),
+        tick_dets: Vec.with_capacity(8),
+        subtick: if mask.has(bloodhound.datasets.DS_SUBTICK) {
+            bloodhound.subtick.SubtickTracker.with_slots()
+        } else {
+            bloodhound.subtick.SubtickTracker.new()
+        },
+        pawn_rings: [],
+        pending_shot_ctx: [],
+        shot_contexts: [],
+        shot_ctx_slots: [],
+
+        grenade_throws: [],
+        active_throws: Map.new(),
+        open_throws_at_end: [],
+        inferno_records: [],
+        inferno_idx_by_eid: Map.new(),
+        pawn_lookback: Map.new(),
+        tick_det_events: [],
+        raw_triggers: [],
+        pawn_last_place: Map.new(),
+        voice: bloodhound.voice.VoiceIndex.empty(),
+        fire_bullets: [],
+        bullet_hits: [],
+        player_pings: [],
+        player_radio: [],
+        dynamic_occluders: [],
+        smoke_voxels: [],
+        grenade_physics: [],
+        inferno_detail: [],
+        last_inferno_detail: Map.new(),
+        c4_timer_seconds: .None,
+        defuse_events: [],
+        item_entity_ids: [],
+        item_refunds: [],
+        refund_events: [],
+        known_weapons: Map.new(),
+    }
+    if st.want_snap_inv && seg.end_offset > seg.pre_tick_offset {
+        st.snapshots.inv_idx = Vec.with_capacity(snap_reserve)
+    }
+    if st.want_snaps && st.want_snap_clip_ammo && seg.end_offset > seg.pre_tick_offset {
+        st.snapshots.snap_clip_ammo = Vec.with_capacity(snap_reserve)
+    }
+
+    let cur = bloodhound.bits.ByteCursor.new(data[seg.pre_tick_offset..seg.end_offset])
+    let cur_tick: i32 = -1
+    let have_tick = false
+    let passed_kf = seg.is_first
+
+    while !cur.is_empty() {
+        let abs_off = seg.pre_tick_offset + cur.pos
+        let hdr = bloodhound.wire.read_cmd_header(mut cur)?
+        if hdr.cmd == bloodhound.wire.DEM_STOP || hdr.tick > last_tick { break }
+
+        if have_tick && hdr.tick != cur_tick {
+            flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+        }
+        cur_tick = hdr.tick
+        have_tick = true
+
+        if hdr.cmd != bloodhound.wire.DEM_PACKET && hdr.cmd != bloodhound.wire.DEM_FULL_PACKET && hdr.cmd != bloodhound.wire.DEM_SIGNON_PACKET {
+            cur.skip(hdr.body_size.to_u64())?
+            continue
+        }
+
+        let (a, b) = cur.read_span(hdr.body_size.to_u64())?
+        let raw = data[seg.pre_tick_offset + a..seg.pre_tick_offset + b]
+        let body: [u8] = if hdr.compressed {
+            let ulen = bloodhound.wire.decompress_cmd_body_into(raw, mut cmd_scratch)?
+            decompressed_bytes += ulen
+            cmd_scratch.view_of()[0..ulen]
+        } else {
+            raw
+        }
+
+        let pdata: [u8] = if hdr.cmd == bloodhound.wire.DEM_FULL_PACKET {
+            passed_kf = true
+            let fp = bloodhound.wire.decode_full_packet(body)?
+            if !fp.string_tables.is_empty() {
+                tables.apply_full_tables(fp.string_tables)?
+            }
+            fp.packet_data
+        } else {
+            bloodhound.wire.decode_packet_data(body)?
+        }
+
+        let skip_entities_before_kf = !passed_kf && abs_off < seg.kf_offset
+        let br = bloodhound.bits.BitCursor.new(pdata)
+        while (if st.want_subtick { next_message_with_usercmds(mut br)? } else { next_message(mut br)? }) is .Some((mt, sz)) {
+            // Skip ignored messages before copying unaligned payloads.
+            let want_msg = (mt == bloodhound.wire.SVC_PACKET_ENTITIES && !skip_entities_before_kf)
+                || mt == bloodhound.wire.GE_LEGACY_GAME_EVENT
+                || mt == bloodhound.wire.SVC_CREATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE
+                || mt == bloodhound.wire.SVC_SERVER_INFO
+                || mt == bloodhound.wire.NET_SET_CON_VAR
+                || (st.want_subtick && mt == bloodhound.wire.SVC_USER_COMMANDS)
+                || (st.want_chat && is_chat_message(mt))
+                || (st.want_voice && (mt == bloodhound.wire.SVC_VOICE_INIT || mt == bloodhound.wire.SVC_VOICE_DATA))
+                || (st.want_bullet_events && (mt == bloodhound.wire.GE_FIRE_BULLETS || mt == bloodhound.wire.GE_PLAYER_BULLET_HIT || mt == 321 || mt == bloodhound.wire.SVC_USER_MESSAGE))
+            if !want_msg {
+                if sz > 0 { br.skip_bits(sz << 3)? }
+                continue
+            }
+            let payload = message_payload(mut br, sz, mut pkt_scratch)?
+
+            if mt == bloodhound.wire.SVC_PACKET_ENTITIES {
+                let pe = bloodhound.wire.decode_packet_entities(payload)?
+                st.world.apply_segment_packet_profiled(pe, mut decoder, tables, mut ent_counters)?
+            } else if st.want_subtick && mt == bloodhound.wire.SVC_USER_COMMANDS {
+                let _ = st.subtick.ingest(payload, cur_tick)
+            } else if mt == bloodhound.wire.SVC_CREATE_STRING_TABLE {
+                tables.handle_create(payload)?
+            } else if mt == bloodhound.wire.SVC_UPDATE_STRING_TABLE {
+                tables.handle_update(payload)?
+            } else if mt == bloodhound.wire.SVC_SERVER_INFO {
+                if bloodhound.wire.decode_server_info_tick_interval(payload)? is .Some(ti) {
+                    st.world.tick_interval = ti
+                }
+            } else if mt == bloodhound.wire.NET_SET_CON_VAR {
+                if extract_c4_timer_from_set_convar(payload) is .Some(sec) {
+                    st.c4_timer_seconds = .Some(sec)
+                }
+            } else if mt == bloodhound.wire.GE_LEGACY_GAME_EVENT {
+                let head = bloodhound.wire.peek_legacy_event_head(payload)?
+                if head.has_event_id && head.event_id >= 0 && head.event_id.to_u64() < events_reg.len() {
+                    let es = events_reg[head.event_id.to_u64()]
+                    if es.kind != EV_IGNORE && want_event_kind(es.kind, mask) {
+                        let off = st.ev_arena.len()
+                        st.ev_arena.push_bytes(payload)
+                        let end = st.ev_arena.len()
+                        st.tick_events.push(BufferedEvent {
+                            tick: cur_tick,
+                            kind: es.kind,
+                            schema: es,
+                            off,
+                            end,
+                        })
+                    }
+                }
+            } else if st.want_voice && mt == bloodhound.wire.SVC_VOICE_INIT {
+                if (try bloodhound.wire.decode_voice_init(payload)) is .Ok(vi) {
+                    st.voice.record_init(vi)
+                }
+            } else if st.want_voice && mt == bloodhound.wire.SVC_VOICE_DATA {
+                if (try bloodhound.wire.decode_voice_data(payload)) is .Ok(vd) {
+                    let (sid, nm, sd) = resolve_voice_speaker(st.world, vd.client, vd.xuid)
+                    st.voice.push_packet(cur_tick, move vd, sid, nm, sd)
+                }
+            } else if st.want_bullet_events && mt == bloodhound.wire.GE_FIRE_BULLETS {
+                if (try bloodhound.wire.decode_fire_bullets(payload)) is .Ok(fb) {
+                    st.fire_bullets.push(bloodhound.datasets.FireBulletEvent {
+                        tick: cur_tick,
+                        player_slot: fb.player,
+                        weapon_id: if fb.item_def_index != 0 { fb.item_def_index.to_i32() } else { fb.weapon_id.to_i32() },
+                        seed: fb.seed,
+                        origin: fb.origin,
+                        angles: fb.angles,
+                        aim_punch: fb.aim_punch,
+                        attack_tick_frac: fb.attack_tick_frac,
+                        render_tick_frac: fb.render_tick_frac,
+                    })
+                }
+            } else if st.want_bullet_events && mt == bloodhound.wire.GE_PLAYER_BULLET_HIT {
+                if (try bloodhound.wire.decode_bullet_hit(payload)) is .Ok(bh) {
+                    st.bullet_hits.push(bloodhound.datasets.BulletHitEvent {
+                        tick: cur_tick,
+                        attacker: bh.attacker,
+                        victim: bh.victim,
+                        pos: bh.pos,
+                        penetrated: bh.penetrated,
+                        thrusmoke: bh.thrusmoke,
+                        hitgroup: bh.hitgroup,
+                        damage: bh.damage,
+                        killed: bh.killed,
+                    })
+                }
+            } else if st.want_bullet_events && mt == 321 {
+                if decode_radio_text_um(cur_tick, payload, st.world) is .Some(re) {
+                    st.player_radio.push(move re)
+                }
+            } else {
+                if st.want_chat && decode_chat_message(cur_tick, mt, payload)? is .Some(cm) {
+                    st.chat.push(move cm)
+                }
+                if st.want_bullet_events && mt == bloodhound.wire.SVC_USER_MESSAGE {
+                    if (try bloodhound.wire.decode_user_message_slice(payload)) is .Ok(um) {
+                        if um.msg_type == 321 {
+                            if decode_radio_text_um(cur_tick, um.msg_data, st.world) is .Some(re) {
+                                st.player_radio.push(move re)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if have_tick {
+        flush_tick(mut st, cur_tick, empty_slice, sampled_bits, snap_all_in_window, snap_start, snap_end)
+    }
+    if st.want_shot_ctx && !st.pending_shot_ctx.is_empty() {
+        flush_pending_shot_ctx(mut st, cur_tick, true)
+    }
+
+    let active_grenades_at_end: Vec<ActiveProjSample> = Vec.with_capacity(st.active_traj.len())
+    for tr in st.active_traj.values_view() {
+        st.traj_ends.insert((tr.entity, tr.start_tick), tr.end_tick)
+        active_grenades_at_end.push(tr)
+    }
+    // Finalize grenade end_ticks within this segment
+    for i in 0..st.grenades.len() {
+        let g = st.grenades[i]
+        let eid = bloodhound.entity.EntityId { index: g.entity_id, serial: g.entity_serial }
+        if st.traj_ends.lookup((eid, g.start_tick)) is .Some(et) {
+            st.grenades[i].end_tick = et
+        }
+    }
+
+    let open_fires_at_end: Vec<(i32, i32, Option<u64>)> = []
+    let fk = st.active_fire_windows.keys_view()
+    for i in 0..fk.len() {
+        let id = fk[i]
+        if st.active_fire_windows.lookup(id) is .Some(start_t) {
+            let ri = st.fire_rows_by_key.lookup((id, start_t))
+            open_fires_at_end.push((id, start_t, ri))
+        }
+    }
+    let open_smokes_at_end: Vec<(i32, i32, Option<u64>)> = []
+    let sk = st.active_smoke_windows.keys_view()
+    for i in 0..sk.len() {
+        let id = sk[i]
+        if st.active_smoke_windows.lookup(id) is .Some(start_t) {
+            let ri = st.smoke_rows_by_key.lookup((id, start_t))
+            open_smokes_at_end.push((id, start_t, ri))
+        }
+    }
+    let orphan_list: Vec<OrphanProjInfo> = []
+    let ok_keys = st.orphan_projs.keys_view()
+    for i in 0..ok_keys.len() {
+        if st.orphan_projs.get_view(ok_keys[i]) is .Some(op) {
+            orphan_list.push(op.to_owned())
+        }
+    }
+
+    let player_obs: Vec<(bloodhound.entity.EntityId, bloodhound.datasets.Player)> = []
+    let pkeys = st.seen_players.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if st.seen_players.get_view(k) is .Some(pl) {
+            player_obs.push((k, pl.to_owned()))
+        }
+    }
+
+    if !st.snapshot_rows.is_empty() {
+        flush_snapshot_rows(mut st.snapshots, mut st.snapshot_rows)
+    }
+    let active_throws_keys = st.active_throws.keys_view()
+    let open_throws_at_end: Vec<bloodhound.entity.EntityId> = Vec.with_capacity(active_throws_keys.len())
+    for i in 0..active_throws_keys.len() {
+        open_throws_at_end.push(active_throws_keys[i])
+    }
+    let peak_scratch_bytes = cmd_scratch.cap() + pkt_scratch.cap() + st.ev_arena.cap()
+    let dur_ns = std.perf.now_ns() - t_start
+    let span = bloodhound.profile.WorkerSpan {
+        worker_id: 0,
+        seg_idx: seg.seg_idx.to_u32(),
+        start_ns: t_start,
+        dur_ns,
+        decompressed_bytes,
+        entity_updates: ent_counters.entity_updates,
+        fast_skips_limit0: ent_counters.fast_skips_limit0,
+    }
+    let seg_out = SegmentOut {
+        first_tick: st.first_tick,
+        rounds_seg: move st.rounds_seg,
+        player_obs: move player_obs,
+        kills: move st.kills,
+        damages: move st.damages,
+        bomb: move st.bomb,
+        blinds: move st.blinds,
+        shots: move st.shots,
+        grenades: move st.grenades,
+        fires: move st.fires,
+        smokes: move st.smokes,
+        item_events: move st.item_events,
+        chat: move st.chat,
+        snapshots: move st.snapshots,
+        econ_samples: move st.econ_samples,
+        player_names: move st.player_names,
+        place_names: move st.world.place_dict,
+        grenade_throws: move st.grenade_throws,
+        inferno_records: move st.inferno_records,
+        open_throws_at_end: move open_throws_at_end,
+        raw_triggers: move st.raw_triggers,
+        final_pawn_place: move st.pawn_last_place,
+        last_flash: move st.prev_flash,
+        last_weapon: move st.last_weapon,
+        pending_damage_weapons: move st.pending_damage_weapons,
+        proj_events: move st.proj_events,
+        open_fires_at_end: move open_fires_at_end,
+        open_smokes_at_end: move open_smokes_at_end,
+        orphan_projs: move orphan_list,
+        active_grenades_at_end: move active_grenades_at_end,
+        initial_pawn_items: move st.initial_pawn_items,
+        final_money: move st.prev_money,
+        shot_contexts: move st.shot_contexts,
+        shot_ctx_slots: if st.want_subtick { move st.shot_ctx_slots } else { [] },
+        subtick_tail: if st.want_subtick && st.subtick.seen_any { move st.subtick.slots } else { [] },
+        has_subtick_usercmds: st.subtick.seen_any,
+        voice: move st.voice,
+        fire_bullets: move st.fire_bullets,
+        bullet_hits: move st.bullet_hits,
+        player_pings: move st.player_pings,
+        player_radio: move st.player_radio,
+        dynamic_occluders: move st.dynamic_occluders,
+        smoke_voxels: move st.smoke_voxels,
+        grenade_physics: move st.grenade_physics,
+        inferno_detail: move st.inferno_detail,
+        c4_timer_seconds: st.c4_timer_seconds,
+        defuse_events: move st.defuse_events,
+        item_entity_ids: move st.item_entity_ids,
+        item_refunds: move st.item_refunds,
+        refund_events: move st.refund_events,
+    }
+    (move seg_out, span, raw_tid, peak_scratch_bytes)
+}
+
+
+pub fn parse_match_profiled_traced(
+    data: [u8],
+    mask: bloodhound.datasets.DatasetMask,
+    snap_every: Option<i32>,
+    snap_ticks: Set<i32>,
+    snap_start: i32,
+    snap_end: i32,
+    max_workers: u64,
+) -> ParseTraceOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let t0_ns = std.perf.now_ns()
+    let (prep, prep_start_ns, prep_ns, scan_start_ns, keyframe_scan_ns, fallback_sequential) =
+        prepare_demo_par_profiled(data)?
+    let nmask = normalize_mask(mask)
+    let req = plan_parse_request(prep, nmask, snap_every, snap_ticks, snap_start, snap_end, max_workers, false)
+    if req.skip_entities || req.plan.len() == 0 {
+        let out = bloodhound.datasets.MatchData.empty()
+        out.map_name = prep.header.map_name.clone()
+        out.tickrate = prep.tickrate
+        if req.skip_entities {
+            out.c4_timer_seconds = scan_signon_c4_timer(data, prep.signon_end_offset)
+            if nmask.has(bloodhound.datasets.DS_CHAT) {
+                out.chat = read_chat(data, prep, max_workers)?
+            }
+        } else {
+            out.c4_timer_seconds = scan_signon_c4_timer(data, prep.signon_end_offset)
+        }
+        let profile = bloodhound.profile.ParseProfile.zero()
+        profile.prep_ns = prep_ns
+        profile.keyframe_scan_ns = keyframe_scan_ns
+        profile.fallback_sequential = fallback_sequential
+        profile.input_bytes = data.len()
+        let spans: Vec<bloodhound.profile.WorkerSpan> = []
+        return ParseTraceOut {
+            data: move out, profile, spans: move spans, t0_ns,
+            prep_start_ns, scan_start_ns, parse_start_ns: scan_start_ns + keyframe_scan_ns,
+            merge_start_ns: scan_start_ns + keyframe_scan_ns,
+        }
+    }
+    parse_match_profiled_body(data, prep, nmask, move req, snap_start, snap_end, max_workers,
+        t0_ns, prep_start_ns, prep_ns, scan_start_ns, keyframe_scan_ns, fallback_sequential)?
+}
+
+priv fn parse_match_profiled_body(
+    data: [u8],
+    prep: PreparedDemo,
+    mask: bloodhound.datasets.DatasetMask,
+    move req: ParseRequestPlan,
+    snap_start: i32,
+    snap_end: i32,
+    max_workers: u64,
+    t0_ns: u64,
+    prep_start_ns: u64,
+    prep_ns: u64,
+    scan_start_ns: u64,
+    keyframe_scan_ns: u64,
+    fallback_sequential: bool,
+) -> ParseTraceOut needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let parse_start_ns = std.perf.now_ns()
+    let n_plan = req.plan.len()
+    let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+    let index = if (req.cls_mask & bloodhound.entity.MASK_PAWN) == 0 {
+        bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+    } else {
+        bloodhound.field_path.FieldPathIndex.build(prep.fpt)
+    }
+    let sbits_view = req.sampled_bits.view_of()
+    let ordered: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
+    for _ in 0..n_plan { ordered.push(.None) }
+    let spans: Vec<bloodhound.profile.WorkerSpan> = Vec.with_capacity(n_plan)
+    let raw_tids: Vec<u64> = Vec.with_capacity(n_plan)
+    let decompressed_bytes: u64 = 0
+    let entity_updates: u64 = 0
+    let fast_skips_limit0: u64 = 0
+    let peak_scratch_bytes: u64 = 0
+
+    if n_plan == 1 || max_workers <= 1 {
+        for i in 0..n_plan {
+            let stop = if req.limits.is_empty() { std.i32.MAX } else { req.limits[i] }
+            let r = try decode_segment_worker_profiled(
+                data, req.plan[i], prep, compiled, index, mask, sbits_view,
+                req.snap_all, snap_start, snap_end, req.snap_reserve, stop,
+            )
+            match move r {
+                .Ok((seg_out, span, raw_tid, peak)) => {
+                    spans.push(span)
+                    raw_tids.push(raw_tid)
+                    decompressed_bytes += span.decompressed_bytes
+                    entity_updates += span.entity_updates
+                    fast_skips_limit0 += span.fast_skips_limit0
+                    if peak > peak_scratch_bytes { peak_scratch_bytes = peak }
+                    ordered[i] = .Some(.Ok(move seg_out))
+                }
+                .Err(e) => {
+                    ordered[i] = .Some(.Err(e))
+                }
+            }
+        }
+    } else {
+        let limits = req.limits.view_of()
+        let snap_all = req.snap_all
+        let snap_reserve = req.snap_reserve
+        let scheduled = move req.plan
+        scheduled.sort_by { a, b =>
+            let la = if a.end_offset >= a.pre_tick_offset { a.end_offset - a.pre_tick_offset } else { 0 }
+            let lb = if b.end_offset >= b.pre_tick_offset { b.end_offset - b.pre_tick_offset } else { 0 }
+            lb.cmp(la)
+        }
+        let raw_res = std.tasks.par_map_dynamic(scheduled.view_of(), 1, { seg =>
+            let stop = if limits.is_empty() { std.i32.MAX } else { limits[seg.seg_idx] }
+            try decode_segment_worker_profiled(
+                data, seg, prep, compiled, index, mask, sbits_view, snap_all,
+                snap_start, snap_end, snap_reserve, stop,
+            )
+        })
+        let ki = n_plan
+        while ki > 0 {
+            ki -= 1
+            let .Ok(res_item) = try raw_res.pop() else { break }
+            let idx = scheduled[ki].seg_idx
+            match move res_item {
+                .Ok((seg_out, span, raw_tid, peak)) => {
+                    spans.push(span)
+                    raw_tids.push(raw_tid)
+                    decompressed_bytes += span.decompressed_bytes
+                    entity_updates += span.entity_updates
+                    fast_skips_limit0 += span.fast_skips_limit0
+                    if peak > peak_scratch_bytes { peak_scratch_bytes = peak }
+                    ordered[idx] = .Some(.Ok(move seg_out))
+                }
+                .Err(e) => {
+                    ordered[idx] = .Some(.Err(e))
+                }
+            }
+        }
+    }
+    let parse_ns = std.perf.now_ns() - parse_start_ns
+    let (worker_count, worker_min_ns, worker_p50_ns, worker_max_ns) =
+        bloodhound.profile.normalize_worker_lanes(mut spans.view_of_mut(), raw_tids.view_of())
+
+    let merge_start_ns = std.perf.now_ns()
+    let out = merge_segment_outs(prep, mask, max_workers, move ordered)?
+    if out.c4_timer_seconds.is_none() {
+        out.c4_timer_seconds = scan_signon_c4_timer(data, prep.signon_end_offset)
+    }
+    if mask.has(bloodhound.datasets.DS_VOICE) && !out.voice.has_init {
+        if scan_signon_voice_init(data, prep.signon_end_offset) is .Some(vi) {
+            out.voice.record_init(vi)
+        }
+    }
+    let merge_ns = std.perf.now_ns() - merge_start_ns
+
+    let profile = bloodhound.profile.ParseProfile.zero()
+    profile.prep_ns = prep_ns
+    profile.keyframe_scan_ns = keyframe_scan_ns
+    profile.parse_ns = parse_ns
+    profile.merge_ns = merge_ns
+    profile.worker_count = worker_count
+    profile.worker_min_ns = worker_min_ns
+    profile.worker_p50_ns = worker_p50_ns
+    profile.worker_max_ns = worker_max_ns
+    profile.fallback_sequential = fallback_sequential
+    profile.input_bytes = data.len()
+    profile.decompressed_bytes = decompressed_bytes
+    profile.entity_updates = entity_updates
+    profile.fast_skips_limit0 = fast_skips_limit0
+    profile.peak_scratch_bytes = peak_scratch_bytes
+
+    ParseTraceOut {
+        data: move out,
+        profile,
+        spans: move spans,
+        t0_ns,
+        prep_start_ns,
+        scan_start_ns,
+        parse_start_ns,
+        merge_start_ns,
+    }
+}
+
+pub fn parse_match_profiled(
+    data: [u8],
+    mask: bloodhound.datasets.DatasetMask,
+    snap_every: Option<i32>,
+    max_workers: u64,
+) -> (bloodhound.datasets.MatchData, bloodhound.profile.ParseProfile) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let tr = parse_match_profiled_traced(data, mask, snap_every, Set.new(), 0, 2_147_483_647, max_workers)?
+    (move tr.data, move tr.profile)
+}

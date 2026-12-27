@@ -468,6 +468,30 @@ class _NativeLib:
         lib.bh_cache_view_decode_ipc.argtypes = [c_u64, c_u32, c_u32, c_u64_p, c_i32_p]
         lib.bh_cache_view_decode_ipc.restype = u8_p
 
+        # Zero-alloc PII-free profiling & Chrome Trace exports
+        lib.bh_parse_profile_json.argtypes = [
+            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_parse_profile_json.restype = u8_p
+        lib.bh_parse_profile_bytes_json.argtypes = [
+            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_parse_profile_bytes_json.restype = u8_p
+        lib.bh_parse_trace_json.argtypes = [
+            ctypes.c_char_p, c_size, c_u32, c_i32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_parse_trace_json.restype = u8_p
+        lib.bh_schema_cache_profile_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_schema_cache_profile_json.restype = u8_p
+        lib.bh_cache_view_profile_json.argtypes = [c_u64, c_u64_p, c_i32_p]
+        lib.bh_cache_view_profile_json.restype = u8_p
+        lib.bh_mesh_handle_occluded_profile_json.argtypes = [c_u64, c_f32_p, c_size, c_u64_p, c_i32_p]
+        lib.bh_mesh_handle_occluded_profile_json.restype = u8_p
+        lib.bh_nav_handle_path_profile_json.argtypes = [
+            c_u64, c_u64, c_u32, c_u32, c_u32, c_u64_p, c_i32_p
+        ]
+        lib.bh_nav_handle_path_profile_json.restype = u8_p
+
         # Keep the PyCapsule destructor callback alive for the lifetime of this _NativeLib.
         # Uses c_void_p (raw PyObject*) so ctypes does not INCREF/DECREF a dying capsule.
         def _destroy_arrow_stream_capsule(capsule_ptr: int) -> None:
@@ -1128,6 +1152,28 @@ class Nav(_BaseHandle):
     def build_all_pairs(self) -> AllPairsDist:
         return AllPairsDist.build(self)
 
+    def find_path_profile(
+        self,
+        start_area: int,
+        end_area: int,
+        *,
+        weight: str = "distance",
+        alt: NavAlt | None = None,
+    ) -> dict[str, Any]:
+        """Run profiled pathfinding (Dijkstra or ALT) and return SpatialProfile counters."""
+        h = self._require_handle()
+        mode = _WEIGHT_MODES.get(weight.lower())
+        if mode is None:
+            raise ValueError(f"Unknown weight {weight!r}. Expected one of: {list(_WEIGHT_MODES)}")
+        alt_h = alt._require_handle() if alt is not None else 0
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_nav_handle_path_profile_json(
+            h, alt_h, int(start_area), int(end_area), mode, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_nav_handle_path_profile_json")
+        return json.loads(raw.decode("utf-8"))
+
 
 class VisibilityMesh(_BaseHandle):
     """Persistent loaded CS2 visibility BVH4 handle (supports `.mesh` and `.blmesh`)."""
@@ -1187,6 +1233,29 @@ class VisibilityMesh(_BaseHandle):
         )
         raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_mesh_handle_occluded_batch")
         return [b != 0 for b in raw]
+
+    def occluded_profile(
+        self,
+        segments: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
+    ) -> dict[str, Any]:
+        """Run profiled ray occlusion and return SpatialProfile counters."""
+        h = self._require_handle()
+        flat = (ctypes.c_float * (len(segments) * 6))()
+        for i, ((ax, ay, az), (bx, by, bz)) in enumerate(segments):
+            off = i * 6
+            flat[off] = ax
+            flat[off + 1] = ay
+            flat[off + 2] = az
+            flat[off + 3] = bx
+            flat[off + 4] = by
+            flat[off + 5] = bz
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_mesh_handle_occluded_profile_json(
+            h, flat, len(segments) * 6, ctypes.byref(out_len), ctypes.byref(out_status)
+        )
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_mesh_handle_occluded_profile_json")
+        return json.loads(raw.decode("utf-8"))
 
     def raycast_field(
         self,
@@ -1307,6 +1376,15 @@ class SchemaCache(_BaseHandle):
         if not ok:
             self._lib.raise_last_error("bh_schema_cache_clear")
 
+    def profile(self) -> dict[str, Any]:
+        """Return compact PII-free CacheProfile counters for this SchemaCache."""
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_schema_cache_profile_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_schema_cache_profile_json")
+        return json.loads(raw.decode("utf-8"))
+
     def parse_batch(
         self,
         paths: Sequence[str | os.PathLike[str]],
@@ -1356,6 +1434,15 @@ class CacheView(_BaseHandle):
         out_status = ctypes.c_int32(0)
         ptr = self._lib._lib.bh_cache_view_info_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
         raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_info_json")
+        return json.loads(raw.decode("utf-8"))
+
+    def profile(self) -> dict[str, Any]:
+        """Return compact PII-free CacheProfile summary for this open CacheView."""
+        h = self._require_handle()
+        out_len = ctypes.c_uint64(0)
+        out_status = ctypes.c_int32(0)
+        ptr = self._lib._lib.bh_cache_view_profile_json(h, ctypes.byref(out_len), ctypes.byref(out_status))
+        raw = self._lib.take_buffer(ptr, out_len.value, out_status.value, "bh_cache_view_profile_json")
         return json.loads(raw.decode("utf-8"))
 
     def snapshot_at(self, index: int) -> dict[str, Any]:
@@ -1513,6 +1600,93 @@ def parse_match_bytes(
     )
     owner = lib.take_owned_buffer(ptr, out_len.value, out_status.value, "bh_parse_match_ipc_bytes")
     return _decode_owned_ipc_bundle(owner, backend)
+
+
+def parse_profile(
+    path: str | os.PathLike[str],
+    *,
+    datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
+    tick_step: int = 64,
+    with_inventory: bool = False,
+    workers: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a CS2 ``.dem`` file with profiling enabled and return PII-free ParseProfile JSON."""
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_parse_profile_json(
+        pbytes,
+        len(pbytes),
+        flags,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_parse_profile_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def parse_profile_bytes(
+    data: bytes | bytearray | memoryview,
+    *,
+    datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
+    tick_step: int = 64,
+    with_inventory: bool = False,
+    workers: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Parse an in-memory CS2 ``.dem`` buffer with profiling enabled and return PII-free ParseProfile JSON."""
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
+    buf = bytes(data) if not isinstance(data, bytes) else data
+    lib = _load(lib_path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_parse_profile_bytes_json(
+        buf,
+        len(buf),
+        flags,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_parse_profile_bytes_json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def parse_trace(
+    path: str | os.PathLike[str],
+    *,
+    datasets: str | Iterable[str] | None = None,
+    preset: str | None = None,
+    tick_step: int = 64,
+    with_inventory: bool = False,
+    workers: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a CS2 ``.dem`` file and return a PII-free Perfetto / Chrome Trace JSON dict."""
+    flags = datasets_to_flags(datasets, preset=preset, with_inventory=with_inventory)
+    lib = _load(lib_path)
+    pbytes = _encode_path(path)
+    out_len = ctypes.c_uint64(0)
+    out_status = ctypes.c_int32(0)
+    ptr = lib._lib.bh_parse_trace_json(
+        pbytes,
+        len(pbytes),
+        flags,
+        int(tick_step),
+        int(workers),
+        ctypes.byref(out_len),
+        ctypes.byref(out_status),
+    )
+    raw = lib.take_buffer(ptr, out_len.value, out_status.value, "bh_parse_trace_json")
+    return json.loads(raw.decode("utf-8"))
 
 
 def parse_batch(

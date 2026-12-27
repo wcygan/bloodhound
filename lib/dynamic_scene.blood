@@ -696,6 +696,25 @@ pub fn VisibilityScene.occludes_dynamic(scene: VisibilityScene, a: [f32; 3], b: 
     false
 }
 
+/// Profiled variant of `occludes_dynamic` that records OBB and smoke DDA work.
+pub fn VisibilityScene.occludes_dynamic_profiled(
+    scene: VisibilityScene,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    for i in 0..scene.obbs.len() {
+        prof.dynamic_obb_tests += 1
+        if obb_occludes(scene.obbs[i], a, b) { return true }
+    }
+    for i in 0..scene.smokes.len() {
+        let res = scene.smokes[i].ray_marched_cells(a, b)
+        prof.smoke_dda_cells += res.cells_traversed.to_u64()
+        if res.blocked { return true }
+    }
+    false
+}
+
 /// Segment occlusion combining dynamic layers with the static BVH4 mesh.
 pub fn is_occluded(
     scene: VisibilityScene,
@@ -705,6 +724,18 @@ pub fn is_occluded(
 ) -> bool {
     if scene.occludes_dynamic(a, b) { return true }
     mesh.is_occluded(a, b)
+}
+
+/// Profiled variant of `is_occluded` that records exact spatial work counters.
+pub fn is_occluded_profiled(
+    scene: VisibilityScene,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    if scene.occludes_dynamic_profiled(a, b, mut prof) { return true }
+    mesh.is_occluded_profiled(a, b, mut prof)
 }
 
 /// Segment occlusion with `ShadowCache` reuse. Dynamic occluders bypass the
@@ -720,6 +751,19 @@ pub fn is_occluded_cached(
 ) -> bool {
     if scene.occludes_dynamic(a, b) { return true }
     mesh.is_occluded_cached(a, b, mut cache)
+}
+
+/// Profiled variant of `is_occluded_cached` that records exact spatial work counters.
+pub fn is_occluded_cached_profiled(
+    scene: VisibilityScene,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    mut cache: bloodhound.geometry.ShadowCache,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    if scene.occludes_dynamic_profiled(a, b, mut prof) { return true }
+    mesh.is_occluded_cached_profiled(a, b, mut cache, mut prof)
 }
 
 // ── Nearest-hit raycast (static BVH4 + dynamic OBBs) ──

@@ -40,6 +40,7 @@ extern uint8_t *bh_cache_view_decode_ipc(uint64_t handle, uint32_t ds_flags, uin
 extern uint8_t bh_cache_view_free(uint64_t handle);
 extern uint8_t *bh_cache_view_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint64_t bh_cache_view_open(const uint8_t *path_ptr, size_t path_len);
+extern uint8_t *bh_cache_view_profile_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_cache_view_snapshot_json(uint64_t handle, uint64_t index, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_cache_view_sum_positions_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_credit_graph_ipc(const uint8_t *path_ptr, size_t path_len, uint64_t nav_h, uint64_t mesh_h, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
@@ -54,6 +55,7 @@ extern uint8_t *bh_map_space_info_json(const uint8_t *map_name_ptr, size_t map_n
 extern uint8_t bh_mesh_free(uint64_t handle);
 extern uint8_t *bh_mesh_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_mesh_handle_occluded_batch(uint64_t mesh_h, const float *segments_xyz_ptr, size_t segments_xyz_len, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_mesh_handle_occluded_profile_json(uint64_t mesh_h, const float *segments_xyz_ptr, size_t segments_xyz_len, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_mesh_occluded_batch(const uint8_t *mesh_path_ptr, size_t mesh_path_len, const float *segments_xyz_ptr, size_t segments_xyz_len, uint64_t *out_len, int32_t *out_status);
 extern uint64_t bh_mesh_open(const uint8_t *path_ptr, size_t path_len);
 extern uint64_t bh_mesh_open_cache(const uint8_t *path_ptr, size_t path_len);
@@ -65,6 +67,7 @@ extern uint8_t *bh_nav_handle_find_areas(uint64_t nav_h, const float *coords_xyz
 extern uint8_t *bh_nav_handle_find_path(uint64_t nav_h, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_nav_handle_find_path_alt(uint64_t nav_h, uint64_t alt_h, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_nav_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_nav_handle_path_profile_json(uint64_t nav_h, uint64_t alt_h, uint32_t start_area, uint32_t end_area, uint32_t weight_mode, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_nav_info_json(const uint8_t *nav_path_ptr, size_t nav_path_len, uint64_t *out_len, int32_t *out_status);
 extern uint64_t bh_nav_open(const uint8_t *path_ptr, size_t path_len);
 extern uint64_t bh_nav_open_cache(const uint8_t *path_ptr, size_t path_len);
@@ -72,6 +75,9 @@ extern uint8_t bh_nav_save_cache(uint64_t handle, const uint8_t *path_ptr, size_
 extern uint8_t *bh_parse_info_json(const uint8_t *path_ptr, size_t path_len, uint8_t include_convars, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_parse_match_ipc(const uint8_t *path_ptr, size_t path_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_parse_match_ipc_bytes(const uint8_t *data_ptr, size_t data_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_parse_profile_bytes_json(const uint8_t *data_ptr, size_t data_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_parse_profile_json(const uint8_t *path_ptr, size_t path_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
+extern uint8_t *bh_parse_trace_json(const uint8_t *path_ptr, size_t path_len, uint32_t ds_flags, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 extern uint64_t bh_pvs_build(uint64_t nav_h, uint64_t mesh_h);
 extern uint8_t bh_pvs_free(uint64_t handle);
 extern uint8_t *bh_pvs_handle_info_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
@@ -85,6 +91,7 @@ extern uint8_t bh_schema_cache_clear(uint64_t handle);
 extern uint8_t bh_schema_cache_free(uint64_t handle);
 extern uint64_t bh_schema_cache_len(uint64_t handle);
 extern uint64_t bh_schema_cache_new(void);
+extern uint8_t *bh_schema_cache_profile_json(uint64_t handle, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_shot_outcome_ledger_ipc(const uint8_t *path_ptr, size_t path_len, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_spatial_eval_ipc(const uint8_t *path_ptr, size_t path_len, uint64_t nav_h, uint64_t mesh_h, uint64_t pvs_h, uint64_t apd_h, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);
 extern uint8_t *bh_spotted_intervals_ipc(const uint8_t *path_ptr, size_t path_len, uint64_t mesh_h, int32_t tick_step, uint32_t workers, uint64_t *out_len, int32_t *out_status);

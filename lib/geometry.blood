@@ -1791,6 +1791,16 @@ pub fn VisibilityMesh.find_occluder_tri(mesh: VisibilityMesh, a: [f32; 3], b: [f
     traverse(mesh, a, b, false)
 }
 
+/// Profiled variant of `find_occluder_tri` that records BVH work counters.
+pub fn VisibilityMesh.find_occluder_tri_profiled(
+    mesh: VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> i32 {
+    traverse_profiled(mesh, a, b, false, mut prof)
+}
+
 @inline(never)
 priv fn shadow_occluder(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> i32 {
     traverse(mesh, a, b, true)
@@ -1926,6 +1936,58 @@ priv fn Ray.advance(
     DESCEND
 }
 
+// Profiled mirror of `Ray.advance`: records each tested `TriQuad4` leaf.
+@inline(always)
+@overflow(wrap)
+priv fn Ray.advance_profiled(
+    mut ray: Ray, mut stack: [u32; 156],
+    node: Bvh4Node, lquads: [TriQuad4],
+    mask: u32, tmin: simd<f32, 4>, near_first: bool,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> i32 {
+    let m = mask
+    let sp = ray.sp.to_u64()
+    let next = EMPTY_CHILD
+    let near = std.f32.INFINITY
+    while m != 0 {
+        let slot = std.u32.trailing_zeros(m).to_u64()
+        m &= m - 1
+        let cref = node.child[slot]
+        if (cref & LEAF_FLAG) != 0 {
+            prof.tri_quads_tested += 1
+            let hit = ray.test_leaf(lquads, cref)
+            if hit >= 0 { return hit }
+        } else {
+            if !near_first {
+                if next != EMPTY_CHILD {
+                    stack[sp] = next
+                    sp += 1
+                }
+                next = cref
+            } else {
+                let t = std.simd.f32x4.lane(tmin, slot)
+                if next != EMPTY_CHILD {
+                    stack[sp] = if t <= near { next } else { cref }
+                    sp += 1
+                }
+                if t <= near {
+                    next = cref
+                    near = t
+                }
+            }
+        }
+    }
+    if next != EMPTY_CHILD {
+        ray.node = next
+    } else {
+        if sp == 0 { return -1 }
+        sp -= 1
+        ray.node = stack[sp]
+    }
+    ray.sp = sp.to_u32()
+    DESCEND
+}
+
 @inline(always)
 priv fn Ray.finish(
     mut ray: Ray, mut stack: [u32; 156],
@@ -1935,6 +1997,21 @@ priv fn Ray.finish(
         let idx = ray.node.to_u64()
         let (mask, tmin) = ray.slabs(nodes[idx])
         let result = ray.advance(mut stack, nodes[idx], lquads, mask, tmin, near_first)
+        if result != DESCEND { return result }
+    }
+}
+
+@inline(always)
+priv fn Ray.finish_profiled(
+    mut ray: Ray, mut stack: [u32; 156],
+    nodes: [Bvh4Node], lquads: [TriQuad4], near_first: bool,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> i32 {
+    loop {
+        let idx = ray.node.to_u64()
+        prof.bvh_nodes_visited += 1
+        let (mask, tmin) = ray.slabs(nodes[idx])
+        let result = ray.advance_profiled(mut stack, nodes[idx], lquads, mask, tmin, near_first, mut prof)
         if result != DESCEND { return result }
     }
 }
@@ -1952,6 +2029,28 @@ priv fn traverse(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3], near_first: boo
     if (mesh.root_ref & LEAF_FLAG) != 0 { return ray.test_leaf(lquads, mesh.root_ref) }
     let stack: [u32; 156] = [0; 156]
     ray.finish(mut stack, mesh.nodes4.view_of(), lquads, near_first)
+}
+
+// Profiled mirror of `traverse` for opt-in `*_profiled` queries.
+@inline(always)
+@overflow(wrap)
+priv fn traverse_profiled(
+    mesh: VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    near_first: bool,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> i32 {
+    if mesh.root_ref == EMPTY_CHILD { return -1 }
+    let ray = Ray.new(mesh.root_ref, a, b)
+    if ray.active == 0 { return -1 }
+    let lquads = mesh.leaf_quads.view_of()
+    if (mesh.root_ref & LEAF_FLAG) != 0 {
+        prof.tri_quads_tested += 1
+        return ray.test_leaf(lquads, mesh.root_ref)
+    }
+    let stack: [u32; 156] = [0; 156]
+    ray.finish_profiled(mut stack, mesh.nodes4.view_of(), lquads, near_first, mut prof)
 }
 
 @inline(always)
@@ -2109,10 +2208,72 @@ pub fn VisibilityMesh.is_occluded_cached(
     false
 }
 
+/// Profiled variant of `is_occluded_cached` that records cache and BVH counters.
+@inline(always)
+@overflow(wrap)
+pub fn VisibilityMesh.is_occluded_cached_profiled(
+    mesh: VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut sc: ShadowCache,
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    let ox = a[0]; let oy = a[1]; let oz = a[2]
+    let dx = b[0] - ox; let dy = b[1] - oy; let dz = b[2] - oz
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return false }
+
+    if sc.mask0 != 0 {
+        prof.tri_quads_tested += 1
+        let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q0, sc.mask0)
+        if hm != 0 && within_slabs(ox, oy, oz, dx, dy, dz, sc.q0, hm) {
+            prof.shadow_cache_hits += 1
+            return true
+        }
+    }
+    if sc.mask1 != 0 {
+        prof.tri_quads_tested += 1
+        let hm = mt_hit_quad4_mask(ox, oy, oz, dx, dy, dz, sc.q1, sc.mask1)
+        if hm != 0 && within_slabs(ox, oy, oz, dx, dy, dz, sc.q1, hm) {
+            prof.shadow_cache_hits += 1
+            return true
+        }
+    }
+
+    prof.shadow_cache_misses += 1
+    let hit = traverse_profiled(mesh, a, b, true, mut prof)
+    if hit >= 0 {
+        let hu = hit.to_u64()
+        let t = mesh.leaf_quads[hu >> 2].get(hu & 3)
+        let slot = sc.next.to_u64()
+        if slot < 4 {
+            sc.q0.set(slot, t)
+            sc.mask0 |= 1u32 << slot.to_u32()
+        } else {
+            let lane = slot - 4
+            sc.q1.set(lane, t)
+            sc.mask1 |= 1u32 << lane.to_u32()
+        }
+        sc.next = ((slot + 1) & 7).to_u8()
+        return true
+    }
+    false
+}
+
 /// Zero-allocation segment occlusion query.
 @inline(always)
 pub fn VisibilityMesh.is_occluded(mesh: VisibilityMesh, a: [f32; 3], b: [f32; 3]) -> bool {
     mesh.find_occluder_tri(a, b) >= 0
+}
+
+/// Profiled variant of `is_occluded` that records BVH work counters.
+@inline(always)
+pub fn VisibilityMesh.is_occluded_profiled(
+    mesh: VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> bool {
+    mesh.find_occluder_tri_profiled(a, b, mut prof) >= 0
 }
 
 @inline(always)
@@ -2144,6 +2305,28 @@ priv fn from_eye(mesh: VisibilityMesh, eye: [f32; 3], b: [[f32; 3]], mut out: [b
         for i in 0..b.len() {
             let k = ShadowCache.bucket(b[i][0] - eye[0], b[i][1] - eye[1])
             out[i] = mesh.is_occluded_cached(eye, b[i], mut cache[k])
+        }
+    }
+}
+
+@inline(never)
+priv fn from_eye_profiled(
+    mesh: VisibilityMesh,
+    eye: [f32; 3],
+    b: [[f32; 3]],
+    mut out: [bool],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    if b.len() < 128 {
+        let cache = ShadowCache.empty()
+        for i in 0..b.len() {
+            out[i] = mesh.is_occluded_cached_profiled(eye, b[i], mut cache, mut prof)
+        }
+    } else {
+        let cache: [ShadowCache; 64] = [ShadowCache.empty(); 64]
+        for i in 0..b.len() {
+            let k = ShadowCache.bucket(b[i][0] - eye[0], b[i][1] - eye[1])
+            out[i] = mesh.is_occluded_cached_profiled(eye, b[i], mut cache[k], mut prof)
         }
     }
 }
@@ -2197,6 +2380,55 @@ priv fn trace_batch(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut out:
     for k in i..n { out[k] = mesh.is_occluded(a[k], b[k]) }
 }
 
+@inline(never)
+priv fn trace_batch_profiled(
+    mesh: VisibilityMesh,
+    a: [[f32; 3]],
+    b: [[f32; 3]],
+    mut out: [bool],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let n = b.len()
+    let root = mesh.root_ref
+    if n < 16 || (root & LEAF_FLAG) != 0 {
+        for i in 0..n { out[i] = mesh.is_occluded_profiled(a[i], b[i], mut prof) }
+        return
+    }
+    let nodes = mesh.nodes4.view_of()
+    let leaves = mesh.leaf_quads.view_of()
+    let rays: [Ray; 8] = [Ray.new(root, a[0], b[0]); 8]
+    let stacks: [[u32; 156]; 8] = [[0; 156]; 8]
+    let slots: [u64; 8] = [0; 8]
+    for k in 1..8 {
+        slots[k] = k
+        rays[k] = Ray.new(root, a[k], b[k])
+    }
+    let i: u64 = 8
+    while i <= n - 8 {
+        let masks: [u32; 8] = [0; 8]
+        for k in 0..8 {
+            prof.bvh_nodes_visited += 1
+            let (mask, _) = rays[k].slabs(nodes[rays[k].node.to_u64()])
+            masks[k] = mask
+        }
+        for k in 0..8 {
+            let idx = rays[k].node.to_u64()
+            let result = rays[k].advance_profiled(mut stacks[k], nodes[idx], leaves,
+                masks[k], std.simd.f32x4.splat(0.0), false, mut prof)
+            if result != DESCEND {
+                out[slots[k]] = result >= 0
+                slots[k] = i
+                rays[k] = Ray.new(root, a[i], b[i])
+                i += 1
+            }
+        }
+    }
+    for k in 0..8 {
+        out[slots[k]] = rays[k].finish_profiled(mut stacks[k], nodes, leaves, false, mut prof) >= 0
+    }
+    for k in i..n { out[k] = mesh.is_occluded_profiled(a[k], b[k], mut prof) }
+}
+
 /// Single-threaded zero-alloc batch occlusion query (`a.len() == 1` or `a.len() == b.len()`).
 pub fn VisibilityMesh.occluded_into(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f32; 3]], mut out: [bool]) {
     if b.is_empty() { return }
@@ -2204,6 +2436,22 @@ pub fn VisibilityMesh.occluded_into(mesh: VisibilityMesh, a: [[f32; 3]], b: [[f3
         from_eye(mesh, a[0], b, mut out)
     } else {
         trace_batch(mesh, a, b, mut out)
+    }
+}
+
+/// Profiled variant of `occluded_into` that records exact BVH/cache counters.
+pub fn VisibilityMesh.occluded_into_profiled(
+    mesh: VisibilityMesh,
+    a: [[f32; 3]],
+    b: [[f32; 3]],
+    mut out: [bool],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    if b.is_empty() { return }
+    if a.len() == 1 {
+        from_eye_profiled(mesh, a[0], b, mut out, mut prof)
+    } else {
+        trace_batch_profiled(mesh, a, b, mut out, mut prof)
     }
 }
 
@@ -2237,6 +2485,57 @@ pub fn VisibilityMesh.occluded_into_par(
             trace_batch(mesh, a[base..end], b[base..end], mut slice)
         }
     })
+}
+
+priv struct ChunkOcclusion {
+    bits: Vec<bool>
+    prof: bloodhound.profile.SpatialProfile
+}
+
+/// Parallel profiled batch occlusion query; results match `occluded_into_par`.
+pub fn VisibilityMesh.occluded_into_par_profiled(
+    mesh: VisibilityMesh,
+    a: [[f32; 3]],
+    b: [[f32; 3]],
+    mut out: [bool],
+) -> bloodhound.profile.SpatialProfile needs { std.tasks.Tasks } {
+    let total = bloodhound.profile.SpatialProfile.zero()
+    let n = b.len()
+    if n < 512 {
+        mesh.occluded_into_profiled(a, b, mut out, mut total)
+        return total
+    }
+    let workers = std.num.max(1u64, std.tasks.Tasks.width())
+    let grain = 1 + (n - 1) / (workers * 4)
+    let chunk = if a.len() == 1 {
+        std.num.min(4096u64, std.num.max(128u64, grain))
+    } else {
+        std.num.min(512u64, std.num.max(64u64, grain))
+    }
+    let nchunks = (n + chunk - 1) / chunk
+    let jobs: Vec<u64> = Vec.with_capacity(nchunks)
+    for ci in 0..nchunks { jobs.push(ci) }
+    let parts = std.tasks.par_map_dynamic(jobs.view_of(), 1, { ci =>
+        let base = ci * chunk
+        let end = std.num.min(base + chunk, n)
+        let bits: Vec<bool> = Vec.filled(end - base, false)
+        let local = bloodhound.profile.SpatialProfile.zero()
+        if a.len() == 1 {
+            from_eye_profiled(mesh, a[0], b[base..end], mut bits.view_of_mut(), mut local)
+        } else {
+            trace_batch_profiled(mesh, a[base..end], b[base..end], mut bits.view_of_mut(), mut local)
+        }
+        ChunkOcclusion { bits: move bits, prof: local }
+    })
+    for ci in 0..parts.len() {
+        let base = ci * chunk
+        let bits = parts[ci].bits.view_of()
+        for j in 0..bits.len() {
+            out[base + j] = bits[j]
+        }
+        total.add(parts[ci].prof)
+    }
+    total
 }
 
 @inline(always)

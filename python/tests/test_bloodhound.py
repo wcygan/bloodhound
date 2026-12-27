@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 import struct
@@ -927,6 +928,147 @@ class TestNativeLibrary(unittest.TestCase):
             self.assertIn("mirv_cmd clear", plan_causal["hlae_script"])
             plan_la = bloodhound.director_plan(bhc_path, lookahead_ticks=128)
             self.assertEqual(plan_la["lookahead_ticks"], 128)
+
+    def test_profile_and_trace_apis_are_pii_free(self) -> None:
+        if self.lib_path is None:
+            self.skipTest("libbloodhound shared library not built")
+
+        def pb_varint(out: bytearray, v: int) -> None:
+            while v >= 128:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+
+        def pb_bytes(out: bytearray, field_num: int, payload: bytes) -> None:
+            pb_varint(out, (field_num << 3) | 2)
+            pb_varint(out, len(payload))
+            out += payload
+
+        def pb_u64(out: bytearray, field_num: int, v: int) -> None:
+            pb_varint(out, field_num << 3)
+            pb_varint(out, v)
+
+        def push_cmd(out: bytearray, cmd: int, tick: int, body: bytes) -> None:
+            pb_varint(out, cmd)
+            pb_varint(out, tick)
+            pb_varint(out, len(body))
+            out += body
+
+        def make_synthetic_demo() -> bytes:
+            d = bytearray(b"PBDEMS2\x00" + b"\x00" * 8)
+            fh = bytearray()
+            pb_bytes(fh, 1, b"PBDEMS2")
+            pb_bytes(fh, 5, b"de_mirage")
+            pb_u64(fh, 8, 14001)
+            push_cmd(d, 1, 0, bytes(fh))
+
+            st = bytearray()
+            pb_bytes(st, 2, b"CBaseEntity")
+            pb_bytes(st, 2, b"int32")
+            pb_bytes(st, 2, b"m_iHealth")
+            fld = bytearray()
+            pb_u64(fld, 1, 1)
+            pb_u64(fld, 2, 2)
+            pb_bytes(st, 3, bytes(fld))
+            ser = bytearray()
+            pb_u64(ser, 1, 0)
+            pb_u64(ser, 3, 0)
+            pb_bytes(st, 1, bytes(ser))
+            st_inner = bytearray()
+            pb_varint(st_inner, len(st))
+            st_inner += st
+            st_wrap = bytearray()
+            pb_bytes(st_wrap, 1, bytes(st_inner))
+            push_cmd(d, 4, 0, bytes(st_wrap))
+
+            entry = bytearray()
+            pb_u64(entry, 1, 7)
+            pb_bytes(entry, 2, b"CBaseEntity")
+            pb_bytes(entry, 3, b"CBaseEntity")
+            ci = bytearray()
+            pb_bytes(ci, 1, bytes(entry))
+            push_cmd(d, 5, 0, bytes(ci))
+
+            push_cmd(d, 3, 0, b"")  # DEM_SYNC_TICK
+            push_cmd(d, 13, 20, b"")  # DEM_FULL_PACKET
+            push_cmd(d, 0, 20, b"")  # DEM_STOP
+            return bytes(d)
+
+        demo_bytes = make_synthetic_demo()
+        with self.assertRaises(bloodhound.BloodhoundError):
+            bloodhound.parse_profile_bytes(b"")
+
+        p_prof = bloodhound.parse_profile_bytes(demo_bytes, datasets="all", workers=2)
+        for key in (
+            "prep_ns",
+            "keyframe_scan_ns",
+            "parse_ns",
+            "merge_ns",
+            "stats_ns",
+            "l2_ns",
+            "worker_count",
+            "worker_min_ns",
+            "worker_p50_ns",
+            "worker_max_ns",
+            "straggler_ratio",
+            "fallback_sequential",
+            "input_bytes",
+            "decompressed_bytes",
+            "entity_updates",
+            "fast_skips_limit0",
+            "peak_scratch_bytes",
+        ):
+            self.assertIn(key, p_prof)
+        self.assertEqual(p_prof["input_bytes"], len(demo_bytes))
+        self.assertTrue(p_prof["fallback_sequential"])
+        for forbidden in ("path", "demo", "steamid", "player", "de_mirage"):
+            self.assertNotIn(forbidden, json.dumps(p_prof))
+
+        with tempfile.TemporaryDirectory(prefix="bh-py-prof-") as td:
+            td_p = Path(td)
+            dem_path = td_p / "secret_match_name.dem"
+            dem_path.write_bytes(demo_bytes)
+            nav_path = td_p / "test.nav"
+            nav_path.write_bytes(_make_synthetic_nav_v30())
+            mesh_path = td_p / "test.mesh"
+            mesh_path.write_bytes(_make_synthetic_mesh_wall(75.0))
+            bhc_path = td_p / "test.bhc"
+            bhc_raw = _make_synthetic_bhc_v2()
+            bhc_path.write_bytes(bhc_raw)
+
+            p_file = bloodhound.parse_profile(dem_path, datasets="all", workers=2)
+            self.assertEqual(p_file["input_bytes"], len(demo_bytes))
+            self.assertNotIn("secret_match_name", json.dumps(p_file))
+
+            trace = bloodhound.parse_trace(dem_path, datasets="all", workers=2)
+            self.assertIn("traceEvents", trace)
+            self.assertGreater(len(trace["traceEvents"]), 0)
+            self.assertNotIn("secret_match_name", json.dumps(trace))
+
+            with bloodhound.SchemaCache() as sc:
+                sc_prof = sc.profile()
+                self.assertEqual(sc_prof["schema_cache_hits"], 0)
+                self.assertEqual(sc_prof["schema_cache_misses"], 0)
+                self.assertEqual(len(sc_prof["ext_bytes_by_tag"]), 12)
+
+            with bloodhound.CacheView.open(bhc_path) as view:
+                cv_prof = view.profile()
+                self.assertEqual(cv_prof["total_bytes"], len(bhc_raw))
+                self.assertEqual(len(cv_prof["ext_bytes_by_tag"]), 12)
+                self.assertNotIn("test.bhc", json.dumps(cv_prof))
+
+            with bloodhound.VisibilityMesh.open(mesh_path) as mesh:
+                rays = [((0.0, 0.0, 0.0), (150.0, 0.0, 0.0)), ((0.0, 0.0, 0.0), (50.0, 0.0, 0.0))]
+                mp = mesh.occluded_profile(rays)
+                self.assertGreater(mp["tri_quads_tested"], 0)
+
+            with bloodhound.Nav.open(nav_path) as nav:
+                np_dijk = nav.find_path_profile(1, 3, weight="distance")
+                self.assertGreater(np_dijk["dijkstra_pops"], 0)
+                with nav.build_alt() as alt:
+                    np_alt = nav.find_path_profile(1, 3, weight="distance", alt=alt)
+                    self.assertGreater(np_alt["dijkstra_pops"], 0)
+                    self.assertGreaterEqual(np_alt["alt_pruned_count"], 0)
 
     def test_live_demo_if_configured(self) -> None:
         demo = os.environ.get("BLOODHOUND_TEST_DEMO")

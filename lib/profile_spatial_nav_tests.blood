@@ -1,0 +1,101 @@
+namespace bloodhound.profile
+
+priv fn make_grid_nav(rows: u32, cols: u32) -> bloodhound.nav.Nav {
+    let areas: Vec<bloodhound.nav.NavArea> = []
+    for r in 0..rows {
+        for c in 0..cols {
+            let id = r * cols + c + 1
+            let x = c.to_f32() * 100.0
+            let y = r.to_f32() * 100.0
+            let corners: Vec<[f32; 3]> = [
+                [x, y, 0.0],
+                [x + 80.0, y, 0.0],
+                [x + 80.0, y + 80.0, 0.0],
+                [x, y + 80.0, 0.0],
+            ]
+            let conns: Vec<u32> = []
+            if c > 0 { conns.push(id - 1) }
+            if c + 1 < cols { conns.push(id + 1) }
+            if r > 0 { conns.push(id - cols) }
+            if r + 1 < rows { conns.push(id + cols) }
+            areas.push(bloodhound.nav.NavArea.new(id, 0, 0, move corners, move conns, [], []))
+        }
+    }
+    // Add one disconnected island area so ALT exact-reachability pruning is exercised.
+    let island_id = rows * cols + 1
+    let icorners: Vec<[f32; 3]> = [
+        [5000.0, 5000.0, 0.0],
+        [5080.0, 5000.0, 0.0],
+        [5080.0, 5080.0, 0.0],
+        [5000.0, 5080.0, 0.0],
+    ]
+    areas.push(bloodhound.nav.NavArea.new(island_id, 0, 0, move icorners, [], [], []))
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unreachable_path_profiled(
+    nav: bloodhound.nav.Nav,
+    start_id: u32,
+    island_id: u32,
+    mut sc: bloodhound.nav.DijkstraScratch,
+    mut prof: SpatialProfile,
+) -> u64 {
+    let route = nav.find_path_with_profiled(start_id, island_id, .Distance, mut sc, mut prof)
+    route.len() + prof.dijkstra_pops
+}
+
+test "Nav profiled pathfinding matches exact paths and counts dijkstra_pops and alt_pruned_count" {
+    provide { std.tasks.PoolTasks } {
+        // 9x9 = 81 areas (+1 island) exercises both >64 distance_labels and ALT search.
+        let nav = make_grid_nav(9, 9)
+        let alt = bloodhound.nav.NavAlt.build(nav)
+        let start_id = 1u32
+        let goal_id = 81u32
+        let island_id = 82u32
+
+        let weights: [bloodhound.nav.PathWeight; 4] = [.Distance, .Hops, .Size, .TravelTime]
+        for w in weights {
+            let base = nav.find_path(start_id, goal_id, w)
+            let p_dijk = SpatialProfile.zero()
+            let got = nav.find_path_profiled(start_id, goal_id, w, mut p_dijk)
+            assert got == base
+            assert p_dijk.dijkstra_pops > 0
+
+            let base_alt = nav.find_path_alt(alt, start_id, goal_id, w)
+            let p_alt = SpatialProfile.zero()
+            let got_alt = nav.find_path_alt_profiled(alt, start_id, goal_id, w, mut p_alt)
+            assert got_alt == base_alt
+            assert p_alt.dijkstra_pops > 0
+        }
+
+        // Batch parallel parity for both Dijkstra and ALT.
+        let pairs: Vec<(u32, u32)> = [
+            (1u32, 81u32),
+            (9u32, 73u32),
+            (5u32, 77u32),
+            (1u32, 45u32),
+            (1u32, island_id),
+        ]
+        let base_par = nav.find_paths_par(pairs.view_of(), .Distance)
+        let (prof_par, sp_par) = nav.find_paths_par_profiled(pairs.view_of(), .Distance)
+        assert prof_par == base_par
+        assert sp_par.dijkstra_pops > 0
+
+        let base_alt_par = nav.find_paths_alt_par(alt, pairs.view_of(), .Distance)
+        let (prof_alt_par, sp_alt_par) = nav.find_paths_alt_par_profiled(alt, pairs.view_of(), .Distance)
+        assert prof_alt_par == base_alt_par
+        assert sp_alt_par.dijkstra_pops > 0
+        assert sp_alt_par.alt_pruned_count > 0
+
+        // Zero-allocation check on unreachable query with pre-allocated DijkstraScratch.
+        let sc = bloodhound.nav.DijkstraScratch.new(nav.area_count())
+        // Warm scratch once so its internal buffers are allocated before the budget call.
+        let warm_p = SpatialProfile.zero()
+        let _ = nav.find_path_with_profiled(start_id, island_id, .Distance, mut sc, mut warm_p)
+        let budget_p = SpatialProfile.zero()
+        let res = zero_alloc_unreachable_path_profiled(nav, start_id, island_id, mut sc, mut budget_p)
+        assert res > 0
+        assert budget_p.dijkstra_pops > 0
+    }
+}

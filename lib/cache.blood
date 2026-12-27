@@ -457,6 +457,32 @@ priv fn find_ext(data: [u8], dir: CacheDir, tag: u32) -> Option<(u64, u64)> {
     .None
 }
 
+// Fold each validated v3 TLV extension entry's payload length into the
+// profile's tag-indexed byte counts. `parse_dir` has already bounded the
+// entries, so every load is in range.
+priv fn fill_ext_bytes_by_tag(data: [u8], dir: CacheDir, mut p: bloodhound.profile.CacheProfile) {
+    if dir.version == CACHE_VERSION && dir.ext_count > 0 {
+        for e in 0..dir.ext_count.to_u64() {
+            let ent = dir.ext_dir_off + e * EXT_ENTRY_BYTES
+            let tag = std.bytes.load_u32_le(data, ent)
+            let elen = std.bytes.load_u64_le(data, ent + 16)
+            if tag > 0 && tag < 12 {
+                p.ext_bytes_by_tag[tag.to_u64()] = elen
+            }
+        }
+    }
+}
+
+/// Zero-allocation profile summary of an encoded `.bhc` buffer: payload size
+/// plus extension payload bytes indexed by `EXT_TAG_*`.
+pub fn inspect_cache_profile(data: [u8]) -> bloodhound.profile.CacheProfile fails { bloodhound.error.Error } {
+    let dir = parse_dir(data)?
+    let p = bloodhound.profile.CacheProfile.zero()
+    p.total_bytes = data.len()
+    fill_ext_bytes_by_tag(data, dir, mut p)
+    p
+}
+
 /// Zero-copy mmap view over a `.bhc` v2 or v3 cache file.
 /// Opening reads only the header and section directory. Numeric snapshot
 /// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
@@ -547,6 +573,16 @@ pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
 /// Full materialization of all sections from an open `CacheView`.
 pub fn CacheView.decode_all(v: CacheView) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
     decode_match(v.map.view_of())?
+}
+
+/// Zero-allocation profile summary of an open `CacheView`: mapped file size
+/// plus extension payload bytes indexed by `EXT_TAG_*`.
+pub fn CacheView.profile(v: CacheView) -> bloodhound.profile.CacheProfile {
+    let bytes = v.map.view_of()
+    let p = bloodhound.profile.CacheProfile.zero()
+    p.total_bytes = bytes.len()
+    fill_ext_bytes_by_tag(bytes, v.dir, mut p)
+    p
 }
 
 @inline(always)
@@ -1683,6 +1719,22 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+/// Encode like `encode_match` and report encode time, total bytes, and the
+/// extension payload breakdown alongside the encoded buffer.
+pub fn encode_match_profiled(m: bloodhound.datasets.MatchData) -> (Vec<u8>, bloodhound.profile.CacheProfile) {
+    let t0 = std.perf.now_ns()
+    let raw = encode_match(m)
+    let dt = std.perf.now_ns() - t0
+    let res = try inspect_cache_profile(raw.view_of())
+    let p = match res {
+        .Ok(prof) => prof
+        .Err(_) => bloodhound.profile.CacheProfile.zero()
+    }
+    p.encode_ns = dt
+    p.total_bytes = raw.len()
+    (move raw, p)
+}
+
 @inline(never)
 priv fn read_grenades(data: [u8], dir: CacheDir) -> Vec<bloodhound.datasets.Grenade> fails { bloodhound.error.Error } {
     let r = CacheReader.section(data, dir, SEC_GRENADES)
@@ -1921,6 +1973,16 @@ pub fn decode_match(data: [u8]) -> bloodhound.datasets.MatchData fails { bloodho
     }
 
     out
+}
+
+/// Decode like `decode_match` and report decode time, total bytes, and the
+/// extension payload breakdown alongside the decoded data.
+pub fn decode_match_profiled(data: [u8]) -> (bloodhound.datasets.MatchData, bloodhound.profile.CacheProfile) fails { bloodhound.error.Error } {
+    let p = inspect_cache_profile(data)?
+    let t0 = std.perf.now_ns()
+    let m = decode_match(data)?
+    p.decode_ns = std.perf.now_ns() - t0
+    (move m, p)
 }
 
 pub fn save_file(path: str, m: bloodhound.datasets.MatchData) needs { std.sys.Fs } fails { std.sys.IoError } {

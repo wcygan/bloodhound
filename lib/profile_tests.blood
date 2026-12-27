@@ -1,0 +1,203 @@
+namespace bloodhound.profile
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_profile_ops(mut buf: std.bytes.Bytes, mut durs: [u64]) -> u64 {
+    let pp = ParseProfile.zero()
+    pp.prep_ns = 2_000_000
+    pp.keyframe_scan_ns = 1_500_000
+    pp.parse_ns = 15_000_000
+    pp.merge_ns = 3_000_000
+    pp.stats_ns = 400_000
+    pp.l2_ns = 100_000
+    pp.worker_count = 4
+    let (mn, p50, mx) = compute_worker_percentiles_in_place(mut durs)
+    pp.worker_min_ns = mn
+    pp.worker_p50_ns = p50
+    pp.worker_max_ns = mx
+    pp.input_bytes = 250_000_000
+    pp.decompressed_bytes = 600_000_000
+    pp.entity_updates = 123_456
+    pp.fast_skips_limit0 = 98_765
+    pp.peak_scratch_bytes = 524_288
+
+    let cp = CacheProfile.zero()
+    cp.encode_ns = 1_200_000
+    cp.decode_ns = 900_000
+    cp.total_bytes = 12_345_678
+    cp.ext_bytes_by_tag[1] = 4096
+    cp.ext_bytes_by_tag[3] = 8192
+    cp.schema_cache_hits = 10
+    cp.schema_cache_misses = 2
+    cp.schema_compile_ns = 5_000_000
+
+    let sp = SpatialProfile.zero()
+    sp.bvh_nodes_visited = 1000
+    sp.tri_quads_tested = 400
+    sp.shadow_cache_hits = 300
+    sp.shadow_cache_misses = 100
+    sp.dynamic_obb_tests = 25
+    sp.smoke_dda_cells = 140
+    sp.dijkstra_pops = 88
+    sp.alt_pruned_count = 42
+
+    let sp2 = SpatialProfile.zero()
+    sp2.bvh_nodes_visited = 200
+    sp2.shadow_cache_hits = 50
+    sp.add(sp2)
+
+    buf.clear()
+    pp.push_json(mut buf)
+    let len1 = buf.len()
+    buf.clear()
+    cp.push_json(mut buf)
+    let len2 = buf.len()
+    buf.clear()
+    sp.push_json(mut buf)
+    let len3 = buf.len()
+
+    let _ = pp.straggler_ratio()
+    let _ = pp.throughput_gb_s()
+    let _ = cp.ext_total_bytes()
+    let _ = sp.shadow_hit_rate()
+
+    len1 + len2 + len3 + pp.total_ns() + cp.ext_total_bytes() + sp.bvh_nodes_visited
+}
+
+test "profile structs and JSON push have zero heap allocations" {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let durs: [u64; 5] = [14_000_000, 10_000_000, 12_000_000, 15_000_000, 11_000_000]
+    let acc = zero_alloc_profile_ops(mut buf, mut durs)
+    assert acc > 0
+    assert durs[0] == 10_000_000
+    assert durs[2] == 12_000_000
+    assert durs[4] == 15_000_000
+}
+
+test "profile JSON round-trips cleanly and contains zero PII fields" {
+    let pp = ParseProfile.zero()
+    pp.prep_ns = 3_000_000
+    pp.keyframe_scan_ns = 1_800_000
+    pp.parse_ns = 16_000_000
+    pp.merge_ns = 2_500_000
+    pp.stats_ns = 300_000
+    pp.worker_count = 18
+    pp.worker_min_ns = 13_000_000
+    pp.worker_p50_ns = 14_000_000
+    pp.worker_max_ns = 15_400_000
+    pp.input_bytes = 270_000_000
+    pp.decompressed_bytes = 540_000_000
+    pp.entity_updates = 500_000
+    pp.fast_skips_limit0 = 400_000
+    pp.peak_scratch_bytes = 331_776
+
+    let pjson = pp.to_json()
+    let cur = std.json.Cursor.new(pjson)
+    assert cur.field("prep_ns")?.as_u64()? == 3_000_000
+    assert cur.field("keyframe_scan_ns")?.as_u64()? == 1_800_000
+    assert cur.field("parse_ns")?.as_u64()? == 16_000_000
+    assert cur.field("merge_ns")?.as_u64()? == 2_500_000
+    assert cur.field("stats_ns")?.as_u64()? == 300_000
+    assert cur.field("worker_count")?.as_u64()? == 18
+    assert cur.field("worker_min_ns")?.as_u64()? == 13_000_000
+    assert cur.field("worker_p50_ns")?.as_u64()? == 14_000_000
+    assert cur.field("worker_max_ns")?.as_u64()? == 15_400_000
+    assert cur.field("input_bytes")?.as_u64()? == 270_000_000
+    assert cur.field("decompressed_bytes")?.as_u64()? == 540_000_000
+    assert cur.field("entity_updates")?.as_u64()? == 500_000
+    assert cur.field("fast_skips_limit0")?.as_u64()? == 400_000
+    assert cur.field("peak_scratch_bytes")?.as_u64()? == 331_776
+    assert !pjson.contains("path")
+    assert !pjson.contains("steamid")
+    assert !pjson.contains("player")
+
+    let cp = CacheProfile.zero()
+    cp.encode_ns = 1_100_000
+    cp.decode_ns = 950_000
+    cp.total_bytes = 9_876_543
+    cp.ext_bytes_by_tag[1] = 1024
+    cp.ext_bytes_by_tag[11] = 2048
+    cp.schema_cache_hits = 5
+    cp.schema_cache_misses = 1
+    cp.schema_compile_ns = 4_200_000
+    assert cp.ext_total_bytes() == 3072
+    let cjson = cp.to_json()
+    let ccur = std.json.Cursor.new(cjson)
+    assert ccur.field("encode_ns")?.as_u64()? == 1_100_000
+    assert ccur.field("decode_ns")?.as_u64()? == 950_000
+    assert ccur.field("total_bytes")?.as_u64()? == 9_876_543
+    assert ccur.field("schema_cache_hits")?.as_u64()? == 5
+    assert ccur.field("schema_cache_misses")?.as_u64()? == 1
+    assert ccur.field("schema_compile_ns")?.as_u64()? == 4_200_000
+
+    let sp = SpatialProfile.zero()
+    sp.bvh_nodes_visited = 420
+    sp.tri_quads_tested = 150
+    sp.shadow_cache_hits = 75
+    sp.shadow_cache_misses = 25
+    sp.dynamic_obb_tests = 12
+    sp.smoke_dda_cells = 64
+    sp.dijkstra_pops = 33
+    sp.alt_pruned_count = 19
+    let sjson = sp.to_json()
+    let scur = std.json.Cursor.new(sjson)
+    assert scur.field("bvh_nodes_visited")?.as_u64()? == 420
+    assert scur.field("tri_quads_tested")?.as_u64()? == 150
+    assert scur.field("shadow_cache_hits")?.as_u64()? == 75
+    assert scur.field("shadow_cache_misses")?.as_u64()? == 25
+    assert scur.field("dynamic_obb_tests")?.as_u64()? == 12
+    assert scur.field("smoke_dda_cells")?.as_u64()? == 64
+    assert scur.field("dijkstra_pops")?.as_u64()? == 33
+    assert scur.field("alt_pruned_count")?.as_u64()? == 19
+}
+
+test "normalize_worker_lanes and chrome trace produce valid Perfetto JSON" {
+    let spans: Vec<WorkerSpan> = [
+        WorkerSpan { worker_id: 0, seg_idx: 0, start_ns: 10_000, dur_ns: 4_000, decompressed_bytes: 1000, entity_updates: 50, fast_skips_limit0: 40 },
+        WorkerSpan { worker_id: 0, seg_idx: 1, start_ns: 10_500, dur_ns: 6_000, decompressed_bytes: 2000, entity_updates: 80, fast_skips_limit0: 60 },
+        WorkerSpan { worker_id: 0, seg_idx: 2, start_ns: 14_500, dur_ns: 3_000, decompressed_bytes: 500, entity_updates: 20, fast_skips_limit0: 15 },
+    ]
+    let raw_tids: [u64; 3] = [9001, 9002, 9001]
+    let (active, mn, p50, mx) = normalize_worker_lanes(mut spans.view_of_mut(), raw_tids)
+    assert active == 2
+    assert spans[0].worker_id == 0
+    assert spans[1].worker_id == 1
+    assert spans[2].worker_id == 0
+    // Lane 0 total = 4000 + 3000 = 7000; Lane 1 total = 6000
+    assert mn == 6_000
+    assert p50 == 6_500
+    assert mx == 7_000
+
+    let pp = ParseProfile.zero()
+    pp.prep_ns = 2_000
+    pp.keyframe_scan_ns = 1_500
+    pp.parse_ns = 7_500
+    pp.merge_ns = 1_000
+    pp.stats_ns = 500
+    pp.worker_count = active
+    pp.worker_min_ns = mn
+    pp.worker_p50_ns = p50
+    pp.worker_max_ns = mx
+
+    let trace = encode_chrome_trace_parse(pp, spans.view_of(), 8_000, 8_000, 8_200, 10_000, 17_500, 18_500)
+    let cur = std.json.Cursor.new(trace)
+    let _ = cur.field("traceEvents")?
+    assert trace.contains("\"process_name\"")
+    assert trace.contains("\"bloodhound\"")
+    assert trace.contains("\"worker 0\"")
+    assert trace.contains("\"worker 1\"")
+    assert trace.contains("\"seg_0\"")
+    assert trace.contains("\"seg_2\"")
+    assert trace.contains("\"prep\"")
+    assert trace.contains("\"merge\"")
+
+    let evs: Vec<TraceEvent> = [
+        TraceEvent { name: "nav_load", cat: "spatial", tid: 0, start_ns: 1000, dur_ns: 500 },
+        TraceEvent { name: "bvh_rays", cat: "spatial", tid: 1, start_ns: 1500, dur_ns: 2500 },
+    ]
+    let lanes: Vec<(u32, str)> = [(0, "main"), (1, "spatial")]
+    let ev_trace = encode_chrome_trace_events(evs.view_of(), lanes.view_of(), 1000)
+    let ecur = std.json.Cursor.new(ev_trace)
+    let _ = ecur.field("traceEvents")?
+    assert ev_trace.contains("\"nav_load\"")
+    assert ev_trace.contains("\"bvh_rays\"")
+}

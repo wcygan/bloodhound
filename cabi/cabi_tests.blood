@@ -445,3 +445,40 @@ test "Tier 1 flags, IPC extras, Arrow C streams, and Tier 2-4 C ABI helpers" {
         assert d0 > 45.0 && d0 < 65.0
     }
 }
+
+test "C ABI profile JSON helpers produce valid PII-free JSON for cache and spatial handles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sc = bloodhound.batch.SchemaCache.new()
+        let sc_json = sc.profile().to_json()
+        assert sc_json.contains("\"schema_cache_hits\":0")
+        assert sc_json.contains("\"ext_bytes_by_tag\":")
+        assert !sc_json.contains("path")
+
+        let nav = make_test_nav()
+        let alt = bloodhound.nav.NavAlt.build(nav)
+        let np_json = nav_path_profile_json_str(nav, 1u32, 3u32, .Distance)
+        assert np_json.contains("\"dijkstra_pops\":")
+        let nap_json = nav_path_alt_profile_json_str(nav, alt, 1u32, 3u32, .Distance)
+        assert nap_json.contains("\"alt_pruned_count\":")
+
+        let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall(75.0))
+        let segs: [f32; 12] = [0.0, 0.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0]
+        let mp_json = mesh_occluded_profile_json_str(vis, segs)
+        assert mp_json.contains("\"tri_quads_tested\":")
+        assert mp_json.contains("\"bvh_nodes_visited\":")
+
+        let tmp = std.r#test.TempDir.with_prefix("bh-cabi-prof")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bhc_path = tmp.join("prof.bhc")?
+        let m = bloodhound.datasets.MatchData.empty()
+        m.map_name = "de_mirage"
+        m.place_names.push("Mid")
+        bloodhound.cache.save_file(bhc_path, m)?
+        let view = bloodhound.cache.CacheView.open(bhc_path)?
+        defer bloodhound.cache.CacheView.close(move view)?
+        let cv_json = cache_view_profile_json_str(view)
+        assert cv_json.contains("\"total_bytes\":")
+        assert !cv_json.contains("de_mirage")
+        assert !cv_json.contains("prof.bhc")
+    }
+}

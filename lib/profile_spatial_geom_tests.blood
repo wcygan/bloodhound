@@ -1,0 +1,169 @@
+namespace bloodhound.profile
+
+priv fn make_test_wall_mesh(x0: f32) -> bloodhound.geometry.Mesh {
+    // 10-triangle wall cluster so BVH4 has internal nodes + multiple leaves.
+    let verts: Vec<[f32; 3]> = []
+    let tris: Vec<[u32; 3]> = []
+    for k in 0u32..5 {
+        let base = k * 4
+        let y0 = -200.0 + k.to_f32() * 80.0
+        let y1 = y0 + 80.0
+        let x = x0 + (k.to_f32() - 2.0) * 1.5
+        verts.push([x, y0, -100.0])
+        verts.push([x, y1, -100.0])
+        verts.push([x, y1, 100.0])
+        verts.push([x, y0, 100.0])
+        tris.push([base, base + 1, base + 2])
+        tris.push([base, base + 2, base + 3])
+    }
+    bloodhound.geometry.Mesh { vertices: move verts, triangles: move tris }
+}
+
+priv fn make_test_area(id: u32, x: f32, y: f32, z: f32, conns: [u32]) -> bloodhound.nav.NavArea {
+    let corners: Vec<[f32; 3]> = [
+        [x, y, z],
+        [x + 50.0, y, z],
+        [x + 50.0, y + 50.0, z],
+        [x, y + 50.0, z],
+    ]
+    let cv: Vec<u32> = []
+    for i in 0..conns.len() { cv.push(conns[i]) }
+    bloodhound.nav.NavArea.new(id, 0, 0, move corners, move cv, [], [])
+}
+
+priv fn make_test_nav_3() -> bloodhound.nav.Nav {
+    let c1: [u32; 1] = [2]
+    let c2: [u32; 2] = [1, 3]
+    let c3: [u32; 1] = [2]
+    let areas: Vec<bloodhound.nav.NavArea> = [
+        make_test_area(1, 0.0, 0.0, 0.0, c1),
+        make_test_area(2, 100.0, 0.0, 0.0, c2),
+        make_test_area(3, 200.0, 0.0, 0.0, c3),
+    ]
+    bloodhound.nav.Nav.from_areas(move areas)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_visibility_profiled(
+    vis: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    mut sc: bloodhound.geometry.ShadowCache,
+    mut prof: SpatialProfile,
+) -> bool {
+    let a: [f32; 3] = [0.0, 0.0, 0.0]
+    let b: [f32; 3] = [150.0, 0.0, 0.0]
+    let h1 = vis.is_occluded_cached_profiled(a, b, mut sc, mut prof)
+    let h2 = vis.is_occluded_cached_profiled(a, b, mut sc, mut prof)
+    let h3 = scene.occludes_dynamic_profiled([0.0, 0.0, 0.0], [200.0, 0.0, 0.0], mut prof)
+    h1 && h2 && h3
+}
+
+test "VisibilityMesh profiled queries match exact results and record BVH/shadow counters" {
+    let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall_mesh(75.0))
+    let a: [f32; 3] = [0.0, 0.0, 0.0]
+    let b_hit: [f32; 3] = [150.0, 0.0, 0.0]
+    let b_miss: [f32; 3] = [50.0, 0.0, 0.0]
+
+    let p1 = SpatialProfile.zero()
+    assert vis.is_occluded_profiled(a, b_hit, mut p1) == vis.is_occluded(a, b_hit)
+    assert vis.is_occluded(a, b_hit)
+    assert p1.tri_quads_tested > 0
+
+    let p2 = SpatialProfile.zero()
+    assert vis.is_occluded_profiled(a, b_miss, mut p2) == vis.is_occluded(a, b_miss)
+    assert !vis.is_occluded(a, b_miss)
+
+    // Shadow cache: first ray misses cache and populates it, second identical ray hits cache.
+    let sc = bloodhound.geometry.ShadowCache.empty()
+    let pc = SpatialProfile.zero()
+    assert vis.is_occluded_cached_profiled(a, b_hit, mut sc, mut pc)
+    assert pc.shadow_cache_misses == 1
+    assert pc.shadow_cache_hits == 0
+    assert vis.is_occluded_cached_profiled(a, b_hit, mut sc, mut pc)
+    assert pc.shadow_cache_hits == 1
+    assert pc.shadow_hit_rate() == 0.5
+
+    // Batch serial & parallel parity.
+    let ra: Vec<[f32; 3]> = []
+    let rb: Vec<[f32; 3]> = []
+    for i in 0..64 {
+        let y = -160.0 + i.to_f32() * 5.0
+        ra.push([0.0, y, 0.0])
+        rb.push([if (i & 1) == 0 { 150.0 } else { 50.0 }, y, 0.0])
+    }
+    let out_base: Vec<bool> = Vec.filled(64, false)
+    let out_ser: Vec<bool> = Vec.filled(64, false)
+    let out_par: Vec<bool> = Vec.filled(64, false)
+    vis.occluded_into(ra.view_of(), rb.view_of(), mut out_base.view_of_mut())
+    let p_ser = SpatialProfile.zero()
+    vis.occluded_into_profiled(ra.view_of(), rb.view_of(), mut out_ser.view_of_mut(), mut p_ser)
+    assert out_ser == out_base
+    assert p_ser.tri_quads_tested > 0
+
+    provide { std.tasks.PoolTasks } {
+        let p_par = vis.occluded_into_par_profiled(ra.view_of(), rb.view_of(), mut out_par.view_of_mut())
+        assert out_par == out_base
+        assert p_par.tri_quads_tested > 0
+    }
+}
+
+test "VisibilityScene profiled queries count OBB tests and smoke DDA cells with zero heap allocs" {
+    let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall_mesh(75.0))
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    scene.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(1, [40.0, 50.0, 0.0], [10.0, 10.0, 10.0], .Door))
+    let smoke = bloodhound.dynamic_scene.SmokeVoxelVolume.empty(2, [90.0, -50.0, -50.0])
+    smoke.fill_sphere([120.0, 0.0, 0.0], 30.0)
+    scene.push_smoke(move smoke)
+
+    let sc = bloodhound.geometry.ShadowCache.empty()
+    let prof = SpatialProfile.zero()
+    assert zero_alloc_visibility_profiled(vis, scene, mut sc, mut prof)
+    assert prof.shadow_cache_misses == 1
+    assert prof.shadow_cache_hits == 1
+    assert prof.dynamic_obb_tests == 1
+    assert prof.smoke_dda_cells > 0
+
+    let p_comb = SpatialProfile.zero()
+    let hit_comb = bloodhound.dynamic_scene.is_occluded_profiled(scene, vis, [0.0, 0.0, 0.0], [200.0, 0.0, 0.0], mut p_comb)
+    assert hit_comb == bloodhound.dynamic_scene.is_occluded(scene, vis, [0.0, 0.0, 0.0], [200.0, 0.0, 0.0])
+    assert p_comb.dynamic_obb_tests == 1
+    assert p_comb.smoke_dda_cells > 0
+}
+
+test "MapControlPvs profiled wrappers match non-profiled controls and populate SpatialProfile" {
+    provide { std.tasks.PoolTasks } {
+        let nav = make_test_nav_3()
+        let vis = bloodhound.geometry.VisibilityMesh.build(make_test_wall_mesh(75.0))
+        let params = bloodhound.map_control.Params.default()
+        let pvs = bloodhound.map_control.MapControlPvs.build(nav, vis, params)
+        let obs: [bloodhound.map_control.Observer; 2] = [
+            bloodhound.map_control.Observer { pos: [25.0, 25.0, 0.0], team: .Ct, crouched: false, blind: false, yaw: .Some(0.0) },
+            bloodhound.map_control.Observer { pos: [225.0, 25.0, 0.0], team: .T, crouched: false, blind: false, yaw: .Some(180.0) },
+        ]
+        let base_rc = bloodhound.map_control.raycast_control_pvs(nav, vis, pvs, obs, [], params)
+        let (prof_rc, sp_rc) = bloodhound.map_control.raycast_control_pvs_profiled(nav, vis, pvs, obs, [], params)
+        assert prof_rc.ct_fraction == base_rc.ct_fraction
+        assert prof_rc.t_fraction == base_rc.t_fraction
+        assert prof_rc.net_control == base_rc.net_control
+        assert sp_rc.shadow_cache_hits + sp_rc.shadow_cache_misses > 0
+
+        let (m_rc, sp_m) = pvs.raycast_control_profiled(nav, vis, obs, [], params)
+        assert m_rc.net_control == base_rc.net_control
+        assert sp_m == sp_rc
+
+        let base_vc = bloodhound.map_control.vision_control_pvs(nav, vis, pvs, obs, [], params)
+        let (prof_vc, sp_vc) = pvs.vision_control_profiled(nav, vis, obs, [], params)
+        assert prof_vc.net_control == base_vc.net_control
+        assert sp_vc.shadow_cache_hits + sp_vc.shadow_cache_misses > 0
+
+        let ovec: Vec<bloodhound.map_control.Observer> = [obs[0], obs[1]]
+        let ticks: Vec<bloodhound.map_control.TickControlInput> = [
+            bloodhound.map_control.TickControlInput { observers: move ovec, occluders: [] },
+        ]
+        let base_b = bloodhound.map_control.raycast_control_batch_pvs(nav, vis, pvs, ticks.view_of(), params)
+        let (prof_b, sp_b) = bloodhound.map_control.raycast_control_batch_pvs_profiled(nav, vis, pvs, ticks.view_of(), params)
+        assert prof_b.len() == base_b.len()
+        assert prof_b[0].net_control == base_b[0].net_control
+        assert sp_b.shadow_cache_hits + sp_b.shadow_cache_misses > 0
+    }
+}

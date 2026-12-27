@@ -1,0 +1,248 @@
+namespace bloodhound.profile
+
+// Tests for opt-in profiled parse pipelines, entity decode counters, and
+// SchemaCache profiling projections.
+
+priv fn pp_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128 {
+        b.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x >>= 7
+    }
+    b.push_byte(x.to_u8())
+}
+
+priv fn pp_bytes_field(mut b: std.bytes.Bytes, field_num: u64, payload: [u8]) {
+    pp_varint(mut b, (field_num << 3) | 2)
+    pp_varint(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+priv fn pp_varint_field(mut b: std.bytes.Bytes, field_num: u64, v: u64) {
+    pp_varint(mut b, field_num << 3)
+    pp_varint(mut b, v)
+}
+
+priv fn pp_make_send_tables(field_name: str, var_type: str) -> Vec<u8> {
+    let st = std.bytes.Bytes.new()
+    // symbols: 0 = ser name, 1 = var_type, 2 = var_name
+    pp_bytes_field(mut st, 2, "CBaseEntity")
+    pp_bytes_field(mut st, 2, var_type)
+    pp_bytes_field(mut st, 2, field_name)
+
+    let fld = std.bytes.Bytes.new()
+    pp_varint_field(mut fld, 1, 1) // var_type_sym = 1
+    pp_varint_field(mut fld, 2, 2) // var_name_sym = 2
+    pp_bytes_field(mut st, 3, fld.view_of())
+
+    let ser = std.bytes.Bytes.new()
+    pp_varint_field(mut ser, 1, 0) // name_sym = 0
+    pp_varint_field(mut ser, 3, 0) // field index 0
+    pp_bytes_field(mut st, 1, ser.view_of())
+    std.bytes.Bytes.into_vec(move st)
+}
+
+priv fn pp_make_class_info(class_id: u64, net_name: str) -> Vec<u8> {
+    let entry = std.bytes.Bytes.new()
+    pp_varint_field(mut entry, 1, class_id)
+    pp_bytes_field(mut entry, 2, net_name)
+    pp_bytes_field(mut entry, 3, net_name)
+    let out = std.bytes.Bytes.new()
+    pp_bytes_field(mut out, 1, entry.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pp_push_cmd(mut d: std.bytes.Bytes, cmd: u64, tick: u64, body: [u8]) {
+    pp_varint(mut d, cmd)
+    pp_varint(mut d, tick)
+    pp_varint(mut d, body.len())
+    d.push_bytes(body)
+}
+
+priv fn pp_put_bits(mut bytes: [u8], pos: u64, value: u64, len: u64) {
+    for i in 0..len {
+        if ((value >> i) & 1) != 0 {
+            let bit = pos + i
+            bytes[bit >> 3] |= 1u8 << (bit & 7).to_u8()
+        }
+    }
+}
+
+priv fn pp_push_chat_cmd(mut d: std.bytes.Bytes, cmd: u64, tick: u64, msg: str) {
+    let payload = std.bytes.Bytes.new()
+    pp_bytes_field(mut payload, 2, msg)
+    let pv = payload.view_of()
+
+    let packet = std.bytes.Bytes.with_capacity(pv.len() + 4)
+    packet.resize(pv.len() + 4, 0)
+    let buf = packet.slice_mut(0, packet.len())
+    // msg_type = 117 (UM_SayText), 10-bit ubitvar encoding
+    pp_put_bits(mut buf, 0, (117 & 15) | 16 | ((117 >> 4) << 6), 10)
+    pp_put_bits(mut buf, 10, pv.len(), 8)
+    for i in 0..pv.len() {
+        pp_put_bits(mut buf, 18 + i * 8, pv[i].to_u64(), 8)
+    }
+    let pkt_len = (18 + pv.len() * 8 + 7) / 8
+
+    let body = std.bytes.Bytes.new()
+    if cmd == bloodhound.wire.DEM_FULL_PACKET.to_u64() {
+        let pkt_wrap = std.bytes.Bytes.new()
+        pp_bytes_field(mut pkt_wrap, 3, packet.view_of()[0..pkt_len])
+        pp_bytes_field(mut body, 2, pkt_wrap.view_of())
+    } else {
+        pp_bytes_field(mut body, 3, packet.view_of()[0..pkt_len])
+    }
+    pp_push_cmd(mut d, cmd, tick, body.view_of())
+}
+
+priv fn pp_build_synthetic_demo(build_num: u64, map_name: str, field_name: str, msg1: str, msg2: str) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"PBDEMS2\x00")
+    d.resize(16, 0)
+
+    let fh = std.bytes.Bytes.new()
+    pp_bytes_field(mut fh, 1, "PBDEMS2")
+    pp_bytes_field(mut fh, 5, map_name)
+    pp_varint_field(mut fh, 8, build_num)
+    pp_push_cmd(mut d, bloodhound.wire.DEM_FILE_HEADER.to_u64(), 0, fh.view_of())
+
+    let st = pp_make_send_tables(field_name, "int32")
+    let st_inner = std.bytes.Bytes.new()
+    pp_varint(mut st_inner, st.len())
+    st_inner.push_bytes(st.view_of())
+    let st_wrap = std.bytes.Bytes.new()
+    pp_bytes_field(mut st_wrap, 1, st_inner.view_of())
+    pp_push_cmd(mut d, bloodhound.wire.DEM_SEND_TABLES.to_u64(), 0, st_wrap.view_of())
+
+    let ci = pp_make_class_info(7, "CBaseEntity")
+    pp_push_cmd(mut d, bloodhound.wire.DEM_CLASS_INFO.to_u64(), 0, ci.view_of())
+
+    pp_push_cmd(mut d, bloodhound.wire.DEM_SYNC_TICK.to_u64(), 0, b"")
+    pp_push_chat_cmd(mut d, bloodhound.wire.DEM_PACKET.to_u64(), 10, msg1)
+    pp_push_chat_cmd(mut d, bloodhound.wire.DEM_FULL_PACKET.to_u64(), 20, msg2)
+    pp_push_cmd(mut d, bloodhound.wire.DEM_STOP.to_u64(), 20, b"")
+    std.bytes.Bytes.into_vec(move d)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_counter_ops() -> u64 {
+    let c = bloodhound.entity.EntityDecodeCounters.zero()
+    c.entity_updates = 11
+    c.fast_skips_limit0 = 4
+    c.entity_updates + c.fast_skips_limit0
+}
+
+test "EntityDecodeCounters zero and updates allocate nothing" {
+    let c = bloodhound.entity.EntityDecodeCounters.zero()
+    assert c.entity_updates == 0 && c.fast_skips_limit0 == 0
+    assert zero_alloc_counter_ops() == 15
+}
+
+test "SchemaCache.profile tracks hits, misses, compile time, and clears cleanly" {
+    let cache = bloodhound.batch.SchemaCache.new()
+    let p0 = cache.profile()
+    assert p0.schema_cache_hits == 0 && p0.schema_cache_misses == 0 && p0.schema_compile_ns == 0
+
+    let st = pp_make_send_tables("m_iHealth", "int32")
+    let ci = pp_make_class_info(7, "CBaseEntity")
+    let (schema, handle) = cache.resolve_schema(14000, st.view_of(), ci.view_of())?
+    let p1 = cache.profile()
+    assert p1.schema_cache_hits == 0 && p1.schema_cache_misses == 2
+    assert p1.schema_compile_ns > 0
+
+    let _ = cache.get_or_compile_plan(handle, schema, bloodhound.entity.MASK_PAWN, 0)
+    let p2 = cache.profile()
+    assert p2.schema_cache_misses == 3
+
+    let _ = cache.resolve_schema(14000, st.view_of(), ci.view_of())?
+    let _ = cache.get_or_compile_plan(handle, schema, bloodhound.entity.MASK_PAWN, 0)
+    let p3 = cache.profile()
+    assert p3.schema_cache_hits == 3 && p3.schema_cache_misses == 3
+    assert p3.schema_compile_ns == cache.compile_ns
+    assert p3.schema_compile_ns > 0
+
+    cache.clear()
+    let p4 = cache.profile()
+    assert p4.schema_cache_hits == 0 && p4.schema_cache_misses == 0 && p4.schema_compile_ns == 0
+}
+
+test "parse_match_profiled matches parse_match and yields coherent profile" {
+    provide { std.tasks.PoolTasks } {
+        let d = pp_build_synthetic_demo(14000, "de_mirage", "m_iHealth", "alpha1", "alpha2")
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+        let prep = bloodhound.demo.prepare_demo_par(d.view_of())?
+        let reference = bloodhound.demo.parse_match(d.view_of(), prep, mask, .Some(64))?
+        let tr = bloodhound.demo.parse_match_profiled_traced(
+            d.view_of(), mask, .Some(64), Set.new(), 0, 2_147_483_647, 1,
+        )?
+        let pp = tr.profile
+        assert tr.data.map_name == reference.map_name
+        assert tr.data.tickrate == reference.tickrate
+        assert tr.data.chat.len() == reference.chat.len() && tr.data.chat.len() == 2
+        assert tr.data.chat[0].message == reference.chat[0].message
+        assert tr.data.chat[1].message == reference.chat[1].message
+        assert pp.input_bytes == d.len()
+        assert pp.prep_ns > 0 && pp.parse_ns > 0 && pp.merge_ns > 0
+        assert pp.worker_count == 1
+        assert pp.fallback_sequential
+        assert pp.worker_min_ns <= pp.worker_p50_ns && pp.worker_p50_ns <= pp.worker_max_ns
+        assert pp.peak_scratch_bytes > 0
+        assert tr.spans.len() == 1
+        assert tr.t0_ns <= tr.prep_start_ns
+        assert tr.prep_start_ns <= tr.scan_start_ns
+        assert tr.scan_start_ns <= tr.parse_start_ns
+        assert tr.parse_start_ns <= tr.merge_start_ns
+
+        let (m2, pp2) = bloodhound.demo.parse_match_profiled(d.view_of(), mask, .Some(64), 1)?
+        assert m2.map_name == reference.map_name && m2.chat.len() == reference.chat.len()
+        assert pp2.input_bytes == d.len() && pp2.worker_count == 1
+    }
+}
+
+test "parse_batch_profiled empty batch returns zeroed profile and cache telemetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cache = bloodhound.batch.SchemaCache.new()
+        let paths: Vec<str> = []
+        let opts = bloodhound.batch.BatchOptions.default()
+        opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_CHAT)
+        opts.snap_every = .None
+        let (items, pp, cp) = bloodhound.batch.parse_batch_profiled(paths.view_of(), opts, mut cache)
+        assert items.len() == 0
+        assert pp.input_bytes == 0 && pp.worker_count == 0
+        assert cp.schema_cache_hits == 0 && cp.schema_cache_misses == 0
+    }
+}
+
+test "parse_batch_profiled parses synthetic demos and aggregates counters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bh_profile_batch")?
+        let p0 = std.path.join(dir.path(), "p0.dem")
+        let d0 = pp_build_synthetic_demo(14000, "de_mirage", "m_iHealth", "alpha0", "alpha1")
+        let w0 = try std.sys.Fs.write(p0, d0)
+        if w0.is_err() {
+            dir.close()?
+            assert false
+            return
+        }
+        let paths: Vec<str> = []
+        paths.push(p0.clone())
+        let cache = bloodhound.batch.SchemaCache.new()
+        let opts = bloodhound.batch.BatchOptions.default()
+        opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_CHAT)
+        opts.snap_every = .None
+        opts.window_size = 1
+        opts.max_workers = 1
+        let (items, pp, cp) = bloodhound.batch.parse_batch_profiled(paths.view_of(), opts, mut cache)
+        assert items.len() == 1
+        let .Ok(m0) = items[0].result else { dir.close()?; assert false; return }
+        assert m0.chat.len() == 2
+        assert m0.chat[0].message == "alpha0" && m0.chat[1].message == "alpha1"
+        assert pp.input_bytes > 0
+        assert pp.prep_ns > 0 && pp.parse_ns > 0 && pp.merge_ns > 0
+        assert pp.worker_count == 1
+        assert pp.peak_scratch_bytes > 0
+        assert cp.schema_cache_misses >= 3
+        assert cp.schema_compile_ns > 0
+        dir.close()?
+    }
+}

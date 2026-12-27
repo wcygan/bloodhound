@@ -242,6 +242,25 @@ priv fn trace_eye(
     }
 }
 
+priv fn trace_eye_profiled(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    mut flags: [u8],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    if lines.targets.len() < 128 {
+        let cache: [bloodhound.geometry.ShadowCache; 1] = [bloodhound.geometry.ShadowCache.empty()]
+        trace_targets_profiled(lines, mesh, eye, half_cos, smokes, mask, mut flags, mut cache, mut prof)
+    } else {
+        let cache: [bloodhound.geometry.ShadowCache; 64] = [bloodhound.geometry.ShadowCache.empty(); 64]
+        trace_targets_profiled(lines, mesh, eye, half_cos, smokes, mask, mut flags, mut cache, mut prof)
+    }
+}
+
 @inline(always)
 priv fn trace_targets(
     lines: SightLines,
@@ -267,6 +286,38 @@ priv fn trace_targets(
         }
         let bucket: u64 = if cache.len() == 1 { 0 } else { bloodhound.geometry.ShadowCache.bucket(dx, dy) }
         if !mesh.is_occluded_cached(eye.pos, target, mut cache[bucket]) && !hits_smoke(eye.pos, target, smokes) {
+            flags[idx] |= mask
+        }
+    }
+}
+
+@inline(always)
+priv fn trace_targets_profiled(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    mut flags: [u8],
+    mut cache: [bloodhound.geometry.ShadowCache],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let targets = lines.targets.view_of()
+    for i in 0..targets.len() {
+        let idx = targets[i].area.to_u64()
+        if (flags[idx] & mask) != 0 { continue }
+        let target = targets[i].pos
+        if half_cos is .Some(c) && !within_fov(eye, target, c) { continue }
+        let dx = target[0] - eye.pos[0]
+        let dy = target[1] - eye.pos[1]
+        if lines.max_dist2 is .Some(d2) {
+            let dz = target[2] - eye.pos[2]
+            if dx * dx + dy * dy + dz * dz > d2 { continue }
+        }
+        let bucket: u64 = if cache.len() == 1 { 0 } else { bloodhound.geometry.ShadowCache.bucket(dx, dy) }
+        if !mesh.is_occluded_cached_profiled(eye.pos, target, mut cache[bucket], mut prof)
+            && !hits_smoke(eye.pos, target, smokes) {
             flags[idx] |= mask
         }
     }
@@ -1243,6 +1294,49 @@ priv fn trace_targets_pvs(
     }
 }
 
+@inline(always)
+priv fn trace_targets_pvs_profiled(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    row: [u64],
+    mut flags: [u8],
+    mut cache: [bloodhound.geometry.ShadowCache],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    let targets = lines.targets.view_of()
+    for wi in 0..row.len() {
+        let bits = row[wi]
+        while bits != 0 {
+            let ti = wi * 64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            if ti >= targets.len() { break }
+            let idx = targets[ti].area.to_u64()
+            if (flags[idx] & mask) != 0 { continue }
+            let target = targets[ti].pos
+            if half_cos is .Some(c) && !within_fov(eye, target, c) { continue }
+            let dx = target[0] - eye.pos[0]
+            let dy = target[1] - eye.pos[1]
+            if lines.max_dist2 is .Some(d2) {
+                let dz = target[2] - eye.pos[2]
+                if dx * dx + dy * dy + dz * dz > d2 { continue }
+            }
+            let bucket: u64 = if cache.len() == 1 {
+                0
+            } else {
+                bloodhound.geometry.ShadowCache.bucket(dx, dy) >> 2
+            }
+            if !mesh.is_occluded_cached_profiled(eye.pos, target, mut cache[bucket], mut prof)
+                && !hits_smoke(eye.pos, target, smokes) {
+                flags[idx] |= mask
+            }
+        }
+    }
+}
+
 priv fn trace_eye_pvs(
     lines: SightLines,
     mesh: bloodhound.geometry.VisibilityMesh,
@@ -1259,6 +1353,26 @@ priv fn trace_eye_pvs(
     } else {
         let cache: [bloodhound.geometry.ShadowCache; 16] = [bloodhound.geometry.ShadowCache.empty(); 16]
         trace_targets_pvs(lines, mesh, eye, half_cos, smokes, mask, row, mut flags, mut cache)
+    }
+}
+
+priv fn trace_eye_pvs_profiled(
+    lines: SightLines,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: PreparedEye,
+    half_cos: Option<f32>,
+    smokes: [Occluder],
+    mask: u8,
+    row: [u64],
+    mut flags: [u8],
+    mut prof: bloodhound.profile.SpatialProfile,
+) {
+    if lines.targets.len() < 128 {
+        let cache: [bloodhound.geometry.ShadowCache; 1] = [bloodhound.geometry.ShadowCache.empty()]
+        trace_targets_pvs_profiled(lines, mesh, eye, half_cos, smokes, mask, row, mut flags, mut cache, mut prof)
+    } else {
+        let cache: [bloodhound.geometry.ShadowCache; 16] = [bloodhound.geometry.ShadowCache.empty(); 16]
+        trace_targets_pvs_profiled(lines, mesh, eye, half_cos, smokes, mask, row, mut flags, mut cache, mut prof)
     }
 }
 
@@ -1438,4 +1552,232 @@ pub fn vision_control_batch_pvs(
     params: Params,
 ) -> Vec<MapControl> needs { std.tasks.Tasks } {
     los_batch_pvs(nav, mesh, pvs, ticks, params, true)
+}
+
+priv fn los_control_pvs_profiled_impl(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    use_pvs: bool,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+    lines: SightLines,
+    group_ids: [u64],
+    groups: [EyeGroup],
+    visible: [Vec<u64>],
+    mut prof: bloodhound.profile.SpatialProfile,
+) -> MapControl {
+    let n = nav.areas.len()
+    let flags: Vec<u8> = []
+    flags.resize_u8(n, 0)
+    if !group_ids.is_empty() {
+        for i in 0..observers.len() {
+            let o = observers[i]
+            if o.blind { continue }
+            let group = groups[group_ids[i]]
+            if group.row is .Some(row) {
+                let mask: u8 = if o.team == Team.Ct { 1 } else { 2 }
+                apply_visible(lines, visible[row].view_of(), prepare_eye(o, params), group.same_yaw,
+                              smokes, mask, mut flags.view_of_mut())
+            }
+        }
+    }
+    for i in 0..observers.len() {
+        let o = observers[i]
+        if o.blind || (!group_ids.is_empty() && groups[group_ids[i]].row.is_some()) { continue }
+        let mask: u8 = if o.team == Team.Ct { 1 } else { 2 }
+        let eye = prepare_eye(o, params)
+        if use_pvs && pvs_row_for(pvs, nav, o, eye.pos) is .Some(row) {
+            trace_eye_pvs_profiled(lines, mesh, eye, lines.half_cos, smokes, mask, row, mut flags.view_of_mut(), mut prof)
+        } else {
+            trace_eye_profiled(lines, mesh, eye, lines.half_cos, smokes, mask, mut flags.view_of_mut(), mut prof)
+        }
+    }
+    let areas: Vec<AreaControl> = Vec.with_capacity(n)
+    let tally = ControlTally.new()
+    for i in 0..n {
+        areas.push(tally.add(nav.areas[i], (flags[i] & 1) != 0, (flags[i] & 2) != 0))
+    }
+    tally.finish(move areas)
+}
+
+/// Profiled variant of `raycast_control_pvs` returning exact spatial counters.
+pub fn raycast_control_pvs_profiled(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> (MapControl, bloodhound.profile.SpatialProfile) {
+    let lines = prepare_sight_lines(nav, params, false)
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    let ctrl = los_control_pvs_profiled_impl(
+        nav, mesh, pvs, use_pvs, observers, smokes, params, lines, [], [], [], mut prof,
+    )
+    (move ctrl, prof)
+}
+
+/// Profiled variant of `vision_control_pvs` returning exact spatial counters.
+pub fn vision_control_pvs_profiled(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> (MapControl, bloodhound.profile.SpatialProfile) {
+    let lines = prepare_sight_lines(nav, params, true)
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    let ctrl = los_control_pvs_profiled_impl(
+        nav, mesh, pvs, use_pvs, observers, smokes, params, lines, [], [], [], mut prof,
+    )
+    (move ctrl, prof)
+}
+
+/// Method form of `raycast_control_pvs_profiled`.
+pub fn MapControlPvs.raycast_control_profiled(
+    pvs: MapControlPvs,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> (MapControl, bloodhound.profile.SpatialProfile) {
+    raycast_control_pvs_profiled(nav, mesh, pvs, observers, smokes, params)
+}
+
+/// Method form of `vision_control_pvs_profiled`.
+pub fn MapControlPvs.vision_control_profiled(
+    pvs: MapControlPvs,
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [Observer],
+    smokes: [Occluder],
+    params: Params,
+) -> (MapControl, bloodhound.profile.SpatialProfile) {
+    vision_control_pvs_profiled(nav, mesh, pvs, observers, smokes, params)
+}
+
+priv fn los_batch_pvs_profiled(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+    vision: bool,
+) -> (Vec<MapControl>, bloodhound.profile.SpatialProfile) needs { std.tasks.Tasks } {
+    if ticks.is_empty() { return ([], bloodhound.profile.SpatialProfile.zero()) }
+    let use_pvs = pvs_matches_inputs(pvs, nav, mesh, params)
+    let lines = prepare_sight_lines(nav, params, vision)
+    let key_map: Map<(u32, u32, u32), u64> = Map.new()
+    let groups: Vec<EyeGroup> = Vec.with_capacity(ticks.len() * 10)
+    let ids: Vec<u64> = Vec.with_capacity(ticks.len() * 10)
+    let starts: Vec<(u64, u64)> = Vec.with_capacity(ticks.len())
+    for i in 0..ticks.len() {
+        let obs = ticks[i].observers.view_of()
+        starts.push((i, ids.len()))
+        for j in 0..obs.len() {
+            let o = obs[j]
+            if o.blind {
+                ids.push(0)
+                continue
+            }
+            let pos = eye_position(o, params)
+            let key = (std.f32.to_bits(pos[0]), std.f32.to_bits(pos[1]), std.f32.to_bits(pos[2]))
+            if key_map.lookup(key) is .Some(g) {
+                groups[g].count += 1
+                if o.yaw != groups[g].observer.yaw {
+                    groups[g].same_yaw = false
+                }
+                ids.push(g)
+            } else {
+                let g = groups.len()
+                key_map.insert(key, g)
+                groups.push(EyeGroup { observer: o, count: 1, same_yaw: true, row: .None })
+                ids.push(g)
+            }
+        }
+    }
+    let split_eyes = ticks.len() < std.tasks.Tasks.width() && lines.targets.len() >= 128
+    let sweeps: Vec<u64> = []
+    for i in 0..groups.len() {
+        if !split_eyes && groups[i].count < 2 { continue }
+        if lines.half_cos.is_some() && !groups[i].same_yaw && groups[i].count.to_f32() * params.fov <= 360.0 {
+            continue
+        }
+        groups[i].row = .Some(sweeps.len())
+        sweeps.push(i)
+    }
+    let group_list = groups.view_of()
+    let sweep_pairs = std.tasks.par_map_dynamic(sweeps.view_of(), 1, { g =>
+        let group = group_list[g]
+        let half: Option<f32> = if group.same_yaw { lines.half_cos } else { .None }
+        let flags: Vec<u8> = []
+        flags.resize_u8(nav.areas.len(), 0)
+        let eye = prepare_eye(group.observer, params)
+        let local = bloodhound.profile.SpatialProfile.zero()
+        if use_pvs && pvs_row_for(pvs, nav, group.observer, eye.pos) is .Some(row) {
+            trace_eye_pvs_profiled(lines, mesh, eye, half, [], 1, row, mut flags.view_of_mut(), mut local)
+        } else {
+            trace_eye_profiled(lines, mesh, eye, half, [], 1, mut flags.view_of_mut(), mut local)
+        }
+        let targets = lines.targets.view_of()
+        let nwords = (targets.len() + 63) >> 6
+        let words: Vec<u64> = Vec.with_capacity(nwords)
+        for _ in 0..nwords { words.push(0) }
+        for i in 0..targets.len() {
+            if flags[targets[i].area.to_u64()] != 0 { words[i >> 6] |= 1u64 << (i & 63) }
+        }
+        (move words, local)
+    })
+    let total_prof = bloodhound.profile.SpatialProfile.zero()
+    let visible: Vec<Vec<u64>> = Vec.with_capacity(sweep_pairs.len())
+    for pair in move sweep_pairs {
+        total_prof.add(pair.1)
+        visible.push(move pair.0)
+    }
+    let table = visible.view_of()
+    let mapping = ids.view_of()
+    let tick_pairs = std.tasks.par_map_dynamic(starts.view_of(), 1, { pair =>
+        let t = ticks[pair.0]
+        let obs = t.observers.view_of()
+        let positions = mapping[pair.1..pair.1 + obs.len()]
+        let local = bloodhound.profile.SpatialProfile.zero()
+        let ctrl = los_control_pvs_profiled_impl(
+            nav, mesh, pvs, use_pvs, obs, t.occluders.view_of(), params, lines, positions, group_list, table, mut local,
+        )
+        (move ctrl, local)
+    })
+    let out: Vec<MapControl> = Vec.with_capacity(tick_pairs.len())
+    for pair in move tick_pairs {
+        total_prof.add(pair.1)
+        out.push(move pair.0)
+    }
+    (move out, total_prof)
+}
+
+/// Profiled parallel multi-core batch raycast map control accelerated by PVS.
+pub fn raycast_control_batch_pvs_profiled(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+) -> (Vec<MapControl>, bloodhound.profile.SpatialProfile) needs { std.tasks.Tasks } {
+    los_batch_pvs_profiled(nav, mesh, pvs, ticks, params, false)
+}
+
+/// Profiled parallel multi-core batch vision map control accelerated by PVS.
+pub fn vision_control_batch_pvs_profiled(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    pvs: MapControlPvs,
+    ticks: [TickControlInput],
+    params: Params,
+) -> (Vec<MapControl>, bloodhound.profile.SpatialProfile) needs { std.tasks.Tasks } {
+    los_batch_pvs_profiled(nav, mesh, pvs, ticks, params, true)
 }

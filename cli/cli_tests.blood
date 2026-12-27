@@ -92,10 +92,15 @@ test "parse_args handles help and version flags" {
 }
 
 test "parse_args preserves all legacy command contracts" {
-    let .Ok(.Bench { path, workers, iters, cold }) = parse_args(["bench", "a.dem", "4", "7"]) else {
+    let .Ok(.Bench { path, workers, iters, cold, profile_json, trace_path }) = parse_args(["bench", "a.dem", "4", "7"]) else {
         assert false; return
     }
-    assert path == "a.dem" && workers == .Some(4) && iters == 7 && !cold
+    assert path == "a.dem" && workers == .Some(4) && iters == 7 && !cold && !profile_json && trace_path.is_none()
+
+    let .Ok(.Bench { path: bp, workers: bw, iters: bi, .. }) = parse_args(["bench", "demo.dem", "4", "2"]) else {
+        assert false; return
+    }
+    assert bp == "demo.dem" && bw == .Some(4) && bi == 2
 
     let .Ok(.Bench { cold: is_cold, iters: cold_iters, .. }) = parse_args(["bench-cold", "a.dem", "18"]) else {
         assert false; return
@@ -132,6 +137,56 @@ test "parse_args preserves all legacy command contracts" {
     assert e1.exit_code == 2
     let .Err(e2) = parse_args(["bench-query", "a.dem"]) else { assert false; return }
     assert e2.exit_code == 2
+}
+
+test "parse_args supports --profile-json and --trace on bench commands" {
+    let .Ok(.Bench { path, workers, iters, cold, profile_json, trace_path }) = parse_args([
+        "bench", "demo.dem", "--profile-json", "--trace", "out.json",
+    ]) else { assert false; return }
+    assert path == "demo.dem" && workers.is_none() && iters == 3 && !cold
+    assert profile_json && trace_path == .Some("out.json")
+
+    let .Ok(.Bench { path: p2, workers: w2, iters: i2, cold: c2, profile_json: pj2, trace_path: tp2 }) = parse_args([
+        "bench", "demo.dem", "8", "2", "--profile-json",
+    ]) else { assert false; return }
+    assert p2 == "demo.dem" && w2 == .Some(8) && i2 == 2 && !c2
+    assert pj2 && tp2.is_none()
+
+    let .Ok(.Bench { path: p3, cold: c3, iters: i3, profile_json: pj3, trace_path: tp3, .. }) = parse_args([
+        "bench-cold", "demo.dem", "--trace", "out.json",
+    ]) else { assert false; return }
+    assert p3 == "demo.dem" && c3 && i3 == 1 && !pj3 && tp3 == .Some("out.json")
+
+    let .Ok(.BenchSpatial { path: sp, nav, mesh, check, profile_json: spj, trace_path: stp }) = parse_args([
+        "bench-spatial", "demo.dem", "map.nav", "map.mesh", "--profile-json", "--trace", "s.json",
+    ]) else { assert false; return }
+    assert sp == "demo.dem" && nav == "map.nav" && mesh == "map.mesh" && check.is_none()
+    assert spj && stp == .Some("s.json")
+
+    let .Ok(.BenchCache { path: cp, cache_path, profile_json: cpj, trace_path: ctp }) = parse_args([
+        "bench-cache", "demo.dem", "cache.bhc", "--profile-json", "--trace", "c.json",
+    ]) else { assert false; return }
+    assert cp == "demo.dem" && cache_path == "cache.bhc" && cpj && ctp == .Some("c.json")
+
+    // Flags may appear in any position and --help still routes to help text.
+    let .Ok(.Bench { path: p4, trace_path: tp4, .. }) = parse_args([
+        "bench", "--trace", "t.json", "demo.dem", "4", "2",
+    ]) else { assert false; return }
+    assert p4 == "demo.dem" && tp4 == .Some("t.json")
+
+    let .Ok(.Help { topic: htopic }) = parse_args(["bench-spatial", "--help"]) else {
+        assert false; return
+    }
+    assert htopic == .Some("bench-spatial")
+
+    let .Err(e_missing) = parse_args(["bench", "a.dem", "--trace"]) else { assert false; return }
+    assert e_missing.exit_code == 2
+    let .Err(e_unknown) = parse_args(["bench-cache", "a.dem", "--bogus"]) else { assert false; return }
+    assert e_unknown.exit_code == 2
+    let .Err(e_spatial_missing) = parse_args(["bench-spatial", "a.dem", "m.nav", "--trace"]) else {
+        assert false; return
+    }
+    assert e_spatial_missing.exit_code == 2
 }
 
 test "parse_args validates export and parse alias flags" {

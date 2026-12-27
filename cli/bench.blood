@@ -128,9 +128,88 @@ priv fn run_bench_data(path: str, data: [u8], workers: u64, iters: u64, cold: bo
     0
 }
 
-priv fn run_bench(path: str, workers: u64, iters: u64, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench_profiled_data(
+    data: [u8],
+    workers: u64,
+    iters: u64,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all_mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+    let best_total: u64 = std.u64.MAX
+    let best_tr: Option<bloodhound.demo.ParseTraceOut> = .None
+    let best_stats_start: u64 = 0
+    let n_iters = if iters == 0 { 1 } else { iters }
+
+    for it in 0..n_iters {
+        let tr_res = try bloodhound.demo.parse_match_profiled_traced(
+            data, all_mask, .Some(64), Set.new(), 0, 2_147_483_647, workers,
+        )
+        let tr = match move tr_res {
+            .Ok(v) => move v
+            .Err(_) => {
+                std.sys.Stdio.eprintln("parse_match_profiled failed")
+                return 1
+            }
+        }
+        let ts0 = std.perf.now_ns()
+        let _ = bloodhound.stats.player_stats(
+            tr.data.kills.view_of(), tr.data.damages.view_of(), tr.data.blinds.view_of(),
+            tr.data.shots.view_of(), tr.data.rounds.view_of(),
+            bloodhound.datasets.trade_ticks(tr.data.tickrate), true, tr.data.tickrate,
+        )
+        let ts1 = std.perf.now_ns()
+        tr.profile.stats_ns = ts1 - ts0
+        let tot = tr.profile.total_ns()
+        if !profile_json {
+            std.sys.Stdio.write_out("  iter ${it}: prep=${fmt_ms(tr.profile.prep_ns)} ms  parse=${fmt_ms(tr.profile.parse_ns)} ms  merge=${fmt_ms(tr.profile.merge_ns)} ms  stats=${fmt_ms(tr.profile.stats_ns)} ms  TOTAL=${fmt_ms(tot)} ms\n")?
+        }
+        if tot < best_total || best_tr.is_none() {
+            best_total = tot
+            best_stats_start = ts0
+            best_tr = .Some(move tr)
+        }
+    }
+
+    let best = match move best_tr {
+        .Some(t) => move t
+        .None => return 1
+    }
+    if trace_path is .Some(tp) {
+        let trace_json = bloodhound.profile.encode_chrome_trace_parse(
+            best.profile,
+            best.spans.view_of(),
+            best.t0_ns,
+            best.prep_start_ns,
+            best.scan_start_ns,
+            best.parse_start_ns,
+            best.merge_start_ns,
+            best_stats_start,
+        )
+        std.sys.write_text(tp, trace_json)?
+    }
+    if profile_json {
+        std.sys.Stdio.write_out("${best.profile.to_json()}\n")?
+    } else {
+        std.sys.Stdio.write_out("BEST: prep=${fmt_ms(best.profile.prep_ns)} ms  parse=${fmt_ms(best.profile.parse_ns)} ms  merge=${fmt_ms(best.profile.merge_ns)} ms  stats=${fmt_ms(best.profile.stats_ns)} ms  TOTAL=${fmt_ms(best_total)} ms\n")?
+    }
+    0
+}
+
+priv fn run_bench(
+    path: str,
+    workers: u64,
+    iters: u64,
+    cold: bool,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    let res = try run_bench_data(path, map.view_of(), workers, iters, cold)
+    let res = if !profile_json && trace_path.is_none() {
+        try run_bench_data(path, map.view_of(), workers, iters, cold)
+    } else {
+        try run_bench_profiled_data(map.view_of(), workers, iters, profile_json, trace_path)
+    }
     if !close_demo(move map) { return 1 }
     match res { .Ok(status) => status, .Err(e) => fail e }
 }
@@ -214,7 +293,213 @@ priv fn write_spatial_check(
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
 }
 
-priv fn run_bench_spatial(dem_path: str, nav_path: str, mesh_path: str, check: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench_spatial_profiled(
+    dem_path: str,
+    nav_path: str,
+    mesh_path: str,
+    check: Option<str>,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let events: Vec<bloodhound.profile.TraceEvent> = []
+    let t0_ns = std.perf.now_ns()
+
+    let t0 = std.perf.now_ns()
+    let nav_res = try bloodhound.nav.Nav.from_file(nav_path)
+    let nav = match move nav_res {
+        .Ok(n) => move n
+        .Err(_) => { std.sys.Stdio.eprintln("nav load failed"); return 1 }
+    }
+    let t1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "nav_load", cat: "spatial", tid: 0, start_ns: t0, dur_ns: t1 - t0 })
+
+    let t2 = std.perf.now_ns()
+    let vis_res = try bloodhound.geometry.VisibilityMesh.from_file_par(mesh_path)
+    let vis = match move vis_res {
+        .Ok(v) => move v
+        .Err(_) => { std.sys.Stdio.eprintln("mesh load failed"); return 1 }
+    }
+    let t3 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "mesh_load", cat: "spatial", tid: 0, start_ns: t2, dur_ns: t3 - t2 })
+
+    let td0 = std.perf.now_ns()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(dem_path))?
+    let snap_res = try {
+        let data = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(data)?
+        bloodhound.demo.parse_match(data, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS), .Some(64))?
+    }
+    if !close_demo(move map) { return 1 }
+    let md = match move snap_res {
+        .Ok(m) => move m
+        .Err(_) => { std.sys.Stdio.eprintln("demo snap parse failed"); return 1 }
+    }
+    let td1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "demo_snaps", cat: "parse", tid: 0, start_ns: td0, dur_ns: td1 - td0 })
+
+    let snaps = md.snapshots.view_of()
+    let n_snaps = md.snapshots.len()
+    let pts: Vec<[f32; 3]> = Vec.with_capacity(n_snaps)
+    let by_tick_t: Vec<i32> = []
+    let by_tick_obs: Vec<Vec<bloodhound.map_control.Observer>> = []
+    for i in 0..n_snaps {
+        if snaps.has_pos[i] { pts.push([snaps.x[i], snaps.y[i], snaps.z[i]]) }
+        if snaps.health[i] <= 0 || !snaps.has_pos[i] { continue }
+        let side = snaps.side[i]
+        let team: bloodhound.map_control.Team = if side == 3 {
+            bloodhound.map_control.Team.Ct
+        } else if side == 2 {
+            bloodhound.map_control.Team.T
+        } else { continue }
+        let sbits = snaps.status_bits[i]
+        let obs = bloodhound.map_control.Observer {
+            pos: [snaps.x[i], snaps.y[i], snaps.z[i]],
+            team,
+            crouched: (sbits & (1 << 3)) != 0,
+            blind: (sbits & (1 << 9)) != 0,
+            yaw: .Some(snaps.yaw[i]),
+        }
+        let tk = snaps.tick[i]
+        if !by_tick_t.is_empty() && by_tick_t[by_tick_t.len() - 1] == tk {
+            by_tick_obs[by_tick_obs.len() - 1].push(obs)
+        } else {
+            by_tick_t.push(tk)
+            let v: Vec<bloodhound.map_control.Observer> = []
+            v.push(obs)
+            by_tick_obs.push(move v)
+        }
+    }
+
+    let smoke_occ: [bloodhound.map_control.Occluder; 1] = [
+        bloodhound.map_control.Occluder { center: [-1000.0, -500.0, -100.0], radius: 144.0 },
+    ]
+    let sample_ticks: Vec<i32> = []
+    let sample_inputs_smoke: Vec<bloodhound.map_control.TickControlInput> = []
+    let sample_inputs_empty: Vec<bloodhound.map_control.TickControlInput> = []
+    for i in 0..by_tick_obs.len() {
+        if by_tick_obs[i].len() >= 8 {
+            sample_ticks.push(by_tick_t[i])
+            let obs_s: Vec<bloodhound.map_control.Observer> = []
+            let obs_e: Vec<bloodhound.map_control.Observer> = []
+            for k in 0..by_tick_obs[i].len() {
+                obs_s.push(by_tick_obs[i][k])
+                obs_e.push(by_tick_obs[i][k])
+            }
+            let occs: Vec<bloodhound.map_control.Occluder> = []
+            occs.push(smoke_occ[0])
+            sample_inputs_smoke.push(bloodhound.map_control.TickControlInput { observers: move obs_s, occluders: move occs })
+            sample_inputs_empty.push(bloodhound.map_control.TickControlInput { observers: move obs_e, occluders: [] })
+            if sample_inputs_smoke.len() >= 100 { break }
+        }
+    }
+
+    let total_prof = bloodhound.profile.SpatialProfile.zero()
+
+    let fa0 = std.perf.now_ns()
+    let found = nav.find_areas_par(pts.view_of())
+    let fa1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "find_area", cat: "spatial", tid: 1, start_ns: fa0, dur_ns: fa1 - fa0 })
+
+    let n_areas = nav.area_count()
+    if n_areas == 0 { std.sys.Stdio.eprintln("no areas for spatial benchmark"); return 1 }
+    let path_pairs: Vec<(u32, u32)> = Vec.with_capacity(500)
+    for i in 0..500 {
+        let a = nav.areas[(i * 37) % n_areas].area_id
+        let b = nav.areas[(i * 113 + 17) % n_areas].area_id
+        path_pairs.push((a, b))
+    }
+
+    let fp0 = std.perf.now_ns()
+    let (paths, sp_dijk) = nav.find_paths_par_profiled(path_pairs.view_of(), bloodhound.nav.PathWeight.Distance)
+    let fp1 = std.perf.now_ns()
+    total_prof.add(sp_dijk)
+    events.push(bloodhound.profile.TraceEvent { name: "find_path", cat: "spatial", tid: 1, start_ns: fp0, dur_ns: fp1 - fp0 })
+
+    let alt0 = std.perf.now_ns()
+    let alt = bloodhound.nav.NavAlt.build(nav)
+    let alt1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "alt_build", cat: "spatial", tid: 1, start_ns: alt0, dur_ns: alt1 - alt0 })
+
+    let fpa0 = std.perf.now_ns()
+    let (paths_alt, sp_alt) = nav.find_paths_alt_par_profiled(alt, path_pairs.view_of(), bloodhound.nav.PathWeight.Distance)
+    let fpa1 = std.perf.now_ns()
+    let _ = paths_alt.len()
+    total_prof.add(sp_alt)
+    events.push(bloodhound.profile.TraceEvent { name: "find_path_alt", cat: "spatial", tid: 1, start_ns: fpa0, dur_ns: fpa1 - fpa0 })
+
+    let ra: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    let rb: Vec<[f32; 3]> = Vec.with_capacity(100_000)
+    let seed = 0x5EED_1234u32
+    for _ in 0..100_000 {
+        let a = nav.areas[next_ray_index(mut seed, n_areas)].centroid
+        let b = nav.areas[next_ray_index(mut seed, n_areas)].centroid
+        ra.push([a[0], a[1], a[2] + 64.0])
+        rb.push([b[0], b[1], b[2] + 46.0])
+    }
+    let occ: Vec<bool> = Vec.filled(100_000, false)
+    let vp0 = std.perf.now_ns()
+    let sp_vis = vis.occluded_into_par_profiled(ra.view_of(), rb.view_of(), mut occ.view_of_mut())
+    let vp1 = std.perf.now_ns()
+    total_prof.add(sp_vis)
+    events.push(bloodhound.profile.TraceEvent { name: "vis_occluded", cat: "spatial", tid: 2, start_ns: vp0, dur_ns: vp1 - vp0 })
+
+    let params = bloodhound.map_control.Params.default()
+    let pvs0 = std.perf.now_ns()
+    let pvs = bloodhound.map_control.MapControlPvs.build(nav, vis, params)
+    let pvs1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "pvs_build", cat: "spatial", tid: 2, start_ns: pvs0, dur_ns: pvs1 - pvs0 })
+
+    let rc0 = std.perf.now_ns()
+    let (rc_res, sp_rc) = bloodhound.map_control.raycast_control_batch_pvs_profiled(nav, vis, pvs, sample_inputs_smoke.view_of(), params)
+    let rc1 = std.perf.now_ns()
+    total_prof.add(sp_rc)
+    events.push(bloodhound.profile.TraceEvent { name: "map_control_raycast_pvs", cat: "spatial", tid: 2, start_ns: rc0, dur_ns: rc1 - rc0 })
+
+    let vc0 = std.perf.now_ns()
+    let (vc_res, sp_vc) = bloodhound.map_control.vision_control_batch_pvs_profiled(nav, vis, pvs, sample_inputs_smoke.view_of(), params)
+    let vc1 = std.perf.now_ns()
+    total_prof.add(sp_vc)
+    events.push(bloodhound.profile.TraceEvent { name: "map_control_vision_pvs", cat: "spatial", tid: 2, start_ns: vc0, dur_ns: vc1 - vc0 })
+
+    let rch0 = std.perf.now_ns()
+    let rch_res = bloodhound.map_control.reachability_control_batch(nav, sample_inputs_empty.view_of(), params)
+    let rch1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "map_control_reach", cat: "spatial", tid: 1, start_ns: rch0, dur_ns: rch1 - rch0 })
+
+    if check is .Some(path) {
+        write_spatial_check(
+            path, found.view_of(), paths.view_of(), occ.view_of(), sample_ticks.view_of(),
+            rc_res.view_of(), vc_res.view_of(), rch_res.view_of(),
+        )?
+    }
+
+    if trace_path is .Some(tp) {
+        let lanes: Vec<(u32, str)> = []
+        lanes.push((0u32, "main"))
+        lanes.push((1u32, "nav"))
+        lanes.push((2u32, "visibility"))
+        let trace_json = bloodhound.profile.encode_chrome_trace_events(events.view_of(), lanes.view_of(), t0_ns)
+        std.sys.write_text(tp, trace_json)?
+    }
+    if profile_json {
+        std.sys.Stdio.write_out("${total_prof.to_json()}\n")?
+    } else {
+        std.sys.Stdio.write_out("spatial_profile: bvh_nodes=${total_prof.bvh_nodes_visited} tri_quads=${total_prof.tri_quads_tested} shadow_hits=${total_prof.shadow_cache_hits} shadow_misses=${total_prof.shadow_cache_misses} dijkstra_pops=${total_prof.dijkstra_pops} alt_pruned=${total_prof.alt_pruned_count}\n")?
+    }
+    0
+}
+
+priv fn run_bench_spatial(
+    dem_path: str,
+    nav_path: str,
+    mesh_path: str,
+    check: Option<str>,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if profile_json || trace_path.is_some() {
+        return run_bench_spatial_profiled(dem_path, nav_path, mesh_path, check, profile_json, trace_path)?
+    }
     // 1. Load nav & mesh
     let t0 = std.perf.now_ns()
     let nav_res = try bloodhound.nav.Nav.from_file(nav_path)
@@ -509,7 +794,113 @@ priv fn run_bench_single(path: str, which: str, workers: u64) -> u8 needs { std.
     match res { .Ok(status) => status, .Err(e) => fail e }
 }
 
-priv fn run_bench_cache(path: str, cache_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench_cache_profiled(
+    path: str,
+    cache_path: str,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let inputs: [str; 1] = [path.clone()]
+    if !separate_output(cache_path, inputs)? {
+        std.sys.Stdio.eprintln("use a separate file for the cache")
+        return 2
+    }
+    let events: Vec<bloodhound.profile.TraceEvent> = []
+    let t0_ns = std.perf.now_ns()
+
+    let tp0 = std.perf.now_ns()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let parsed_res = try {
+        let d = map.view_of()
+        let prep = bloodhound.demo.prepare_demo_par(d)?
+        bloodhound.demo.parse_match(d, prep, bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(64))?
+    }
+    if !close_demo(move map) { return 1 }
+    let tp1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "parse_demo", cat: "parse", tid: 0, start_ns: tp0, dur_ns: tp1 - tp0 })
+
+    let m = match move parsed_res {
+        .Ok(v) => move v
+        .Err(_) => { std.sys.Stdio.eprintln("parse failed"); return 1 }
+    }
+
+    let expected_kills = m.kills.len()
+    let expected_snaps = m.snapshots.len()
+    let te0 = std.perf.now_ns()
+    let (raw, enc_prof) = bloodhound.cache.encode_match_profiled(m)
+    let te1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "cache_encode", cat: "cache", tid: 1, start_ns: te0, dur_ns: te1 - te0 })
+
+    let tw0 = std.perf.now_ns()
+    std.sys.Fs.write(cache_path, raw)?
+    let tw1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "cache_write", cat: "cache", tid: 1, start_ns: tw0, dur_ns: tw1 - tw0 })
+
+    let tv0 = std.perf.now_ns()
+    let vres = try bloodhound.cache.CacheView.open(cache_path)
+    match move vres {
+        .Ok(v) => {
+            let (_, acc) = v.sum_alive_positions()
+            let _ = acc.black_box()
+            let vp = v.profile()
+            if (try bloodhound.cache.CacheView.close(move v)).is_err() {
+                std.sys.Stdio.eprintln("could not close cache")
+                return 1
+            }
+            if vp.total_bytes != raw.len() {
+                std.sys.Stdio.eprintln("cache view size disagrees with encoded bytes")
+                return 1
+            }
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("cache view failed"); return 1 }
+    }
+    let tv1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "cache_view_scan", cat: "cache", tid: 1, start_ns: tv0, dur_ns: tv1 - tv0 })
+
+    let td0 = std.perf.now_ns()
+    let dec_res = try bloodhound.cache.decode_match_profiled(raw.view_of())
+    let td1 = std.perf.now_ns()
+    events.push(bloodhound.profile.TraceEvent { name: "cache_decode", cat: "cache", tid: 1, start_ns: td0, dur_ns: td1 - td0 })
+    let dec_prof = bloodhound.profile.CacheProfile.zero()
+    let decoded = match move dec_res {
+        .Ok((d, p)) => {
+            dec_prof.decode_ns = p.decode_ns
+            move d
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("cache decode failed"); return 1 }
+    }
+    if decoded.kills.len() != expected_kills || decoded.snapshots.len() != expected_snaps {
+        std.sys.Stdio.eprintln("cache reload disagrees with original counts")
+        return 1
+    }
+
+    let combined = enc_prof
+    combined.decode_ns = dec_prof.decode_ns
+
+    if trace_path is .Some(tp) {
+        let lanes: Vec<(u32, str)> = []
+        lanes.push((0u32, "main"))
+        lanes.push((1u32, "cache"))
+        let trace_json = bloodhound.profile.encode_chrome_trace_events(events.view_of(), lanes.view_of(), t0_ns)
+        std.sys.write_text(tp, trace_json)?
+    }
+    if profile_json {
+        std.sys.Stdio.write_out("${combined.to_json()}\n")?
+    } else {
+        std.sys.Stdio.write_out("cache_profile: encode=${fmt_ms(combined.encode_ns)} ms | decode=${fmt_ms(combined.decode_ns)} ms | total_bytes=${combined.total_bytes}\n")?
+    }
+    0
+}
+
+priv fn run_bench_cache(
+    path: str,
+    cache_path: str,
+    profile_json: bool,
+    trace_path: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if profile_json || trace_path.is_some() {
+        return run_bench_cache_profiled(path, cache_path, profile_json, trace_path)?
+    }
     let inputs: [str; 1] = [path.clone()]
     if !separate_output(cache_path, inputs)? {
         std.sys.Stdio.eprintln("use a separate file for the cache")

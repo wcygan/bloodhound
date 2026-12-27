@@ -3691,3 +3691,619 @@ priv fn apply_packet_impl(
             }
     }
 }
+
+/// Decode work counters captured by the opt-in profiled entity apply path.
+@derive(Copy, Eq)
+pub struct EntityDecodeCounters {
+    pub entity_updates: u64
+    pub fast_skips_limit0: u64
+}
+
+pub fn EntityDecodeCounters.zero() -> EntityDecodeCounters {
+    EntityDecodeCounters { entity_updates: 0, fast_skips_limit0: 0 }
+}
+
+priv const FF_PROF_SENTINEL: u64 = 0xFFF0_0000_0000_0000u64
+
+priv fn reset_ff_buf_sentinel(mut ffs: Vec<FastField>) {
+    let n = ffs.len()
+    for i in 0..n {
+        ffs[i] = FastField { raw: FF_PROF_SENTINEL }
+    }
+}
+
+priv fn check_and_clear_ff_unwatched(mut ffs: Vec<FastField>) -> bool {
+    let n = ffs.len()
+    let unwatched = true
+    let i: u64 = 0
+    while i < n {
+        let raw = ffs[i].raw
+        if raw == FF_PROF_SENTINEL { break }
+        if ((raw >> 8) & 0x3FF) != 0 { unwatched = false }
+        ffs[i] = FastField { raw: FF_PROF_SENTINEL }
+        i += 1
+    }
+    unwatched
+}
+
+priv fn fp_buf_all_unwatched(fps: [bloodhound.field_path.FieldPath], watch: WatchTable) -> bool {
+    for i in 0..fps.len() {
+        if watch.get(fps[i].pack()) != 0 { return false }
+    }
+    true
+}
+
+priv fn fp_buf_smoke_all_unwatched(fps: [bloodhound.field_path.FieldPath], watch: WatchTable, vroot: i16) -> bool {
+    for i in 0..fps.len() {
+        let fp = fps[i]
+        if watch.get(fp.pack()) != 0 { return false }
+        if fp.last == 1 && fp.d0 == vroot { return false }
+    }
+    true
+}
+
+pub fn EntityWorld.apply_segment_packet_profiled(
+    mut w: EntityWorld,
+    pkt: bloodhound.wire.PacketEntitiesSlice,
+    mut decoder: SegmentDecoder,
+    tables: bloodhound.string_table.StringTables,
+    mut counters: EntityDecodeCounters,
+) fails { bloodhound.error.Error } {
+    apply_packet_impl_profiled(mut w, pkt, decoder.schema, decoder.compiled, tables, decoder.fpt, mut decoder.prefixes, decoder.heartbeat_class, mut counters)?
+}
+
+priv fn apply_packet_impl_profiled(
+    mut w: EntityWorld,
+    pkt: bloodhound.wire.PacketEntitiesSlice,
+    schema: bloodhound.serializer.Schema,
+    compiled: CompiledPlan,
+    tables: bloodhound.string_table.StringTables,
+    fpt: bloodhound.field_path.FieldPathIndex,
+    mut prefixes: Vec<PawnPrefix>,
+    heartbeat_class: i32,
+    mut counters: EntityDecodeCounters,
+) fails { bloodhound.error.Error } {
+    if pkt.updated_entries <= 0 { return }
+    w.invalidate_baselines_if_needed(tables.baseline_rev)
+    if !w.ff_buf.is_empty() && w.ff_buf[w.ff_buf.len() - 1].raw != FF_PROF_SENTINEL {
+        reset_ff_buf_sentinel(mut w.ff_buf)
+    }
+
+    let br = bloodhound.bits.BitCursor.new(pkt.entity_data)
+    let has_lengths = !pkt.serialized_entities.is_empty()
+    let len_cur = bloodhound.bits.ByteCursor.new(pkt.serialized_entities)
+    let plans = compiled.plans.view_of()
+    let class_bits = schema.class_id_bits
+    let next_index: u64 = 0
+
+    let remaining = pkt.updated_entries.to_u64()
+    // Controllers commonly occupy the first slots in a delta. Consume
+    // this leading run at direct bit offsets, then initialize the general
+    // cursor once at the first other entry. Keep the public update list.
+    if heartbeat_class >= 0 && has_lengths && pkt.has_pvs_vis_bits <= 0 {
+        let data = br.data
+        let end = data.len() << 3
+        let pos: u64 = 0
+        while remaining > 0 && pos + 64 <= end && len_cur.pos < len_cur.data.len() {
+            let h = std.bytes.load_u64_le(data, pos >> 3) >> (pos & 7)
+            // Four-bit index delta, tag 00, update 00, then 01_0111.
+            if (h & 0x3FF0) != 0x1700 { break }
+            let u = next_index + (h & 15)
+            let n = len_cur.data[len_cur.pos]
+            let next = pos + n.to_u64() + 8
+            if n < 6 || n >= 128 || next > end || u >= w.slot_kind.len()
+                || w.slot_kind[u] != CLS_CONTROLLER || w.slot_class[u] != heartbeat_class { break }
+            let pi = w.slot_pool[u]
+            let up = pi.to_u64()
+            pos = next
+            remaining -= 1
+            next_index = u + 1
+            len_cur.pos += 1
+            w.slot_active[u] = true
+            w.controllers[up].active = true
+            if w.controllers[up].money_dirty { w.ctrls_money_dirty = true }
+            w.updated_ctrls.push(pi)
+            counters.entity_updates += 1
+            counters.fast_skips_limit0 += 1
+        }
+        if pos > 0 { br.skip_bits(pos)? }
+    }
+    for _ in 0..remaining {
+        // A six-bit UBitVar and a two-bit command fit in one byte.
+        let short = br.avail >= 8 && (br.buf & 48) == 0
+        let delta = if short { br.buf & 15 } else { br.read_ubitvar()?.to_u64() }
+        let uidx = next_index + delta
+        if uidx >= MAX_ENTITIES {
+            fail bloodhound.error.parse_err("entity index ${uidx} out of range")
+        }
+        let entity_index = uidx.to_i32()
+        next_index = uidx + 1
+        if uidx >= w.slot_kind.len() {
+            w.grow_slots(uidx)
+        }
+        let cmd = if short {
+            let v = ((br.buf >> 6) & 3).to_u8()
+            br.consume_unchecked(8)
+            v
+        } else { br.read_bits(2)?.to_u8() }
+
+        if cmd == 0 {
+            // An update (0b00) keeps the current class.
+            if pkt.has_pvs_vis_bits > 0 && (br.read_bits(2)? & 1) != 0 {
+                continue
+            }
+            let blen: Option<u64> = if has_lengths {
+                if len_cur.pos < len_cur.data.len() && len_cur.data[len_cur.pos] < 128 {
+                    let v = len_cur.data[len_cur.pos].to_u64()
+                    len_cur.pos += 1
+                    .Some(v)
+                } else {
+                    .Some(len_cur.read_uvarint32()?.to_u64())
+                }
+            } else { .None }
+            counters.entity_updates += 1
+            let kind = w.slot_kind[uidx]
+            if kind == CLS_IGNORE {
+                if blen is .Some(n) {
+                    br.skip_bits(n)?
+                } else {
+                    let cid = w.slot_class[uidx]
+                    if cid < 0 || cid.to_u64() >= plans.len() {
+                        fail bloodhound.error.parse_err("update for unknown skipped entity ${entity_index}")
+                    }
+                    skip_all_fields(mut br, plans[cid.to_u64()].ser_id, schema, fpt, mut w.fp_buf)?
+                }
+                counters.fast_skips_limit0 += 1
+                continue
+            }
+
+            if !w.ff_buf.is_empty() && w.ff_buf[0].raw != FF_PROF_SENTINEL {
+                let _ = check_and_clear_ff_unwatched(mut w.ff_buf)
+            }
+            let cid = w.slot_class[uidx]
+            let ucid = cid.to_u64()
+            let ser_id = plans[ucid].ser_id
+            w.slot_active[uidx] = true
+            let pi = w.slot_pool[uidx]
+            match kind {
+                1 => {
+                    let upi = pi.to_u64()
+                    let was_active = w.pawns[upi].active
+                    w.pawns[upi].active = true
+                    let skip_check = blen.is_some()
+                    apply_pawn_fields(mut w.pawns[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                        counters.fast_skips_limit0 += 1
+                    }
+                    if !was_active {
+                        w.pawns[upi].flash_dirty = true
+                        w.pawns_item_dirty = true
+                    }
+                    if w.pawns[upi].flash_dirty { w.pawns_flash_dirty = true }
+                    if w.pawns[upi].weapons_dirty { w.pawns_item_dirty = true }
+                    w.updated_pawns.push(pi)
+                }
+                2 => {
+                    let upi = pi.to_u64()
+                    w.controllers[upi].active = true
+                    // A controller heartbeat often contains just PlusTwo, Finish.
+                    // Check the compiled watch list before skipping that single field.
+                    if cid == heartbeat_class && blen is .Some(n) && n >= 6
+                        && br.avail >= 6 && (br.buf & 63) == 0b01_0111 {
+                        br.consume_unchecked(6)
+                        br.skip_bits(n - 6)?
+                        counters.fast_skips_limit0 += 1
+                    } else {
+                        let skip_check = blen.is_some()
+                        apply_ctrl_fields(mut w.controllers[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                        if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                            counters.fast_skips_limit0 += 1
+                        }
+                    }
+                    if w.controllers[upi].money_dirty { w.ctrls_money_dirty = true }
+                    w.updated_ctrls.push(pi)
+                }
+                3 => {
+                    w.game_rules.active = true
+                    apply_gr_fields(mut w.game_rules, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                    if blen.is_some() && fp_buf_all_unwatched(w.fp_buf.view_of(), plans[ucid].watch) {
+                        counters.fast_skips_limit0 += 1
+                    }
+                    w.game_rules_dirty = true
+                }
+                4 => {
+                    let upi = pi.to_u64()
+                    w.teams[upi].active = true
+                    apply_team_fields(mut w.teams[upi], mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, blen)?
+                    if blen.is_some() && fp_buf_all_unwatched(w.fp_buf.view_of(), plans[ucid].watch) {
+                        counters.fast_skips_limit0 += 1
+                    }
+                    w.updated_teams.push(pi)
+                }
+                5 => {
+                    w.planted_c4.active = true
+                    if !w.c4_occluder.is_empty() { w.c4_occluder[0].active = true }
+                    apply_c4_fields(mut w.planted_c4, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut w.c4_occluder, blen)?
+                    if blen.is_some() && fp_buf_all_unwatched(w.fp_buf.view_of(), plans[ucid].watch) {
+                        counters.fast_skips_limit0 += 1
+                    }
+                }
+                6 => {
+                    let upi = pi.to_u64()
+                    w.weapons[upi].active = true
+                    let skip_check = blen.is_some()
+                    apply_weapon_fields(mut w.weapons[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                        counters.fast_skips_limit0 += 1
+                    }
+                }
+                7 => {
+                    let upi = pi.to_u64()
+                    if !w.projectiles[upi].active {
+                        w.projectiles[upi].active = true
+                        w.active_proj_count += 1
+                    }
+                    let skip_check = blen.is_some()
+                    let smoke_path = plans[ucid].smoke_voxel_root_d0 >= 0
+                    apply_proj_fields(mut w.projectiles[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut w.ff_buf, mut w.inferno_cells, mut w.smoke_voxels, mut w.grenade_phys, mut w.inferno_detail, blen)?
+                    if smoke_path {
+                        if skip_check && fp_buf_smoke_all_unwatched(w.fp_buf.view_of(), plans[ucid].watch, plans[ucid].smoke_voxel_root_d0) {
+                            counters.fast_skips_limit0 += 1
+                        }
+                    } else if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                        counters.fast_skips_limit0 += 1
+                    }
+                }
+                8 => {
+                    let upi = pi.to_u64()
+                    w.custom_entities[upi].active = true
+                    let skip_check = blen.is_some()
+                    apply_custom_fields(mut w.custom_entities[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.str_scratch, blen)?
+                    if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                        counters.fast_skips_limit0 += 1
+                    }
+                    if w.custom_entities[upi].dirty { w.updated_custom.push(pi) }
+                }
+                9 => {
+                    let upi = pi.to_u64()
+                    w.occluders[upi].active = true
+                    let skip_check = blen.is_some()
+                    apply_occluder_fields(mut w.occluders[upi], mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    if check_and_clear_ff_unwatched(mut w.ff_buf) && skip_check {
+                        counters.fast_skips_limit0 += 1
+                    }
+                    if w.occluders[upi].dirty { w.updated_occluders.push(pi) }
+                }
+                _ => {}
+            }
+            continue
+        }
+
+        if (cmd & 1) != 0 {
+            // Leave or Delete
+            if (cmd & 2) != 0 {
+                w.delete_slot(uidx)
+            } else {
+                w.leave_slot(uidx)
+            }
+            continue
+        }
+
+        // Create (0b10)
+            let blen: Option<u64> = if has_lengths { .Some(len_cur.read_uvarint32()?.to_u64()) } else { .None }
+            let cid = br.read_bits(class_bits)?.to_i32()
+            let serial = br.read_bits(NUM_SERIAL_NUM_BITS)?.to_u32()
+            let _ = br.read_uvarint32()? // unknown protocol varint
+
+            // Replace any prior occupant (suppress spurious occluder delete on same-entity keyframe recreate)
+            let same_recreate = w.slot_kind[uidx] != CLS_IGNORE && w.slot_class[uidx] == cid && w.slot_serial[uidx] == serial
+            if w.slot_kind[uidx] != CLS_IGNORE {
+                w.delete_slot_impl(uidx, !same_recreate)
+            }
+            w.slot_class[uidx] = cid
+            w.slot_serial[uidx] = serial
+            w.slot_active[uidx] = true
+
+            if cid < 0 || cid.to_u64() >= plans.len() {
+                fail bloodhound.error.parse_err("invalid class id ${cid}")
+            }
+            let ucid = cid.to_u64()
+            let kind = plans[ucid].kind
+            let ser_id = plans[ucid].ser_id
+            if ser_id < 0 {
+                fail bloodhound.error.parse_err("missing serializer for class id ${cid}")
+            }
+            counters.entity_updates += 1
+
+            if kind == CLS_IGNORE {
+                if blen is .Some(n) {
+                    br.skip_bits(n)?
+                } else {
+                    skip_all_fields(mut br, ser_id, schema, fpt, mut w.fp_buf)?
+                }
+                counters.fast_skips_limit0 += 1
+                continue
+            }
+
+            w.slot_kind[uidx] = kind
+            match kind {
+                1 => {
+                    if !w.base_pawn_valid {
+                        let bp = PawnState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_pawn_fields(mut bp, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, .None)?
+                        }
+                        w.base_pawn = bp
+                        w.base_pawn_valid = true
+                    }
+                    let pi = alloc_pawn_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let p = w.base_pawn
+                    p.occupied = true
+                    p.active = true
+                    p.entity_idx = entity_index
+                    p.serial = serial
+                    p.weapons_dirty = true
+                    p.flash_dirty = true
+                    apply_pawn_fields(mut p, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut prefixes.view_of_mut(), cid.to_u32(), mut w.str_scratch, mut w.place_dict, mut w.place_map, blen)?
+                    w.pawns[pi.to_u64()] = p
+                    w.updated_pawns.push(pi)
+                    w.pawns_flash_dirty = true
+                    w.pawns_item_dirty = true
+                }
+                2 => {
+                    if !w.base_ctrl_valid {
+                        let bc = ControllerState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_ctrl_fields(mut bc, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, .None)?
+                        }
+                        w.base_ctrl = move bc
+                        w.base_ctrl_valid = true
+                    }
+                    let pi = alloc_ctrl_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let ct = w.base_ctrl.clone()
+                    ct.occupied = true
+                    ct.active = true
+                    ct.entity_idx = entity_index
+                    ct.serial = serial
+                    ct.player_dirty = true
+                    ct.money_dirty = true
+                    apply_ctrl_fields(mut ct, mut br, ser_id, plans[ucid], schema, fpt, mut w.ff_buf, mut w.str_scratch, blen)?
+                    w.controllers[pi.to_u64()] = move ct
+                    w.updated_ctrls.push(pi)
+                    w.ctrls_money_dirty = true
+                }
+                3 => {
+                    if !w.base_gr_valid {
+                        let bg = GameRulesState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_gr_fields(mut bg, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, .None)?
+                        }
+                        w.base_gr = bg
+                        w.base_gr_valid = true
+                    }
+                    let gr = w.base_gr
+                    gr.present = true
+                    gr.active = true
+                    gr.entity_idx = entity_index
+                    gr.serial = serial
+                    apply_gr_fields(mut gr, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, blen)?
+                    w.game_rules = gr
+                    w.game_rules_dirty = true
+                }
+                4 => {
+                    if !w.base_team_valid {
+                        let bt = TeamState.empty()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_team_fields(mut bt, mut bbr, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, .None)?
+                        }
+                        w.base_team = move bt
+                        w.base_team_valid = true
+                    }
+                    let pi = alloc_team_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let tm = w.base_team.clone()
+                    tm.occupied = true
+                    tm.active = true
+                    tm.entity_idx = entity_index
+                    tm.serial = serial
+                    apply_team_fields(mut tm, mut br, ser_id, plans[ucid], schema, fpt, mut w.fp_buf, mut w.str_scratch, blen)?
+                    w.teams[pi.to_u64()] = move tm
+                    w.updated_teams.push(pi)
+                }
+                5 => {
+                    if !w.base_c4_valid {
+                        let bc4 = PlantedC4State.empty()
+                        let base_c4_occ: Vec<OccluderState> = []
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_c4_fields(mut bc4, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut base_c4_occ, .None)?
+                        }
+                        w.base_c4 = bc4
+                        w.base_c4_valid = true
+                        if plans[ucid].occluder_kind != 0 && !base_c4_occ.is_empty() {
+                            w.base_c4_occ = base_c4_occ[0]
+                        } else {
+                            w.base_c4_occ = OccluderState.empty()
+                            w.base_c4_occ.class_kind = bloodhound.datasets.OCCLUDER_C4
+                        }
+                    }
+                    let c4 = w.base_c4
+                    c4.present = true
+                    c4.active = true
+                    c4.entity_idx = entity_index
+                    c4.serial = serial
+                    if plans[ucid].occluder_kind != 0 {
+                        if w.c4_occluder.is_empty() {
+                            w.c4_occluder.push(w.base_c4_occ)
+                        } else {
+                            w.c4_occluder[0] = w.base_c4_occ
+                        }
+                        w.c4_occluder[0].occupied = true
+                        w.c4_occluder[0].active = true
+                        w.c4_occluder[0].dirty = true
+                        w.c4_occluder[0].entity_idx = entity_index
+                        w.c4_occluder[0].serial = serial
+                        w.c4_occluder[0].class_kind = bloodhound.datasets.OCCLUDER_C4
+                    }
+                    apply_c4_fields(mut c4, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut w.c4_occluder, blen)?
+                    w.planted_c4 = c4
+                }
+                6 => {
+                    while w.base_wpn_valid.len() <= ucid {
+                        w.base_wpn_valid.push(false)
+                        w.base_wpn.push(WeaponState.empty())
+                    }
+                    if !w.base_wpn_valid[ucid] {
+                        let bw = WeaponState.empty()
+                        bw.class_id = cid
+                        bw.base_wpn_id = plans[ucid].base_wpn_id
+                        bw.variant_family = plans[ucid].variant_family
+                        bw.schema_has_reload = plans[ucid].schema_has_reload
+                        bw.schema_has_stealthy = plans[ucid].schema_has_stealthy
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_weapon_fields(mut bw, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                        }
+                        w.base_wpn[ucid] = bw
+                        w.base_wpn_valid[ucid] = true
+                    }
+                    let pi = alloc_wpn_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let wp = w.base_wpn[ucid]
+                    wp.occupied = true
+                    wp.active = true
+                    wp.entity_idx = entity_index
+                    wp.serial = serial
+                    apply_weapon_fields(mut wp, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    w.weapons[pi.to_u64()] = wp
+                }
+                7 => {
+                    while w.base_proj_valid.len() <= ucid {
+                        w.base_proj_valid.push(false)
+                        w.base_proj.push(ProjectileState.empty())
+                    }
+                    if !w.base_proj_valid[ucid] {
+                        let bpr = ProjectileState.empty()
+                        bpr.class_id = cid
+                        bpr.is_grenade = plans[ucid].is_grenade
+                        bpr.is_fire = plans[ucid].is_fire
+                        bpr.is_smoke = plans[ucid].is_smoke
+                        bpr.grenade_label = plans[ucid].grenade_label.clone()
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_proj_fields(mut bpr, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut w.ff_buf, mut w.inferno_cells, mut w.smoke_voxels, mut w.grenade_phys, mut w.inferno_detail, .None)?
+                        }
+                        w.base_proj[ucid] = move bpr
+                        w.base_proj_valid[ucid] = true
+                    }
+                    let pi = alloc_proj_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let pr = w.base_proj[ucid].clone()
+                    pr.occupied = true
+                    pr.active = true
+                    pr.entity_idx = entity_index
+                    pr.serial = serial
+                    let base_eid = EntityId { index: -1, serial: 0 }
+                    let real_eid = EntityId { index: entity_index, serial }
+                    if pr.is_fire {
+                        if w.inferno_cells.index_of_opt(base_eid) is .Some(bi) {
+                            let bcells = w.inferno_cells.values_view()[bi]
+                            w.inferno_cells.insert(real_eid, bcells)
+                        }
+                        if w.inferno_detail.index_of_opt(base_eid) is .Some(bi) {
+                            let bdet = w.inferno_detail.values_view()[bi]
+                            w.inferno_detail.insert(real_eid, bdet)
+                        }
+                    }
+                    if pr.is_smoke {
+                        let prev_emitted: i32 = if same_recreate {
+                            if w.smoke_voxels.index_of_opt(real_eid) is .Some(ei) {
+                                w.smoke_voxels.values_view()[ei].last_emitted_update
+                            } else { -1 }
+                        } else { -1 }
+                        if w.smoke_voxels.index_of_opt(base_eid) is .Some(bi) {
+                            let bsv = w.smoke_voxels.values_view()[bi].clone()
+                            bsv.last_emitted_update = prev_emitted
+                            w.smoke_voxels.insert(real_eid, move bsv)
+                        }
+                    }
+                    if pr.is_grenade {
+                        if w.grenade_phys.index_of_opt(base_eid) is .Some(bi) {
+                            let bgp = w.grenade_phys.values_view()[bi]
+                            w.grenade_phys.insert(real_eid, bgp)
+                        }
+                    }
+                    apply_proj_fields(mut pr, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.fp_buf, mut w.ff_buf, mut w.inferno_cells, mut w.smoke_voxels, mut w.grenade_phys, mut w.inferno_detail, blen)?
+                    w.projectiles[pi.to_u64()] = move pr
+                    w.active_proj_count += 1
+                }
+                8 => {
+                    let nprops = plans[ucid].custom_prop_count.to_u64()
+                    while w.base_custom_valid.len() <= ucid {
+                        w.base_custom_valid.push(false)
+                        w.base_custom.push(CustomEntityState.empty(0))
+                    }
+                    if !w.base_custom_valid[ucid] {
+                        let bce = CustomEntityState.empty(nprops)
+                        bce.class_id = cid
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_custom_fields(mut bce, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.str_scratch, .None)?
+                        }
+                        w.base_custom[ucid] = move bce
+                        w.base_custom_valid[ucid] = true
+                    }
+                    let pi = alloc_custom_slot(mut w, nprops)
+                    w.slot_pool[uidx] = pi
+                    let ce = w.base_custom[ucid].clone()
+                    ce.occupied = true
+                    ce.active = true
+                    ce.dirty = true
+                    ce.entity_idx = entity_index
+                    ce.serial = serial
+                    ce.class_id = cid
+                    apply_custom_fields(mut ce, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, mut w.str_scratch, blen)?
+                    w.custom_entities[pi.to_u64()] = move ce
+                    w.updated_custom.push(pi)
+                }
+                9 => {
+                    while w.base_occ_valid.len() <= ucid {
+                        w.base_occ_valid.push(false)
+                        w.base_occ.push(OccluderState.empty())
+                    }
+                    if !w.base_occ_valid[ucid] {
+                        let boc = OccluderState.empty()
+                        boc.class_kind = plans[ucid].occluder_kind
+                        if tables.baseline_for(cid) is .Some(bbytes) {
+                            let bbr = bloodhound.bits.BitCursor.new(bbytes)
+                            apply_occluder_fields(mut boc, mut bbr, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, .None)?
+                        }
+                        w.base_occ[ucid] = boc
+                        w.base_occ_valid[ucid] = true
+                    }
+                    let pi = alloc_occ_slot(mut w)
+                    w.slot_pool[uidx] = pi
+                    let oc = w.base_occ[ucid]
+                    oc.occupied = true
+                    oc.active = true
+                    oc.dirty = true
+                    oc.entity_idx = entity_index
+                    oc.serial = serial
+                    oc.class_kind = plans[ucid].occluder_kind
+                    if plans[ucid].occluder_kind == bloodhound.datasets.OCCLUDER_BREAKABLE && !plans[ucid].occluder_has_health {
+                        oc.health = 1
+                    }
+                    apply_occluder_fields(mut oc, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
+                    w.occluders[pi.to_u64()] = oc
+                    w.updated_occluders.push(pi)
+                }
+                _ => {}
+            }
+    }
+}

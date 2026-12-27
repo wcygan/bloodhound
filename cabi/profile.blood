@@ -1,0 +1,418 @@
+namespace cabi
+
+// C ABI exports for zero-alloc, PII-free engine profile structs and Perfetto /
+// Chrome Trace JSON (`ParseProfile`, `CacheProfile`, `SpatialProfile`).
+
+priv fn parse_profile_bytes_impl(
+    data: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u64,
+) -> Result<str, str> needs { std.tasks.Tasks } {
+    if (ds_flags & (BH_DS_ENGAGEMENTS | BH_DS_SPATIAL_EVAL)) != 0 {
+        return .Err("engagements/spatial_eval require spatial entrypoints")
+    }
+    let mask = build_parse_mask(ds_flags)
+    let snap_every: Option<i32> = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && tick_step > 0 {
+        .Some(tick_step)
+    } else {
+        .None
+    }
+    let w = if workers == 0 { std.tasks.Tasks.width() } else { workers }
+    let res = try bloodhound.demo.parse_match_profiled(data, mask, snap_every, w)
+    match move res {
+        .Ok((m, prof)) => {
+            if (ds_flags & BH_DS_PLAYER_STATS) != 0 {
+                let ts0 = std.perf.now_ns()
+                let _ = bloodhound.stats.player_stats(
+                    m.kills.view_of(), m.damages.view_of(), m.blinds.view_of(),
+                    m.shots.view_of(), m.rounds.view_of(),
+                    bloodhound.datasets.trade_ticks(m.tickrate), true, m.tickrate,
+                )
+                prof.stats_ns = std.perf.now_ns() - ts0
+            }
+            .Ok(prof.to_json())
+        }
+        .Err(e) => .Err("parse_match_profiled failed: ${e}")
+    }
+}
+
+priv fn parse_trace_bytes_impl(
+    data: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u64,
+) -> Result<str, str> needs { std.tasks.Tasks } {
+    if (ds_flags & (BH_DS_ENGAGEMENTS | BH_DS_SPATIAL_EVAL)) != 0 {
+        return .Err("engagements/spatial_eval require spatial entrypoints")
+    }
+    let mask = build_parse_mask(ds_flags)
+    let snap_every: Option<i32> = if mask.has(bloodhound.datasets.DS_SNAPSHOTS) && tick_step > 0 {
+        .Some(tick_step)
+    } else {
+        .None
+    }
+    let w = if workers == 0 { std.tasks.Tasks.width() } else { workers }
+    let res = try bloodhound.demo.parse_match_profiled_traced(
+        data, mask, snap_every, Set.new(), 0, 2_147_483_647, w,
+    )
+    match move res {
+        .Ok(tr) => {
+            let stats_start_ns = std.perf.now_ns()
+            if (ds_flags & BH_DS_PLAYER_STATS) != 0 {
+                let _ = bloodhound.stats.player_stats(
+                    tr.data.kills.view_of(), tr.data.damages.view_of(), tr.data.blinds.view_of(),
+                    tr.data.shots.view_of(), tr.data.rounds.view_of(),
+                    bloodhound.datasets.trade_ticks(tr.data.tickrate), true, tr.data.tickrate,
+                )
+                tr.profile.stats_ns = std.perf.now_ns() - stats_start_ns
+            }
+            .Ok(bloodhound.profile.encode_chrome_trace_parse(
+                tr.profile,
+                tr.spans.view_of(),
+                tr.t0_ns,
+                tr.prep_start_ns,
+                tr.scan_start_ns,
+                tr.parse_start_ns,
+                tr.merge_start_ns,
+                stats_start_ns,
+            ))
+        }
+        .Err(e) => .Err("parse_match_profiled_traced failed: ${e}")
+    }
+}
+
+priv fn return_json_str(
+    s: str,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> needs { CMem, BhErr } {
+    let raw = std.bytes.of_str(s)
+    let p = alloc_copy(raw.view_of(), mut out_len)
+    if p.is_null() {
+        set_err("allocation failed")
+        out_status = -2
+    } else {
+        out_status = 0
+    }
+    p
+}
+
+/// Parse a `.dem` file and return compact PII-free `ParseProfile` JSON.
+@export("bh_parse_profile_json")
+pub fn bh_parse_profile_json(
+    path: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if path.len() == 0 {
+            set_err("empty demo path")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 demo path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let jres = parse_profile_bytes_impl(map.view_of(), ds_flags, tick_step, workers.to_u64())
+        if !close_map_ok(move map) && jres.is_ok() {
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        match move jres {
+            .Ok(s) => return_json_str(s, mut out_len, mut out_status)
+            .Err(msg) => {
+                set_err(msg)
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+/// Parse an in-memory `.dem` buffer and return compact PII-free `ParseProfile` JSON.
+@export("bh_parse_profile_bytes_json")
+pub fn bh_parse_profile_bytes_json(
+    data: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if data.len() == 0 {
+            set_err("empty demo buffer")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        match parse_profile_bytes_impl(data, ds_flags, tick_step, workers.to_u64()) {
+            .Ok(s) => return_json_str(s, mut out_len, mut out_status)
+            .Err(msg) => {
+                set_err(msg)
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+/// Parse a `.dem` file and return PII-free Perfetto / Chrome Trace JSON with per-worker lanes.
+@export("bh_parse_trace_json")
+pub fn bh_parse_trace_json(
+    path: [u8],
+    ds_flags: u32,
+    tick_step: i32,
+    workers: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if path.len() == 0 {
+            set_err("empty demo path")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let path_s = match (try std.text.from_utf8_slice(path)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_err("invalid UTF-8 demo path")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path_s))
+        let map = match move map_res {
+            .Ok(m) => move m
+            .Err(e) => {
+                set_err("failed to open demo: ${e}")
+                out_status = -1
+                return std.ffi.MutPtr.null()
+            }
+        }
+        let jres = parse_trace_bytes_impl(map.view_of(), ds_flags, tick_step, workers.to_u64())
+        if !close_map_ok(move map) && jres.is_ok() {
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        match move jres {
+            .Ok(s) => return_json_str(s, mut out_len, mut out_status)
+            .Err(msg) => {
+                set_err(msg)
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+/// Return compact PII-free `CacheProfile` JSON for a persistent `SchemaCache` handle.
+@export("bh_schema_cache_profile_json")
+pub fn bh_schema_cache_profile_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if handle == 0 {
+            set_err("invalid schema cache handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(handle, { c: bloodhound.batch.SchemaCache =>
+            c.profile().to_json()
+        })
+        match move res {
+            .Some(s) => return_json_str(s, mut out_len, mut out_status)
+            .None => {
+                set_err("invalid or busy schema cache handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn cache_view_profile_json_str(v: bloodhound.cache.CacheView) -> str {
+    bloodhound.cache.CacheView.profile(v).to_json()
+}
+
+/// Return compact PII-free `CacheProfile` JSON for an open `CacheView` handle.
+@export("bh_cache_view_profile_json")
+pub fn bh_cache_view_profile_json(
+    handle: u64,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.sys.SystemFs, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if handle == 0 {
+            set_err("invalid cache view handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(handle, { v: bloodhound.cache.CacheView =>
+            cache_view_profile_json_str(v)
+        })
+        match move res {
+            .Some(s) => return_json_str(s, mut out_len, mut out_status)
+            .None => {
+                set_err("invalid or busy cache view handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn mesh_occluded_profile_json_str(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    segments_xyz: [f32],
+) -> str needs { std.tasks.Tasks } {
+    let n = segments_xyz.len() / 6
+    let ra: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let rb: Vec<[f32; 3]> = Vec.with_capacity(n)
+    for i in 0..n {
+        let off = i * 6
+        ra.push([segments_xyz[off], segments_xyz[off + 1], segments_xyz[off + 2]])
+        rb.push([segments_xyz[off + 3], segments_xyz[off + 4], segments_xyz[off + 5]])
+    }
+    let out: Vec<bool> = Vec.filled(n, false)
+    let prof = mesh.occluded_into_par_profiled(ra.view_of(), rb.view_of(), mut out.view_of_mut())
+    prof.to_json()
+}
+
+/// Run profiled ray-segment occlusion on a `VisibilityMesh` handle and return `SpatialProfile` JSON.
+@export("bh_mesh_handle_occluded_profile_json")
+pub fn bh_mesh_handle_occluded_profile_json(
+    mesh_h: u64,
+    segments_xyz: [f32],
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { std.tasks.PoolTasks, CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if mesh_h == 0 {
+            set_err("invalid mesh handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        if (segments_xyz.len() % 6) != 0 {
+            set_err("segments_xyz length must be a multiple of 6")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let res = std.hot.try_with_box(mesh_h, { mesh: bloodhound.geometry.VisibilityMesh =>
+            mesh_occluded_profile_json_str(mesh, segments_xyz)
+        })
+        match move res {
+            .Some(s) => return_json_str(s, mut out_len, mut out_status)
+            .None => {
+                set_err("invalid or busy mesh handle")
+                out_status = -1
+                std.ffi.MutPtr.null()
+            }
+        }
+    }
+}
+
+priv fn nav_path_profile_json_str(
+    nav: bloodhound.nav.Nav,
+    start_area: u32,
+    end_area: u32,
+    weight: bloodhound.nav.PathWeight,
+) -> str {
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    let _ = nav.find_path_profiled(start_area, end_area, weight, mut prof)
+    prof.to_json()
+}
+
+priv fn nav_path_alt_profile_json_str(
+    nav: bloodhound.nav.Nav,
+    alt: bloodhound.nav.NavAlt,
+    start_area: u32,
+    end_area: u32,
+    weight: bloodhound.nav.PathWeight,
+) -> str {
+    let prof = bloodhound.profile.SpatialProfile.zero()
+    let _ = nav.find_path_alt_profiled(alt, start_area, end_area, weight, mut prof)
+    prof.to_json()
+}
+
+/// Run profiled nav pathfinding (Dijkstra when `alt_h == 0`, ALT when `alt_h != 0`)
+/// and return compact PII-free `SpatialProfile` JSON.
+@export("bh_nav_handle_path_profile_json")
+pub fn bh_nav_handle_path_profile_json(
+    nav_h: u64,
+    alt_h: u64,
+    start_area: u32,
+    end_area: u32,
+    weight_mode: u32,
+    mut out_len: u64,
+    mut out_status: i32,
+) -> std.ffi.MutPtr<u8> {
+    provide { CMem, BhErr } {
+        BhErr.clear()
+        out_len = 0
+        if nav_h == 0 {
+            set_err("invalid nav handle")
+            out_status = -1
+            return std.ffi.MutPtr.null()
+        }
+        let weight = weight_from_mode(weight_mode)
+        if alt_h == 0 {
+            let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                nav_path_profile_json_str(nav, start_area, end_area, weight)
+            })
+            match move res {
+                .Some(s) => return_json_str(s, mut out_len, mut out_status)
+                .None => {
+                    set_err("invalid or busy nav handle")
+                    out_status = -1
+                    std.ffi.MutPtr.null()
+                }
+            }
+        } else {
+            let res = std.hot.try_with_box(nav_h, { nav: bloodhound.nav.Nav =>
+                std.hot.try_with_box(alt_h, { alt: bloodhound.nav.NavAlt =>
+                    nav_path_alt_profile_json_str(nav, alt, start_area, end_area, weight)
+                })
+            })
+            match move res {
+                .Some(.Some(s)) => return_json_str(s, mut out_len, mut out_status)
+                _ => {
+                    set_err("invalid or busy nav/alt handle")
+                    out_status = -1
+                    std.ffi.MutPtr.null()
+                }
+            }
+        }
+    }
+}

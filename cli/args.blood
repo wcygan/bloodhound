@@ -324,12 +324,12 @@ pub enum CliCommand {
     Batch { opts: BatchOpts }
     Find { opts: FindOpts }
     // Legacy benchmark & dump commands (100% backwards-compatible)
-    Bench { path: str, workers: Option<u64>, iters: u64, cold: bool }
+    Bench { path: str, workers: Option<u64>, iters: u64, cold: bool, profile_json: bool, trace_path: Option<str> }
     BenchSingle { path: str, which: str, workers: Option<u64> }
     BenchQuery { path: str, mode: str, check: Option<str> }
     Dump { path: str, out_dir: str, workers: Option<u64> }
-    BenchSpatial { path: str, nav: str, mesh: str, check: Option<str> }
-    BenchCache { path: str, cache_path: str }
+    BenchSpatial { path: str, nav: str, mesh: str, check: Option<str>, profile_json: bool, trace_path: Option<str> }
+    BenchCache { path: str, cache_path: str, profile_json: bool, trace_path: Option<str> }
 }
 
 pub struct CliError {
@@ -488,12 +488,12 @@ Options:
   --concurrency <n>            Max concurrent demo windows >= 1 (default: 4)
 """
         )
-        "bench" | "bench-cold" => .Ok("Usage: bloodhound bench <demo.dem> [workers] [iters]\n       bloodhound bench-cold <demo.dem> [workers]\n")
+        "bench" | "bench-cold" => .Ok("Usage: bloodhound bench <demo.dem> [workers] [iters] [--profile-json] [--trace <file.json>]\n       bloodhound bench-cold <demo.dem> [workers] [--profile-json] [--trace <file.json>]\n")
         "bench-single" => .Ok("Usage: bloodhound bench-single <demo.dem> [all|events|projectiles|items|snapshots] [workers]\n")
         "bench-query" => .Ok("Usage: bloodhound bench-query <demo.dem> <every1|every4|every64|midpoint|keyframes> [check.bhc]\n")
         "dump" => .Ok("Usage: bloodhound dump <demo.dem> [out_dir] [workers]\n")
-        "bench-spatial" => .Ok("Usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin]\n")
-        "bench-cache" => .Ok("Usage: bloodhound bench-cache <demo.dem> [cache.bhc]\n")
+        "bench-spatial" => .Ok("Usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin] [--profile-json] [--trace <file.json>]\n")
+        "bench-cache" => .Ok("Usage: bloodhound bench-cache <demo.dem> [cache.bhc] [--profile-json] [--trace <file.json>]\n")
         _ => .Err("unknown help topic '${topic}'")
     }
 }
@@ -1365,6 +1365,37 @@ priv fn parse_opt_u64_lenient(raw: str) -> Option<u64> {
     }
 }
 
+priv fn split_bench_profile_flags(args: [str], cmd: str) -> Result<(Vec<str>, bool, Option<str>, bool), CliError> {
+    let pos: Vec<str> = []
+    let profile_json = false
+    let trace_path: Option<str> = .None
+    let want_help = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            want_help = true
+            i += 1
+        } else if a == "--profile-json" {
+            profile_json = true
+            i += 1
+        } else if a == "--trace" {
+            let (v, next) = require_value(args, i, a)?
+            if v.is_empty() {
+                return .Err(cli_err("--trace requires a non-empty file path"))
+            }
+            trace_path = .Some(v)
+            i = next
+        } else if a.starts_with("--") {
+            return .Err(cli_err("unknown flag '${a}' for ${cmd}"))
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    .Ok((move pos, profile_json, trace_path, want_help))
+}
+
 priv fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
     if args.is_empty() {
         return .Ok(CliCommand.Help { topic: .None })
@@ -1389,15 +1420,41 @@ priv fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
     if args.len() < 2 {
         return .Err(cli_err("unknown command or missing argument: '${cmd}'"))
     }
-    let path = args[1].clone()
     if cmd == "bench" || cmd == "bench-cold" {
-        let w: Option<u64> = if args.len() >= 3 { parse_opt_u64_lenient(args[2]) } else { .None }
-        let iters: u64 = if args.len() >= 4 {
-            try { std.num.parse_u64(args[3])? } catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 }
+        let (pos, profile_json, trace_path, want_help) = split_bench_profile_flags(args, cmd)?
+        if want_help { return .Ok(CliCommand.Help { topic: .Some(cmd.clone()) }) }
+        if pos.is_empty() {
+            return .Err(cli_err("unknown command or missing argument: '${cmd}'"))
+        }
+        let path = pos[0].clone()
+        let w: Option<u64> = if pos.len() >= 2 { parse_opt_u64_lenient(pos[1]) } else { .None }
+        let iters: u64 = if pos.len() >= 3 {
+            try { std.num.parse_u64(pos[2])? } catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 }
         } else { 3 }
         let cold = cmd == "bench-cold"
-        return .Ok(CliCommand.Bench { path, workers: w, iters: if cold { 1 } else { iters }, cold })
-    } else if cmd == "bench-single" {
+        return .Ok(CliCommand.Bench { path, workers: w, iters: if cold { 1 } else { iters }, cold, profile_json, trace_path })
+    } else if cmd == "bench-spatial" {
+        let (pos, profile_json, trace_path, want_help) = split_bench_profile_flags(args, cmd)?
+        if want_help { return .Ok(CliCommand.Help { topic: .Some("bench-spatial") }) }
+        if pos.len() < 3 || pos.len() > 4 {
+            return .Err(cli_err("usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin] [--profile-json] [--trace <file.json>]"))
+        }
+        let check: Option<str> = if pos.len() == 4 { .Some(pos[3].clone()) } else { .None }
+        return .Ok(CliCommand.BenchSpatial {
+            path: pos[0].clone(), nav: pos[1].clone(), mesh: pos[2].clone(), check, profile_json, trace_path,
+        })
+    } else if cmd == "bench-cache" {
+        let (pos, profile_json, trace_path, want_help) = split_bench_profile_flags(args, cmd)?
+        if want_help { return .Ok(CliCommand.Help { topic: .Some("bench-cache") }) }
+        if pos.is_empty() {
+            return .Err(cli_err("unknown command or missing argument: '${cmd}'"))
+        }
+        let cache_path = if pos.len() >= 2 { pos[1].clone() } else { "__DEFAULT_CACHE__" }
+        return .Ok(CliCommand.BenchCache { path: pos[0].clone(), cache_path, profile_json, trace_path })
+    }
+
+    let path = args[1].clone()
+    if cmd == "bench-single" {
         let which = "all"
         let w: Option<u64> = .None
         if args.len() >= 3 {
@@ -1420,15 +1477,6 @@ priv fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
         let out_dir = if args.len() >= 3 { args[2].clone() } else { "__DEFAULT_DUMP__" }
         let w: Option<u64> = if args.len() >= 4 { parse_opt_u64_lenient(args[3]) } else { .None }
         return .Ok(CliCommand.Dump { path, out_dir, workers: w })
-    } else if cmd == "bench-spatial" {
-        if args.len() < 4 || args.len() > 5 {
-            return .Err(cli_err("usage: bloodhound bench-spatial <demo.dem> <map.nav> <map.mesh> [check.bin]"))
-        }
-        let check: Option<str> = if args.len() == 5 { .Some(args[4].clone()) } else { .None }
-        return .Ok(CliCommand.BenchSpatial { path, nav: args[2].clone(), mesh: args[3].clone(), check })
-    } else if cmd == "bench-cache" {
-        let cache_path = if args.len() >= 3 { args[2].clone() } else { "__DEFAULT_CACHE__" }
-        return .Ok(CliCommand.BenchCache { path, cache_path })
     }
     .Err(cli_err("unknown command: ${cmd}"))
 }
