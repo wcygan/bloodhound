@@ -434,3 +434,40 @@ test "match data adapter bridges dynamic occluders and rle smoke voxel frames" {
     assert s90.occludes_dynamic([-40.0, 0.0, 0.0], [40.0, 0.0, 0.0])
     assert !s90.occludes_dynamic([60.0, 0.0, 0.0], [140.0, 0.0, 0.0])
 }
+
+priv fn smoke_frame(
+    id: i32, serial: u32, tick: i32, move pairs: Vec<u8>,
+) -> bloodhound.datasets.SmokeVoxelFrame {
+    bloodhound.datasets.SmokeVoxelFrame {
+        tick, entity_id: id, entity_serial: serial, voxel_update: 1, random_seed: 1,
+        detonation_pos: [0.0, 0.0, 0.0], rle_voxels: move pairs,
+    }
+}
+
+test "direct smoke expansion matches each source cell across byte, row and plane boundaries" {
+    let raw: Vec<u8> = Vec.filled(4193, 0u8)
+    for i in 0..raw.len() { raw[i] = ((i * 17 + i / 11) % 253).to_u8() }
+    for n in [0u64, 3072, 4095, 4096, 4193] {
+        let f = smoke_frame(1, 7, 0, bloodhound.datasets.rle_encode_voxels(raw.view_of()[0..n]))
+        for threshold in [0u32, 2, 57, 253, 256] {
+            let vol = SmokeVoxelVolume.from_voxel_frame(f, 20.0, threshold)
+            assert vol.bits.len() == 4096
+            assert vol.density_threshold == std.num.max(threshold, 1u32)
+            for i in 0..32768u64 {
+                let x = i % 32
+                let y = (i / 32) % 32
+                let z = i / 1024
+                let source = x / 2 + y / 2 * 16 + z / 2 * 256
+                let expected = source < n && raw[source].to_u32() >= vol.density_threshold
+                let actual = (vol.bits[i / 8] & (1u8 << (i % 8).to_u8())) != 0
+                assert expected == actual
+            }
+        }
+    }
+    // Legacy callers can pass incomplete pairs, zero counts and short grids.
+    let partial = smoke_frame(1, 7, 0, [0, 9, 1, 2, 17])
+    let v = SmokeVoxelVolume.from_voxel_frame(partial, 0.0, 2)
+    assert v.cell_size == SMOKE_DEFAULT_CELL_SIZE
+    assert v.bits[0] == 3 && v.bits[4] == 3 && v.bits[128] == 3 && v.bits[132] == 3
+    assert v.bits[1] == 0
+}

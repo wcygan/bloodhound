@@ -1023,25 +1023,25 @@ pub fn SmokeVoxelVolume.from_voxel_frame(
     let vol = SmokeVoxelVolume.empty_with_cell(eid, origin, cs)
     let thr = std.num.max(1u32, threshold)
     vol.density_threshold = thr
-    let grid = bloodhound.datasets.decode_voxel_grid_4096(frame.rle_voxels.view_of())
-    for gz in 0..16u64 {
-        for gy in 0..16u64 {
-            for gx in 0..16u64 {
-                let v = grid[gx + gy * 16u64 + gz * 256u64].to_u32()
-                if v >= thr {
-                    let bx = (gx * 2u64).to_i64()
-                    let by = (gy * 2u64).to_i64()
-                    let bz = (gz * 2u64).to_i64()
-                    for dz in 0..2i64 {
-                        for dy in 0..2i64 {
-                            for dx in 0..2i64 {
-                                set_cell_bit(mut vol, bx + dx, by + dy, bz + dz, true)
-                            }
-                        }
-                    }
-                }
+    // Consume RLE directly. Each source cell contributes two adjacent
+    // X bits in two rows of each of two planes. A 32-cell output row
+    // spans four bytes and each plane spans 128 bytes.
+    let pairs = frame.rle_voxels.view_of()
+    let pos = 0u64
+    for p in 0..(pairs.len() / 2) {
+        if pos >= bloodhound.datasets.VOXEL_GRID_SIZE { break }
+        let end = std.num.min(pos + pairs[2*p].to_u64(), bloodhound.datasets.VOXEL_GRID_SIZE)
+        if pairs[2*p + 1].to_u32() >= thr {
+            for i in pos..end {
+                let base = ((i & 15) >> 2) + ((i >> 4) & 15) * 8 + (i >> 8) * 256
+                let mask = 3u8 << ((i & 3) * 2).to_u8()
+                vol.bits[base] |= mask
+                vol.bits[base + 4] |= mask
+                vol.bits[base + 128] |= mask
+                vol.bits[base + 132] |= mask
             }
         }
+        pos = end
     }
     vol
 }
