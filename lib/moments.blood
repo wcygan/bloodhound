@@ -1,0 +1,2017 @@
+namespace bloodhound.moments
+
+// Composable moment queries and causal/lookahead auto-observer directing.
+//
+// `evaluate_moment_query` evaluates a `MomentPredicate` tree over the match's
+// canonical raw event streams (`kills`, `damages`, `blinds`, `bomb`, `shots`,
+// `grenade_throws`/`grenades`, `round_triggers`) and snapshot state, returning
+// deterministic, sorted, de-overlapped `MomentMatch` spans.
+//
+// Focus rule: a `MomentMatch.focus_steamid` is `Some(sid)` only when every
+// constituent event in that match shares the same actor identity; mixed or
+// actor-less matches report `.None`. Predicate negation is evaluated per actor
+// lane (plus a global lane only when the negated predicate has actor-less
+// matches), so `And(EventMatch(Kill by X), Not(SpatialBox))` tests X's lane.
+//
+// `build_director_plan` produces deterministic camera cuts from raw snapshots
+// and impact events. `lookahead_ticks == 0` is strictly causal; positive
+// lookahead cuts early to the actor of the next impact event.
+
+const DEG_TO_RAD: f32 = 3.14159265358979323846 / 180.0
+const RAD_TO_DEG: f32 = 180.0 / 3.14159265358979323846
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    Kill
+    Damage
+    Blind
+    BombPlant
+    BombDefuse
+    Shot
+    GrenadeThrow
+    RoundTrigger
+}
+
+pub fn EventKind.as_str(k: EventKind) -> str {
+    match k {
+        .Kill => "kill"
+        .Damage => "damage"
+        .Blind => "blind"
+        .BombPlant => "bomb_plant"
+        .BombDefuse => "bomb_defuse"
+        .Shot => "shot"
+        .GrenadeThrow => "grenade_throw"
+        .RoundTrigger => "round_trigger"
+    }
+}
+
+/// Attribute filter for `MomentPredicate.EventMatch`. `None` means "any value".
+/// `weapon` matches an exact event weapon string; `side` accepts the canonical
+/// `terrorist`/`counter-terrorist` names (also `T`/`CT`). Modifier flags are
+/// false when a given event kind does not carry that attribute.
+pub struct EventFilter {
+    pub kind: EventKind
+    pub weapon: Option<str>
+    pub side: Option<str>
+    pub headshot: Option<bool>
+    pub noscope: Option<bool>
+    pub thrusmoke: Option<bool>
+    pub penetrated: Option<bool>
+    pub flashed: Option<bool>
+    pub airborne: Option<bool>
+}
+
+pub fn EventFilter.of(kind: EventKind) -> EventFilter {
+    EventFilter {
+        kind,
+        weapon: .None,
+        side: .None,
+        headshot: .None,
+        noscope: .None,
+        thrusmoke: .None,
+        penetrated: .None,
+        flashed: .None,
+        airborne: .None,
+    }
+}
+
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn EventFilter.clone_filter(f: EventFilter) -> EventFilter {
+    EventFilter {
+        kind: f.kind,
+        weapon: clone_opt_str(f.weapon),
+        side: clone_opt_str(f.side),
+        headshot: f.headshot,
+        noscope: f.noscope,
+        thrusmoke: f.thrusmoke,
+        penetrated: f.penetrated,
+        flashed: f.flashed,
+        airborne: f.airborne,
+    }
+}
+
+pub fn EventFilter.with_weapon(f: EventFilter, weapon: str) -> EventFilter {
+    let g = f.clone_filter()
+    g.weapon = .Some(weapon.clone())
+    g
+}
+
+pub fn EventFilter.with_side(f: EventFilter, side: str) -> EventFilter {
+    let g = f.clone_filter()
+    g.side = .Some(side.clone())
+    g
+}
+
+pub fn EventFilter.with_headshot(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.headshot = .Some(v)
+    g
+}
+
+pub fn EventFilter.with_noscope(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.noscope = .Some(v)
+    g
+}
+
+pub fn EventFilter.with_thrusmoke(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.thrusmoke = .Some(v)
+    g
+}
+
+pub fn EventFilter.with_penetrated(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.penetrated = .Some(v)
+    g
+}
+
+pub fn EventFilter.with_flashed(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.flashed = .Some(v)
+    g
+}
+
+pub fn EventFilter.with_airborne(f: EventFilter, v: bool) -> EventFilter {
+    let g = f.clone_filter()
+    g.airborne = .Some(v)
+    g
+}
+
+/// Recursive moment predicate tree.
+///
+/// Interval semantics:
+/// - `EventMatch` / `SpatialBox` yield point intervals at matching end ticks.
+/// - `CountAtLeast` requires `min_count` inner matches within `window_ticks`
+///   of the anchor's start tick (start-to-start), optionally by one actor.
+/// - `Sequence` pairs the first inner match with the earliest following second
+///   match whose start is no more than `max_gap_ticks` after the first's end.
+/// - `Within` pads a match span (clamped to the round's live tick window).
+/// - `InRoundState` yields contiguous sampled snapshot intervals satisfying
+///   `alive_diff = counter_terrorists_alive - terrorists_alive` bounds and/or
+///   the bomb-planted state. Requires snapshots unless only `bomb_planted` is set.
+/// - `And` intersects spans with focus compatibility; `Or` unions; `Not`
+///   complements per actor lane within the round's live tick window.
+pub enum MomentPredicate {
+    EventMatch(EventFilter)
+    CountAtLeast { inner: MomentPredicate, min_count: u32, window_ticks: i32, same_actor: bool }
+    Sequence { first: MomentPredicate, second: MomentPredicate, max_gap_ticks: i32, same_actor: bool }
+    Within { inner: MomentPredicate, pad_pre: i32, pad_post: i32 }
+    InRoundState { min_alive_diff: Option<i32>, max_alive_diff: Option<i32>, bomb_planted: Option<bool> }
+    SpatialBox { min: [f32; 3], max: [f32; 3] }
+    And { left: MomentPredicate, right: MomentPredicate }
+    Or { left: MomentPredicate, right: MomentPredicate }
+    Not { inner: MomentPredicate }
+}
+
+pub struct MomentQuery {
+    pub predicate: MomentPredicate
+    pub label: str
+}
+
+pub fn MomentQuery.new(move predicate: MomentPredicate, label: str) -> MomentQuery {
+    MomentQuery { predicate, label: label.clone() }
+}
+
+pub struct MomentMatch {
+    pub round_num: i32
+    pub start_tick: i32
+    pub end_tick: i32
+    pub focus_steamid: Option<u64>
+    pub trigger_ticks: Vec<i32>
+    pub label: str
+}
+
+// ── Canonical event stream ──
+
+priv struct EventRec {
+    tick: i32
+    kind: EventKind
+    actor: Option<u64>
+    side_code: u8
+    weapon: str
+    has_pos: bool
+    x: f32
+    y: f32
+    z: f32
+    headshot: bool
+    noscope: bool
+    thrusmoke: bool
+    penetrated: bool
+    flashed: bool
+    airborne: bool
+    order: u32
+}
+
+pub fn side_code(s: str) -> u8 {
+    if s == "terrorist" || s == "T" || s == "t" { 2 }
+    else if s == "counter-terrorist" || s == "CT" || s == "ct" { 3 }
+    else { 0 }
+}
+
+priv fn side_code_opt(s: Option<str>) -> u8 {
+    match s {
+        .Some(v) => side_code(v)
+        .None => 0
+    }
+}
+
+priv fn lower_bound_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] < val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn upper_bound_i32(xs: [i32], val: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid] <= val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct RoundSpan {
+    round_num: i32
+    start_tick: i32
+    end_tick: i32
+}
+
+priv fn build_spans(m: bloodhound.datasets.MatchData) -> Vec<RoundSpan> {
+    let out: Vec<RoundSpan> = Vec.with_capacity(m.rounds.len())
+    if !m.rounds.is_empty() {
+        for i in 0..m.rounds.len() {
+            let r = m.rounds[i]
+            let start = r.live_start()
+            let end = if r.end_tick < start { start } else { r.end_tick }
+            out.push(RoundSpan { round_num: r.round_num, start_tick: start, end_tick: end })
+        }
+        return move out
+    }
+    let (lo, hi) = data_tick_bounds(m)
+    out.push(RoundSpan { round_num: 0, start_tick: lo, end_tick: hi })
+    out
+}
+
+priv fn data_tick_bounds(m: bloodhound.datasets.MatchData) -> (i32, i32) {
+    let lo: i32 = std.i32.MAX
+    let hi: i32 = std.i32.MIN
+    let found = false
+    let sv = m.snapshots.view_of()
+    if sv.tick.len() > 0 {
+        if sv.tick[0] < lo { lo = sv.tick[0] }
+        if sv.tick[sv.tick.len() - 1] > hi { hi = sv.tick[sv.tick.len() - 1] }
+        found = true
+    }
+    for i in 0..m.kills.len() {
+        let t = m.kills[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.damages.len() {
+        let t = m.damages[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.blinds.len() {
+        let t = m.blinds[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.bomb.len() {
+        let t = m.bomb[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.shots.len() {
+        let t = m.shots[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.grenade_throws.len() {
+        let t = m.grenade_throws[i].throw_tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    for i in 0..m.round_triggers.len() {
+        let t = m.round_triggers[i].tick
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+        found = true
+    }
+    if !found { return (0, 0) }
+    (lo, hi)
+}
+
+priv fn round_idx_for_tick(spans: [RoundSpan], tick: i32) -> u64 {
+    for i in 0..spans.len() {
+        if i == 0 {
+            if tick <= spans[0].end_tick { return 0 }
+        } else if tick > spans[i - 1].end_tick && tick <= spans[i].end_tick {
+            return i
+        }
+    }
+    if spans.len() == 0 { return 0 }
+    spans.len() - 1
+}
+
+priv fn snapshot_lookup(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    tick: i32,
+    sid: u64,
+) -> Option<(u16, f32, u8)> {
+    let ticks = snap_v.tick
+    if ticks.len() == 0 { return .None }
+    let start = lower_bound_i32(ticks, tick)
+    let n = ticks.len()
+    let i = start
+    while i < n && ticks[i] == tick {
+        if snap_v.has_steamid[i] && snap_v.steamid[i] == sid {
+            return .Some((snap_v.status_bits[i], snap_v.flash_duration[i], snap_v.side[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn snap_flags(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    tick: i32,
+    sid: Option<u64>,
+) -> (bool, bool, u8) {
+    let .Some(id) = sid else { return (false, false, 0) }
+    let .Some((bits, flash, side)) = snapshot_lookup(snap_v, tick, id) else { return (false, false, 0) }
+    let airborne = (bits & (1 << 5)) != 0
+    let flashed = ((bits & (1 << 9)) != 0) || flash >= bloodhound.datasets.FLASH_MIN_DURATION
+    (flashed, airborne, side)
+}
+
+priv fn option_pos(x: Option<f32>, y: Option<f32>, z: Option<f32>) -> (bool, f32, f32, f32) {
+    if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) {
+        (true, xv, yv, zv)
+    } else {
+        (false, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn collect_events_into(
+    m: bloodhound.datasets.MatchData,
+    spans: [RoundSpan],
+    mut buckets: Vec<Vec<EventRec>>,
+) {
+    for b in mut buckets {
+        b.clear()
+    }
+    let snap_v = m.snapshots.view_of()
+    let order: u32 = 0
+
+    // Kills
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        let actor = k.attacker_steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, k.tick, actor)
+        let (has_pos, x, y, z) = option_pos(k.attacker_x, k.attacker_y, k.attacker_z)
+        let sc = side_code_opt(k.attacker_side)
+        let ridx = round_idx_for_tick(spans, k.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: k.tick,
+                kind: .Kill,
+                actor,
+                side_code: if sc != 0 { sc } else { snap_side },
+                weapon: k.weapon.clone(),
+                has_pos, x, y, z,
+                headshot: k.headshot,
+                noscope: k.noscope,
+                thrusmoke: k.thrusmoke,
+                penetrated: k.penetrated > 0,
+                flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Damages
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        let actor = d.attacker_steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, d.tick, actor)
+        let (has_pos, x, y, z) = option_pos(d.attacker_x, d.attacker_y, d.attacker_z)
+        let sc = side_code_opt(d.attacker_side)
+        let ridx = round_idx_for_tick(spans, d.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: d.tick,
+                kind: .Damage,
+                actor,
+                side_code: if sc != 0 { sc } else { snap_side },
+                weapon: d.weapon.clone(),
+                has_pos, x, y, z,
+                headshot: d.hitgroup_name == "head",
+                noscope: false,
+                thrusmoke: false,
+                penetrated: false,
+                flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Blinds
+    for i in 0..m.blinds.len() {
+        let b = m.blinds[i]
+        let actor = b.attacker_steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, b.tick, actor)
+        let self_flashed = flashed || b.duration >= bloodhound.datasets.FLASH_MIN_DURATION
+        let (has_pos, x, y, z) = option_pos(b.attacker_x, b.attacker_y, b.attacker_z)
+        let sc = side_code_opt(b.attacker_side)
+        let ridx = round_idx_for_tick(spans, b.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: b.tick,
+                kind: .Blind,
+                actor,
+                side_code: if sc != 0 { sc } else { snap_side },
+                weapon: "",
+                has_pos, x, y, z,
+                headshot: false,
+                noscope: false,
+                thrusmoke: false,
+                penetrated: false,
+                flashed: self_flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Bomb events
+    for i in 0..m.bomb.len() {
+        let b = m.bomb[i]
+        let kind: Option<EventKind> = if b.event == "bomb_planted" {
+            .Some(.BombPlant)
+        } else if b.event == "bomb_defused" {
+            .Some(.BombDefuse)
+        } else {
+            .None
+        }
+        let .Some(bk) = kind else { continue }
+        let actor = b.steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, b.tick, actor)
+        let (has_pos, x, y, z) = option_pos(b.x, b.y, b.z)
+        let ridx = round_idx_for_tick(spans, b.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: b.tick,
+                kind: bk,
+                actor,
+                side_code: snap_side,
+                weapon: "",
+                has_pos, x, y, z,
+                headshot: false,
+                noscope: false,
+                thrusmoke: false,
+                penetrated: false,
+                flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Shots
+    for i in 0..m.shots.len() {
+        let s = m.shots[i]
+        let actor = s.steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, s.tick, actor)
+        let (has_pos, x, y, z) = option_pos(s.x, s.y, s.z)
+        let sc = side_code_opt(s.side)
+        let noscope = match s.scoped { .Some(v) => !v, .None => false }
+        let ridx = round_idx_for_tick(spans, s.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: s.tick,
+                kind: .Shot,
+                actor,
+                side_code: if sc != 0 { sc } else { snap_side },
+                weapon: s.weapon.clone(),
+                has_pos, x, y, z,
+                headshot: false,
+                noscope,
+                thrusmoke: false,
+                penetrated: false,
+                flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Grenade throws prefer Layer-1 `grenade_throws`; fall back to `grenades`.
+    if !m.grenade_throws.is_empty() {
+        for i in 0..m.grenade_throws.len() {
+            let g = m.grenade_throws[i]
+            let actor = g.thrower_steamid
+            let (flashed, airborne, snap_side) = snap_flags(snap_v, g.throw_tick, actor)
+            let sc = side_code_opt(g.thrower_side)
+            let ridx = round_idx_for_tick(spans, g.throw_tick)
+            if ridx < buckets.len() {
+                buckets[ridx].push(EventRec {
+                    tick: g.throw_tick,
+                    kind: .GrenadeThrow,
+                    actor,
+                    side_code: if sc != 0 { sc } else { snap_side },
+                    weapon: g.grenade_type.clone(),
+                    has_pos: true,
+                    x: g.throw_x, y: g.throw_y, z: g.throw_z,
+                    headshot: false,
+                    noscope: false,
+                    thrusmoke: false,
+                    penetrated: false,
+                    flashed,
+                    airborne,
+                    order,
+                })
+                order += 1
+            }
+        }
+    } else {
+        for i in 0..m.grenades.len() {
+            let g = m.grenades[i]
+            let actor = g.thrower_steamid
+            let (flashed, airborne, snap_side) = snap_flags(snap_v, g.tick, actor)
+            let sc = side_code_opt(g.thrower_side)
+            let ridx = round_idx_for_tick(spans, g.tick)
+            if ridx < buckets.len() {
+                buckets[ridx].push(EventRec {
+                    tick: g.tick,
+                    kind: .GrenadeThrow,
+                    actor,
+                    side_code: if sc != 0 { sc } else { snap_side },
+                    weapon: g.grenade_type.clone(),
+                    has_pos: true,
+                    x: g.x, y: g.y, z: g.z,
+                    headshot: false,
+                    noscope: false,
+                    thrusmoke: false,
+                    penetrated: false,
+                    flashed,
+                    airborne,
+                    order,
+                })
+                order += 1
+            }
+        }
+    }
+
+    // Round triggers (place changes and audible cues)
+    for i in 0..m.round_triggers.len() {
+        let tr = m.round_triggers[i]
+        let actor = tr.steamid
+        let (flashed, airborne, snap_side) = snap_flags(snap_v, tr.tick, actor)
+        let sc = side_code_opt(tr.side)
+        let weapon = if tr.cue_kind.is_empty() { tr.kind.clone() } else { tr.cue_kind.clone() }
+        let ridx = round_idx_for_tick(spans, tr.tick)
+        if ridx < buckets.len() {
+            buckets[ridx].push(EventRec {
+                tick: tr.tick,
+                kind: .RoundTrigger,
+                actor,
+                side_code: if sc != 0 { sc } else { snap_side },
+                weapon,
+                has_pos: true,
+                x: tr.x, y: tr.y, z: tr.z,
+                headshot: false,
+                noscope: false,
+                thrusmoke: false,
+                penetrated: false,
+                flashed,
+                airborne,
+                order,
+            })
+            order += 1
+        }
+    }
+
+    // Sort each round bucket deterministically by (tick, source order).
+    for b in mut buckets {
+        let v = b.view_of_mut()
+        v.sort_by { a, c =>
+            if a.tick < c.tick { Ordering.Less }
+            else if a.tick > c.tick { Ordering.Greater }
+            else if a.order < c.order { Ordering.Less }
+            else if a.order > c.order { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    }
+}
+
+priv fn collect_actors(m: bloodhound.datasets.MatchData, buckets: [Vec<EventRec>]) -> Vec<u64> {
+    let set: Set<u64> = Set.new()
+    for i in 0..m.players.len() {
+        if m.players[i].steamid is .Some(sid) { set.insert(sid) }
+    }
+    let sv = m.snapshots.view_of()
+    for i in 0..sv.tick.len() {
+        if sv.has_steamid[i] { set.insert(sv.steamid[i]) }
+    }
+    for ri in 0..buckets.len() {
+        let b = buckets[ri]
+        for i in 0..b.len() {
+            if b[i].actor is .Some(sid) { set.insert(sid) }
+        }
+    }
+    let out = set.items_view().to_vec()
+    out.sort()
+    out
+}
+
+// ── Predicate evaluation ──
+
+priv struct Hit {
+    start_tick: i32
+    end_tick: i32
+    focus: Option<u64>
+    triggers: Vec<i32>
+}
+
+priv fn single_trigger(t: i32) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(1)
+    v.push(t)
+    v
+}
+
+priv fn combine_triggers(a: [i32], b: [i32]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..a.len() { v.push(a[i]) }
+    for i in 0..b.len() { v.push(b[i]) }
+    v.sort()
+    let out: Vec<i32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        if i == 0 || v[i] != v[i - 1] { out.push(v[i]) }
+    }
+    out
+}
+
+priv fn focus_compatible(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => true
+        }
+        .None => true
+    }
+}
+
+priv fn merge_focus(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => if x == y { .Some(x) } else { .None }
+            .None => .Some(x)
+        }
+        .None => b
+    }
+}
+
+priv fn sort_hits(mut hits: Vec<Hit>) {
+    hits.sort_by { a, b =>
+        if a.start_tick < b.start_tick { Ordering.Less }
+        else if a.start_tick > b.start_tick { Ordering.Greater }
+        else if a.end_tick < b.end_tick { Ordering.Less }
+        else if a.end_tick > b.end_tick { Ordering.Greater }
+        else {
+            match a.focus {
+                .Some(x) => match b.focus {
+                    .Some(y) => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+                    .None => Ordering.Greater
+                }
+                .None => match b.focus {
+                    .Some(_) => Ordering.Less
+                    .None => Ordering.Equal
+                }
+            }
+        }
+    }
+}
+
+priv fn opt_bool_matches(want: Option<bool>, actual: bool) -> bool {
+    match want {
+        .Some(v) => v == actual
+        .None => true
+    }
+}
+
+priv fn event_matches_filter(e: EventRec, f: EventFilter) -> bool {
+    if e.kind != f.kind { return false }
+    if f.weapon is .Some(w) && e.weapon != w { return false }
+    if f.side is .Some(s) && e.side_code != side_code(s) { return false }
+    if !opt_bool_matches(f.headshot, e.headshot) { return false }
+    if !opt_bool_matches(f.noscope, e.noscope) { return false }
+    if !opt_bool_matches(f.thrusmoke, e.thrusmoke) { return false }
+    if !opt_bool_matches(f.penetrated, e.penetrated) { return false }
+    if !opt_bool_matches(f.flashed, e.flashed) { return false }
+    if !opt_bool_matches(f.airborne, e.airborne) { return false }
+    true
+}
+
+priv fn point_in_box(x: f32, y: f32, z: f32, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]
+}
+
+priv fn eval_event_match(events: [EventRec], f: EventFilter) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        if event_matches_filter(e, f) {
+            out.push(Hit {
+                start_tick: e.tick,
+                end_tick: e.tick,
+                focus: e.actor,
+                triggers: single_trigger(e.tick),
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_spatial_box(events: [EventRec], lo: [f32; 3], hi: [f32; 3]) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.has_pos && point_in_box(e.x, e.y, e.z, lo, hi) {
+            out.push(Hit {
+                start_tick: e.tick,
+                end_tick: e.tick,
+                focus: e.actor,
+                triggers: single_trigger(e.tick),
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_not(
+    inner: MomentPredicate,
+    events: [EventRec],
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    span: RoundSpan,
+    actors: [u64],
+) -> Vec<Hit> {
+    let hits = eval_predicate(inner, events, snap_v, span, actors)
+    let out: Vec<Hit> = []
+    if hits.is_empty() {
+        if span.end_tick >= span.start_tick {
+            out.push(Hit {
+                start_tick: span.start_tick,
+                end_tick: span.end_tick,
+                focus: .None,
+                triggers: single_trigger(span.start_tick),
+            })
+        }
+        return move out
+    }
+    sort_hits(mut hits)
+    let has_global = false
+    let has_focus = false
+    for i in 0..hits.len() {
+        if hits[i].focus.is_none() { has_global = true } else { has_focus = true }
+    }
+    if has_global {
+        append_complement(mut out, hits.view_of(), .None, true, span)
+    }
+    if has_focus || !has_global {
+        for ai in 0..actors.len() {
+            let sid = actors[ai]
+            append_complement(mut out, hits.view_of(), .Some(sid), false, span)
+        }
+    }
+    out
+}
+
+priv fn append_complement(
+    mut out: Vec<Hit>,
+    hits: [Hit],
+    lane: Option<u64>,
+    global_all: bool,
+    span: RoundSpan,
+) {
+    let cur: i64 = span.start_tick.to_i64()
+    let end_limit = span.end_tick.to_i64()
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let relevant = if global_all {
+            true
+        } else {
+            match lane {
+                .Some(sid) => match h.focus {
+                    .Some(f) => f == sid
+                    .None => true
+                }
+                .None => h.focus.is_none()
+            }
+        }
+        if !relevant { continue }
+        let hs = h.start_tick.to_i64()
+        let he = h.end_tick.to_i64()
+        if he < cur { continue }
+        if hs > end_limit { break }
+        if hs > cur {
+            let gap_end = if hs - 1 < end_limit { hs - 1 } else { end_limit }
+            if cur <= gap_end {
+                out.push(Hit {
+                    start_tick: cur.to_i32(),
+                    end_tick: gap_end.to_i32(),
+                    focus: lane,
+                    triggers: single_trigger(cur.to_i32()),
+                })
+            }
+        }
+        if he + 1 > cur { cur = he + 1 }
+        if cur > end_limit { break }
+    }
+    if cur <= end_limit {
+        out.push(Hit {
+            start_tick: cur.to_i32(),
+            end_tick: end_limit.to_i32(),
+            focus: lane,
+            triggers: single_trigger(cur.to_i32()),
+        })
+    }
+}
+
+priv fn eval_and(mut left_hits: Vec<Hit>, mut right_hits: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if left_hits.is_empty() || right_hits.is_empty() { return move out }
+    sort_hits(mut left_hits)
+    sort_hits(mut right_hits)
+    for i in 0..left_hits.len() {
+        let a = left_hits[i]
+        for j in 0..right_hits.len() {
+            let b = right_hits[j]
+            if b.start_tick > a.end_tick { break }
+            if b.end_tick < a.start_tick { continue }
+            if !focus_compatible(a.focus, b.focus) { continue }
+            let st = if a.start_tick > b.start_tick { a.start_tick } else { b.start_tick }
+            let en = if a.end_tick < b.end_tick { a.end_tick } else { b.end_tick }
+            if st > en { continue }
+            out.push(Hit {
+                start_tick: st,
+                end_tick: en,
+                focus: merge_focus(a.focus, b.focus),
+                triggers: combine_triggers(a.triggers.view_of(), b.triggers.view_of()),
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_count_at_least(
+    mut inner_hits: Vec<Hit>,
+    min_count: u32,
+    window_ticks: i32,
+    same_actor: bool,
+) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if min_count == 0 || inner_hits.len() < min_count.to_u64() { return move out }
+    sort_hits(mut inner_hits)
+    let win: i64 = if window_ticks < 0 { 0 } else { window_ticks.to_i64() }
+    let consumed: Vec<bool> = Vec.with_capacity(inner_hits.len())
+    for _ in 0..inner_hits.len() { consumed.push(false) }
+    let i: u64 = 0
+    while i < inner_hits.len() {
+        if consumed[i] {
+            i += 1
+            continue
+        }
+        let anchor_start = inner_hits[i].start_tick.to_i64()
+        let anchor_focus = inner_hits[i].focus
+        let chosen: Vec<u64> = []
+        let j = i
+        while j < inner_hits.len() {
+            if inner_hits[j].start_tick.to_i64() - anchor_start > win { break }
+            if consumed[j] {
+                j += 1
+                continue
+            }
+            if same_actor {
+                match anchor_focus {
+                    .Some(af) => match inner_hits[j].focus {
+                        .Some(f) => if f == af { chosen.push(j) }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            } else {
+                chosen.push(j)
+            }
+            if chosen.len() >= min_count.to_u64() { break }
+            j += 1
+        }
+        if chosen.len() >= min_count.to_u64() {
+            let first_i = chosen[0]
+            let mut_end = inner_hits[first_i].end_tick
+            let all_trigs: Vec<i32> = []
+            for ci in 0..chosen.len() {
+                let hi = chosen[ci]
+                consumed[hi] = true
+                if inner_hits[hi].end_tick > mut_end { mut_end = inner_hits[hi].end_tick }
+                for ti in 0..inner_hits[hi].triggers.len() {
+                    all_trigs.push(inner_hits[hi].triggers[ti])
+                }
+            }
+            all_trigs.sort()
+            let trigs: Vec<i32> = Vec.with_capacity(all_trigs.len())
+            for ti in 0..all_trigs.len() {
+                if ti == 0 || all_trigs[ti] != all_trigs[ti - 1] { trigs.push(all_trigs[ti]) }
+            }
+            let focus: Option<u64> = if same_actor {
+                anchor_focus
+            } else {
+                let common = inner_hits[chosen[0]].focus
+                let acc: Option<u64> = common
+                for ci in 1..chosen.len() {
+                    let f = inner_hits[chosen[ci]].focus
+                    if acc is .Some(c) {
+                        match f {
+                            .Some(x) => if x != c { acc = .None }
+                            .None => { acc = .None }
+                        }
+                    }
+                }
+                acc
+            }
+            out.push(Hit {
+                start_tick: inner_hits[first_i].start_tick,
+                end_tick: mut_end,
+                focus,
+                triggers: move trigs,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn eval_sequence(
+    mut first_hits: Vec<Hit>,
+    mut second_hits: Vec<Hit>,
+    max_gap_ticks: i32,
+    same_actor: bool,
+) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if first_hits.is_empty() || second_hits.is_empty() { return move out }
+    sort_hits(mut first_hits)
+    sort_hits(mut second_hits)
+    for i in 0..first_hits.len() {
+        let a = first_hits[i]
+        let chosen: i64 = -1
+        for j in 0..second_hits.len() {
+            let b = second_hits[j]
+            if b.start_tick < a.start_tick { continue }
+            if b.start_tick == a.start_tick && b.end_tick == a.end_tick && focus_compatible(a.focus, b.focus) {
+                // Avoid pairing a match with itself when first and second overlap exactly.
+                if merge_focus(a.focus, b.focus) == a.focus { continue }
+            }
+            let gap = b.start_tick.to_i64() - a.end_tick.to_i64()
+            if gap > max_gap_ticks.to_i64() { break }
+            if same_actor {
+                let .Some(af) = a.focus else { continue }
+                let .Some(bf) = b.focus else { continue }
+                if af != bf { continue }
+            }
+            chosen = j.to_i64()
+            break
+        }
+        if chosen >= 0 {
+            let b = second_hits[chosen.to_u64()]
+            let en = if a.end_tick > b.end_tick { a.end_tick } else { b.end_tick }
+            let focus = if same_actor { a.focus } else { merge_focus(a.focus, b.focus) }
+            out.push(Hit {
+                start_tick: a.start_tick,
+                end_tick: en,
+                focus,
+                triggers: combine_triggers(a.triggers.view_of(), b.triggers.view_of()),
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_within(inner_hits: Vec<Hit>, pad_pre: i32, pad_post: i32, span: RoundSpan) -> Vec<Hit> {
+    let pre = if pad_pre < 0 { 0 } else { pad_pre }
+    let post = if pad_post < 0 { 0 } else { pad_post }
+    let out: Vec<Hit> = Vec.with_capacity(inner_hits.len())
+    for i in 0..inner_hits.len() {
+        let h = inner_hits[i]
+        let st_i = h.start_tick.to_i64() - pre.to_i64()
+        let en_i = h.end_tick.to_i64() + post.to_i64()
+        let st = if st_i < span.start_tick.to_i64() { span.start_tick } else { st_i.to_i32() }
+        let en = if en_i > span.end_tick.to_i64() { span.end_tick } else { en_i.to_i32() }
+        out.push(Hit {
+            start_tick: st,
+            end_tick: en,
+            focus: h.focus,
+            triggers: h.triggers.clone(),
+        })
+    }
+    out
+}
+
+priv fn eval_round_state(
+    events: [EventRec],
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    span: RoundSpan,
+    min_diff: Option<i32>,
+    max_diff: Option<i32>,
+    bomb_planted: Option<bool>,
+) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if min_diff.is_none() && max_diff.is_none() && bomb_planted.is_none() {
+        if span.end_tick >= span.start_tick {
+            out.push(Hit {
+                start_tick: span.start_tick,
+                end_tick: span.end_tick,
+                focus: .None,
+                triggers: single_trigger(span.start_tick),
+            })
+        }
+        return move out
+    }
+
+    // Bomb plant/defuse transition ticks in this round.
+    let trans_tick: Vec<i32> = []
+    let trans_state: Vec<bool> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.kind == .BombPlant {
+            trans_tick.push(e.tick)
+            trans_state.push(true)
+        } else if e.kind == .BombDefuse {
+            trans_tick.push(e.tick)
+            trans_state.push(false)
+        }
+    }
+
+    let ticks = snap_v.tick
+    if ticks.len() == 0 {
+        // Without snapshots only the bomb state is evaluable.
+        if min_diff.is_some() || max_diff.is_some() { return move out }
+        let .Some(want) = bomb_planted else { return move out }
+        let state = false
+        let idx: u64 = 0
+        while idx < trans_tick.len() && trans_tick[idx] < span.start_tick {
+            state = trans_state[idx]
+            idx += 1
+        }
+        let seg_start = span.start_tick
+        while idx < trans_tick.len() && trans_tick[idx] <= span.end_tick {
+            let t = trans_tick[idx]
+            if t > seg_start && state == want {
+                out.push(Hit {
+                    start_tick: seg_start,
+                    end_tick: t - 1,
+                    focus: .None,
+                    triggers: single_trigger(seg_start),
+                })
+            }
+            state = trans_state[idx]
+            if t > seg_start { seg_start = t }
+            idx += 1
+        }
+        if state == want && seg_start <= span.end_tick {
+            out.push(Hit {
+                start_tick: seg_start,
+                end_tick: span.end_tick,
+                focus: .None,
+                triggers: single_trigger(seg_start),
+            })
+        }
+        return move out
+    }
+
+    // Snapshot sweep within the round live window.
+    let start_row = lower_bound_i32(ticks, span.start_tick)
+    let n = ticks.len()
+    let i = start_row
+    let trans_i: u64 = 0
+    let planted_state = false
+    let active = false
+    let cur_start: i32 = span.start_tick
+    let cur_end: i32 = span.start_tick
+    while i < n && ticks[i] <= span.end_tick {
+        let t = ticks[i]
+        while trans_i < trans_tick.len() && trans_tick[trans_i] <= t {
+            planted_state = trans_state[trans_i]
+            trans_i += 1
+        }
+        let t_alive: i32 = 0
+        let ct_alive: i32 = 0
+        while i < n && ticks[i] == t {
+            if snap_v.health[i] > 0 && snap_v.has_steamid[i] {
+                let side = snap_v.side[i]
+                if side == 2 { t_alive += 1 } else if side == 3 { ct_alive += 1 }
+            }
+            i += 1
+        }
+        let diff = ct_alive - t_alive
+        let ok_diff = match min_diff {
+            .Some(m) => diff >= m
+            .None => true
+        } && match max_diff {
+            .Some(m) => diff <= m
+            .None => true
+        }
+        let ok_planted = match bomb_planted {
+            .Some(want) => planted_state == want
+            .None => true
+        }
+        let ok = ok_diff && ok_planted
+        if ok {
+            if !active {
+                active = true
+                cur_start = t
+            }
+            cur_end = t
+        } else if active {
+            active = false
+            out.push(Hit {
+                start_tick: cur_start,
+                end_tick: cur_end,
+                focus: .None,
+                triggers: single_trigger(cur_start),
+            })
+        }
+    }
+    if active {
+        out.push(Hit {
+            start_tick: cur_start,
+            end_tick: cur_end,
+            focus: .None,
+            triggers: single_trigger(cur_start),
+        })
+    }
+    out
+}
+
+priv fn eval_predicate(
+    pred: MomentPredicate,
+    events: [EventRec],
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    span: RoundSpan,
+    actors: [u64],
+) -> Vec<Hit> {
+    match pred {
+        .EventMatch(f) => eval_event_match(events, f)
+        .CountAtLeast { inner, min_count, window_ticks, same_actor } => {
+            let inner_hits = eval_predicate(inner, events, snap_v, span, actors)
+            eval_count_at_least(mut inner_hits, min_count, window_ticks, same_actor)
+        }
+        .Sequence { first, second, max_gap_ticks, same_actor } => {
+            let first_hits = eval_predicate(first, events, snap_v, span, actors)
+            let second_hits = eval_predicate(second, events, snap_v, span, actors)
+            eval_sequence(mut first_hits, mut second_hits, max_gap_ticks, same_actor)
+        }
+        .Within { inner, pad_pre, pad_post } => {
+            let inner_hits = eval_predicate(inner, events, snap_v, span, actors)
+            eval_within(inner_hits, pad_pre, pad_post, span)
+        }
+        .InRoundState { min_alive_diff, max_alive_diff, bomb_planted } => {
+            eval_round_state(events, snap_v, span, min_alive_diff, max_alive_diff, bomb_planted)
+        }
+        .SpatialBox { min, max } => eval_spatial_box(events, min, max)
+        .And { left, right } => {
+            let left_hits = eval_predicate(left, events, snap_v, span, actors)
+            let right_hits = eval_predicate(right, events, snap_v, span, actors)
+            eval_and(mut left_hits, mut right_hits)
+        }
+        .Or { left, right } => {
+            let left_hits = eval_predicate(left, events, snap_v, span, actors)
+            let right_hits = eval_predicate(right, events, snap_v, span, actors)
+            let out: Vec<Hit> = Vec.with_capacity(left_hits.len() + right_hits.len())
+            for i in 0..left_hits.len() { out.push(left_hits[i].clone_hit()) }
+            for i in 0..right_hits.len() { out.push(right_hits[i].clone_hit()) }
+            out
+        }
+        .Not { inner } => eval_not(inner, events, snap_v, span, actors)
+    }
+}
+
+priv fn Hit.clone_hit(h: Hit) -> Hit {
+    Hit {
+        start_tick: h.start_tick,
+        end_tick: h.end_tick,
+        focus: h.focus,
+        triggers: h.triggers.clone(),
+    }
+}
+
+/// Evaluate a composed moment query deterministically over an entire match.
+/// Results are sorted by round/start/end/focus and de-overlapped within each
+/// round (overlapping spans merge, combining trigger ticks; conflicting actors
+/// merge to `focus_steamid: .None`).
+pub fn evaluate_moment_query(
+    m: bloodhound.datasets.MatchData,
+    q: MomentQuery,
+) -> Vec<MomentMatch> {
+    let spans = build_spans(m)
+    if spans.is_empty() { return [] }
+    let span_view = spans.view_of()
+    let buckets: Vec<Vec<EventRec>> = Vec.with_capacity(spans.len())
+    for _ in 0..spans.len() { buckets.push([]) }
+    collect_events_into(m, span_view, mut buckets)
+    let actors = collect_actors(m, buckets.view_of())
+    let actor_view = actors.view_of()
+    let snap_v = m.snapshots.view_of()
+
+    let out: Vec<MomentMatch> = []
+    for si in 0..spans.len() {
+        let span = spans[si]
+        let ev = buckets[si].view_of()
+        let hits = eval_predicate(q.predicate, ev, snap_v, span, actor_view)
+        let merged = merge_hits(mut hits)
+        for hi in 0..merged.len() {
+            let h = merged[hi]
+            out.push(MomentMatch {
+                round_num: span.round_num,
+                start_tick: h.start_tick,
+                end_tick: h.end_tick,
+                focus_steamid: h.focus,
+                trigger_ticks: h.triggers.clone(),
+                label: q.label.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn merge_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
+    if hits.is_empty() { return [] }
+    sort_hits(mut hits)
+    let out: Vec<Hit> = Vec.with_capacity(hits.len())
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if out.is_empty() {
+            out.push(h.clone_hit())
+        } else {
+            let last = out.len() - 1
+            if h.start_tick <= out[last].end_tick {
+                if h.end_tick > out[last].end_tick { out[last].end_tick = h.end_tick }
+                out[last].focus = merge_focus(out[last].focus, h.focus)
+                out[last].triggers = combine_triggers(out[last].triggers.view_of(), h.triggers.view_of())
+            } else {
+                out.push(h.clone_hit())
+            }
+        }
+    }
+    out
+}
+
+// ── Director plan ──
+
+@derive(Copy, Eq)
+pub enum CameraMode {
+    FirstPerson
+    FreeCam
+}
+
+pub fn CameraMode.as_str(m: CameraMode) -> str {
+    match m {
+        .FirstPerson => "first_person"
+        .FreeCam => "free_cam"
+    }
+}
+
+pub struct CameraCut {
+    pub tick: i32
+    pub target_steamid: Option<u64>
+    pub target_name: str
+    pub reason: str
+    pub mode: CameraMode
+    pub cam_pos: Option<[f32; 3]>
+    pub cam_angles: Option<[f32; 2]>
+}
+
+@derive(Copy)
+pub struct DirectorOptions {
+    pub min_dwell_ticks: i32
+    pub lookahead_ticks: i32
+    pub prefer_bomb_carrier: bool
+    pub prefer_clutch: bool
+}
+
+pub fn DirectorOptions.default() -> DirectorOptions {
+    DirectorOptions {
+        min_dwell_ticks: 128,
+        lookahead_ticks: 0,
+        prefer_bomb_carrier: true,
+        prefer_clutch: true,
+    }
+}
+
+/// Strictly causal director defaults (`lookahead_ticks = 0`).
+pub fn DirectorOptions.causal() -> DirectorOptions {
+    DirectorOptions.default()
+}
+
+/// Broadcast / highlight directing with a lookahead window.
+pub fn DirectorOptions.broadcast() -> DirectorOptions {
+    DirectorOptions { lookahead_ticks: 192, ..DirectorOptions.default() }
+}
+
+pub struct DirectorPlan {
+    pub map_name: str
+    pub tickrate: f32
+    pub lookahead_ticks: i32
+    pub cuts: Vec<CameraCut>
+}
+
+priv fn snap_block_for(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    tick: i32,
+) -> (u64, u64) {
+    let ticks = snap_v.tick
+    if ticks.len() == 0 { return (0, 0) }
+    let hi = upper_bound_i32(ticks, tick)
+    if hi == 0 { return (0, 0) }
+    let block_tick = ticks[hi - 1]
+    let lo = lower_bound_i32(ticks, block_tick)
+    (lo, hi)
+}
+
+priv fn snap_row_for_sid(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    sid: u64,
+    tick: i32,
+) -> Option<u64> {
+    let (lo, hi) = snap_block_for(snap_v, tick)
+    let i = lo
+    while i < hi {
+        if snap_v.has_steamid[i] && snap_v.steamid[i] == sid {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn alive_at(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    sid: u64,
+    tick: i32,
+) -> bool {
+    if snap_v.tick.len() == 0 { return true }
+    if snap_row_for_sid(snap_v, sid, tick) is .Some(r) {
+        return snap_v.health[r] > 0
+    }
+    true
+}
+
+priv fn first_alive_target(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    tick: i32,
+    prefer_bomb: bool,
+) -> Option<u64> {
+    let (lo, hi) = snap_block_for(snap_v, tick)
+    let first: Option<u64> = .None
+    let carrier: Option<u64> = .None
+    let i = lo
+    while i < hi {
+        if snap_v.health[i] > 0 && snap_v.has_steamid[i] {
+            let side = snap_v.side[i]
+            if side == 2 || side == 3 {
+                if first.is_none() { first = .Some(snap_v.steamid[i]) }
+                if (snap_v.status_bits[i] & (1 << 2)) != 0 {
+                    carrier = .Some(snap_v.steamid[i])
+                }
+            }
+        }
+        i += 1
+    }
+    if prefer_bomb && carrier.is_some() { return carrier }
+    if first.is_some() { return first }
+    carrier
+}
+
+priv fn fallback_alive_at(
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    tick: i32,
+    exclude: Option<u64>,
+) -> Option<u64> {
+    let (lo, hi) = snap_block_for(snap_v, tick)
+    let i = lo
+    while i < hi {
+        if snap_v.health[i] > 0 && snap_v.has_steamid[i] {
+            let side = snap_v.side[i]
+            if side == 2 || side == 3 {
+                let sid = snap_v.steamid[i]
+                let skip = match exclude {
+                    .Some(x) => x == sid
+                    .None => false
+                }
+                if !skip { return .Some(sid) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn build_name_map(m: bloodhound.datasets.MatchData) -> Map<u64, str> {
+    let names: Map<u64, str> = Map.new()
+    for i in 0..m.players.len() {
+        let p = m.players[i]
+        if p.steamid is .Some(sid) {
+            let nm = match p.name {
+                .Some(n) => n.clone()
+                .None => ""
+            }
+            names.insert(sid, move nm)
+        }
+    }
+    names
+}
+
+priv fn lookup_player_name(
+    m: bloodhound.datasets.MatchData,
+    names: Map<u64, str>,
+    sid: u64,
+    tick: i32,
+) -> str {
+    if names.get_view(sid) is .Some(v) { return v.to_owned() }
+    let sv = m.snapshots.view_of()
+    if snap_row_for_sid(sv, sid, tick) is .Some(r) {
+        let ni = sv.name_idx[r]
+        if ni != 0xFFFF && ni.to_u64() < m.player_names.len() {
+            return m.player_names[ni.to_u64()].clone()
+        }
+    }
+    ""
+}
+
+priv fn look_at_angles(from: [f32; 3], to: [f32; 3]) -> [f32; 2] {
+    let dx = to[0] - from[0]
+    let dy = to[1] - from[1]
+    let dz = to[2] - from[2]
+    let h = std.f32.sqrt(dx * dx + dy * dy)
+    let yaw = if h > 1e-6 {
+        (std.f64.atan2(dy.to_f64(), dx.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+    } else {
+        0.0
+    }
+    let pitch = if h > 1e-6 || std.f32.abs(dz) > 1e-6 {
+        -(std.f64.atan2(dz.to_f64(), h.to_f64()) * RAD_TO_DEG.to_f64()).to_f32()
+    } else {
+        0.0
+    }
+    [pitch, yaw]
+}
+
+@derive(Copy)
+priv struct DirTrack {
+    cur: Option<u64>
+    last_cut_tick: i32
+    has_cut: bool
+}
+
+priv fn dir_emit(
+    mut st: DirTrack,
+    mut cuts: Vec<CameraCut>,
+    tick: i32,
+    sid: Option<u64>,
+    name: str,
+    reason: str,
+    mode: CameraMode,
+    cam_pos: Option<[f32; 3]>,
+    cam_angles: Option<[f32; 2]>,
+    force: bool,
+    min_dwell: i32,
+) -> bool {
+    if st.has_cut && tick < st.last_cut_tick { return false }
+    if st.has_cut && tick == st.last_cut_tick && !force { return false }
+    if !force && st.has_cut && tick - st.last_cut_tick < min_dwell { return false }
+    if mode == .FirstPerson && sid.is_none() { return false }
+    if mode == .FirstPerson && st.has_cut && st.cur == sid { return false }
+    cuts.push(CameraCut {
+        tick,
+        target_steamid: sid,
+        target_name: name.clone(),
+        reason: reason.clone(),
+        mode,
+        cam_pos,
+        cam_angles,
+    })
+    st.cur = sid
+    st.last_cut_tick = tick
+    st.has_cut = true
+    true
+}
+
+priv struct DirCand {
+    tick: i32
+    event_tick: i32
+    sid: Option<u64>
+    victim: Option<u64>
+    reason: str
+    is_kill: bool
+    rank: u8
+    order: u32
+}
+
+priv fn sort_dir_cands(mut cands: Vec<DirCand>) {
+    cands.sort_by { a, b =>
+        if a.tick < b.tick { Ordering.Less }
+        else if a.tick > b.tick { Ordering.Greater }
+        else if a.rank < b.rank { Ordering.Less }
+        else if a.rank > b.rank { Ordering.Greater }
+        else if a.order < b.order { Ordering.Less }
+        else if a.order > b.order { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+priv fn build_round_director(
+    m: bloodhound.datasets.MatchData,
+    snap_v: bloodhound.datasets.PlayerTickSoAView,
+    names: Map<u64, str>,
+    span: RoundSpan,
+    opts: DirectorOptions,
+    mut st: DirTrack,
+    mut cuts: Vec<CameraCut>,
+) -> DirTrack {
+    let lo = span.start_tick
+    let hi = span.end_tick
+    if hi < lo { return st }
+    let mut_last_event_pos: Option<[f32; 3]> = .None
+
+    // Initial target: lookahead to the first impact event inside the window,
+    // otherwise causal bomb-carrier / first-alive selection.
+    let cands: Vec<DirCand> = []
+    let order: u32 = 0
+    let la = if opts.lookahead_ticks > 0 { opts.lookahead_ticks } else { 0 }
+
+    // Snapshot-based clutch transitions.
+    if opts.prefer_clutch && snap_v.tick.len() > 0 {
+        let ticks = snap_v.tick
+        let n = ticks.len()
+        let i = lower_bound_i32(ticks, lo)
+        while i < n && ticks[i] <= hi {
+            let t = ticks[i]
+            let t_alive: i32 = 0
+            let ct_alive: i32 = 0
+            let last_t: Option<u64> = .None
+            let last_ct: Option<u64> = .None
+            let j = i
+            while j < n && ticks[j] == t {
+                if snap_v.health[j] > 0 && snap_v.has_steamid[j] {
+                    let side = snap_v.side[j]
+                    if side == 2 {
+                        t_alive += 1
+                        last_t = .Some(snap_v.steamid[j])
+                    } else if side == 3 {
+                        ct_alive += 1
+                        last_ct = .Some(snap_v.steamid[j])
+                    }
+                }
+                j += 1
+            }
+            let sid_opt: Option<u64> = if t_alive == 1 && ct_alive >= 1 {
+                last_t
+            } else if ct_alive == 1 && t_alive >= 1 {
+                last_ct
+            } else {
+                .None
+            }
+            if sid_opt is .Some(sid) {
+                let reason = if t_alive == 1 && ct_alive >= 1 {
+                    "clutch_1v${ct_alive}"
+                } else {
+                    "clutch_${t_alive}v1"
+                }
+                cands.push(DirCand {
+                    tick: t,
+                    event_tick: t,
+                    sid: .Some(sid),
+                    victim: .None,
+                    reason,
+                    is_kill: false,
+                    rank: 3,
+                    order,
+                })
+                order += 1
+            }
+            i = j
+        }
+    }
+
+    // Impact events: kills, bomb plants, bomb defuses.
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        if k.tick < lo || k.tick > hi { continue }
+        let vid = k.victim_steamid
+        let pos: Option<[f32; 3]> = if k.attacker_x is .Some(x)
+            && k.attacker_y is .Some(y) && k.attacker_z is .Some(z) {
+            .Some([x, y, z])
+        } else {
+            .None
+        }
+        if pos is .Some(p) { mut_last_event_pos = pos }
+        let sched = if la > 0 {
+            if k.tick - la > lo { k.tick - la } else { lo }
+        } else {
+            k.tick
+        }
+        let reason = if la > 0 && sched < k.tick { "lookahead_kill" } else { "kill" }
+        cands.push(DirCand {
+            tick: sched,
+            event_tick: k.tick,
+            sid: k.attacker_steamid,
+            victim: vid,
+            reason,
+            is_kill: true,
+            rank: 2,
+            order,
+        })
+        order += 1
+    }
+    for i in 0..m.bomb.len() {
+        let b = m.bomb[i]
+        if b.tick < lo || b.tick > hi { continue }
+        let is_plant = b.event == "bomb_planted"
+        let is_defuse = b.event == "bomb_defused"
+        if !is_plant && !is_defuse { continue }
+        let pos: Option<[f32; 3]> = if b.x is .Some(x) && b.y is .Some(y) && b.z is .Some(z) {
+            .Some([x, y, z])
+        } else {
+            .None
+        }
+        if pos is .Some(_) { mut_last_event_pos = pos }
+        let sched = if la > 0 {
+            if b.tick - la > lo { b.tick - la } else { lo }
+        } else {
+            b.tick
+        }
+        let base = if is_defuse { "bomb_defuse" } else { "bomb_plant" }
+        let reason = if la > 0 && sched < b.tick { "lookahead_${base}" } else { base }
+        cands.push(DirCand {
+            tick: sched,
+            event_tick: b.tick,
+            sid: b.steamid,
+            victim: .None,
+            reason,
+            is_kill: false,
+            rank: if is_defuse { 0 } else { 1 },
+            order,
+        })
+        order += 1
+    }
+    sort_dir_cands(mut cands)
+
+    // Initial cut at round start.
+    let init_sid: Option<u64> = .None
+    let init_reason = "round_start"
+    if la > 0 {
+        // Use the first impact candidate actor if it falls inside lookahead window.
+        for ci in 0..cands.len() {
+            let c = cands[ci]
+            if c.rank >= 3 { continue }
+            if c.event_tick > lo + la { break }
+            if c.sid is .Some(sid) && alive_at(snap_v, sid, lo) {
+                init_sid = .Some(sid)
+                init_reason = "lookahead_next_impact"
+                break
+            }
+        }
+    }
+    if init_sid.is_none() {
+        let pick = first_alive_target(snap_v, lo, opts.prefer_bomb_carrier)
+        if pick is .Some(sid) {
+            init_sid = .Some(sid)
+            let is_carrier = if snap_v.tick.len() > 0 {
+                match snap_row_for_sid(snap_v, sid, lo) {
+                    .Some(r) => (snap_v.status_bits[r] & (1 << 2)) != 0
+                    .None => false
+                }
+            } else {
+                false
+            }
+            init_reason = if opts.prefer_bomb_carrier && is_carrier {
+                "round_start_bomb_carrier"
+            } else {
+                "round_start"
+            }
+        }
+    }
+    if init_sid.is_none() {
+        // Fall back to the first candidate actor or first listed player.
+        if cands.len() > 0 { init_sid = cands[0].sid }
+        if init_sid.is_none() && m.players.len() > 0 { init_sid = m.players[0].steamid }
+    }
+    if init_sid is .Some(sid) {
+        let nm = lookup_player_name(m, names, sid, lo)
+        let _ = dir_emit(
+            mut st, mut cuts, lo, .Some(sid), nm, init_reason,
+            .FirstPerson, .None, .None, true, opts.min_dwell_ticks,
+        )
+    }
+
+    // Process impact / clutch candidates.
+    for ci in 0..cands.len() {
+        let c = cands[ci]
+        let mut_tick = c.tick
+        let mut_sid = c.sid
+        if mut_sid.is_none() && c.is_kill {
+            // World / self kill: only meaningful if the current target died.
+            if st.cur == c.victim {
+                mut_sid = fallback_alive_at(snap_v, mut_tick, c.victim)
+            }
+            if mut_sid.is_none() { continue }
+        }
+        let .Some(sid) = mut_sid else { continue }
+        if snap_v.tick.len() > 0 && !alive_at(snap_v, sid, mut_tick) {
+            if c.is_kill && mut_tick != c.event_tick && alive_at(snap_v, sid, c.event_tick) {
+                mut_tick = c.event_tick
+            } else {
+                continue
+            }
+        }
+        let force = c.is_kill && st.cur == c.victim
+        let nm = lookup_player_name(m, names, sid, mut_tick)
+        let _ = dir_emit(
+            mut st, mut cuts, mut_tick, .Some(sid), nm, c.reason,
+            .FirstPerson, .None, .None, force, opts.min_dwell_ticks,
+        )
+    }
+
+    // Round-end FreeCam cut at the last recorded action position.
+    let mut_end_pos: Option<[f32; 3]> = mut_last_event_pos
+    if mut_end_pos.is_none() && snap_v.tick.len() > 0 {
+        let ticks = snap_v.tick
+        let hi_row = upper_bound_i32(ticks, hi)
+        if hi_row > 0 {
+            let r = hi_row - 1
+            if snap_v.has_pos[r] {
+                mut_end_pos = .Some([snap_v.x[r], snap_v.y[r], snap_v.z[r]])
+            }
+        }
+    }
+    if mut_end_pos is .Some(target_pos) {
+        if !st.has_cut || hi > st.last_cut_tick {
+            let cam_pos: [f32; 3] = [target_pos[0] - 160.0, target_pos[1] - 160.0, target_pos[2] + 160.0]
+            let angles = look_at_angles(cam_pos, target_pos)
+            let _ = dir_emit(
+                mut st, mut cuts, hi, .None, "", "round_end_wide",
+                .FreeCam, .Some(cam_pos), .Some(angles), true, opts.min_dwell_ticks,
+            )
+        }
+    }
+    st
+}
+
+/// Build a deterministic auto-observer camera plan from snapshots and raw
+/// impact events. `lookahead_ticks == 0` is strictly causal; positive values
+/// pre-cut to the actor of the next impact event.
+pub fn build_director_plan(
+    m: bloodhound.datasets.MatchData,
+    opts: DirectorOptions,
+) -> DirectorPlan {
+    let tickrate = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
+    let spans = build_spans(m)
+    let names = build_name_map(m)
+    let snap_v = m.snapshots.view_of()
+    let cuts: Vec<CameraCut> = []
+    let track = DirTrack { cur: .None, last_cut_tick: -2_147_483_648, has_cut: false }
+    for si in 0..spans.len() {
+        let span = spans[si]
+        track = build_round_director(
+            m, snap_v, names, span, opts,
+            mut track, mut cuts,
+        )
+    }
+    DirectorPlan {
+        map_name: m.map_name.clone(),
+        tickrate,
+        lookahead_ticks: opts.lookahead_ticks,
+        cuts,
+    }
+}
+
+// ── Script / manifest emitters ──
+
+/// Emit newline-separated CS2 console commands that seek and spectate each cut.
+/// First-person cuts emit `demo_gototick <tick>; spec_player <steamid>`.
+/// FreeCam / actor-less cuts emit `demo_gototick <tick>`.
+/// When `voice_listen_mask` is set, each line ends with
+/// `; tv_listen_voice_indices <mask>`.
+pub fn emit_cs2_console(plan: DirectorPlan, voice_listen_mask: Option<u64>) -> str {
+    let b = std.bytes.Bytes.with_capacity(plan.cuts.len() * 64)
+    for i in 0..plan.cuts.len() {
+        let c = plan.cuts[i]
+        if i > 0 { b.push_byte(10) }
+        let tick = if c.tick < 0 { 0u64 } else { c.tick.to_u64() }
+        b.push_str("demo_gototick ")
+        b.push_u64(tick)
+        if c.mode == .FirstPerson && c.target_steamid is .Some(sid) {
+            b.push_str("; spec_player ")
+            b.push_u64(sid)
+        }
+        if voice_listen_mask is .Some(mask) {
+            b.push_str("; tv_listen_voice_indices ")
+            b.push_u64(mask)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn push_f32_text(mut b: std.bytes.Bytes, v: f32) {
+    b.push_str(std.text.show(v))
+}
+
+/// Emit a deterministic HLAE command script:
+/// - `mirv_cmd clear` once
+/// - `mirv_cmd addAtTick <tick> "demo_gototick <tick>"` per cut
+/// - `mirv_cmd addAtTick <tick> "spec_player <steamid>"` for first-person cuts
+/// - `mirv_campath add <x> <y> <z> <pitch> <yaw> 0 90 <seconds>` for FreeCam
+///   cuts with a position and angles (`seconds = tick / tickrate`).
+pub fn emit_hlae_script(plan: DirectorPlan) -> str {
+    let b = std.bytes.Bytes.with_capacity(plan.cuts.len() * 96 + 32)
+    b.push_str("mirv_cmd clear")
+    let tickrate = if plan.tickrate > 0.0 { plan.tickrate } else { 64.0 }
+    for i in 0..plan.cuts.len() {
+        let c = plan.cuts[i]
+        let tick = if c.tick < 0 { 0 } else { c.tick }
+        b.push_byte(10)
+        b.push_str("mirv_cmd addAtTick ")
+        b.push_i64(tick.to_i64())
+        b.push_str(" \"demo_gototick ")
+        b.push_i64(tick.to_i64())
+        b.push_str("\"")
+        if c.mode == .FirstPerson && c.target_steamid is .Some(sid) {
+            b.push_byte(10)
+            b.push_str("mirv_cmd addAtTick ")
+            b.push_i64(tick.to_i64())
+            b.push_str(" \"spec_player ")
+            b.push_u64(sid)
+            b.push_str("\"")
+        }
+        if c.mode == .FreeCam && c.cam_pos is .Some(p) && c.cam_angles is .Some(a) {
+            b.push_byte(10)
+            b.push_str("mirv_campath add ")
+            push_f32_text(mut b, p[0])
+            b.push_byte(32)
+            push_f32_text(mut b, p[1])
+            b.push_byte(32)
+            push_f32_text(mut b, p[2])
+            b.push_byte(32)
+            push_f32_text(mut b, a[0])
+            b.push_byte(32)
+            push_f32_text(mut b, a[1])
+            b.push_byte(32)
+            push_f32_text(mut b, 0.0)
+            b.push_byte(32)
+            push_f32_text(mut b, 90.0)
+            b.push_byte(32)
+            push_f32_text(mut b, tick.to_f32() / tickrate)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 34u8 {
+            b.push_byte(92)
+            b.push_byte(34)
+        } else if ch == 92u8 {
+            b.push_byte(92)
+            b.push_byte(92)
+        } else if ch < 0x20u8 {
+            b.push_byte(92)
+            b.push_byte(117) // 'u'
+            b.push_byte(48)
+            b.push_byte(48)
+            let hi = (ch >> 4) & 0xF
+            let lo = ch & 0xF
+            b.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+            b.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn push_json_u64_opt(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(x) => b.push_u64(x)
+        .None => b.push_str("null")
+    }
+}
+
+priv fn push_json_f32(mut b: std.bytes.Bytes, v: f32) {
+    if !std.f32.is_finite(v) {
+        b.push_str("null")
+    } else {
+        b.push_str(std.text.show(v))
+    }
+}
+
+/// Emit a render-neutral JSON manifest containing the matched moments and the
+/// director camera cuts. Strings are JSON-escaped; non-finite floats become null.
+pub fn emit_clip_manifest_json(moments: [MomentMatch], plan: DirectorPlan) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + moments.len() * 128 + plan.cuts.len() * 160)
+    b.push_str("{\"schema\":\"bloodhound.clip_manifest.v1\",\"map_name\":")
+    push_json_str(mut b, plan.map_name)
+    b.push_str(",\"tickrate\":")
+    push_json_f32(mut b, plan.tickrate)
+    b.push_str(",\"lookahead_ticks\":")
+    b.push_i64(plan.lookahead_ticks.to_i64())
+    b.push_str(",\"moments\":[")
+    for i in 0..moments.len() {
+        let m = moments[i]
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"round_num\":")
+        b.push_i64(m.round_num.to_i64())
+        b.push_str(",\"start_tick\":")
+        b.push_i64(m.start_tick.to_i64())
+        b.push_str(",\"end_tick\":")
+        b.push_i64(m.end_tick.to_i64())
+        b.push_str(",\"focus_steamid\":")
+        push_json_u64_opt(mut b, m.focus_steamid)
+        b.push_str(",\"trigger_ticks\":[")
+        for ti in 0..m.trigger_ticks.len() {
+            if ti > 0 { b.push_byte(44) }
+            b.push_i64(m.trigger_ticks[ti].to_i64())
+        }
+        b.push_str("],\"label\":")
+        push_json_str(mut b, m.label)
+        b.push_byte(125)
+    }
+    b.push_str("],\"cuts\":[")
+    for i in 0..plan.cuts.len() {
+        let c = plan.cuts[i]
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"tick\":")
+        b.push_i64(c.tick.to_i64())
+        b.push_str(",\"target_steamid\":")
+        push_json_u64_opt(mut b, c.target_steamid)
+        b.push_str(",\"target_name\":")
+        push_json_str(mut b, c.target_name)
+        b.push_str(",\"reason\":")
+        push_json_str(mut b, c.reason)
+        b.push_str(",\"mode\":")
+        push_json_str(mut b, c.mode.as_str())
+        b.push_str(",\"cam_pos\":")
+        if c.cam_pos is .Some(p) {
+            b.push_byte(91)
+            push_json_f32(mut b, p[0])
+            b.push_byte(44)
+            push_json_f32(mut b, p[1])
+            b.push_byte(44)
+            push_json_f32(mut b, p[2])
+            b.push_byte(93)
+        } else {
+            b.push_str("null")
+        }
+        b.push_str(",\"cam_angles\":")
+        if c.cam_angles is .Some(a) {
+            b.push_byte(91)
+            push_json_f32(mut b, a[0])
+            b.push_byte(44)
+            push_json_f32(mut b, a[1])
+            b.push_byte(93)
+        } else {
+            b.push_str("null")
+        }
+        b.push_byte(125)
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move b)
+}

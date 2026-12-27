@@ -1,0 +1,676 @@
+namespace bloodhound.map_space
+
+// Map-space metadata, CS2 overview transforms, 3D callout hull resolution,
+// vertical sections, and the baked C4 shockwave damage grid (`BLC4` v1).
+// Built-in presets pin the exact active-duty overview transforms and asset
+// digests from the awpy 2000951 / build 27045800 asset set. Callout boxes in
+// the built-in presets are coarse defaults; calibrated manifests should
+// replace them when exact in-game callout volumes are available.
+
+const C4_MAGIC: [u8; 4] = b"BLC4"
+const C4_VERSION: u32 = 1
+const C4_HEADER_BYTES: u64 = 36 // magic(4) + version(4) + origin(12) + cell(4) + dims(12)
+const RADAR_CANONICAL_PX: f32 = 1024.0
+
+pub const C4_RADIUS_DEFAULT: f32 = 500.0
+pub const C4_MAX_DAMAGE: f32 = 500.0
+pub const DEFAULT_ASSET_BUILD: i32 = 27045800
+
+/// Vertical radar layer (handles multi-floor maps such as Nuke, Train, and Vertigo).
+pub struct VerticalSection {
+    pub name: str
+    pub altitude_min: f32
+    pub altitude_max: f32
+    pub radar_suffix: str
+}
+
+pub fn VerticalSection.contains_z(s: VerticalSection, z: f32) -> bool {
+    z >= s.altitude_min && z <= s.altitude_max
+}
+
+/// 3D axis-aligned priority callout volume.
+pub struct CalloutHull {
+    pub name: str
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub priority: i32
+}
+
+pub fn CalloutHull.contains(h: CalloutHull, pos: [f32; 3]) -> bool {
+    pos[0] >= h.min[0] && pos[0] <= h.max[0]
+        && pos[1] >= h.min[1] && pos[1] <= h.max[1]
+        && pos[2] >= h.min[2] && pos[2] <= h.max[2]
+}
+
+/// Baked 3D grid of CS2 C4 blast base damage (`base_damage[x + nx*(y + ny*z)]`).
+/// When the grid is empty or a position falls outside it, `damage_at` falls
+/// back to the analytical `estimate_c4_damage` model.
+pub struct C4ShockwaveGrid {
+    pub origin: [f32; 3]
+    pub cell_size: f32
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub base_damage: Vec<f32>
+}
+
+pub fn C4ShockwaveGrid.empty() -> C4ShockwaveGrid {
+    C4ShockwaveGrid {
+        origin: [0.0, 0.0, 0.0],
+        cell_size: 0.0,
+        nx: 0,
+        ny: 0,
+        nz: 0,
+        base_damage: [],
+    }
+}
+
+pub fn C4ShockwaveGrid.cell_count(g: C4ShockwaveGrid) -> u64 {
+    g.nx.to_u64() * g.ny.to_u64() * g.nz.to_u64()
+}
+
+pub fn C4ShockwaveGrid.is_baked(g: C4ShockwaveGrid) -> bool {
+    g.cell_size > 0.0 && g.nx > 0 && g.ny > 0 && g.nz > 0
+        && g.base_damage.len() == g.cell_count()
+}
+
+pub fn C4ShockwaveGrid.cell_index(g: C4ShockwaveGrid, ix: i64, iy: i64, iz: i64) -> Option<u64> {
+    if ix < 0 || iy < 0 || iz < 0 { return .None }
+    let ux = ix.to_u64()
+    let uy = iy.to_u64()
+    let uz = iz.to_u64()
+    if ux >= g.nx.to_u64() || uy >= g.ny.to_u64() || uz >= g.nz.to_u64() { return .None }
+    .Some(ux + g.nx.to_u64() * (uy + g.ny.to_u64() * uz))
+}
+
+/// Raw baked base damage at `pos` (no armor adjustment), if the position is inside a baked grid.
+pub fn C4ShockwaveGrid.sample_base(g: C4ShockwaveGrid, pos: [f32; 3]) -> Option<f32> {
+    if !g.is_baked() { return .None }
+    let fx = (pos[0] - g.origin[0]) / g.cell_size
+    let fy = (pos[1] - g.origin[1]) / g.cell_size
+    let fz = (pos[2] - g.origin[2]) / g.cell_size
+    if !std.f32.is_finite(fx) || !std.f32.is_finite(fy) || !std.f32.is_finite(fz) { return .None }
+    if fx < 0.0 || fy < 0.0 || fz < 0.0 { return .None }
+    let ix = std.f32.floor(fx).to_i64()
+    let iy = std.f32.floor(fy).to_i64()
+    let iz = std.f32.floor(fz).to_i64()
+    let .Some(idx) = g.cell_index(ix, iy, iz) else { return .None }
+    .Some(g.base_damage[idx])
+}
+
+/// Adjust raw blast base damage for armor points. Non-positive armor takes full damage;
+/// any armor halves explosive damage (matching CS2's 50% explosion armor mitigation).
+pub fn apply_armor_mitigation(base: f32, armor: i32) -> f32 {
+    if armor > 0 { base * 0.5 } else { base }
+}
+
+/// Analytical C4 blast falloff fallback: linear from `C4_MAX_DAMAGE` at distance 0
+/// to 0 at `radius`, then armor mitigation. This is an approximation only when no
+/// baked shockwave grid is present.
+pub fn estimate_c4_damage(dist: f32, radius: f32, armor: i32) -> f32 {
+    if !std.f32.is_finite(dist) || !std.f32.is_finite(radius) { return 0.0 }
+    if radius <= 0.0 || dist < 0.0 || dist >= radius { return 0.0 }
+    let base = C4_MAX_DAMAGE * (1.0 - dist / radius)
+    apply_armor_mitigation(base, armor)
+}
+
+/// Baked damage at `pos` when inside the grid, otherwise the analytical fallback
+/// around `blast_origin`.
+pub fn C4ShockwaveGrid.damage_at(
+    g: C4ShockwaveGrid,
+    blast_origin: [f32; 3],
+    pos: [f32; 3],
+    radius: f32,
+    armor: i32,
+) -> f32 {
+    if g.sample_base(pos) is .Some(base) {
+        return apply_armor_mitigation(base, armor)
+    }
+    let dx = pos[0] - blast_origin[0]
+    let dy = pos[1] - blast_origin[1]
+    let dz = pos[2] - blast_origin[2]
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    estimate_c4_damage(dist, radius, armor)
+}
+
+/// Free-function wrapper for `C4ShockwaveGrid.damage_at`.
+pub fn c4_damage_at(
+    g: C4ShockwaveGrid,
+    blast_origin: [f32; 3],
+    pos: [f32; 3],
+    radius: f32,
+    armor: i32,
+) -> f32 {
+    g.damage_at(blast_origin, pos, radius, armor)
+}
+
+priv fn put_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+priv fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+
+/// Encode a `C4ShockwaveGrid` into the `BLC4` v1 binary layout.
+/// Layout: `"BLC4"`, version u32, origin f32x3, cell_size f32, nx/ny/nz u32,
+/// then `nx*ny*nz` little-endian f32 base-damage cells.
+pub fn encode_c4_shockwave_grid(g: C4ShockwaveGrid) -> Vec<u8> {
+    let n = g.base_damage.len()
+    let b = std.bytes.Bytes.with_capacity(C4_HEADER_BYTES + n * 4)
+    b.push_bytes(C4_MAGIC)
+    put_u32(mut b, C4_VERSION)
+    put_f32(mut b, g.origin[0])
+    put_f32(mut b, g.origin[1])
+    put_f32(mut b, g.origin[2])
+    put_f32(mut b, g.cell_size)
+    put_u32(mut b, g.nx)
+    put_u32(mut b, g.ny)
+    put_u32(mut b, g.nz)
+    for i in 0..n {
+        put_f32(mut b, g.base_damage[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decode a `BLC4` v1 buffer, validating magic, version, dimensions, and exact byte length.
+pub fn decode_c4_shockwave_grid(data: [u8]) -> C4ShockwaveGrid fails { bloodhound.error.Error } {
+    if data.len() < C4_HEADER_BYTES {
+        fail bloodhound.error.parse_err("BLC4: truncated header")
+    }
+    for i in 0..4u64 {
+        if data[i] != C4_MAGIC[i] {
+            fail bloodhound.error.Error.InvalidMagic { detail: "BLC4: bad magic" }
+        }
+    }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version != C4_VERSION {
+        fail bloodhound.error.Error.InvalidMagic { detail: "BLC4: unsupported version ${version}" }
+    }
+    let origin: [f32; 3] = [
+        std.f32.from_bits(std.bytes.load_u32_le(data, 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, 16)),
+    ]
+    let cell_size = std.f32.from_bits(std.bytes.load_u32_le(data, 20))
+    let nx = std.bytes.load_u32_le(data, 24)
+    let ny = std.bytes.load_u32_le(data, 28)
+    let nz = std.bytes.load_u32_le(data, 32)
+    let nx64 = nx.to_u64()
+    let ny64 = ny.to_u64()
+    let nz64 = nz.to_u64()
+    if nx64 != 0 && ny64 > std.u64.MAX / nx64 {
+        fail bloodhound.error.parse_err("BLC4: dimension product overflow")
+    }
+    let xy = nx64 * ny64
+    if nz64 != 0 && xy > std.u64.MAX / nz64 {
+        fail bloodhound.error.parse_err("BLC4: dimension product overflow")
+    }
+    let count = xy * nz64
+    if count > std.u64.MAX / 4 {
+        fail bloodhound.error.parse_err("BLC4: cell product overflow")
+    }
+    let want = count * 4
+    let have = data.len() - C4_HEADER_BYTES
+    if want != have {
+        fail bloodhound.error.parse_err("BLC4: cell count ${count} needs ${want} bytes, found ${have}")
+    }
+    if count > 0 && (!std.f32.is_finite(cell_size) || cell_size <= 0.0) {
+        fail bloodhound.error.Error.InvalidMagic { detail: "BLC4: non-positive cell_size" }
+    }
+    let damage: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = C4_HEADER_BYTES + i * 4
+        damage.push(std.f32.from_bits(std.bytes.load_u32_le(data, off)))
+    }
+    C4ShockwaveGrid {
+        origin,
+        cell_size,
+        nx,
+        ny,
+        nz,
+        base_damage: move damage,
+    }
+}
+
+pub fn C4ShockwaveGrid.encode(g: C4ShockwaveGrid) -> Vec<u8> {
+    encode_c4_shockwave_grid(g)
+}
+
+pub fn C4ShockwaveGrid.decode(data: [u8]) -> C4ShockwaveGrid fails { bloodhound.error.Error } {
+    decode_c4_shockwave_grid(data)?
+}
+
+/// Build-pinned radar / nav / mesh asset manifest for a single map.
+pub struct MapManifest {
+    pub map_name: str
+    pub build_num: i32
+    pub nav_sha256_hex: str
+    pub mesh_sha256_hex: str
+    pub pos_x: f32
+    pub pos_y: f32
+    pub scale: f32
+    pub radar_size_px: u32
+    pub vertical_sections: Vec<VerticalSection>
+    pub callouts: Vec<CalloutHull>
+}
+
+pub fn MapManifest.empty() -> MapManifest {
+    MapManifest {
+        map_name: "",
+        build_num: 0,
+        nav_sha256_hex: "",
+        mesh_sha256_hex: "",
+        pos_x: 0.0,
+        pos_y: 0.0,
+        scale: 1.0,
+        radar_size_px: 1024,
+        vertical_sections: [],
+        callouts: [],
+    }
+}
+
+pub struct MapSpace {
+    pub manifest: MapManifest
+}
+
+pub fn MapSpace.from_manifest(move manifest: MapManifest) -> MapSpace {
+    MapSpace { manifest }
+}
+
+pub fn MapSpace.empty() -> MapSpace {
+    MapSpace { manifest: MapManifest.empty() }
+}
+
+pub fn MapSpace.map_name(ms: MapSpace) -> str {
+    ms.manifest.map_name.clone()
+}
+
+/// CS2 overview transform: `rx = (x - pos_x) / scale`, `ry = (pos_y - y) / scale`.
+pub fn world_to_radar(ms: MapSpace, x: f32, y: f32) -> [f32; 2] {
+    let s = if ms.manifest.scale > 0.0 { ms.manifest.scale } else { 1.0 }
+    [(x - ms.manifest.pos_x) / s, (ms.manifest.pos_y - y) / s]
+}
+
+/// Inverse of `world_to_radar`.
+pub fn radar_to_world(ms: MapSpace, rx: f32, ry: f32) -> [f32; 2] {
+    let s = if ms.manifest.scale > 0.0 { ms.manifest.scale } else { 1.0 }
+    [ms.manifest.pos_x + rx * s, ms.manifest.pos_y - ry * s]
+}
+
+/// Scale the canonical 1024-pixel overview coordinates to `radar_size_px`.
+pub fn world_to_radar_px(ms: MapSpace, x: f32, y: f32) -> [f32; 2] {
+    let p = world_to_radar(ms, x, y)
+    let size = ms.manifest.radar_size_px
+    if size == 0 || size == 1024 {
+        return p
+    }
+    let k = size.to_f32() / RADAR_CANONICAL_PX
+    [p[0] * k, p[1] * k]
+}
+
+/// Return all vertical sections whose inclusive altitude band contains `z`,
+/// in manifest order. Returns an empty list when no section matches.
+pub fn active_sections(ms: MapSpace, z: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ms.manifest.vertical_sections.len() {
+        let s = ms.manifest.vertical_sections[i]
+        if s.contains_z(z) {
+            out.push(s.name.clone())
+        }
+    }
+    out
+}
+
+/// Resolve the highest-priority callout hull containing `pos`.
+/// Ties keep the earlier manifest entry for deterministic resolution.
+pub fn resolve_callout(ms: MapSpace, pos: [f32; 3]) -> Option<str> {
+    let best_idx: i64 = -1
+    let best_prio: i32 = std.i32.MIN
+    for i in 0..ms.manifest.callouts.len() {
+        let h = ms.manifest.callouts[i]
+        if !h.contains(pos) { continue }
+        if best_idx < 0 || h.priority > best_prio {
+            best_prio = h.priority
+            best_idx = i.to_i64()
+        }
+    }
+    if best_idx < 0 {
+        .None
+    } else {
+        .Some(ms.manifest.callouts[best_idx.to_u64()].name.clone())
+    }
+}
+
+// ── SHA-256 (for build-pinned nav / mesh digests) ──
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn sha256_compress(mut h: [u32; 8], block: [u8]) {
+    let w: [u32; 64] = [0; 64]
+    for i in 0..16u64 {
+        let off = i * 4
+        w[i] = (block[off].to_u32() << 24)
+            | (block[off + 1].to_u32() << 16)
+            | (block[off + 2].to_u32() << 8)
+            | block[off + 3].to_u32()
+    }
+    for i in 16..64u64 {
+        let w15 = w[i - 15]
+        let w2 = w[i - 2]
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    for i in 0..64u64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+        let t1 = hh + s1 + ch + SHA256_K[i] + w[i]
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+/// SHA-256 digest bytes of `data`.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let padded = std.bytes.Bytes.with_capacity(data.len() + 72)
+    padded.push_bytes(data)
+    padded.push_byte(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push_byte(0)
+    }
+    let bits = data.len() * 8
+    padded.push_u64_be(bits)
+    let view = padded.view_of()
+    let off: u64 = 0
+    while off < view.len() {
+        sha256_compress(mut h, view[off..off + 64])
+        off += 64
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..8u64 {
+        let word = h[i]
+        out[i * 4] = (word >> 24).to_u8()
+        out[i * 4 + 1] = (word >> 16).to_u8()
+        out[i * 4 + 2] = (word >> 8).to_u8()
+        out[i * 4 + 3] = word.to_u8()
+    }
+    out
+}
+
+/// Lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(sha256(data))
+}
+
+// ── Built-in active-duty presets ──
+
+priv fn section(name: str, alt_min: f32, alt_max: f32, suffix: str) -> VerticalSection {
+    VerticalSection {
+        name: name.clone(),
+        altitude_min: alt_min,
+        altitude_max: alt_max,
+        radar_suffix: suffix.clone(),
+    }
+}
+
+priv fn hull(name: str, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32, priority: i32) -> CalloutHull {
+    CalloutHull {
+        name: name.clone(),
+        min: [min_x, min_y, min_z],
+        max: [max_x, max_y, max_z],
+        priority,
+    }
+}
+
+pub fn builtin_map_names() -> Vec<str> {
+    [
+        "de_mirage", "de_inferno", "de_nuke", "de_ancient", "de_anubis",
+        "de_dust2", "de_vertigo", "de_train", "de_overpass",
+    ].to_vec()
+}
+
+/// Built-in default manifest for an active-duty map, or `.None` for unknown maps.
+pub fn default_manifest(map_name: str) -> Option<MapManifest> {
+    match map_name {
+        "de_mirage" => .Some(mirage_manifest())
+        "de_inferno" => .Some(inferno_manifest())
+        "de_nuke" => .Some(nuke_manifest())
+        "de_ancient" => .Some(ancient_manifest())
+        "de_anubis" => .Some(anubis_manifest())
+        "de_dust2" => .Some(dust2_manifest())
+        "de_vertigo" => .Some(vertigo_manifest())
+        "de_train" => .Some(train_manifest())
+        "de_overpass" => .Some(overpass_manifest())
+        _ => .None
+    }
+}
+
+/// Built-in `MapSpace` preset for an active-duty map.
+pub fn MapSpace.for_map(map_name: str) -> Option<MapSpace> {
+    match default_manifest(map_name) {
+        .Some(m) => .Some(MapSpace { manifest: move m })
+        .None => .None
+    }
+}
+
+priv fn single_section() -> Vec<VerticalSection> {
+    let out: Vec<VerticalSection> = []
+    out.push(section("default", -10000.0, 10000.0, ""))
+    out
+}
+
+priv fn two_sections(split: f32, upper_max: f32, lower_suffix: str) -> Vec<VerticalSection> {
+    let out: Vec<VerticalSection> = []
+    out.push(section("lower", -10000.0, split, lower_suffix))
+    out.push(section("default", split, upper_max, ""))
+    out
+}
+
+priv fn manifest_with(
+    map_name: str,
+    nav_sha: str,
+    mesh_sha: str,
+    pos_x: f32,
+    pos_y: f32,
+    scale: f32,
+    move sections: Vec<VerticalSection>,
+    move callouts: Vec<CalloutHull>,
+) -> MapManifest {
+    MapManifest {
+        map_name: map_name.clone(),
+        build_num: DEFAULT_ASSET_BUILD,
+        nav_sha256_hex: nav_sha.clone(),
+        mesh_sha256_hex: mesh_sha.clone(),
+        pos_x,
+        pos_y,
+        scale,
+        radar_size_px: 1024,
+        vertical_sections: move sections,
+        callouts: move callouts,
+    }
+}
+
+priv fn mirage_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -1300.0, -1200.0, -300.0, -300.0, -200.0, 600.0, 10))
+    callouts.push(hull("B Site", -2600.0, -2100.0, -300.0, -1600.0, -1100.0, 600.0, 10))
+    callouts.push(hull("Mid", -2100.0, -1300.0, -300.0, -900.0, -200.0, 600.0, 5))
+    callouts.push(hull("T Spawn", -1900.0, -2900.0, -300.0, -600.0, -2000.0, 600.0, 2))
+    callouts.push(hull("CT Spawn", -1500.0, 600.0, -300.0, -300.0, 1600.0, 600.0, 2))
+    manifest_with(
+        "de_mirage",
+        "2ba8608994c178dc5ff2553fefdd2a8473aadd0e0b09b8004201e1fa578bb0bd",
+        "d5e3aabe17583f07ca899236d015ecc46f7e542fa093ada4782944941b41e679",
+        -3230.0, 1713.0, 5.0,
+        single_section(), move callouts,
+    )
+}
+
+priv fn inferno_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -500.0, 1700.0, -300.0, 700.0, 2900.0, 600.0, 10))
+    callouts.push(hull("B Site", -1600.0, 0.0, -300.0, -400.0, 1100.0, 600.0, 10))
+    callouts.push(hull("Mid", 100.0, 1000.0, -300.0, 1300.0, 2000.0, 600.0, 5))
+    callouts.push(hull("T Spawn", -300.0, -900.0, -300.0, 1100.0, 100.0, 600.0, 2))
+    callouts.push(hull("CT Spawn", -600.0, 2200.0, -300.0, 600.0, 3500.0, 600.0, 2))
+    manifest_with(
+        "de_inferno",
+        "c2e539bf49810cfd6c478676374d7d3c980b9108afcca70a246e0bd5fce3adc7",
+        "978ce610b90c7e97b54a36c4eb92434302ba43ab6b8319c3b53dd61bc3f2b0b5",
+        -2087.0, 3870.0, 4.9,
+        single_section(), move callouts,
+    )
+}
+
+priv fn nuke_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -800.0, -1300.0, -495.0, 500.0, -100.0, 800.0, 10))
+    callouts.push(hull("B Site", -800.0, -1300.0, -2000.0, 600.0, 0.0, -495.0, 10))
+    callouts.push(hull("Outside", -1800.0, 200.0, -495.0, 800.0, 2400.0, 800.0, 5))
+    callouts.push(hull("T Spawn", -1500.0, 900.0, -495.0, 600.0, 2600.0, 800.0, 2))
+    callouts.push(hull("CT Spawn", -1200.0, -2900.0, -495.0, 800.0, -1500.0, 800.0, 2))
+    manifest_with(
+        "de_nuke",
+        "f331ebc7830b910bd8405e6c5ff4512937c8c7917ffc6b37fb6fc3a078a49b57",
+        "e9d78f26aa0aa705e4cdd16e98fae453ba99f6e8cfcc3a09aa3e549925b54984",
+        -3453.0, 2887.0, 7.0,
+        two_sections(-495.0, 10000.0, "_lower"), move callouts,
+    )
+}
+
+priv fn ancient_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -1800.0, -1600.0, -400.0, -500.0, -300.0, 800.0, 10))
+    callouts.push(hull("B Site", 200.0, -1400.0, -400.0, 1600.0, -100.0, 800.0, 10))
+    callouts.push(hull("Mid", -1000.0, -1100.0, -400.0, 400.0, 300.0, 800.0, 5))
+    callouts.push(hull("T Spawn", -1600.0, 900.0, -400.0, 200.0, 2000.0, 800.0, 2))
+    callouts.push(hull("CT Spawn", 600.0, 600.0, -400.0, 1900.0, 1800.0, 800.0, 2))
+    manifest_with(
+        "de_ancient",
+        "09cbb2a4568998b72ce504b19352456c20f046fa5b3f165c43bfc38fb7602c8d",
+        "991bd47e39c47ab07c74bd64fd76103c90cc569acce2ecda6b6adfe3064e3d02",
+        -2953.0, 2164.0, 5.0,
+        single_section(), move callouts,
+    )
+}
+
+priv fn anubis_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -1000.0, 700.0, -300.0, 300.0, 2000.0, 800.0, 10))
+    callouts.push(hull("B Site", 400.0, -500.0, -300.0, 1700.0, 900.0, 800.0, 10))
+    callouts.push(hull("Mid", -600.0, 200.0, -300.0, 700.0, 1300.0, 800.0, 5))
+    callouts.push(hull("T Spawn", -1500.0, -1500.0, -300.0, 0.0, -200.0, 800.0, 2))
+    callouts.push(hull("CT Spawn", 900.0, 1600.0, -300.0, 2200.0, 2900.0, 800.0, 2))
+    manifest_with(
+        "de_anubis",
+        "5d492f867497cc47a6072fc803fb7b0fcf8f1b99030590e3fbff627c9cba7eeb",
+        "685fae82a5d01cc9faf312d91670e18ea0ded07f9e171fe9449e6f7a15992b49",
+        -2796.0, 3328.0, 5.22,
+        single_section(), move callouts,
+    )
+}
+
+priv fn dust2_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", 700.0, 700.0, -300.0, 1800.0, 1800.0, 600.0, 10))
+    callouts.push(hull("B Site", -1400.0, 1400.0, -300.0, -200.0, 2600.0, 600.0, 10))
+    callouts.push(hull("Mid", -400.0, 200.0, -300.0, 900.0, 1500.0, 600.0, 5))
+    callouts.push(hull("T Spawn", -1400.0, -900.0, -300.0, 600.0, 100.0, 600.0, 2))
+    callouts.push(hull("CT Spawn", -700.0, 1900.0, -300.0, 500.0, 2900.0, 600.0, 2))
+    manifest_with(
+        "de_dust2",
+        "64bbc202edae8a92d432368e86948bbee3af9c56555e190dda251d28c64e1ea7",
+        "a21f26cb5df390dd03e10a8b43da8c89781b5f5c7cf1216a31748fd23a341766",
+        -2476.0, 3239.0, 4.4,
+        single_section(), move callouts,
+    )
+}
+
+priv fn vertigo_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -1800.0, -1900.0, -1000.0, -400.0, -500.0, 11700.0, 10))
+    callouts.push(hull("B Site", -1600.0, -900.0, -1000.0, -300.0, 200.0, 11700.0, 10))
+    callouts.push(hull("Mid", -1800.0, -1200.0, -1000.0, -800.0, -600.0, 11700.0, 5))
+    callouts.push(hull("T Spawn", -1200.0, 400.0, -1000.0, 100.0, 1300.0, 11700.0, 2))
+    callouts.push(hull("CT Spawn", -2600.0, -2600.0, -1000.0, -1500.0, -1600.0, 11700.0, 2))
+    manifest_with(
+        "de_vertigo",
+        "efca544d49be608d6017908ef083be1e11ec8a5e819da40808210268da9d6890",
+        "a752897b9f0d903f52eeabca4e79b2295f7b8243924aef6f91e0b1b32c2a1c31",
+        -3168.0, 1762.0, 4.0,
+        two_sections(11700.0, 20000.0, "_lower"), move callouts,
+    )
+}
+
+priv fn train_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -700.0, -300.0, -400.0, 600.0, 900.0, 600.0, 10))
+    callouts.push(hull("B Site", -1600.0, -800.0, -400.0, -500.0, 500.0, 600.0, 10))
+    callouts.push(hull("Mid", -1100.0, 500.0, -400.0, 300.0, 1500.0, 600.0, 5))
+    callouts.push(hull("T Spawn", -1800.0, 1000.0, -400.0, -200.0, 1900.0, 600.0, 2))
+    callouts.push(hull("CT Spawn", 300.0, 800.0, -400.0, 1700.0, 1800.0, 600.0, 2))
+    manifest_with(
+        "de_train",
+        "a3bcc607b918ed00b6f9d83bb65e6c74e1ba8fd39c0201ab2d0078565d9476e1",
+        "b8c4f153f7bcc3a37216ff3c6721eb37562ad9d7aa514e315ccc443bc1576021",
+        -2308.0, 2078.0, 4.082077,
+        two_sections(-50.0, 20000.0, "_lower"), move callouts,
+    )
+}
+
+priv fn overpass_manifest() -> MapManifest {
+    let callouts: Vec<CalloutHull> = []
+    callouts.push(hull("A Site", -3900.0, -1400.0, -400.0, -2600.0, -100.0, 800.0, 10))
+    callouts.push(hull("B Site", -2300.0, -400.0, -400.0, -900.0, 800.0, 800.0, 10))
+    callouts.push(hull("Mid", -3200.0, -1200.0, -400.0, -1800.0, 300.0, 800.0, 5))
+    callouts.push(hull("T Spawn", -4600.0, -3100.0, -400.0, -3200.0, -1800.0, 800.0, 2))
+    callouts.push(hull("CT Spawn", -3000.0, 700.0, -400.0, -1500.0, 1700.0, 800.0, 2))
+    manifest_with(
+        "de_overpass",
+        "1b25515cb10277b908c8e1894aca59be2b19d5bab1b6beba2b40f7ca7be8fb63",
+        "8f5bb1458539bd5d3868006e8f1d766b26344b5ddfbb3a9ed0363bc419558b1b",
+        -4831.0, 1781.0, 5.2,
+        single_section(), move callouts,
+    )
+}

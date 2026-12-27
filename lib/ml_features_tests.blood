@@ -1,0 +1,383 @@
+namespace bloodhound.ml_features_tests
+
+// Unit & zero-allocation budget tests for ML feature extraction, egocentric
+// BVH4 lidar, and raw aim-kinematics / occlusion-tracking observables.
+
+const EPS: f32 = 1e-3
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= EPS
+}
+
+priv fn make_tick(
+    tick: i32,
+    sid: u64,
+    has_sid: bool,
+    side: u8,
+    has_pos: bool,
+    x: f32, y: f32, z: f32,
+    vx: f32, vy: f32, vz: f32,
+    pitch: f32, yaw: f32,
+    health: i32, armor: i32,
+    money: i32, active_weapon: u8,
+    status_bits: u16, flash_duration: f32,
+) -> bloodhound.datasets.PlayerTick {
+    bloodhound.datasets.PlayerTick {
+        tick,
+        steamid: sid,
+        has_steamid: has_sid,
+        side,
+        has_pos,
+        x, y, z,
+        has_vel: true,
+        vx, vy, vz,
+        velocity: std.f32.sqrt(vx * vx + vy * vy + vz * vz),
+        pitch, yaw,
+        health, armor,
+        equipment_value: 4500,
+        equipment_value_round_start: 4500,
+        money,
+        active_weapon,
+        primary_weapon: active_weapon,
+        secondary_weapon: 2,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits,
+        flash_duration,
+        name_idx: 0xFFFF,
+        inventory_mask: 0,
+    }
+}
+
+priv fn make_wall_at_x(x0: f32, half_y: f32, half_z: f32) -> bloodhound.geometry.Mesh {
+    let verts: Vec<[f32; 3]> = [
+        [x0, -half_y, -half_z],
+        [x0, half_y, -half_z],
+        [x0, half_y, half_z],
+        [x0, -half_y, half_z],
+    ]
+    let tris: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    bloodhound.geometry.Mesh { vertices: move verts, triangles: move tris }
+}
+
+// Multi-quad wall array (> 4 triangles) so BVH4 internal nodes + SIMD slab_mask run.
+priv fn make_corridor_mesh() -> bloodhound.geometry.Mesh {
+    let mesh = bloodhound.geometry.Mesh.empty()
+    // Front wall at x = 100 (2 tris)
+    // Back wall at x = -200 (2 tris)
+    // Left wall at y = 50 (2 tris)
+    // Right wall at y = -50 (2 tris)
+    // Floor at z = -40 (2 tris)
+    let quads: [[[f32; 3]; 4]; 5] = [
+        [[100.0, -50.0, -40.0], [100.0, 50.0, -40.0], [100.0, 50.0, 60.0], [100.0, -50.0, 60.0]],
+        [[-200.0, -50.0, -40.0], [-200.0, 50.0, -40.0], [-200.0, 50.0, 60.0], [-200.0, -50.0, 60.0]],
+        [[-200.0, 50.0, -40.0], [100.0, 50.0, -40.0], [100.0, 50.0, 60.0], [-200.0, 50.0, 60.0]],
+        [[-200.0, -50.0, -40.0], [100.0, -50.0, -40.0], [100.0, -50.0, 60.0], [-200.0, -50.0, 60.0]],
+        [[-200.0, -50.0, -40.0], [100.0, -50.0, -40.0], [100.0, 50.0, -40.0], [-200.0, 50.0, -40.0]],
+    ]
+    for qi in 0..5u64 {
+        let base = mesh.vertices.len().to_u32()
+        for k in 0..4u64 { mesh.vertices.push(quads[qi][k]) }
+        mesh.triangles.push([base, base + 1, base + 2])
+        mesh.triangles.push([base, base + 2, base + 3])
+    }
+    mesh
+}
+
+test "extract_feature_frame_into writes exact raw features, sentinels, and valid masks" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    // Row 0: T player with helmet(0), bomb(2), crouched(3), airborne(5), scoped(7)
+    let bits_t: u16 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 7)
+    soa.push(make_tick(
+        100, 1001, true, 2, true,
+        10.0, 20.0, 30.0,
+        1.5, -2.5, 3.0,
+        -12.5, 45.0,
+        85, 90, 4200, 7, bits_t, 1.25,
+    ))
+    // Row 1: spectator (side == 1) -> skipped
+    soa.push(make_tick(100, 1002, true, 1, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0, 0, 0, 0, 0.0))
+    // Row 2: missing pos -> skipped
+    soa.push(make_tick(100, 1003, true, 3, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0, 0, 0, 0, 0.0))
+    // Row 3: dead CT player with defuser(1)
+    soa.push(make_tick(
+        100, 1004, true, 3, true,
+        13.0, 24.0, 30.0,
+        0.0, 0.0, 0.0,
+        0.0, 180.0,
+        0, 50, 800, 4, 1 << 1, 0.0,
+    ))
+
+    let feats: Vec<f32> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_FLOATS)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_FLOATS { feats.push(999.0) }
+    let valid: Vec<u8> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES { valid.push(9) }
+
+    let view = soa.view_of()
+    // Bomb at (10, 20, 35) -> distance for row 0 is 5.0; distance for row 3 is sqrt(9 + 16 + 25) = sqrt(50)
+    let written = bloodhound.ml_features.extract_feature_frame_into(
+        view, 0, soa.len(), .Some([10.0, 20.0, 35.0]), 42.5,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert written == 2
+    assert valid[0] == 1 && valid[1] == 1 && valid[2] == 0 && valid[9] == 0
+
+    // Verify all 24 slots for player 0
+    assert approx(feats[bloodhound.ml_features.FEAT_POS_X], 10.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_POS_Y], 20.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_POS_Z], 30.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_VEL_X], 1.5)
+    assert approx(feats[bloodhound.ml_features.FEAT_VEL_Y], -2.5)
+    assert approx(feats[bloodhound.ml_features.FEAT_VEL_Z], 3.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_PITCH], -12.5)
+    assert approx(feats[bloodhound.ml_features.FEAT_YAW], 45.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_HP], 85.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_ARMOR], 90.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_HAS_HELMET], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_HAS_DEFUSER], 0.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_IS_ALIVE], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_IS_SCOPED], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_IS_CROUCHED], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_IS_AIRBORNE], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_FLASH_DURATION], 1.25)
+    assert approx(feats[bloodhound.ml_features.FEAT_SIDE_ID], 2.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_MONEY], 4200.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_ACTIVE_WEAPON_ID], 7.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_AMMO_CLIP], bloodhound.ml_features.MISSING_FEATURE)
+    assert approx(feats[bloodhound.ml_features.FEAT_DIST_TO_BOMB], 5.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_IS_BOMB_CARRIER], 1.0)
+    assert approx(feats[bloodhound.ml_features.FEAT_ROUND_TIME_S], 42.5)
+
+    // Verify player 1 (dead CT with defuser) and zeroed unused slot 2
+    let b1 = bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_HP], 0.0)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_IS_ALIVE], 0.0)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_HAS_DEFUSER], 1.0)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_SIDE_ID], 3.0)
+    assert approx(feats[b1 + bloodhound.ml_features.FEAT_DIST_TO_BOMB], std.f32.sqrt(50.0))
+    let b2 = 2 * bloodhound.ml_features.FEATURE_PLAYER_STRIDE
+    assert approx(feats[b2 + bloodhound.ml_features.FEAT_POS_X], 0.0)
+
+    // Without bomb_pos, dist_to_bomb is MISSING_FEATURE
+    let w2 = bloodhound.ml_features.extract_feature_frame_into(
+        view, 0, soa.len(), .None, 10.0,
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert w2 == 2
+    assert approx(feats[bloodhound.ml_features.FEAT_DIST_TO_BOMB], bloodhound.ml_features.MISSING_FEATURE)
+}
+
+test "raycast_field_into computes exact BVH4 lidar depths across azimuth and elevation" {
+    let vis = bloodhound.geometry.VisibilityMesh.build(make_corridor_mesh())
+    // 3 azimuth x 3 elevation centered at yaw=0, pitch=0 (looking +X toward wall at x=100)
+    // fov_h = 180 -> az_frac in {-1/3, 0, +1/3} -> az = {-60, 0, +60} deg
+    // fov_v = 90  -> el_frac in {-1/3, 0, +1/3} -> el = {-30, 0, +30} deg
+    let depths: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n = bloodhound.ml_features.raycast_field_into(
+        vis, [0.0, 0.0, 0.0], 0.0, 0.0, 3, 3, 180.0, 90.0, 500.0,
+        mut depths.view_of_mut(),
+    )
+    assert n == 9
+    // Center ray (el=0, az=0): hits front wall at x=100 -> distance = 100.0
+    assert approx(depths[4], 100.0)
+    // Left ray (el=0, az=+60): dy = sin(60) = sqrt(3)/2 -> hits left wall y=50 at t = 50 / sin(60)
+    let expected_side = 50.0 / (std.f64.sin(60.0 * 3.14159265358979323846 / 180.0)).to_f32()
+    assert approx(depths[5], expected_side)
+    // Right ray (el=0, az=-60): symmetric hit on right wall y=-50
+    assert approx(depths[3], expected_side)
+    // Downward center ray (el=-30, az=0): dz = -0.5 -> hits floor z=-40 at t = 40 / 0.5 = 80.0
+    assert approx(depths[1], 80.0)
+    // Upward center ray (el=+30, az=0): no ceiling, hits front wall at x=100 -> t = 100 / cos(30) = 115.47 (z=57.7 < 60)
+    let expected_up = 100.0 / (std.f64.cos(30.0 * 3.14159265358979323846 / 180.0)).to_f32()
+    assert approx(depths[7], expected_up)
+
+    // Positive CS2 pitch looks DOWN: pitch=+45 deg, 1x1 ray from origin hits floor z=-40 at 40/sin(45)
+    let d1: Vec<f32> = [0.0]
+    let n1 = bloodhound.ml_features.raycast_field_into(
+        vis, [0.0, 0.0, 0.0], 0.0, 45.0, 1, 1, 10.0, 10.0, 500.0,
+        mut d1.view_of_mut(),
+    )
+    assert n1 == 1
+    assert approx(d1[0], 40.0 * std.f32.sqrt(2.0))
+
+    // Empty mesh returns max_dist for every ray; zero dims returns 0
+    let empty_vis = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let d_emp: Vec<f32> = [0.0, 0.0]
+    assert bloodhound.ml_features.raycast_field_into(
+        empty_vis, [0.0, 0.0, 0.0], 0.0, 0.0, 2, 1, 90.0, 60.0, 250.0,
+        mut d_emp.view_of_mut(),
+    ) == 2
+    assert approx(d_emp[0], 250.0) && approx(d_emp[1], 250.0)
+    assert bloodhound.ml_features.raycast_field_into(
+        vis, [0.0, 0.0, 0.0], 0.0, 0.0, 0, 4, 90.0, 60.0, 250.0,
+        mut d_emp.view_of_mut(),
+    ) == 0
+}
+
+test "AimKinematicsSample measures raw angular velocity, acceleration, jerk, yaw wrap, and gap reset" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    // Tickrate 64, dt = 1/64 s per tick:
+    // tick 0: yaw = 179.0
+    // tick 1: yaw = -179.0 -> shortest arc = 2.0 deg -> vel = 128 deg/s, accel = 0, jerk = 0
+    // tick 2: yaw = -175.0 -> disp = 4.0 deg -> vel = 256 deg/s, accel = (256-128)*64 = 8192, jerk = 0
+    // tick 3: yaw = -167.0 -> disp = 8.0 deg -> vel = 512 deg/s, accel = (512-256)*64 = 16384, jerk = (16384-8192)*64 = 524288
+    // tick 300: gap > 128 ticks -> resets run!
+    // tick 301: yaw = -166.0 -> disp = 1.0 deg -> vel = 64 deg/s, accel = 0 (reset!), jerk = 0 (reset!)
+    soa.push(make_tick(0, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 179.0, 100, 0, 0, 1, 0, 0.0))
+    soa.push(make_tick(1, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -179.0, 100, 0, 0, 1, 0, 0.0))
+    soa.push(make_tick(2, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -175.0, 100, 0, 0, 1, 0, 0.0))
+    soa.push(make_tick(3, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -167.0, 100, 0, 0, 1, 0, 0.0))
+    soa.push(make_tick(300, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -167.0, 100, 0, 0, 1, 0, 0.0))
+    soa.push(make_tick(301, 101, true, 2, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -166.0, 100, 0, 0, 1, 0, 0.0))
+
+    let aim = bloodhound.ml_features.compute_aim_kinematics(soa.view_of(), 101, 64.0)
+    assert aim.len() == 4
+    assert aim[0].tick == 1 && approx(aim[0].tick_dt_s, 1.0 / 64.0)
+    assert approx(aim[0].ang_vel_deg_s, 128.0) && approx(aim[0].ang_accel_deg_s2, 0.0) && approx(aim[0].ang_jerk_deg_s3, 0.0)
+
+    assert aim[1].tick == 2
+    assert approx(aim[1].ang_vel_deg_s, 256.0) && approx(aim[1].ang_accel_deg_s2, 8192.0) && approx(aim[1].ang_jerk_deg_s3, 0.0)
+
+    assert aim[2].tick == 3
+    assert approx(aim[2].ang_vel_deg_s, 512.0) && approx(aim[2].ang_accel_deg_s2, 16384.0) && approx(aim[2].ang_jerk_deg_s3, 524288.0)
+
+    // After >2s gap, acceleration and jerk reset cleanly to 0.0
+    assert aim[3].tick == 301
+    assert approx(aim[3].ang_vel_deg_s, 64.0)
+    assert approx(aim[3].ang_accel_deg_s2, 0.0)
+    assert approx(aim[3].ang_jerk_deg_s3, 0.0)
+}
+
+test "OcclusionTrackingSample and compute_kinematic_observables measure occlusion and pre-aim" {
+    // Wall at x = 0 spanning y in [-50, 50], z in [-100, 200]
+    let vis = bloodhound.geometry.VisibilityMesh.build(make_wall_at_x(0.0, 50.0, 200.0))
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+
+    // Observer 101 stands crouched (status_bits = 1<<3 -> eye_h = 46.0, matching target_height = 46.0) at x = -100, y = 0, z = 0.
+    // Target 201 moves along x = +100 from y = 0 (occluded) -> y = 20 (occluded) -> y = 100 (visible) -> y = 100 (visible).
+    // Tick 10: target at (100, 0, 0) -> true yaw = 0.0, pitch = 0.0; observer aims yaw = 10.0 -> err = 10.0 (occluded)
+    m.snapshots.push(make_tick(10, 101, true, 2, true, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 100, 0, 0, 1, 1 << 3, 0.0))
+    m.snapshots.push(make_tick(10, 201, true, 3, true, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 180.0, 100, 0, 0, 1, 0, 0.0))
+
+    // Tick 14: target at (100, 0, 0) -> true yaw = 0.0; observer aims yaw = 3.0 -> err = 3.0, delta = -7.0 (still occluded)
+    m.snapshots.push(make_tick(14, 101, true, 2, true, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 100, 0, 0, 1, 1 << 3, 0.0))
+    m.snapshots.push(make_tick(14, 201, true, 3, true, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 180.0, 100, 0, 0, 1, 0, 0.0))
+
+    // Tick 18: target at (100, 200, 0) -> midpoint at x=0 is y=100 > 50 (visible!).
+    // true yaw = atan2(200, 200) = 45.0 deg; observer aims yaw = 43.0 -> err = 2.0, delta = -1.0, pre_aim = Some(3.0)
+    m.snapshots.push(make_tick(18, 101, true, 2, true, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 43.0, 100, 0, 0, 1, 1 << 3, 0.0))
+    m.snapshots.push(make_tick(18, 201, true, 3, true, 100.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 180.0, 100, 0, 0, 1, 0, 0.0))
+
+    // Tick 22: still visible, observer aims yaw = 45.0 -> err = 0.0, delta = -2.0, pre_aim = None
+    m.snapshots.push(make_tick(22, 101, true, 2, true, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, 100, 0, 0, 1, 1 << 3, 0.0))
+    m.snapshots.push(make_tick(22, 201, true, 3, true, 100.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 180.0, 100, 0, 0, 1, 0, 0.0))
+
+    let opts = bloodhound.ml_features.ObservablesOptions {
+        observer_steamid: .Some(101),
+        target_steamid: .Some(201),
+        ..bloodhound.ml_features.ObservablesOptions.default()
+    }
+    let obs = bloodhound.ml_features.compute_kinematic_observables(m, vis, opts)
+    assert obs.aim.len() == 3
+    assert obs.tracking.len() == 4
+
+    assert obs.tracking[0].tick == 10 && obs.tracking[0].is_occluded
+    assert approx(obs.tracking[0].crosshair_error_deg, 10.0)
+    assert approx(obs.tracking[0].tracking_delta_deg, 0.0)
+    assert obs.tracking[0].pre_aim_before_visibility_deg.is_none()
+
+    assert obs.tracking[1].tick == 14 && obs.tracking[1].is_occluded
+    assert approx(obs.tracking[1].crosshair_error_deg, 3.0)
+    assert approx(obs.tracking[1].tracking_delta_deg, -7.0)
+    assert obs.tracking[1].pre_aim_before_visibility_deg.is_none()
+
+    assert obs.tracking[2].tick == 18 && !obs.tracking[2].is_occluded
+    assert approx(obs.tracking[2].crosshair_error_deg, 2.0)
+    assert approx(obs.tracking[2].tracking_delta_deg, -1.0)
+    assert obs.tracking[2].pre_aim_before_visibility_deg is .Some(pa) && approx(pa, 3.0)
+
+    assert obs.tracking[3].tick == 22 && !obs.tracking[3].is_occluded
+    assert approx(obs.tracking[3].crosshair_error_deg, 0.0)
+    assert approx(obs.tracking[3].tracking_delta_deg, -2.0)
+    assert obs.tracking[3].pre_aim_before_visibility_deg.is_none()
+
+    // With observer_steamid = .None, aim covers both players (3 + 3 = 6) and tracking is empty
+    let all_obs = bloodhound.ml_features.compute_kinematic_observables(
+        m, vis, bloodhound.ml_features.ObservablesOptions.default(),
+    )
+    assert all_obs.aim.len() == 6
+    assert all_obs.tracking.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn extract_frame_zero_alloc_loop(
+    view: bloodhound.datasets.PlayerTickSoAView,
+    row_end: u64,
+    mut feats: [f32],
+    mut valid: [u8],
+) -> u64 {
+    let total: u64 = 0
+    for i in 0..64 {
+        total += bloodhound.ml_features.extract_feature_frame_into(
+            view, 0, row_end, .Some([100.0, 200.0, 0.0]), i.to_f32(),
+            mut feats, mut valid,
+        )
+    }
+    total
+}
+
+test "extract_feature_frame_into hot loop has zero heap allocations" {
+    let soa = bloodhound.datasets.PlayerTickSoA.new()
+    for p in 0..10u64 {
+        let side: u8 = if p < 5 { 2 } else { 3 }
+        soa.push(make_tick(
+            128, 76561198000000000 + p, true, side, true,
+            p.to_f32() * 10.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 90.0,
+            100, 100, 4000, 1, 1, 0.0,
+        ))
+    }
+    let feats: Vec<f32> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_FLOATS)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_FLOATS { feats.push(0.0) }
+    let valid: Vec<u8> = Vec.with_capacity(bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES)
+    for _ in 0..bloodhound.ml_features.FEATURE_FRAME_VALID_BYTES { valid.push(0) }
+
+    let total = extract_frame_zero_alloc_loop(
+        soa.view_of(), soa.len(),
+        mut feats.view_of_mut(), mut valid.view_of_mut(),
+    )
+    assert total == 640
+    assert valid[0] == 1 && valid[9] == 1
+    assert approx(feats[bloodhound.ml_features.FEAT_ROUND_TIME_S], 63.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raycast_field_zero_alloc_loop(
+    vis: bloodhound.geometry.VisibilityMesh,
+    mut depths: [f32],
+) -> u64 {
+    let total: u64 = 0
+    for i in 0..32 {
+        total += bloodhound.ml_features.raycast_field_into(
+            vis, [0.0, 0.0, 0.0], i.to_f32() * 5.0, 0.0, 8, 4, 120.0, 60.0, 500.0,
+            mut depths,
+        )
+    }
+    total
+}
+
+test "raycast_field_into hot loop has zero heap allocations" {
+    let vis = bloodhound.geometry.VisibilityMesh.build(make_corridor_mesh())
+    let depths: Vec<f32> = Vec.with_capacity(32)
+    for _ in 0..32 { depths.push(0.0) }
+
+    let total = raycast_field_zero_alloc_loop(vis, mut depths.view_of_mut())
+    assert total == 32 * 32
+    // Verify at least one ray in the last sweep struck the corridor geometry (< max_dist)
+    let min_d: f32 = 500.0
+    for i in 0..depths.len() {
+        if depths[i] < min_d { min_d = depths[i] }
+    }
+    assert min_d > 0.0 && min_d < 500.0
+}

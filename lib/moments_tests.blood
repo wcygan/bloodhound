@@ -1,0 +1,793 @@
+namespace bloodhound.moments_tests
+
+// Comprehensive tests for composable moment queries, causal/lookahead
+// auto-observer directing, and CS2 console / HLAE / JSON clip emitters.
+
+priv fn make_round(num: i32, start: i32, end: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num: num,
+        start_tick: .Some(start),
+        freeze_end_tick: .Some(start),
+        end_tick: end,
+        official_end_tick: .Some(end + 64),
+        winner: 2,
+        winner_side: "terrorist",
+        reason: 1,
+        reason_name: "t_killed",
+        is_knife_round: false,
+    }
+}
+
+priv fn make_player(sid: u64, name: str, side: str) -> bloodhound.datasets.Player {
+    bloodhound.datasets.Player {
+        steamid: .Some(sid),
+        name: .Some(name.clone()),
+        side: .Some(side.clone()),
+        team_clan_name: .None,
+    }
+}
+
+priv fn make_snap(
+    tick: i32,
+    sid: u64,
+    side: u8,
+    health: i32,
+    x: f32,
+    y: f32,
+    z: f32,
+    status_bits: u16,
+    flash_duration: f32,
+) -> bloodhound.datasets.PlayerTick {
+    bloodhound.datasets.PlayerTick {
+        tick,
+        steamid: sid,
+        has_steamid: true,
+        side,
+        has_pos: true,
+        x, y, z,
+        has_vel: false,
+        vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        pitch: 0.0, yaw: 0.0,
+        health,
+        armor: 100,
+        equipment_value: 4000,
+        equipment_value_round_start: 4000,
+        money: 2000,
+        active_weapon: 1,
+        primary_weapon: 1,
+        secondary_weapon: 2,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits,
+        flash_duration,
+        name_idx: 0xFFFF,
+        inventory_mask: 0,
+    }
+}
+
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn make_kill(
+    tick: i32,
+    attacker: Option<u64>,
+    attacker_side: Option<str>,
+    victim: Option<u64>,
+    weapon: str,
+    pos: Option<[f32; 3]>,
+    hs: bool,
+    noscope: bool,
+    thrusmoke: bool,
+    penetrated: i32,
+) -> bloodhound.datasets.Kill {
+    let ax: Option<f32> = match pos { .Some(p) => .Some(p[0]), .None => .None }
+    let ay: Option<f32> = match pos { .Some(p) => .Some(p[1]), .None => .None }
+    let az: Option<f32> = match pos { .Some(p) => .Some(p[2]), .None => .None }
+    bloodhound.datasets.Kill {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: attacker,
+        attacker_name: .None,
+        attacker_side: clone_opt_str(attacker_side),
+        attacker_x: ax, attacker_y: ay, attacker_z: az,
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: victim,
+        victim_name: .None, victim_side: .None,
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None,
+        assister_steamid: .None, assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: weapon.clone(),
+        headshot: hs,
+        assist_flash: false,
+        dominated: 0,
+        noscope,
+        penetrated,
+        revenge: 0,
+        thrusmoke,
+        hitgroup: if hs { 1 } else { 2 },
+        hitgroup_name: if hs { "head" } else { "chest" },
+        is_trade: false,
+        traded_death_tick: .None,
+        traded_steamid: .None,
+        victim_traded: false,
+    }
+}
+
+priv fn make_damage(
+    tick: i32,
+    attacker: Option<u64>,
+    side: Option<str>,
+    weapon: str,
+    hitgroup_name: str,
+) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: attacker,
+        attacker_name: .None, attacker_side: clone_opt_str(side),
+        attacker_x: .Some(10.0), attacker_y: .Some(20.0), attacker_z: .Some(0.0),
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(200), victim_name: .None, victim_side: .Some("counter-terrorist"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: weapon.clone(),
+        dmg_health: 27, dmg_armor: 4,
+        hitgroup: if hitgroup_name == "head" { 1 } else { 2 },
+        hitgroup_name: hitgroup_name.clone(),
+        health_pre: 100, health_post: 73,
+        armor_pre: 100, armor_post: 96,
+    }
+}
+
+priv fn make_blind(
+    tick: i32,
+    attacker: Option<u64>,
+    side: Option<str>,
+    duration: f32,
+) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick,
+        attacker_entity_id: .None, attacker_entity_serial: .None,
+        attacker_steamid: attacker,
+        attacker_name: .None, attacker_side: clone_opt_str(side),
+        attacker_x: .Some(50.0), attacker_y: .Some(50.0), attacker_z: .Some(0.0),
+        victim_entity_id: .None, victim_entity_serial: .None,
+        victim_steamid: .Some(200), victim_name: .None, victim_side: .Some("counter-terrorist"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        duration,
+    }
+}
+
+priv fn make_bomb(tick: i32, event: str, sid: Option<u64>, pos: [f32; 3]) -> bloodhound.datasets.BombEvent {
+    bloodhound.datasets.BombEvent {
+        tick,
+        event: event.clone(),
+        entity_id: .None, entity_serial: .None,
+        steamid: sid,
+        name: .None,
+        bombsite: .Some("A"),
+        x: .Some(pos[0]), y: .Some(pos[1]), z: .Some(pos[2]),
+    }
+}
+
+priv fn make_shot(
+    tick: i32,
+    sid: Option<u64>,
+    side: Option<str>,
+    weapon: str,
+    scoped: Option<bool>,
+) -> bloodhound.datasets.Shot {
+    bloodhound.datasets.Shot {
+        tick,
+        entity_id: .None, entity_serial: .None,
+        steamid: sid,
+        name: .None, side: clone_opt_str(side),
+        x: .Some(10.0), y: .Some(10.0), z: .Some(0.0),
+        pitch: .Some(0.0), yaw: .Some(0.0),
+        weapon: weapon.clone(),
+        scoped,
+        inaccuracy: .None,
+        num_bullets_remaining: .None,
+    }
+}
+
+priv fn make_grenade_throw(
+    tick: i32,
+    sid: Option<u64>,
+    side: Option<str>,
+    gtype: str,
+    pos: [f32; 3],
+) -> bloodhound.datasets.GrenadeThrow {
+    bloodhound.datasets.GrenadeThrow {
+        entity_id: 1, entity_serial: 1, round_num: 1,
+        throw_tick: tick,
+        detonate_tick: .Some(tick + 64), expire_tick: .Some(tick + 128),
+        thrower_steamid: sid, thrower_name: .None, thrower_side: clone_opt_str(side),
+        grenade_type: gtype.clone(),
+        throw_x: pos[0], throw_y: pos[1], throw_z: pos[2],
+        pitch: 0.0, yaw: 0.0,
+        throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 0.0, init_vy: 0.0, init_vz: 0.0,
+        release_button: "left", throw_type: "standing", practice_cmd: "",
+        landing_x: pos[0], landing_y: pos[1], landing_z: pos[2],
+        bounces: 0, release_place_idx: 0, landing_place_idx: 0,
+        fire_cells: [],
+        subtick_when: .None, jump_to_release_ms: .None, click_buttons: 0,
+    }
+}
+
+priv fn make_round_trigger(
+    tick: i32,
+    sid: Option<u64>,
+    side: Option<str>,
+    kind: str,
+    cue_kind: str,
+    pos: [f32; 3],
+) -> bloodhound.datasets.RoundTrigger {
+    bloodhound.datasets.RoundTrigger {
+        tick,
+        round_num: 1,
+        kind: kind.clone(),
+        cue_kind: cue_kind.clone(),
+        steamid: sid, name: .None, side: clone_opt_str(side),
+        x: pos[0], y: pos[1], z: pos[2],
+        from_place_idx: 0, place_idx: 1,
+        nearest_enemy_dist: 400.0, enemy_heard_count: 1,
+    }
+}
+
+test "EventMatch covers all EventKinds and attribute filters" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds.push(make_round(1, 100, 1000))
+
+    // Snapshots supplying airborne (bit 5) and flashed (bit 9 / flash_duration)
+    m.snapshots.push(make_snap(200, 101, 2, 100, 0.0, 0.0, 0.0, (1 << 5) | (1 << 9), 2.5))
+    m.snapshots.push(make_snap(220, 102, 3, 100, 0.0, 0.0, 0.0, 0, 0.0))
+
+    // Kill with all modifier flags set (airborne + flashed from snapshot at tick 200)
+    m.kills.push(make_kill(
+        200, .Some(101), .Some("terrorist"), .Some(201),
+        "awp", .Some([10.0, 20.0, 30.0]),
+        true, true, true, 1,
+    ))
+    // Regular CT kill at tick 220
+    m.kills.push(make_kill(
+        220, .Some(102), .Some("counter-terrorist"), .Some(101),
+        "m4a1_silencer", .Some([100.0, 0.0, 0.0]),
+        false, false, false, 0,
+    ))
+    // Damages (head vs chest)
+    m.damages.push(make_damage(240, .Some(101), .Some("terrorist"), "ak47", "head"))
+    m.damages.push(make_damage(250, .Some(101), .Some("terrorist"), "ak47", "chest"))
+    // Blind (flashed=true via duration >= FLASH_MIN_DURATION, and sub-threshold blind)
+    m.blinds.push(make_blind(260, .Some(101), .Some("terrorist"), 1.5))
+    m.blinds.push(make_blind(270, .Some(102), .Some("counter-terrorist"), 0.01))
+    // Bomb events (planted, defused, and ignored exploded)
+    m.bomb.push(make_bomb(300, "bomb_planted", .Some(101), [50.0, 50.0, 0.0]))
+    m.bomb.push(make_bomb(400, "bomb_defused", .Some(102), [50.0, 50.0, 0.0]))
+    m.bomb.push(make_bomb(450, "bomb_exploded", .None, [50.0, 50.0, 0.0]))
+    // Shots (unscoped vs scoped)
+    m.shots.push(make_shot(320, .Some(101), .Some("T"), "awp", .Some(false)))
+    m.shots.push(make_shot(330, .Some(102), .Some("CT"), "awp", .Some(true)))
+    // GrenadeThrow
+    m.grenade_throws.push(make_grenade_throw(340, .Some(101), .Some("terrorist"), "smokegrenade", [10.0, 10.0, 0.0]))
+    // RoundTrigger (cue_kind present vs kind fallback)
+    m.round_triggers.push(make_round_trigger(360, .Some(102), .Some("counter-terrorist"), "info_cue", "footstep", [20.0, 20.0, 0.0]))
+    m.round_triggers.push(make_round_trigger(370, .Some(102), .Some("counter-terrorist"), "place_change", "", [25.0, 20.0, 0.0]))
+
+    // 1. Kill with every filter attribute
+    let f_all = bloodhound.moments.EventFilter.of(.Kill)
+        .with_weapon("awp")
+        .with_side("T")
+        .with_headshot(true)
+        .with_noscope(true)
+        .with_thrusmoke(true)
+        .with_penetrated(true)
+        .with_flashed(true)
+        .with_airborne(true)
+    let r_kill = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_all), "trickshot"),
+    )
+    assert r_kill.len() == 1
+    assert r_kill[0].start_tick == 200 && r_kill[0].end_tick == 200
+    assert r_kill[0].focus_steamid == .Some(101)
+    assert r_kill[0].label == "trickshot"
+
+    // CT short side alias works too
+    let f_ct = bloodhound.moments.EventFilter.of(.Kill).with_side("CT").with_headshot(false)
+    let r_ct = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_ct), "ct_kill"),
+    )
+    assert r_ct.len() == 1 && r_ct[0].start_tick == 220 && r_ct[0].focus_steamid == .Some(102)
+
+    // 2. Damage (headshot true filters to head hitgroup)
+    let f_dmg = bloodhound.moments.EventFilter.of(.Damage).with_weapon("ak47").with_headshot(true)
+    let r_dmg = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_dmg), "hs_dmg"),
+    )
+    assert r_dmg.len() == 1 && r_dmg[0].start_tick == 240
+
+    // 3. Blind
+    let f_blind = bloodhound.moments.EventFilter.of(.Blind).with_flashed(true)
+    let r_blind = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_blind), "flash"),
+    )
+    assert r_blind.len() == 1 && r_blind[0].start_tick == 260
+
+    // 4. BombPlant and BombDefuse
+    let r_plant = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(bloodhound.moments.EventFilter.of(.BombPlant)), "plant"),
+    )
+    assert r_plant.len() == 1 && r_plant[0].start_tick == 300 && r_plant[0].focus_steamid == .Some(101)
+
+    let r_defuse = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(bloodhound.moments.EventFilter.of(.BombDefuse)), "defuse"),
+    )
+    assert r_defuse.len() == 1 && r_defuse[0].start_tick == 400 && r_defuse[0].focus_steamid == .Some(102)
+
+    // 5. Shot (noscope == !scoped)
+    let f_shot = bloodhound.moments.EventFilter.of(.Shot).with_weapon("awp").with_noscope(true)
+    let r_shot = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_shot), "unscoped_awp"),
+    )
+    assert r_shot.len() == 1 && r_shot[0].start_tick == 320
+
+    // 6. GrenadeThrow (and fallback to `grenades` when `grenade_throws` is empty)
+    let f_gt = bloodhound.moments.EventFilter.of(.GrenadeThrow).with_weapon("smokegrenade")
+    let r_gt = bloodhound.moments.evaluate_moment_query(
+        m, bloodhound.moments.MomentQuery.new(.EventMatch(move f_gt), "smoke"),
+    )
+    assert r_gt.len() == 1 && r_gt[0].start_tick == 340
+
+    let m_fb = bloodhound.datasets.MatchData.empty()
+    m_fb.rounds.push(make_round(1, 100, 500))
+    m_fb.grenades.push(bloodhound.datasets.Grenade {
+        tick: 210, thrower_name: .None, thrower_steamid: .Some(101),
+        thrower_side: .Some("terrorist"), grenade_type: "hegrenade",
+        entity_id: 1, entity_serial: 1, x: 0.0, y: 0.0, z: 0.0,
+        start_tick: 210, end_tick: 300,
+    })
+    let r_gt_fb = bloodhound.moments.evaluate_moment_query(
+        m_fb,
+        bloodhound.moments.MomentQuery.new(
+            .EventMatch(bloodhound.moments.EventFilter.of(.GrenadeThrow).with_weapon("hegrenade")),
+            "he_fb",
+        ),
+    )
+    assert r_gt_fb.len() == 1 && r_gt_fb[0].start_tick == 210
+
+    // 7. RoundTrigger (weapon matches cue_kind if non-empty else kind)
+    let r_tr1 = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .EventMatch(bloodhound.moments.EventFilter.of(.RoundTrigger).with_weapon("footstep")),
+            "step",
+        ),
+    )
+    assert r_tr1.len() == 1 && r_tr1[0].start_tick == 360
+
+    let r_tr2 = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .EventMatch(bloodhound.moments.EventFilter.of(.RoundTrigger).with_weapon("place_change")),
+            "zone",
+        ),
+    )
+    assert r_tr2.len() == 1 && r_tr2[0].start_tick == 370
+
+    // EventKind.as_str covers every variant
+    assert bloodhound.moments.EventKind.Kill.as_str() == "kill"
+    assert bloodhound.moments.EventKind.Damage.as_str() == "damage"
+    assert bloodhound.moments.EventKind.Blind.as_str() == "blind"
+    assert bloodhound.moments.EventKind.BombPlant.as_str() == "bomb_plant"
+    assert bloodhound.moments.EventKind.BombDefuse.as_str() == "bomb_defuse"
+    assert bloodhound.moments.EventKind.Shot.as_str() == "shot"
+    assert bloodhound.moments.EventKind.GrenadeThrow.as_str() == "grenade_throw"
+    assert bloodhound.moments.EventKind.RoundTrigger.as_str() == "round_trigger"
+    assert bloodhound.moments.side_code("terrorist") == 2
+    assert bloodhound.moments.side_code("counter-terrorist") == 3
+    assert bloodhound.moments.side_code("spectator") == 0
+}
+
+test "CountAtLeast handles same_actor, interleaved multi-kills, and mixed-actor spans" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 1000))
+    // Actor 101 gets 3 kills at 200, 220, 240 (within window 64).
+    // Actor 102 gets 3 kills interleaved starting at 210, then 290, 310 (window 120, non-overlapping past 240 if tested with window 120).
+    m.kills.push(make_kill(200, .Some(101), .Some("T"), .Some(201), "ak47", .None, true, false, false, 0))
+    m.kills.push(make_kill(210, .Some(102), .Some("CT"), .Some(301), "m4a1", .None, false, false, false, 0))
+    m.kills.push(make_kill(220, .Some(101), .Some("T"), .Some(202), "ak47", .None, true, false, false, 0))
+    m.kills.push(make_kill(240, .Some(101), .Some("T"), .Some(203), "ak47", .None, true, false, false, 0))
+    m.kills.push(make_kill(280, .Some(102), .Some("CT"), .Some(302), "m4a1", .None, false, false, false, 0))
+    m.kills.push(make_kill(310, .Some(102), .Some("CT"), .Some(303), "m4a1", .None, false, false, false, 0))
+
+    // Window 64: only 101 has 3 kills within 64 ticks (200..240).
+    let q_tight = bloodhound.moments.MomentQuery.new(
+        .CountAtLeast {
+            inner: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+            min_count: 3,
+            window_ticks: 64,
+            same_actor: true,
+        },
+        "3k_tight",
+    )
+    let r_tight = bloodhound.moments.evaluate_moment_query(m, q_tight)
+    assert r_tight.len() == 1
+    assert r_tight[0].start_tick == 200 && r_tight[0].end_tick == 240
+    assert r_tight[0].focus_steamid == .Some(101)
+    assert r_tight[0].trigger_ticks.view_of() == [200, 220, 240]
+
+    // Window 120: BOTH 101 (200..240) and 102 (210..310) match; overlapping spans merge into [200, 310] with focus .None.
+    let q_wide = bloodhound.moments.MomentQuery.new(
+        .CountAtLeast {
+            inner: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+            min_count: 3,
+            window_ticks: 120,
+            same_actor: true,
+        },
+        "3k_wide",
+    )
+    let r_wide = bloodhound.moments.evaluate_moment_query(m, q_wide)
+    assert r_wide.len() == 1
+    assert r_wide[0].start_tick == 200 && r_wide[0].end_tick == 310
+    assert r_wide[0].focus_steamid.is_none()
+    assert r_wide[0].trigger_ticks.view_of() == [200, 210, 220, 240, 280, 310]
+
+    // same_actor: false groups any 3 kills within 30 ticks (200, 210, 220) -> mixed actors => focus .None
+    let q_any = bloodhound.moments.MomentQuery.new(
+        .CountAtLeast {
+            inner: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+            min_count: 3,
+            window_ticks: 30,
+            same_actor: false,
+        },
+        "bloodbath",
+    )
+    let r_any = bloodhound.moments.evaluate_moment_query(m, q_any)
+    assert r_any.len() == 1
+    assert r_any[0].start_tick == 200 && r_any[0].end_tick == 220
+    assert r_any[0].focus_steamid.is_none()
+}
+
+test "Sequence, Within, InRoundState, SpatialBox, And, Or, Not compose deterministically" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(make_round(1, 100, 500))
+    m.players.push(make_player(101, "Alpha", "terrorist"))
+    m.players.push(make_player(201, "Bravo", "counter-terrorist"))
+    m.players.push(make_player(202, "Charlie", "counter-terrorist"))
+
+    // Snapshots:
+    // tick 150: 1 T (101), 2 CT (201, 202) -> ct - t = +1
+    // tick 250: 1 T (101), 1 CT (202)      -> ct - t =  0 (201 died at 220)
+    // tick 350: 1 T (101), 1 CT (202)      -> ct - t =  0, bomb planted at 300
+    // tick 450: 1 T (101), 1 CT (202)      -> ct - t =  0, bomb defused at 420
+    m.snapshots.push(make_snap(150, 101, 2, 100, 0.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(150, 201, 3, 100, 50.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(150, 202, 3, 100, 60.0, 0.0, 0.0, 0, 0.0))
+
+    m.snapshots.push(make_snap(250, 101, 2, 100, 10.0, 10.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(250, 201, 3, 0, 50.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(250, 202, 3, 100, 60.0, 0.0, 0.0, 0, 0.0))
+
+    m.snapshots.push(make_snap(350, 101, 2, 100, 10.0, 10.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(350, 202, 3, 100, 60.0, 0.0, 0.0, 0, 0.0))
+
+    m.snapshots.push(make_snap(450, 101, 2, 100, 10.0, 10.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(450, 202, 3, 100, 60.0, 0.0, 0.0, 0, 0.0))
+
+    // Blind by 101 at tick 200, Kill by 101 inside box [0..20, 0..20, -10..10] at tick 220
+    m.blinds.push(make_blind(200, .Some(101), .Some("T"), 2.0))
+    m.kills.push(make_kill(220, .Some(101), .Some("T"), .Some(201), "ak47", .Some([10.0, 10.0, 0.0]), true, false, false, 0))
+    // Second kill by 101 outside box at tick 380
+    m.kills.push(make_kill(380, .Some(101), .Some("T"), .Some(202), "ak47", .Some([500.0, 500.0, 0.0]), false, false, false, 0))
+    // Bomb plant at 300 by 101, defuse at 420 by 202
+    m.bomb.push(make_bomb(300, "bomb_planted", .Some(101), [15.0, 15.0, 0.0]))
+    m.bomb.push(make_bomb(420, "bomb_defused", .Some(202), [15.0, 15.0, 0.0]))
+
+    // 1. Sequence(Blind -> Kill, max_gap=32, same_actor=true)
+    let r_seq = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Blind)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                max_gap_ticks: 32,
+                same_actor: true,
+            },
+            "flash_kill",
+        ),
+    )
+    assert r_seq.len() == 1
+    assert r_seq[0].start_tick == 200 && r_seq[0].end_tick == 220
+    assert r_seq[0].focus_steamid == .Some(101)
+    assert r_seq[0].trigger_ticks.view_of() == [200, 220]
+
+    // Sequence does NOT self-pair a single kill with itself when max_gap is tiny
+    let r_self = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Sequence {
+                first: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                second: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                max_gap_ticks: 10,
+                same_actor: true,
+            },
+            "no_self_pair",
+        ),
+    )
+    assert r_self.is_empty()
+
+    // 2. Within pads and clamps to round [100, 500]
+    let r_within = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Within {
+                inner: .EventMatch(bloodhound.moments.EventFilter.of(.BombDefuse)),
+                pad_pre: 50,
+                pad_post: 200,
+            },
+            "defuse_clip",
+        ),
+    )
+    assert r_within.len() == 1
+    assert r_within[0].start_tick == 370 && r_within[0].end_tick == 500
+    assert r_within[0].focus_steamid == .Some(202)
+
+    // 3. InRoundState with snapshots (ct - t == 0 AND bomb_planted == true -> tick 350)
+    let r_state = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .InRoundState {
+                min_alive_diff: .Some(0),
+                max_alive_diff: .Some(0),
+                bomb_planted: .Some(true),
+            },
+            "even_postplant",
+        ),
+    )
+    assert r_state.len() == 1
+    assert r_state[0].start_tick == 350 && r_state[0].end_tick == 350
+
+    // InRoundState without snapshots (bomb_planted only): [300, 419]
+    let m_nosnap = bloodhound.datasets.MatchData.empty()
+    m_nosnap.rounds.push(make_round(1, 100, 500))
+    m_nosnap.bomb.push(make_bomb(300, "bomb_planted", .Some(101), [0.0, 0.0, 0.0]))
+    m_nosnap.bomb.push(make_bomb(420, "bomb_defused", .Some(202), [0.0, 0.0, 0.0]))
+    let r_post = bloodhound.moments.evaluate_moment_query(
+        m_nosnap,
+        bloodhound.moments.MomentQuery.new(
+            .InRoundState { min_alive_diff: .None, max_alive_diff: .None, bomb_planted: .Some(true) },
+            "planted_nosnap",
+        ),
+    )
+    assert r_post.len() == 1
+    assert r_post[0].start_tick == 300 && r_post[0].end_tick == 419
+
+    // 4. SpatialBox + And + Not (per-actor lane negation)
+    let box_pred = bloodhound.moments.MomentPredicate.SpatialBox {
+        min: [0.0, 0.0, -10.0],
+        max: [20.0, 20.0, 10.0],
+    }
+    let r_in_box = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .And {
+                left: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                right: box_pred,
+            },
+            "kill_in_box",
+        ),
+    )
+    assert r_in_box.len() == 1 && r_in_box[0].start_tick == 220 && r_in_box[0].focus_steamid == .Some(101)
+
+    let r_out_box = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .And {
+                left: .EventMatch(bloodhound.moments.EventFilter.of(.Kill)),
+                right: .Not {
+                    inner: .SpatialBox {
+                        min: [0.0, 0.0, -10.0],
+                        max: [20.0, 20.0, 10.0],
+                    },
+                },
+            },
+            "kill_outside_box",
+        ),
+    )
+    assert r_out_box.len() == 1 && r_out_box[0].start_tick == 380 && r_out_box[0].focus_steamid == .Some(101)
+
+    // 5. Or unions BombPlant (300) and BombDefuse (420)
+    let r_or = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .Or {
+                left: .EventMatch(bloodhound.moments.EventFilter.of(.BombPlant)),
+                right: .EventMatch(bloodhound.moments.EventFilter.of(.BombDefuse)),
+            },
+            "bomb_actions",
+        ),
+    )
+    assert r_or.len() == 2
+    assert r_or[0].start_tick == 300 && r_or[0].focus_steamid == .Some(101)
+    assert r_or[1].start_tick == 420 && r_or[1].focus_steamid == .Some(202)
+}
+
+test "build_director_plan enforces causality vs lookahead, min_dwell, forced death cut, and clutch" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_mirage"
+    m.tickrate = 64.0
+    m.rounds.push(make_round(1, 100, 1000))
+    m.players.push(make_player(101, "Carrier", "terrorist"))
+    m.players.push(make_player(102, "Entry", "terrorist"))
+    m.players.push(make_player(201, "Anchor", "counter-terrorist"))
+    m.players.push(make_player(202, "Rotator", "counter-terrorist"))
+
+    // Tick 100: all 4 alive; 101 carries the bomb (bit 2).
+    m.snapshots.push(make_snap(100, 101, 2, 100, 0.0, 0.0, 0.0, 1 << 2, 0.0))
+    m.snapshots.push(make_snap(100, 102, 2, 100, 10.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(100, 201, 3, 100, 500.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(100, 202, 3, 100, 520.0, 0.0, 0.0, 0, 0.0))
+
+    // Tick 400: 102 kills 201 (all still alive just before, 102 & 202 & 101 alive).
+    m.snapshots.push(make_snap(400, 101, 2, 100, 100.0, 0.0, 0.0, 1 << 2, 0.0))
+    m.snapshots.push(make_snap(400, 102, 2, 100, 200.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(400, 201, 3, 0, 500.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(400, 202, 3, 100, 520.0, 0.0, 0.0, 0, 0.0))
+
+    // Tick 440: 202 kills 102 (current target dies within min_dwell -> forces immediate cut to 202).
+    m.snapshots.push(make_snap(440, 101, 2, 100, 100.0, 0.0, 0.0, 1 << 2, 0.0))
+    m.snapshots.push(make_snap(440, 102, 2, 0, 200.0, 0.0, 0.0, 0, 0.0))
+    m.snapshots.push(make_snap(440, 202, 3, 100, 520.0, 0.0, 0.0, 0, 0.0))
+
+    // Tick 650: 1v1 clutch snapshot (101 vs 202).
+    m.snapshots.push(make_snap(650, 101, 2, 100, 300.0, 200.0, 10.0, 1 << 2, 0.0))
+    m.snapshots.push(make_snap(650, 202, 3, 100, 520.0, 0.0, 0.0, 0, 0.0))
+
+    // Kills:
+    // tick 400: 102 kills 201
+    // tick 440: 202 kills 102 (forces cut even though 440 - 400 < min_dwell 128!)
+    // tick 480: 101 plants bomb -> suppressed by min_dwell (480 - 440 < 128) in causal mode!
+    m.kills.push(make_kill(400, .Some(102), .Some("T"), .Some(201), "ak47", .Some([200.0, 0.0, 0.0]), true, false, false, 0))
+    m.kills.push(make_kill(440, .Some(202), .Some("CT"), .Some(102), "m4a1", .Some([520.0, 0.0, 0.0]), false, false, false, 0))
+    m.bomb.push(make_bomb(480, "bomb_planted", .Some(101), [300.0, 200.0, 10.0]))
+
+    // 1. Causal plan (`lookahead_ticks = 0`)
+    let causal_opts = bloodhound.moments.DirectorOptions {
+        min_dwell_ticks: 128,
+        lookahead_ticks: 0,
+        prefer_bomb_carrier: true,
+        prefer_clutch: true,
+    }
+    let causal = bloodhound.moments.build_director_plan(m, causal_opts)
+    assert causal.map_name == "de_mirage"
+    assert causal.lookahead_ticks == 0
+    assert causal.cuts.len() == 5
+
+    // Cut 0: round start prefers bomb carrier 101
+    assert causal.cuts[0].tick == 100
+    assert causal.cuts[0].target_steamid == .Some(101)
+    assert causal.cuts[0].target_name == "Carrier"
+    assert causal.cuts[0].reason == "round_start_bomb_carrier"
+    assert causal.cuts[0].mode == .FirstPerson
+
+    // Cut 1: kill at tick 400 -> strictly causal (at 400, NOT earlier)
+    assert causal.cuts[1].tick == 400
+    assert causal.cuts[1].target_steamid == .Some(102)
+    assert causal.cuts[1].reason == "kill"
+
+    // Cut 2: 202 kills 102 at tick 440 -> forced cut despite min_dwell=128
+    assert causal.cuts[2].tick == 440
+    assert causal.cuts[2].target_steamid == .Some(202)
+    assert causal.cuts[2].reason == "kill"
+
+    // Note: bomb_plant at tick 480 was suppressed by min_dwell (480 - 440 = 40 < 128)!
+    // Cut 3: clutch transition at tick 650 (650 - 440 = 210 >= 128) -> cuts to 101
+    assert causal.cuts[3].tick == 650
+    assert causal.cuts[3].target_steamid == .Some(101)
+    assert causal.cuts[3].reason == "clutch_1v1"
+
+    // Cut 4: round-end FreeCam at tick 1000
+    assert causal.cuts[4].tick == 1000
+    assert causal.cuts[4].mode == .FreeCam
+    assert causal.cuts[4].reason == "round_end_wide"
+    assert causal.cuts[4].cam_pos.is_some() && causal.cuts[4].cam_angles.is_some()
+
+    // Monotonicity check
+    for i in 1..causal.cuts.len() {
+        assert causal.cuts[i].tick >= causal.cuts[i - 1].tick
+    }
+
+    // 2. Broadcast lookahead plan (`lookahead_ticks = 128`) pre-cuts before kill at 400
+    let la_opts = bloodhound.moments.DirectorOptions {
+        min_dwell_ticks: 64,
+        lookahead_ticks: 128,
+        prefer_bomb_carrier: true,
+        prefer_clutch: false,
+    }
+    let la_plan = bloodhound.moments.build_director_plan(m, la_opts)
+    assert la_plan.lookahead_ticks == 128
+    // Kill at 400 schedules at 400 - 128 = 272 (128 ticks before the kill!)
+    let found_lookahead = false
+    for i in 0..la_plan.cuts.len() {
+        if la_plan.cuts[i].tick == 272 && la_plan.cuts[i].target_steamid == .Some(102)
+            && la_plan.cuts[i].reason == "lookahead_kill" {
+            found_lookahead = true
+        }
+    }
+    assert found_lookahead
+}
+
+test "CS2 console, HLAE script, and JSON clip manifest emitters produce valid output" {
+    let cuts: Vec<bloodhound.moments.CameraCut> = []
+    cuts.push(bloodhound.moments.CameraCut {
+        tick: 128,
+        target_steamid: .Some(76561198000000001),
+        target_name: "Ace\"Player\\1",
+        reason: "kill",
+        mode: .FirstPerson,
+        cam_pos: .None,
+        cam_angles: .None,
+    })
+    cuts.push(bloodhound.moments.CameraCut {
+        tick: 256,
+        target_steamid: .None,
+        target_name: "",
+        reason: "round_end_wide",
+        mode: .FreeCam,
+        cam_pos: .Some([100.0, 200.0, 300.0]),
+        cam_angles: .Some([15.0, -45.0]),
+    })
+    let plan = bloodhound.moments.DirectorPlan {
+        map_name: "de_inferno",
+        tickrate: 64.0,
+        lookahead_ticks: 192,
+        cuts: move cuts,
+    }
+
+    // 1. CS2 console (without and with voice_listen_mask)
+    let con_plain = bloodhound.moments.emit_cs2_console(plan, .None)
+    assert con_plain == "demo_gototick 128; spec_player 76561198000000001\ndemo_gototick 256"
+
+    let con_voice = bloodhound.moments.emit_cs2_console(plan, .Some(42))
+    assert con_voice.contains("demo_gototick 128; spec_player 76561198000000001; tv_listen_voice_indices 42")
+    assert con_voice.contains("demo_gototick 256; tv_listen_voice_indices 42")
+
+    // 2. HLAE script
+    let hlae = bloodhound.moments.emit_hlae_script(plan)
+    assert hlae.starts_with("mirv_cmd clear\n")
+    assert hlae.contains("mirv_cmd addAtTick 128 \"demo_gototick 128\"")
+    assert hlae.contains("mirv_cmd addAtTick 128 \"spec_player 76561198000000001\"")
+    assert hlae.contains("mirv_cmd addAtTick 256 \"demo_gototick 256\"")
+    assert hlae.contains("mirv_campath add 100")
+    assert hlae.contains("90")
+
+    // 3. JSON clip manifest (round-trip validated via std.json.Cursor)
+    let trigs: Vec<i32> = [128, 192]
+    let moments: Vec<bloodhound.moments.MomentMatch> = []
+    moments.push(bloodhound.moments.MomentMatch {
+        round_num: 3,
+        start_tick: 128,
+        end_tick: 256,
+        focus_steamid: .Some(76561198000000001),
+        trigger_ticks: move trigs,
+        label: "clutch\nclip",
+    })
+    let json = bloodhound.moments.emit_clip_manifest_json(moments.view_of(), plan)
+    // Verify valid JSON structure and escaped fields via std.json.Cursor
+    let bytes: [u8] = json
+    let cur = std.json.Cursor.new(bytes)
+    assert cur.field("schema")?.as_str()? == "bloodhound.clip_manifest.v1"
+    assert cur.field("map_name")?.as_str()? == "de_inferno"
+    assert cur.field("lookahead_ticks")?.as_u64()? == 192
+    assert json.contains("\"Ace\\\"Player\\\\1\"")
+    assert json.contains("\"clutch\\u000aclip\"")
+    assert json.contains("\"mode\":\"first_person\"")
+    assert json.contains("\"mode\":\"free_cam\"")
+    assert json.contains("\"cam_pos\":null")
+    assert json.contains("\"cam_pos\":[100")
+}

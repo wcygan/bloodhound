@@ -1,0 +1,606 @@
+namespace bloodhound.ml_features
+
+// Raw-measurements-first ML and observability primitives:
+// - `extract_feature_frame_into`: fixed-stride, zero-alloc player feature frame
+//   written directly into caller-owned `[f32]` / `[u8]` buffers (no hidden
+//   normalization; unavailable fields use `MISSING_FEATURE = -1.0`).
+// - `raycast_field_into`: deterministic egocentric BVH4 lidar grid written into
+//   caller-owned depth buffer with zero heap allocations in the ray loop.
+// - `compute_kinematic_observables`: raw aim angular kinematics and
+//   visibility/occlusion tracking measurements. Measurements only — no verdicts,
+//   suspicion scores, or inferred intent.
+
+const DEG_TO_RAD_F64: f64 = 3.14159265358979323846 / 180.0
+const RAD_TO_DEG_F64: f64 = 180.0 / 3.14159265358979323846
+const PARALLEL_EPS: f32 = 1e-8
+const SEG_EPS: f32 = 1e-4
+const LEAF_FLAG: u32 = 0x8000_0000
+const EMPTY_CHILD: u32 = 0xFFFF_FFFF
+
+pub const FEATURE_PLAYER_STRIDE: u64 = 24
+pub const MAX_PLAYERS: u64 = 10
+pub const FEATURE_FRAME_FLOATS: u64 = 240
+pub const FEATURE_FRAME_VALID_BYTES: u64 = 10
+
+/// Sentinel written for fields not available in `PlayerTickSoA`
+/// (`ammo_clip`) or when a caller supplies no bomb position (`dist_to_bomb`).
+pub const MISSING_FEATURE: f32 = -1.0
+
+// PlayerTickSoA does not carry clip ammo; the field is kept at a fixed stride
+// and written as `MISSING_FEATURE` rather than fabricating a value.
+pub const FEAT_POS_X: u64 = 0
+pub const FEAT_POS_Y: u64 = 1
+pub const FEAT_POS_Z: u64 = 2
+pub const FEAT_VEL_X: u64 = 3
+pub const FEAT_VEL_Y: u64 = 4
+pub const FEAT_VEL_Z: u64 = 5
+pub const FEAT_PITCH: u64 = 6
+pub const FEAT_YAW: u64 = 7
+pub const FEAT_HP: u64 = 8
+pub const FEAT_ARMOR: u64 = 9
+pub const FEAT_HAS_HELMET: u64 = 10
+pub const FEAT_HAS_DEFUSER: u64 = 11
+pub const FEAT_IS_ALIVE: u64 = 12
+pub const FEAT_IS_SCOPED: u64 = 13
+pub const FEAT_IS_CROUCHED: u64 = 14
+pub const FEAT_IS_AIRBORNE: u64 = 15
+pub const FEAT_FLASH_DURATION: u64 = 16
+pub const FEAT_SIDE_ID: u64 = 17
+pub const FEAT_MONEY: u64 = 18
+pub const FEAT_ACTIVE_WEAPON_ID: u64 = 19
+pub const FEAT_AMMO_CLIP: u64 = 20
+pub const FEAT_DIST_TO_BOMB: u64 = 21
+pub const FEAT_IS_BOMB_CARRIER: u64 = 22
+pub const FEAT_ROUND_TIME_S: u64 = 23
+
+@inline(always)
+priv fn bool_f32(v: bool) -> f32 {
+    if v { 1.0 } else { 0.0 }
+}
+
+/// Extract one tick's fixed-stride player feature frame into caller-owned
+/// buffers, with zero heap allocations.
+///
+/// Rows in `[row_start, row_end)` are scanned in snapshot order. A row is
+/// emitted when it has `has_steamid && has_pos` and `side` is terrorist (2) or
+/// counter-terrorist (3). Up to `MAX_PLAYERS` valid slots are written; each slot
+/// occupies `FEATURE_PLAYER_STRIDE` floats in `out_features` (24 floats) and one
+/// byte in `out_valid` (`1` valid, `0` otherwise). Slots beyond the written
+/// count are zeroed. Returns the number of valid player slots written.
+///
+/// Half-precision / binary indicator features are written raw (0.0/1.0) without
+/// normalization; `side_id` is the raw snapshot side byte (2/3); `ammo_clip` is
+/// `MISSING_FEATURE`; `dist_to_bomb` is `MISSING_FEATURE` when `bomb_pos` is
+/// `.None`.
+pub fn extract_feature_frame_into(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    row_start: u64,
+    row_end: u64,
+    bomb_pos: Option<[f32; 3]>,
+    round_time_s: f32,
+    mut out_features: [f32],
+    mut out_valid: [u8],
+) -> u64 {
+    let max_slots = if out_valid.len() < MAX_PLAYERS { out_valid.len() } else { MAX_PLAYERS }
+    let cap_by_floats = out_features.len() / FEATURE_PLAYER_STRIDE
+    let slots = if cap_by_floats < max_slots { cap_by_floats } else { max_slots }
+    if slots == 0 { return 0 }
+    let clear_floats = slots * FEATURE_PLAYER_STRIDE
+    for i in 0..clear_floats { out_features[i] = 0.0 }
+    for i in 0..slots { out_valid[i] = 0 }
+
+    let n = snaps.tick.len()
+    let end = if row_end > n { n } else { row_end }
+    let start = if row_start > end { end } else { row_start }
+    if start >= end { return 0 }
+
+    let written: u64 = 0
+    let slot: u64 = 0
+    let row = start
+    while row < end && slot < slots {
+        if snaps.has_steamid[row] && snaps.has_pos[row] {
+            let side = snaps.side[row]
+            if side == 2 || side == 3 {
+                let base = slot * FEATURE_PLAYER_STRIDE
+                let x = snaps.x[row]
+                let y = snaps.y[row]
+                let z = snaps.z[row]
+                let sb = snaps.status_bits[row]
+                out_features[base + FEAT_POS_X] = x
+                out_features[base + FEAT_POS_Y] = y
+                out_features[base + FEAT_POS_Z] = z
+                out_features[base + FEAT_VEL_X] = snaps.vx[row]
+                out_features[base + FEAT_VEL_Y] = snaps.vy[row]
+                out_features[base + FEAT_VEL_Z] = snaps.vz[row]
+                out_features[base + FEAT_PITCH] = snaps.pitch[row]
+                out_features[base + FEAT_YAW] = snaps.yaw[row]
+                let hp = snaps.health[row]
+                out_features[base + FEAT_HP] = hp.to_f32()
+                out_features[base + FEAT_ARMOR] = snaps.armor[row].to_f32()
+                out_features[base + FEAT_HAS_HELMET] = bool_f32((sb & (1 << 0)) != 0)
+                out_features[base + FEAT_HAS_DEFUSER] = bool_f32((sb & (1 << 1)) != 0)
+                out_features[base + FEAT_IS_ALIVE] = bool_f32(hp > 0)
+                out_features[base + FEAT_IS_SCOPED] = bool_f32((sb & (1 << 7)) != 0)
+                out_features[base + FEAT_IS_CROUCHED] = bool_f32((sb & (1 << 3)) != 0)
+                out_features[base + FEAT_IS_AIRBORNE] = bool_f32((sb & (1 << 5)) != 0)
+                out_features[base + FEAT_FLASH_DURATION] = snaps.flash_duration[row]
+                out_features[base + FEAT_SIDE_ID] = side.to_f32()
+                out_features[base + FEAT_MONEY] = snaps.money[row].to_f32()
+                out_features[base + FEAT_ACTIVE_WEAPON_ID] = snaps.active_weapon[row].to_f32()
+                out_features[base + FEAT_AMMO_CLIP] = MISSING_FEATURE
+                let dist = match bomb_pos {
+                    .Some(bp) => {
+                        let dx = x - bp[0]
+                        let dy = y - bp[1]
+                        let dz = z - bp[2]
+                        std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    }
+                    .None => MISSING_FEATURE
+                }
+                out_features[base + FEAT_DIST_TO_BOMB] = dist
+                out_features[base + FEAT_IS_BOMB_CARRIER] = bool_f32((sb & (1 << 2)) != 0)
+                out_features[base + FEAT_ROUND_TIME_S] = round_time_s
+                out_valid[slot] = 1
+                slot += 1
+                written += 1
+            }
+        }
+        row += 1
+    }
+    written
+}
+
+// ── Deterministic egocentric BVH4 lidar ──
+
+@inline(always)
+priv fn slab_mask(
+    ox: f32, oy: f32, oz: f32,
+    ix: f32, iy: f32, iz: f32,
+    t_max: f32,
+    node: bloodhound.geometry.Bvh4Node,
+) -> u32 {
+    let v_ox = std.simd.f32x4.splat(ox)
+    let v_oy = std.simd.f32x4.splat(oy)
+    let v_oz = std.simd.f32x4.splat(oz)
+    let v_ix = std.simd.f32x4.splat(ix)
+    let v_iy = std.simd.f32x4.splat(iy)
+    let v_iz = std.simd.f32x4.splat(iz)
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_tmax = std.simd.f32x4.splat(t_max)
+    let neg_x = v_ix < v_zero
+    let neg_y = v_iy < v_zero
+    let neg_z = v_iz < v_zero
+
+    let x0 = (std.simd.f32x4.from_array(node.min_x) - v_ox) * v_ix
+    let x1 = (std.simd.f32x4.from_array(node.max_x) - v_ox) * v_ix
+    let y0 = (std.simd.f32x4.from_array(node.min_y) - v_oy) * v_iy
+    let y1 = (std.simd.f32x4.from_array(node.max_y) - v_oy) * v_iy
+    let z0 = (std.simd.f32x4.from_array(node.min_z) - v_oz) * v_iz
+    let z1 = (std.simd.f32x4.from_array(node.max_z) - v_oz) * v_iz
+
+    let tmin_x = std.simd.f32x4.select(neg_x, x1, x0)
+    let tmax_x = std.simd.f32x4.select(neg_x, x0, x1)
+    let tmin_y = std.simd.f32x4.select(neg_y, y1, y0)
+    let tmax_y = std.simd.f32x4.select(neg_y, y0, y1)
+    let tmin_z = std.simd.f32x4.select(neg_z, z1, z0)
+    let tmax_z = std.simd.f32x4.select(neg_z, z0, z1)
+
+    let tmin = std.simd.f32x4.max(tmin_z, std.simd.f32x4.max(tmin_y, std.simd.f32x4.max(tmin_x, v_zero)))
+    let tmax = std.simd.f32x4.min(tmax_z, std.simd.f32x4.min(tmax_y, std.simd.f32x4.min(tmax_x, v_tmax)))
+    std.simd.boolx4.bitmask(tmin <= tmax) & node.valid_mask
+}
+
+@inline(always)
+priv fn leaf_closest_t(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    q: bloodhound.geometry.TriQuad4,
+    valid: u32,
+    best_t: f32,
+) -> f32 {
+    let best = best_t
+    for lane in 0..4 {
+        if (valid & (1u32 << lane.to_u32())) == 0 { continue }
+        let e1x = q.e1x[lane]; let e1y = q.e1y[lane]; let e1z = q.e1z[lane]
+        let e2x = q.e2x[lane]; let e2y = q.e2y[lane]; let e2z = q.e2z[lane]
+        let px = dy * e2z - dz * e2y
+        let py = dz * e2x - dx * e2z
+        let pz = dx * e2y - dy * e2x
+        let det = e1x * px + e1y * py + e1z * pz
+        if det > -PARALLEL_EPS && det < PARALLEL_EPS { continue }
+        let inv_det = 1.0 / det
+        let sx = ox - q.v0x[lane]
+        let sy = oy - q.v0y[lane]
+        let sz = oz - q.v0z[lane]
+        let u = (sx * px + sy * py + sz * pz) * inv_det
+        if u < 0.0 || u > 1.0 { continue }
+        let qx = sy * e1z - sz * e1y
+        let qy = sz * e1x - sx * e1z
+        let qz = sx * e1y - sy * e1x
+        let v = (dx * qx + dy * qy + dz * qz) * inv_det
+        if v < 0.0 || u + v > 1.0 { continue }
+        let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+        if t > SEG_EPS && t < best { best = t }
+    }
+    best
+}
+
+/// Closest hit distance along the unit ray `(dx, dy, dz)` from `(ox, oy, oz)`
+/// up to `max_dist`; returns `max_dist` when nothing is hit.
+@inline(always)
+priv fn closest_hit_distance(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> f32 {
+    if mesh.root_ref == EMPTY_CHILD { return max_dist }
+    let lquads = mesh.leaf_quads.view_of()
+    if (mesh.root_ref & LEAF_FLAG) != 0 {
+        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
+        let valid = (mesh.root_ref >> 27) & 0xF
+        return leaf_closest_t(ox, oy, oz, dx, dy, dz, lquads[lid], valid, max_dist)
+    }
+    let ix = if dx == 0.0 { std.f32.INFINITY } else { 1.0 / dx }
+    let iy = if dy == 0.0 { std.f32.INFINITY } else { 1.0 / dy }
+    let iz = if dz == 0.0 { std.f32.INFINITY } else { 1.0 / dz }
+    let nodes = mesh.nodes4.view_of()
+    let stack: [u32; 156] = [0; 156]
+    let sp: u64 = 1
+    stack[0] = mesh.root_ref
+    let best = max_dist
+    while sp > 0 {
+        sp -= 1
+        let node = nodes[stack[sp].to_u64()]
+        let mask = slab_mask(ox, oy, oz, ix, iy, iz, best, node)
+        let m = mask
+        while m != 0 {
+            let slot = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1
+            let cref = node.child[slot]
+            if (cref & LEAF_FLAG) != 0 {
+                let lid = (cref & 0x07FF_FFFF).to_u64()
+                let valid = (cref >> 27) & 0xF
+                let t = leaf_closest_t(ox, oy, oz, dx, dy, dz, lquads[lid], valid, best)
+                if t < best { best = t }
+            } else if sp < 156 {
+                stack[sp] = cref
+                sp += 1
+            }
+        }
+        if best <= SEG_EPS { break }
+    }
+    best
+}
+
+/// Deterministic egocentric BVH4 lidar.
+///
+/// Rays sample a cell-centered azimuth/elevation grid around `(yaw_deg, pitch_deg)`:
+/// `az = yaw + ((i + 0.5) / n_az - 0.5) * fov_h`, elevation is
+/// `-pitch + ((j + 0.5) / n_el - 0.5) * fov_v` (CS2 pitch is positive down:
+/// ray dir = `[cos(elev)cos(az), cos(elev)sin(az), sin(elev)]`).
+/// Output is row-major `index = el_idx * n_az + az_idx`. Each entry is the exact
+/// closest hit distance in `[0, max_dist]`, or `max_dist` when unobstructed.
+/// Writes at most `out_depths.len()` entries and returns the number written.
+/// Zero heap allocations in the ray loop.
+pub fn raycast_field_into(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    eye: [f32; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    n_az: u64,
+    n_el: u64,
+    fov_h_deg: f32,
+    fov_v_deg: f32,
+    max_dist: f32,
+    mut out_depths: [f32],
+) -> u64 {
+    if n_az == 0 || n_el == 0 || max_dist <= 0.0 { return 0 }
+    if n_az > std.u64.MAX / n_el { return 0 }
+    let cap = out_depths.len()
+    let written: u64 = 0
+    let el_idx: u64 = 0
+    while el_idx < n_el {
+        let el_frac = (el_idx.to_f32() + 0.5) / n_el.to_f32() - 0.5
+        let elev_deg = -pitch_deg + el_frac * fov_v_deg
+        let elev_r = elev_deg.to_f64() * DEG_TO_RAD_F64
+        let ce = std.f64.cos(elev_r)
+        let se = std.f64.sin(elev_r)
+        let az_idx: u64 = 0
+        while az_idx < n_az {
+            let idx = el_idx * n_az + az_idx
+            if idx >= cap { return written }
+            let az_frac = (az_idx.to_f32() + 0.5) / n_az.to_f32() - 0.5
+            let az_deg = yaw_deg + az_frac * fov_h_deg
+            let az_r = az_deg.to_f64() * DEG_TO_RAD_F64
+            let dx = (ce * std.f64.cos(az_r)).to_f32()
+            let dy = (ce * std.f64.sin(az_r)).to_f32()
+            let dz = se.to_f32()
+            out_depths[idx] = closest_hit_distance(
+                mesh, eye[0], eye[1], eye[2], dx, dy, dz, max_dist,
+            )
+            written += 1
+            az_idx += 1
+        }
+        el_idx += 1
+    }
+    written
+}
+
+// ── Raw kinematic / occlusion observables ──
+
+@derive(Copy)
+pub struct AimKinematicsSample {
+    pub tick: i32
+    pub ang_vel_deg_s: f32
+    pub ang_accel_deg_s2: f32
+    pub ang_jerk_deg_s3: f32
+    pub tick_dt_s: f32
+}
+
+@derive(Copy)
+pub struct OcclusionTrackingSample {
+    pub tick: i32
+    pub observer_steamid: u64
+    pub target_steamid: u64
+    pub is_occluded: bool
+    pub crosshair_error_deg: f32
+    pub tracking_delta_deg: f32
+    pub pre_aim_before_visibility_deg: Option<f32>
+}
+
+@derive(Copy)
+pub struct ObservablesOptions {
+    pub observer_steamid: Option<u64>
+    pub target_steamid: Option<u64>
+    pub eye_height: f32
+    pub crouch_eye_height: f32
+    pub target_height: f32
+}
+
+pub fn ObservablesOptions.default() -> ObservablesOptions {
+    ObservablesOptions {
+        observer_steamid: .None,
+        target_steamid: .None,
+        eye_height: 64.0,
+        crouch_eye_height: 46.0,
+        target_height: 46.0,
+    }
+}
+
+pub struct KinematicObservables {
+    pub aim: Vec<AimKinematicsSample>
+    pub tracking: Vec<OcclusionTrackingSample>
+}
+
+/// Raw angular kinematics of one player's aim trajectory.
+///
+/// Samples are emitted for every live snapshot row of `steamid` after the first
+/// in a contiguous run. Angular displacement uses shortest-arc pitch/yaw
+/// distance; speed is displacement / `dt`; acceleration and jerk are forward
+/// differences of consecutive speeds/accelerations (`0.0` until enough history
+/// exists). Runs reset across gaps longer than 2 seconds (for example between
+/// rounds). No smoothing and no normalization.
+pub fn compute_aim_kinematics(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    steamid: u64,
+    tickrate: f32,
+) -> Vec<AimKinematicsSample> {
+    let out: Vec<AimKinematicsSample> = []
+    let rate = if tickrate > 0.0 { tickrate } else { 64.0 }
+    let max_gap = std.f32.round(rate * 2.0).to_i32()
+    if max_gap < 1 { max_gap = 1 }
+    let n = snaps.tick.len()
+    let have_prev = false
+    let prev_tick: i32 = 0
+    let prev_pitch: f32 = 0.0
+    let prev_yaw: f32 = 0.0
+    let prev_vel: f32 = 0.0
+    let prev_accel: f32 = 0.0
+    let have_vel = false
+    let have_accel = false
+    for i in 0..n {
+        if !snaps.has_steamid[i] || snaps.steamid[i] != steamid { continue }
+        if snaps.health[i] <= 0 { have_prev = false; have_vel = false; have_accel = false; continue }
+        let tick = snaps.tick[i]
+        let pitch = snaps.pitch[i]
+        let yaw = snaps.yaw[i]
+        if have_prev && tick > prev_tick && tick - prev_tick <= max_gap {
+            let dt = (tick - prev_tick).to_f32() / rate
+            if dt > 0.0 {
+                let disp = bloodhound.subtick.angular_distance_deg(prev_pitch, prev_yaw, pitch, yaw)
+                let vel = disp / dt
+                let accel = if have_vel { (vel - prev_vel) / dt } else { 0.0 }
+                let jerk = if have_accel { (accel - prev_accel) / dt } else { 0.0 }
+                out.push(AimKinematicsSample {
+                    tick,
+                    ang_vel_deg_s: vel,
+                    ang_accel_deg_s2: accel,
+                    ang_jerk_deg_s3: jerk,
+                    tick_dt_s: dt,
+                })
+                if have_vel {
+                    prev_accel = accel
+                    have_accel = true
+                }
+                prev_vel = vel
+                have_vel = true
+            }
+        } else {
+            have_vel = false
+            have_accel = false
+        }
+        prev_tick = tick
+        prev_pitch = pitch
+        prev_yaw = yaw
+        have_prev = true
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ObsRow {
+    tick: i32
+    x: f32
+    y: f32
+    z: f32
+    pitch: f32
+    yaw: f32
+    status_bits: u16
+    health: i32
+}
+
+priv fn player_rows(snaps: bloodhound.datasets.PlayerTickSoAView, sid: u64) -> Vec<ObsRow> {
+    let out: Vec<ObsRow> = []
+    let n = snaps.tick.len()
+    for i in 0..n {
+        if snaps.has_steamid[i] && snaps.steamid[i] == sid && snaps.has_pos[i] {
+            out.push(ObsRow {
+                tick: snaps.tick[i],
+                x: snaps.x[i], y: snaps.y[i], z: snaps.z[i],
+                pitch: snaps.pitch[i], yaw: snaps.yaw[i],
+                status_bits: snaps.status_bits[i],
+                health: snaps.health[i],
+            })
+        }
+    }
+    out
+}
+
+/// Raw visibility/occlusion tracking measurements for one observer→target pair.
+///
+/// At each shared alive snapshot tick:
+/// - `is_occluded` is the exact BVH4 segment test from observer eye to the
+///   target's `target_height` point (`mesh.is_occluded`).
+/// - `crosshair_error_deg` is the shortest angular distance between the
+///   observer's aim `(pitch, yaw)` and the direction to the target point.
+/// - `tracking_delta_deg` is the signed tick-over-tick change in crosshair error.
+/// - `pre_aim_before_visibility_deg` is `Some(err)` on the first visible tick
+///   after an occluded tick, where `err` is the crosshair error measured on the
+///   last occluded tick before visibility; otherwise `.None`.
+pub fn compute_occlusion_tracking(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observer_steamid: u64,
+    target_steamid: u64,
+    opts: ObservablesOptions,
+) -> Vec<OcclusionTrackingSample> {
+    let obs = player_rows(snaps, observer_steamid)
+    let tgt = player_rows(snaps, target_steamid)
+    let out: Vec<OcclusionTrackingSample> = []
+    let max_gap = 128
+    let i: u64 = 0
+    let j: u64 = 0
+    let have_prev = false
+    let prev_tick: i32 = 0
+    let prev_err: f32 = 0.0
+    let prev_was_occluded = false
+    let last_occluded_err: f32 = 0.0
+    while i < obs.len() && j < tgt.len() {
+        let o = obs[i]
+        let t = tgt[j]
+        if o.tick < t.tick { i += 1; continue }
+        if t.tick < o.tick { j += 1; continue }
+        let tick = o.tick
+        i += 1
+        j += 1
+        if o.health <= 0 || t.health <= 0 {
+            have_prev = false
+            prev_was_occluded = false
+            continue
+        }
+        let gap_reset = have_prev && tick - prev_tick > max_gap
+        if gap_reset {
+            have_prev = false
+            prev_was_occluded = false
+        }
+        let eye_h = if (o.status_bits & (1 << 3)) != 0 { opts.crouch_eye_height } else { opts.eye_height }
+        let eye: [f32; 3] = [o.x, o.y, o.z + eye_h]
+        let target: [f32; 3] = [t.x, t.y, t.z + opts.target_height]
+        let occluded = mesh.is_occluded(eye, target)
+        let dx = target[0] - eye[0]
+        let dy = target[1] - eye[1]
+        let dz = target[2] - eye[2]
+        let h = std.f32.sqrt(dx * dx + dy * dy)
+        let target_yaw = if h > 1e-6 {
+            (std.f64.atan2(dy.to_f64(), dx.to_f64()) * RAD_TO_DEG_F64).to_f32()
+        } else {
+            0.0
+        }
+        let target_pitch = if h > 1e-6 || std.f32.abs(dz) > 1e-6 {
+            -(std.f64.atan2(dz.to_f64(), h.to_f64()) * RAD_TO_DEG_F64).to_f32()
+        } else {
+            0.0
+        }
+        let err = bloodhound.subtick.angular_distance_deg(o.pitch, o.yaw, target_pitch, target_yaw)
+        let delta = if have_prev { err - prev_err } else { 0.0 }
+        let pre_aim: Option<f32> = if occluded {
+            .None
+        } else if prev_was_occluded {
+            .Some(last_occluded_err)
+        } else {
+            .None
+        }
+        out.push(OcclusionTrackingSample {
+            tick,
+            observer_steamid,
+            target_steamid,
+            is_occluded: occluded,
+            crosshair_error_deg: err,
+            tracking_delta_deg: delta,
+            pre_aim_before_visibility_deg: pre_aim,
+        })
+        prev_err = err
+        prev_tick = tick
+        have_prev = true
+        if occluded {
+            last_occluded_err = err
+            prev_was_occluded = true
+        } else {
+            prev_was_occluded = false
+        }
+    }
+    out
+}
+
+/// Compute raw aim kinematics and (when both observer and target steamids are
+/// provided in `opts`) visibility/occlusion tracking observables.
+///
+/// With `observer_steamid: .None`, aim kinematics are emitted for every unique
+/// player steamid in the snapshots in first-appearance order. Tracking is empty
+/// unless both `observer_steamid` and `target_steamid` are set. Strictly raw
+/// measurements — no verdicts or suspicion scores.
+pub fn compute_kinematic_observables(
+    m: bloodhound.datasets.MatchData,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    opts: ObservablesOptions,
+) -> KinematicObservables {
+    let rate = if m.tickrate > 0.0 { m.tickrate } else { 64.0 }
+    let snap_v = m.snapshots.view_of()
+    let aim: Vec<AimKinematicsSample> = []
+    if opts.observer_steamid is .Some(sid) {
+        aim = compute_aim_kinematics(snap_v, sid, rate)
+    } else {
+        let seen: Set<u64> = Set.new()
+        let ids: Vec<u64> = []
+        for i in 0..snap_v.tick.len() {
+            if snap_v.has_steamid[i] {
+                let sid = snap_v.steamid[i]
+                if !seen.contains(sid) {
+                    seen.insert(sid)
+                    ids.push(sid)
+                }
+            }
+        }
+        for k in 0..ids.len() {
+            for s in compute_aim_kinematics(snap_v, ids[k], rate) {
+                aim.push(s)
+            }
+        }
+    }
+    let tracking: Vec<OcclusionTrackingSample> = []
+    if opts.observer_steamid is .Some(obs) && opts.target_steamid is .Some(tgt) {
+        tracking = compute_occlusion_tracking(snap_v, mesh, obs, tgt, opts)
+    }
+    KinematicObservables { aim, tracking }
+}
