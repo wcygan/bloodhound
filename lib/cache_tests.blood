@@ -710,3 +710,53 @@ test "CacheView.profile matches inspect_cache_profile and allocates zero heap me
         assert vprof == prof
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn measure_reused_encoding(
+    m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, profiled: bool,
+) -> u64 {
+    let size = if profiled {
+        encode_match_into_profiled(m, mut b).total_bytes
+    } else {
+        encode_match_into(m, mut b)
+        b.len()
+    }
+    // A caller can include metadata and a checksum beyond the BHND bytes.
+    b.push_str("trailer")
+    b.push_u64_le(size)
+    b.push_byte(0)
+    size
+}
+
+test "reused BHND buffers clear trailers and retain capacity across large and small encodings" {
+    let large = sample_tier1_v3_match()
+    for i in 0..8193 {
+        large.snapshots.push(sample_snapshot(i))
+        large.snapshots.inv_idx.push((i & 1).to_u32())
+    }
+    let small = bloodhound.datasets.MatchData.empty()
+    small.map_name = "x"
+    let expected = encode_match(large)
+    let tiny = encode_match(small)
+    let buf = std.bytes.Bytes.new()
+    let cold = encode_match_into_profiled(large, mut buf)
+    assert cold.total_bytes == expected.len() && std.bytes.eq(buf.view_of(), expected)
+    assert cold.ext_bytes_by_tag == inspect_cache_profile(expected)?.ext_bytes_by_tag
+    let cap = buf.cap()
+    assert cap >= buf.len() + 256
+    buf.resize(buf.len() + 256, 255)
+
+    let n = measure_reused_encoding(small, mut buf, false)
+    assert n == tiny.len() && buf.len() == n + 16 && buf.cap() == cap
+    assert std.bytes.eq(buf.view_of()[0..n], tiny)
+    assert inspect_cache_profile(buf.view_of()[0..n])?.ext_total_bytes() == 0
+
+    let m = measure_reused_encoding(large, mut buf, true)
+    assert m == expected.len() && buf.len() == m + 16 && buf.cap() == cap
+    assert std.bytes.eq(buf.view_of()[0..m], expected)
+    let decoded = decode_match(buf.view_of()[0..m])?
+    assert decoded.snapshots.len() == large.snapshots.len()
+    let warm = encode_match_into_profiled(small, mut buf)
+    assert warm.total_bytes == tiny.len() && warm.ext_total_bytes() == 0
+    assert std.bytes.eq(buf.view_of(), tiny)
+}
