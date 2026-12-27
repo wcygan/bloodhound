@@ -14,10 +14,12 @@ For dependency setup, version pinning, or changes to the package boundary, use [
 
 ## Non-Negotiable Invariants
 
-1. **Exact output parity is a hard gate.**
-   Every change to demo framing, bitstream/entity decoding, dataset projection, or spatial math must maintain:
-   - **0 column diffs** against serial Rust `awpy 3.7.0` (`AWPY_TICK_SEGMENTS=1`) across all 15 datasets (`bench/verify_parity.py`).
+1. **Frozen `awpy 3.7.0` parity checkpoint (Option C).**
+   `awpy 3.7.0` (`AWPY_TICK_SEGMENTS=1`) is Bloodhound's frozen 15-table regression oracle. We no longer chase `awpy 3.8+` schema churn. Every change to demo framing, bitstream/entity decoding, dataset projection, or spatial math must maintain:
+   - **0 column diffs** against serial Rust `awpy 3.7.0` (`AWPY_TICK_SEGMENTS=1`) across all 15 canonical datasets (`bench/verify_parity.py`).
    - **Byte-identical determinism** between single-worker (`1w`) and parallel (`18w`) TSV dumps (`45/45` tables).
+   - **Additive opt-in boundary:** All new Bloodhound-native 64 Hz/subtick and spatial primitives live in opt-in `DatasetMask` flags (`1 << 16+`, never added to `DS_ALL`) and Layer-2 post-processing modules.
+   - **Raw-measurements-first boundary:** `lib/` exposes exact, reproducible physical telemetry and geometric quantities — no black-box composite ratings or vendor-specific hardware actuation heuristics in `lib/`.
    - Never introduce lossy approximations into exact paths (for example, `ShadowCache` and `DatasetMask` pruning must produce identical results to brute-force evaluation). If an optimization changes the data contract or adds precomputation, expose it as an explicit opt-in API (like `.bhc` caching or `AllPairsDist`).
 
 2. **Honest, reproducible benchmarks.**
@@ -87,12 +89,20 @@ This is a store-backed Blood workspace (`.blood/` auto-syncs disk edits). Use `b
   ```
 - **CLI subcommands:**
   ```sh
+  ./bloodhound export <match.dem> --out <dir> [--preset awpy|mechanics|tactical] [--format arrow|tsv|csv|jsonl|bhc]
+  ./bloodhound batch <dir-or-demos...> --out <dir> [--preset awpy|mechanics|tactical] [--concurrency <n>]
+  ./bloodhound find <dir-or-demos...> [--event kill|weak-peek|smoke|info] [--weapon <name>] [--player <name-or-id>]
+  ./bloodhound info <match.dem> [--convars] [--json]
   ./bloodhound bench <match.dem> [workers] [iters]
   ./bloodhound bench-single <match.dem> <all|events|projectiles|items|snapshots> [workers]
   ./bloodhound dump <match.dem> <out_dir> [workers]
   ./bloodhound bench-spatial <match.dem> <map.nav> <map.mesh>
   ./bloodhound bench-cache <match.dem> [cache.bhc]
   ```
+- **Analytics presets (`export` / `batch`):**
+  - `--preset awpy` — frozen 15-table `awpy 3.7.0` schema (`tick_step=64`).
+  - `--preset mechanics` — core tables plus `shot_contexts` (64 Hz + subtick) and `grenade_throws` (`tick_step=64`; pass `--tick-step 4` for 16 Hz snapshots).
+  - `--preset tactical` — `mechanics` plus `round_triggers`, and `engagements`/`tick_spatial` when `--nav`/`--mesh` are provided (`tick_step=64`; pass `--tick-step 4` for 16 Hz snapshots/engagements).
 - **Full parity & benchmark verification (when demos and `.nav`/`.mesh` assets are available):**
   ```sh
   ./bench/run.sh <match.dem> <map.nav> <map.mesh> 5 --native

@@ -55,8 +55,9 @@ blood check && blood test && blood lint
 blood build cli.main --opt 3 --lto thin -o ./bloodhound
 
 ./bloodhound info match.dem --convars --json
-./bloodhound export match.dem --out ./out --format arrow --with-inventory
-./bloodhound batch ./demos --out ./batch_out --format arrow --concurrency 4
+./bloodhound export match.dem --out ./out --preset awpy --format arrow --with-inventory
+./bloodhound batch ./demos --out ./batch_out --preset awpy --format arrow --concurrency 4
+./bloodhound find ./demos --event kill --weapon ak47 --format json
 ./bloodhound spatial areas de_mirage.nav --point 0,0,0 --format json
 
 BLOOD_THREADS=18 ./bloodhound bench-cold match.dem 18
@@ -66,15 +67,24 @@ BLOOD_THREADS=18 ./bloodhound bench-spatial match.dem de_mirage.nav de_mirage.me
 
 | Command | Purpose |
 | --- | --- |
-| `info <dem> [--convars] [--json]` | Inspect header, playback stats, keyframes, rounds, roster, and optional convars. |
-| `export <dem> --out <dir> [opts]` | Export selected or all 15 datasets as `arrow`, `tsv`, `csv`, `jsonl`, or `bhc` (alias: `parse`; supports `--datasets`, `--tick-step`, `--with-inventory`, `--workers`, `--no-stats`). |
-| `batch <paths...> --out <dir> [opts]` | Parse many demos through a shared `SchemaCache` and bounded worker pool (`--concurrency`, error-isolated). |
+| `info <dem> [--convars] [--json]` | Inspect header, playback stats, `has_subtick_usercmds`, keyframes, rounds, roster, and optional convars. |
+| `export <dem> --out <dir> [opts]` | Export selected or all 15 datasets as `arrow`, `tsv`, `csv`, `jsonl`, or `bhc` (alias: `parse`; supports `--preset awpy\|mechanics\|tactical`, `--datasets`, `--tick-step`, `--with-inventory`, `--workers`, `--no-stats`). |
+| `batch <paths...> --out <dir> [opts]` | Parse many demos through a shared `SchemaCache` and bounded worker pool (`--preset`, `--concurrency`, error-isolated). |
+| `find <paths...> [opts]` | Two-stage moment search returning clip windows and `demo_gototick` console commands (`--event kill\|weak-peek\|smoke\|info`, `--weapon`, `--player`, `--pre-sec`, `--post-sec`, `--format json\|tsv`, `--out`). |
 | `spatial <subcmd> ...` | Query `areas`, `path`, `raycast`, `vision`, or `reachability` as JSON or TSV. |
 | `bench-cold <dem> [w]` | Cold full-match parse timing (`bench` adds warm repeats). |
 | `bench-single <dem> <set> [w]` | Single projection: `events`, `projectiles`, `items`, `snapshots`, or `all`. |
 | `bench-query <dem> <mode>` | Snapshot query: `every1`, `every4`, `every64`, `midpoint`, or `keyframes`. |
 | `dump <dem> <dir> [w]` | Legacy headerless 15-table TSV export used by the benchmark harness. |
 | `bench-cache <dem> [file.bhc]` | Write a BHND v2 cache and time mapped scans and reloads. |
+
+### Compatibility checkpoint and presets
+
+Bloodhound pins `awpy 3.7.0` (`AWPY_TICK_SEGMENTS=1`) as its frozen 15-table regression oracle. It does not chase `awpy 3.8+` schema changes. Bloodhound-native 64 Hz/subtick and spatial primitives live behind opt-in `DatasetMask` flags (`1 << 16+`, excluded from `DS_ALL`) and Layer-2 post-processing modules. The library reports raw physical measurements and geometry only — no composite ratings or vendor-specific actuation heuristics.
+
+- `--preset awpy` — frozen 15-table `awpy 3.7.0` output (`--tick-step 64` default).
+- `--preset mechanics` — core tables plus `shot_contexts` (64 Hz + subtick) and `grenade_throws` (`--tick-step 64` default; pass `--tick-step 4` for 16 Hz snapshots).
+- `--preset tactical` — `mechanics` plus `round_triggers`, and `engagements`/`tick_spatial` when `--nav`/`--mesh` are provided (`--tick-step 64` default; pass `--tick-step 4` for 16 Hz snapshots/engagements).
 
 ## Python and C ABI
 
