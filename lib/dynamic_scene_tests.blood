@@ -1,0 +1,274 @@
+namespace bloodhound.dynamic_scene
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn wall_quad(x: f32, half_y: f32, half_z: f32) -> bloodhound.geometry.Mesh {
+    let vertices: Vec<[f32; 3]> = [
+        [x, -half_y, -half_z],
+        [x, half_y, -half_z],
+        [x, half_y, half_z],
+        [x, -half_y, half_z],
+    ]
+    let triangles: Vec<[u32; 3]> = [
+        [0, 1, 2],
+        [0, 2, 3],
+    ]
+    bloodhound.geometry.Mesh { vertices: move vertices, triangles: move triangles }
+}
+
+test "obb axis aligned slab hit miss and interior origin" {
+    let obb = DynamicObb.axis_aligned(7, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], DynamicKind.Prop)
+    let hit = obb.intersect_ray([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert hit.hit
+    assert near(hit.t_enter, 40.0, 1e-4)
+    assert near(hit.t_exit, 60.0, 1e-4)
+    assert near(hit.hit_normal[0], -1.0, 1e-4)
+    assert near(hit.hit_normal[1], 0.0, 1e-4)
+    assert near(hit.hit_normal[2], 0.0, 1e-4)
+
+    let miss = obb.intersect_ray([-50.0, 20.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert !miss.hit
+
+    let too_far = obb.intersect_ray([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 30.0)
+    assert !too_far.hit
+
+    // Origin inside the box reports a negative entry parameter.
+    let inside = obb.intersect_ray([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert inside.hit
+    assert near(inside.t_enter, -10.0, 1e-4)
+    assert near(inside.t_exit, 10.0, 1e-4)
+
+    // Ray behind the box misses.
+    let behind = obb.intersect_ray([50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert !behind.hit
+}
+
+test "obb yaw rotation bounds and oblique ray occlusion" {
+    let obb = DynamicObb.from_yaw(9, [0.0, 0.0, 0.0], 45.0, [10.0, 1.0, 5.0], DynamicKind.Door)
+    let axes = obb.axes()
+    // 45 degree rotation about Z: local X = (s, s, 0), local Y = (-s, s, 0).
+    let s = 0.70710678
+    assert near(axes[0][0], s, 1e-4)
+    assert near(axes[0][1], s, 1e-4)
+    assert near(axes[1][0], -s, 1e-4)
+    assert near(axes[1][1], s, 1e-4)
+    assert near(axes[2][2], 1.0, 1e-4)
+
+    // World AABB of the rotated thin wall is expanded to sqrt(2)/2*(10+1).
+    let bounds = obb.bounds()
+    assert near(bounds.max[0], (10.0 + 1.0) * s, 1e-3)
+    assert near(bounds.max[1], (10.0 + 1.0) * s, 1e-3)
+    assert near(bounds.max[2], 5.0, 1e-4)
+
+    let hit = obb.intersect_ray([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert hit.hit
+    // |x| <= 1/sqrt(2) for y=0.
+    assert near(hit.t_enter, 50.0 - 1.41421356, 1e-3)
+    assert near(hit.t_exit, 50.0 + 1.41421356, 1e-3)
+    assert near(hit.hit_normal[0], -s, 1e-3)
+    assert near(hit.hit_normal[1], s, 1e-3)
+
+    // Offset ray at y=4 still hits the rotated wall.
+    let offset = obb.intersect_ray([-50.0, 4.0, 0.0], [1.0, 0.0, 0.0], 100.0)
+    assert offset.hit
+    // Offset ray at y=20 misses.
+    assert !obb.intersect_ray([-50.0, 20.0, 0.0], [1.0, 0.0, 0.0], 100.0).hit
+
+    // Scene occlusion respects rotation and solid flag.
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let scene = VisibilityScene.empty()
+    scene.push_obb(obb)
+    assert is_occluded(scene, mesh, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0])
+    assert !is_occluded(scene, mesh, [-50.0, 20.0, 0.0], [50.0, 20.0, 0.0])
+
+    let ghost = VisibilityScene.empty()
+    let mut_obb = DynamicObb {
+        entity_id: 9,
+        center: [0.0, 0.0, 0.0],
+        half_extents: [10.0, 1.0, 5.0],
+        pitch: 0.0,
+        yaw: 45.0,
+        roll: 0.0,
+        solid: false,
+        kind: DynamicKind.Door,
+    }
+    ghost.push_obb(mut_obb)
+    assert !is_occluded(ghost, mesh, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0])
+}
+
+test "smoke voxel dda through filled cell and miss" {
+    let vol = SmokeVoxelVolume.empty(11, [0.0, 0.0, 0.0])
+    // Cell (5,5,5) center is (110,110,110) for cell size 20.
+    vol.fill_sphere([110.0, 110.0, 110.0], 1.0)
+    assert vol.contains_point([110.0, 110.0, 110.0])
+    assert !vol.contains_point([10.0, 10.0, 10.0])
+
+    let a: [f32; 3] = [-10.0, 110.0, 110.0]
+    let b: [f32; 3] = [130.0, 110.0, 110.0]
+    let res = vol.ray_marched_cells(a, b)
+    assert res.blocked
+    assert res.cells_traversed == 7
+    assert near(res.t_enter, 110.0 / 140.0, 1e-4)
+    assert near(res.t_exit, 130.0 / 140.0, 1e-4)
+    assert near(res.path_length_in_smoke, 20.0, 1e-3)
+
+    // A parallel ray two cells away misses the volume contents.
+    let miss = vol.ray_marched_cells([-10.0, 50.0, 50.0], [130.0, 50.0, 50.0])
+    assert !miss.blocked
+    assert near(miss.path_length_in_smoke, 0.0, 1e-6)
+    assert miss.cells_traversed > 0
+
+    // A ray completely outside the grid does not traverse any cell.
+    let outside = vol.ray_marched_cells([-10.0, 700.0, 700.0], [130.0, 700.0, 700.0])
+    assert !outside.blocked
+    assert outside.cells_traversed == 0
+
+    // Scene occlusion uses the smoke layer.
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let scene = VisibilityScene.empty()
+    scene.push_smoke(move vol)
+    assert is_occluded(scene, mesh, a, b)
+    assert !is_occluded(scene, mesh, [-10.0, 50.0, 50.0], [130.0, 50.0, 50.0])
+}
+
+test "smoke he carve clears sphere and keeps outer smoke" {
+    let vol = SmokeVoxelVolume.empty(21, [0.0, 0.0, 0.0])
+    vol.fill_sphere([320.0, 320.0, 320.0], 150.0)
+    assert vol.contains_point([320.0, 320.0, 320.0])
+    assert vol.contains_point([420.0, 320.0, 320.0])
+    assert !vol.contains_point([10.0, 10.0, 10.0])
+
+    vol.carve_sphere([320.0, 320.0, 320.0], 50.0)
+    assert !vol.contains_point([320.0, 320.0, 320.0])
+    // Point ~110 units away from the HE blast remains in smoke.
+    assert vol.contains_point([420.0, 320.0, 320.0])
+
+    // Carve through VisibilityScene.
+    let vol2 = SmokeVoxelVolume.empty(22, [0.0, 0.0, 0.0])
+    vol2.fill_sphere([320.0, 320.0, 320.0], 150.0)
+    let scene = VisibilityScene.empty()
+    scene.push_smoke(move vol2)
+    scene.carve_smokes([320.0, 320.0, 320.0], 150.0)
+    let mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    assert !is_occluded(scene, mesh, [20.0, 320.0, 320.0], [620.0, 320.0, 320.0])
+}
+
+test "smoke density grid threshold and degenerate point ray" {
+    let density: Vec<u8> = Vec.filled(SMOKE_CELL_COUNT, 0u8)
+    density[0] = 5
+    density[1] = 1
+    let vol = SmokeVoxelVolume.from_density(31, [0.0, 0.0, 0.0], 20.0, density.view_of(), 3)
+    assert vol.density_threshold == 3
+    assert vol.contains_point([10.0, 10.0, 10.0])
+    assert !vol.contains_point([30.0, 10.0, 10.0])
+
+    // Zero-length segment inside smoke is blocked with no path length.
+    let point = vol.ray_marched_cells([10.0, 10.0, 10.0], [10.0, 10.0, 10.0])
+    assert point.blocked
+    assert point.cells_traversed == 1
+    assert near(point.path_length_in_smoke, 0.0, 1e-6)
+    let empty_point = vol.ray_marched_cells([30.0, 10.0, 10.0], [30.0, 10.0, 10.0])
+    assert !empty_point.blocked
+}
+
+test "scene raycast nearest dynamic versus static and sorting" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(wall_quad(0.0, 10.0, 10.0))
+    let scene = VisibilityScene.empty()
+    // OBB at x=-20 in front of the static wall at x=0.
+    scene.push_obb(DynamicObb.axis_aligned(42, [-20.0, 0.0, 0.0], [5.0, 5.0, 5.0], DynamicKind.Breakable))
+    scene.push_obb(DynamicObb.axis_aligned(43, [-35.0, 0.0, 0.0], [2.0, 2.0, 2.0], DynamicKind.Prop))
+
+    match raycast_hit(scene, mesh, [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0) {
+        .Some(h) => {
+            assert h.is_dynamic
+            assert h.entity_id == 43
+            assert near(h.t, 13.0, 1e-3)
+            assert near(h.point[0], -37.0, 1e-3)
+            assert near(h.normal[0], -1.0, 1e-3)
+        }
+        .None => assert false
+    }
+
+    // Disable both OBBs and hit the static wall at x=0.
+    scene.obbs[0].solid = false
+    scene.obbs[1].solid = false
+    match raycast_hit(scene, mesh, [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0) {
+        .Some(s) => {
+            assert !s.is_dynamic
+            assert s.entity_id == STATIC_ENTITY_ID
+            assert near(s.t, 50.0, 1e-3)
+            assert near(s.normal[0], -1.0, 1e-3)
+        }
+        .None => assert false
+    }
+
+    // Non-unit direction still reports world distance.
+    match raycast_hit(scene, mesh, [-50.0, 0.0, 0.0], [3.0, 0.0, 0.0], 100.0) {
+        .Some(u) => assert near(u.t, 50.0, 1e-3)
+        .None => assert false
+    }
+
+    // Misses.
+    assert raycast_hit(scene, mesh, [-50.0, 50.0, 0.0], [1.0, 0.0, 0.0], 100.0) is .None
+    assert raycast_hit(scene, mesh, [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0) is .None
+}
+
+test "scene static and dynamic shadow cache bypass" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(wall_quad(0.0, 10.0, 10.0))
+    let scene = VisibilityScene.empty()
+    let cache = bloodhound.geometry.ShadowCache.empty()
+    let eye: [f32; 3] = [-50.0, 0.0, 0.0]
+    let blocked: [f32; 3] = [50.0, 0.0, 0.0]
+    let open: [f32; 3] = [50.0, 100.0, 0.0]
+
+    assert is_occluded_cached(scene, mesh, mut cache, eye, blocked)
+    assert !is_occluded_cached(scene, mesh, mut cache, eye, open)
+
+    // Add a dynamic OBB that blocks the previously open ray.
+    scene.push_obb(DynamicObb.axis_aligned(5, [0.0, 50.0, 0.0], [30.0, 42.0, 10.0], DynamicKind.Door))
+    assert is_occluded_cached(scene, mesh, mut cache, eye, open)
+    assert is_occluded_cached(scene, mesh, mut cache, eye, blocked)
+
+    // Once the dynamic occluder is removed the static cached result is exact again.
+    scene.obbs[0].solid = false
+    assert !is_occluded_cached(scene, mesh, mut cache, eye, open)
+    assert is_occluded_cached(scene, mesh, mut cache, eye, blocked)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_hot_paths(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: VisibilityScene,
+    obb: DynamicObb,
+    smoke: SmokeVoxelVolume,
+) -> u32 {
+    let cache = bloodhound.geometry.ShadowCache.empty()
+    let eye: [f32; 3] = [-50.0, 0.0, 0.0]
+    let hits: u32 = 0
+    for i in 0..32 {
+        let y = (i % 17).to_f32() * 4.0
+        let target: [f32; 3] = [50.0, y, 0.0]
+        if obb.intersect_ray(eye, [1.0, 0.0, 0.0], 100.0).hit { hits += 1 }
+        if smoke.ray_marched_cells([-10.0, 110.0, 110.0], [130.0, 110.0, 110.0]).blocked { hits += 1 }
+        if is_occluded_cached(scene, mesh, mut cache, eye, target) { hits += 1 }
+        if is_occluded(scene, mesh, eye, target) { hits += 1 }
+        if raycast_hit(scene, mesh, eye, [1.0, 0.0, 0.0], 100.0) is .Some(_) { hits += 1 }
+    }
+    hits
+}
+
+test "hot obb dda cache and raycast paths allocate nothing" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(wall_quad(0.0, 10.0, 10.0))
+    let scene = VisibilityScene.empty()
+    let obb = DynamicObb.from_yaw(3, [-20.0, 0.0, 0.0], 20.0, [5.0, 2.0, 5.0], DynamicKind.Door)
+    scene.push_obb(obb)
+    let vol = SmokeVoxelVolume.empty(4, [0.0, 0.0, 0.0])
+    vol.fill_sphere([110.0, 110.0, 110.0], 15.0)
+    scene.push_smoke(move vol)
+    let smoke = SmokeVoxelVolume.empty(5, [0.0, 0.0, 0.0])
+    smoke.fill_sphere([110.0, 110.0, 110.0], 15.0)
+    let hits = exercise_hot_paths(mesh, scene, obb, smoke)
+    assert hits > 0
+}

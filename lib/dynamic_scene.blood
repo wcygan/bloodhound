@@ -1,0 +1,894 @@
+namespace bloodhound.dynamic_scene
+
+// CS2-native dynamic occlusion layer over the static `VisibilityMesh` BVH4.
+//
+// - Dynamic OBBs (doors, breakables, props) are checked with exact slab tests
+//   after rotating the ray into the OBB's local frame. Nothing rebuilds the
+//   static BVH; the static and dynamic passes are independent.
+// - CS2 smoke volumes use a 32x32x32 voxel grid (4096-byte bitset) traversed
+//   by an exact 3D Amanatides-Woo DDA. HE carving clears voxels inside a sphere.
+// - `VisibilityScene` combines static `VisibilityMesh` occlusion with the
+//   dynamic layers and supports `ShadowCache` reuse whenever the dynamic pass
+//   does not occlude the segment.
+//
+// Zero `unsafe`; ray, OBB, and DDA inner loops allocate nothing.
+
+const DEG_TO_RAD: f32 = 3.14159265358979323846 / 180.0
+const OBB_EPS: f32 = 1e-8
+const RAY_EPS: f32 = 1e-4
+const PATH_EPS: f32 = 1e-7
+
+pub const SMOKE_DIM: u64 = 32
+pub const SMOKE_CELL_COUNT: u64 = SMOKE_DIM * SMOKE_DIM * SMOKE_DIM
+pub const SMOKE_BITSET_BYTES: u64 = SMOKE_CELL_COUNT / 8
+pub const SMOKE_DEFAULT_CELL_SIZE: f32 = 20.0
+const DDA_MAX_STEPS: u64 = 3 * SMOKE_DIM + 4
+const DDA_EPS: f32 = 1e-7
+
+const BVH_LEAF_FLAG: u32 = 0x8000_0000
+const BVH_EMPTY_CHILD: u32 = 0xFFFF_FFFF
+const BVH_STACK: u64 = 256
+
+/// Entity id used by `SceneRayHit` when the hit came from the static mesh.
+pub const STATIC_ENTITY_ID: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq)
+pub enum DynamicKind {
+    Door
+    Breakable
+    Prop
+}
+
+/// Result of an exact ray-OBB slab test. `t_enter`/`t_exit` are ray parameters
+/// (world distance when `dir` is unit length); `t_enter` may be negative when
+/// the ray origin is inside the OBB.
+@derive(Copy)
+pub struct ObbRayHit {
+    pub hit: bool
+    pub t_enter: f32
+    pub t_exit: f32
+    pub hit_normal: [f32; 3]
+}
+
+priv fn ObbRayHit.miss() -> ObbRayHit {
+    ObbRayHit {
+        hit: false,
+        t_enter: std.f32.INFINITY,
+        t_exit: std.f32.NEG_INFINITY,
+        hit_normal: [0.0, 0.0, 0.0],
+    }
+}
+
+/// Oriented bounding box carried by a dynamic entity (door, breakable, prop).
+///
+/// Rotation is stored as CS2-style Euler angles in degrees: `pitch` about the
+/// local Y axis (positive pitch points forward down), `yaw` about Z, `roll`
+/// about local X. `axes()` materializes the orthonormal basis on demand so the
+/// struct stays compact and `Copy` without exceeding the 64-byte copy limit.
+@derive(Copy)
+pub struct DynamicObb {
+    pub entity_id: u32
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub pitch: f32
+    pub yaw: f32
+    pub roll: f32
+    pub solid: bool
+    pub kind: DynamicKind
+}
+
+/// Build an OBB from position and CS2 QAngle `[pitch, yaw, roll]` in degrees.
+pub fn DynamicObb.from_pos_angles_extents(
+    entity_id: u32,
+    center: [f32; 3],
+    angles: [f32; 3],
+    half_extents: [f32; 3],
+    solid: bool,
+    kind: DynamicKind,
+) -> DynamicObb {
+    DynamicObb {
+        entity_id,
+        center,
+        half_extents,
+        pitch: angles[0],
+        yaw: angles[1],
+        roll: angles[2],
+        solid,
+        kind,
+    }
+}
+
+/// Axis-aligned OBB with identity rotation.
+pub fn DynamicObb.axis_aligned(
+    entity_id: u32,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    kind: DynamicKind,
+) -> DynamicObb {
+    DynamicObb {
+        entity_id,
+        center,
+        half_extents,
+        pitch: 0.0,
+        yaw: 0.0,
+        roll: 0.0,
+        solid: true,
+        kind,
+    }
+}
+
+/// Yaw-only convenience constructor (all doors and most props rotate about Z).
+pub fn DynamicObb.from_yaw(
+    entity_id: u32,
+    center: [f32; 3],
+    yaw_deg: f32,
+    half_extents: [f32; 3],
+    kind: DynamicKind,
+) -> DynamicObb {
+    DynamicObb {
+        entity_id,
+        center,
+        half_extents,
+        pitch: 0.0,
+        yaw: yaw_deg,
+        roll: 0.0,
+        solid: true,
+        kind,
+    }
+}
+
+/// Orthonormal basis columns `[local_x, local_y, local_z]` in world space.
+/// Rotation order is `Rz(yaw) * Ry(pitch) * Rx(roll)`.
+pub fn DynamicObb.axes(obb: DynamicObb) -> [[f32; 3]; 3] {
+    let (sp, cp) = std.f64.sin_cos((obb.pitch * DEG_TO_RAD).to_f64())
+    let (sy, cy) = std.f64.sin_cos((obb.yaw * DEG_TO_RAD).to_f64())
+    let (sr, cr) = std.f64.sin_cos((obb.roll * DEG_TO_RAD).to_f64())
+    let r00 = cy * cp
+    let r01 = cy * sp * sr - sy * cr
+    let r02 = cy * sp * cr + sy * sr
+    let r10 = sy * cp
+    let r11 = sy * sp * sr + cy * cr
+    let r12 = sy * sp * cr - cy * sr
+    let r20 = -sp
+    let r21 = cp * sr
+    let r22 = cp * cr
+    [
+        [r00.to_f32(), r10.to_f32(), r20.to_f32()],
+        [r01.to_f32(), r11.to_f32(), r21.to_f32()],
+        [r02.to_f32(), r12.to_f32(), r22.to_f32()],
+    ]
+}
+
+/// World-space AABB enclosing the rotated OBB.
+pub fn DynamicObb.bounds(obb: DynamicObb) -> bloodhound.geometry.Aabb {
+    let ax = obb.axes()
+    let hx = std.f32.abs(ax[0][0]) * obb.half_extents[0]
+        + std.f32.abs(ax[1][0]) * obb.half_extents[1]
+        + std.f32.abs(ax[2][0]) * obb.half_extents[2]
+    let hy = std.f32.abs(ax[0][1]) * obb.half_extents[0]
+        + std.f32.abs(ax[1][1]) * obb.half_extents[1]
+        + std.f32.abs(ax[2][1]) * obb.half_extents[2]
+    let hz = std.f32.abs(ax[0][2]) * obb.half_extents[0]
+        + std.f32.abs(ax[1][2]) * obb.half_extents[1]
+        + std.f32.abs(ax[2][2]) * obb.half_extents[2]
+    bloodhound.geometry.Aabb {
+        min: [obb.center[0] - hx, obb.center[1] - hy, obb.center[2] - hz],
+        max: [obb.center[0] + hx, obb.center[1] + hy, obb.center[2] + hz],
+    }
+}
+
+/// Exact ray-vs-OBB slab intersection.
+///
+/// The ray is `origin + dir * t`; `max_dist` bounds `t` (in `dir` units).
+/// Returns the raw entry/exit slab parameters and the outward world normal of
+/// the entry face. A ray starting inside the box reports `hit = true` with a
+/// negative `t_enter`.
+pub fn DynamicObb.intersect_ray(
+    obb: DynamicObb,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> ObbRayHit {
+    if dir[0] == 0.0 && dir[1] == 0.0 && dir[2] == 0.0 {
+        return ObbRayHit.miss()
+    }
+    let axes = obb.axes()
+    let rel = bloodhound.geometry.vec3_sub(origin, obb.center)
+    let tmin = std.f32.NEG_INFINITY
+    let tmax = std.f32.INFINITY
+    let enter_axis: u64 = 0
+    let enter_sign: f32 = 0.0
+    for k in 0..3 {
+        let o = bloodhound.geometry.vec3_dot(rel, axes[k])
+        let d = bloodhound.geometry.vec3_dot(dir, axes[k])
+        let h = obb.half_extents[k]
+        if std.f32.abs(d) < OBB_EPS {
+            if o < -h || o > h {
+                return ObbRayHit.miss()
+            }
+        } else {
+            let inv = 1.0 / d
+            let t1 = (-h - o) * inv
+            let t2 = (h - o) * inv
+            let lo: f32 = if t1 <= t2 { t1 } else { t2 }
+            let hi: f32 = if t1 <= t2 { t2 } else { t1 }
+            // Entry face normal: d > 0 enters at -h (outward -axis), d < 0 at +h.
+            let sgn: f32 = if t1 <= t2 { -1.0 } else { 1.0 }
+            if lo > tmin {
+                tmin = lo
+                enter_axis = k
+                enter_sign = sgn
+            }
+            if hi < tmax {
+                tmax = hi
+            }
+            if tmin > tmax {
+                return ObbRayHit.miss()
+            }
+        }
+    }
+    if tmax < 0.0 || tmin > max_dist || tmin > tmax {
+        return ObbRayHit.miss()
+    }
+    let ax = axes[enter_axis]
+    ObbRayHit {
+        hit: true,
+        t_enter: tmin,
+        t_exit: tmax,
+        hit_normal: [ax[0] * enter_sign, ax[1] * enter_sign, ax[2] * enter_sign],
+    }
+}
+
+/// Result of marching a segment through a `SmokeVoxelVolume`.
+/// `t_enter`/`t_exit` are segment parameters in `[0, 1]`; `path_length_in_smoke`
+/// is the summed world-space distance inside filled cells.
+@derive(Copy)
+pub struct SmokeRayResult {
+    pub blocked: bool
+    pub cells_traversed: u32
+    pub t_enter: f32
+    pub t_exit: f32
+    pub path_length_in_smoke: f32
+}
+
+priv fn smoke_miss() -> SmokeRayResult {
+    SmokeRayResult {
+        blocked: false,
+        cells_traversed: 0,
+        t_enter: 0.0,
+        t_exit: 0.0,
+        path_length_in_smoke: 0.0,
+    }
+}
+
+/// CS2 volumetric smoke smoke grid: 32x32x32 cells stored as a 4096-byte bitset.
+/// Cell index layout is `ix + iy * 32 + iz * 1024`.
+pub struct SmokeVoxelVolume {
+    pub entity_id: u32
+    pub origin: [f32; 3]
+    pub cell_size: f32
+    pub bits: Vec<u8>
+    pub density_threshold: u32
+}
+
+pub fn SmokeVoxelVolume.empty(entity_id: u32, origin: [f32; 3]) -> SmokeVoxelVolume {
+    SmokeVoxelVolume {
+        entity_id,
+        origin,
+        cell_size: SMOKE_DEFAULT_CELL_SIZE,
+        bits: Vec.filled(SMOKE_BITSET_BYTES, 0u8),
+        density_threshold: 1,
+    }
+}
+
+pub fn SmokeVoxelVolume.empty_with_cell(entity_id: u32, origin: [f32; 3], cell_size: f32) -> SmokeVoxelVolume {
+    let cs: f32 = if cell_size > 0.0 { cell_size } else { SMOKE_DEFAULT_CELL_SIZE }
+    SmokeVoxelVolume {
+        entity_id,
+        origin,
+        cell_size: cs,
+        bits: Vec.filled(SMOKE_BITSET_BYTES, 0u8),
+        density_threshold: 1,
+    }
+}
+
+/// Build a volume from a 32768-entry density grid; cells at or above `threshold` are filled.
+pub fn SmokeVoxelVolume.from_density(
+    entity_id: u32,
+    origin: [f32; 3],
+    cell_size: f32,
+    density: [u8],
+    threshold: u32,
+) -> SmokeVoxelVolume {
+    let cs: f32 = if cell_size > 0.0 { cell_size } else { SMOKE_DEFAULT_CELL_SIZE }
+    let bits: Vec<u8> = Vec.filled(SMOKE_BITSET_BYTES, 0u8)
+    let vol = SmokeVoxelVolume {
+        entity_id,
+        origin,
+        cell_size: cs,
+        bits: move bits,
+        density_threshold: std.num.max(1u32, threshold),
+    }
+    let n = std.num.min(density.len(), SMOKE_CELL_COUNT)
+    for i in 0..n {
+        if density[i].to_u32() >= vol.density_threshold {
+            let idx = i
+            vol.bits[idx >> 3] |= 1u8 << (idx & 7).to_u8()
+        }
+    }
+    vol
+}
+
+@inline(always)
+priv fn cell_bit(vol: SmokeVoxelVolume, ix: i64, iy: i64, iz: i64) -> bool {
+    let d = SMOKE_DIM.to_i64()
+    if ix < 0 || ix >= d || iy < 0 || iy >= d || iz < 0 || iz >= d { return false }
+    let idx = ix.to_u64() + iy.to_u64() * SMOKE_DIM + iz.to_u64() * SMOKE_DIM * SMOKE_DIM
+    (vol.bits[idx >> 3] & (1u8 << (idx & 7).to_u8())) != 0
+}
+
+@inline(always)
+priv fn set_cell_bit(mut vol: SmokeVoxelVolume, ix: i64, iy: i64, iz: i64, present: bool) {
+    let d = SMOKE_DIM.to_i64()
+    if ix < 0 || ix >= d || iy < 0 || iy >= d || iz < 0 || iz >= d { return }
+    let idx = ix.to_u64() + iy.to_u64() * SMOKE_DIM + iz.to_u64() * SMOKE_DIM * SMOKE_DIM
+    let byte = idx >> 3
+    let bit = 1u8 << (idx & 7).to_u8()
+    if present {
+        vol.bits[byte] |= bit
+    } else {
+        vol.bits[byte] &= 0xFFu8 ^ bit
+    }
+}
+
+/// Fill every voxel whose center lies within `radius` of `center`.
+pub fn SmokeVoxelVolume.fill_sphere(mut vol: SmokeVoxelVolume, center: [f32; 3], radius: f32) {
+    if radius <= 0.0 { return }
+    let cs = vol.cell_size
+    let d = SMOKE_DIM.to_i64()
+    let r2 = radius * radius
+    let ix0 = std.num.max(0i64, std.f32.floor((center[0] - radius - vol.origin[0]) / cs).to_i64())
+    let ix1 = std.num.min(d - 1, std.f32.floor((center[0] + radius - vol.origin[0]) / cs).to_i64())
+    let iy0 = std.num.max(0i64, std.f32.floor((center[1] - radius - vol.origin[1]) / cs).to_i64())
+    let iy1 = std.num.min(d - 1, std.f32.floor((center[1] + radius - vol.origin[1]) / cs).to_i64())
+    let iz0 = std.num.max(0i64, std.f32.floor((center[2] - radius - vol.origin[2]) / cs).to_i64())
+    let iz1 = std.num.min(d - 1, std.f32.floor((center[2] + radius - vol.origin[2]) / cs).to_i64())
+    let iz = iz0
+    while iz <= iz1 {
+        let cz = vol.origin[2] + (iz.to_f32() + 0.5) * cs
+        let dz = cz - center[2]
+        let iy = iy0
+        while iy <= iy1 {
+            let cy = vol.origin[1] + (iy.to_f32() + 0.5) * cs
+            let dy = cy - center[1]
+            let ix = ix0
+            while ix <= ix1 {
+                let cx = vol.origin[0] + (ix.to_f32() + 0.5) * cs
+                let dx = cx - center[0]
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    set_cell_bit(mut vol, ix, iy, iz, true)
+                }
+                ix += 1
+            }
+            iy += 1
+        }
+        iz += 1
+    }
+}
+
+/// Clear every voxel whose center lies within `radius` of `center` (HE smoke carve).
+pub fn SmokeVoxelVolume.carve_sphere(mut vol: SmokeVoxelVolume, center: [f32; 3], radius: f32) {
+    if radius <= 0.0 { return }
+    let cs = vol.cell_size
+    let d = SMOKE_DIM.to_i64()
+    let r2 = radius * radius
+    let ix0 = std.num.max(0i64, std.f32.floor((center[0] - radius - vol.origin[0]) / cs).to_i64())
+    let ix1 = std.num.min(d - 1, std.f32.floor((center[0] + radius - vol.origin[0]) / cs).to_i64())
+    let iy0 = std.num.max(0i64, std.f32.floor((center[1] - radius - vol.origin[1]) / cs).to_i64())
+    let iy1 = std.num.min(d - 1, std.f32.floor((center[1] + radius - vol.origin[1]) / cs).to_i64())
+    let iz0 = std.num.max(0i64, std.f32.floor((center[2] - radius - vol.origin[2]) / cs).to_i64())
+    let iz1 = std.num.min(d - 1, std.f32.floor((center[2] + radius - vol.origin[2]) / cs).to_i64())
+    let iz = iz0
+    while iz <= iz1 {
+        let cz = vol.origin[2] + (iz.to_f32() + 0.5) * cs
+        let dz = cz - center[2]
+        let iy = iy0
+        while iy <= iy1 {
+            let cy = vol.origin[1] + (iy.to_f32() + 0.5) * cs
+            let dy = cy - center[1]
+            let ix = ix0
+            while ix <= ix1 {
+                let cx = vol.origin[0] + (ix.to_f32() + 0.5) * cs
+                let dx = cx - center[0]
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    set_cell_bit(mut vol, ix, iy, iz, false)
+                }
+                ix += 1
+            }
+            iy += 1
+        }
+        iz += 1
+    }
+}
+
+/// Query the filled bit for the voxel containing world point `p`.
+pub fn SmokeVoxelVolume.contains_point(vol: SmokeVoxelVolume, p: [f32; 3]) -> bool {
+    let cs = vol.cell_size
+    if cs <= 0.0 { return false }
+    let ix = std.f32.floor((p[0] - vol.origin[0]) / cs).to_i64()
+    let iy = std.f32.floor((p[1] - vol.origin[1]) / cs).to_i64()
+    let iz = std.f32.floor((p[2] - vol.origin[2]) / cs).to_i64()
+    cell_bit(vol, ix, iy, iz)
+}
+
+@inline(always)
+priv fn clamp_cell(v: f32, origin: f32, cs: f32) -> i64 {
+    let idx = std.f32.floor((v - origin) / cs).to_i64()
+    let d = SMOKE_DIM.to_i64()
+    if idx < 0 { 0 } else if idx >= d { d - 1 } else { idx }
+}
+
+/// Exact 3D Amanatides-Woo DDA over the 32x32x32 smoke grid from `a` to `b`.
+/// Reports whether any filled voxel is crossed, the number of cells visited,
+/// the first entry / last exit segment parameters, and the total world length
+/// spent inside filled cells. Allocation-free.
+pub fn SmokeVoxelVolume.ray_marched_cells(
+    vol: SmokeVoxelVolume,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> SmokeRayResult {
+    let cs = vol.cell_size
+    if cs <= 0.0 { return smoke_miss() }
+    let dv = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let seg_len2 = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]
+    if seg_len2 <= PATH_EPS * PATH_EPS {
+        if vol.contains_point(a) {
+            return SmokeRayResult {
+                blocked: true,
+                cells_traversed: 1,
+                t_enter: 0.0,
+                t_exit: 0.0,
+                path_length_in_smoke: 0.0,
+            }
+        }
+        return smoke_miss()
+    }
+    let seg_len = std.f32.sqrt(seg_len2)
+
+    // Clip the segment to the grid AABB in parameter space [0, 1].
+    let lo3 = vol.origin
+    let hi3 = [
+        vol.origin[0] + cs * SMOKE_DIM.to_f32(),
+        vol.origin[1] + cs * SMOKE_DIM.to_f32(),
+        vol.origin[2] + cs * SMOKE_DIM.to_f32(),
+    ]
+    let t0 = 0.0
+    let t1 = 1.0
+    for k in 0..3 {
+        if std.f32.abs(dv[k]) < 1e-8 {
+            if a[k] < lo3[k] || a[k] > hi3[k] { return smoke_miss() }
+        } else {
+            let inv = 1.0 / dv[k]
+            let ta = (lo3[k] - a[k]) * inv
+            let tb = (hi3[k] - a[k]) * inv
+            let lo: f32 = if ta <= tb { ta } else { tb }
+            let hi: f32 = if ta <= tb { tb } else { ta }
+            if lo > t0 { t0 = lo }
+            if hi < t1 { t1 = hi }
+            if t0 > t1 { return smoke_miss() }
+        }
+    }
+    if t1 < 0.0 || t0 > 1.0 || t0 > t1 { return smoke_miss() }
+
+    // Nudge the start point slightly inside the grid so exact boundary hits pick
+    // the cell the segment actually enters.
+    let span = t1 - t0
+    let nudge: f32 = if span > 0.0 { std.num.min(span * 0.5, 1e-6) } else { 0.0 }
+    let t_cur = t0 + nudge
+    let px = a[0] + dv[0] * t_cur
+    let py = a[1] + dv[1] * t_cur
+    let pz = a[2] + dv[2] * t_cur
+    let ix = clamp_cell(px, vol.origin[0], cs)
+    let iy = clamp_cell(py, vol.origin[1], cs)
+    let iz = clamp_cell(pz, vol.origin[2], cs)
+
+    let step_x: i64 = if dv[0] > 0.0 { 1 } else if dv[0] < 0.0 { -1 } else { 0 }
+    let step_y: i64 = if dv[1] > 0.0 { 1 } else if dv[1] < 0.0 { -1 } else { 0 }
+    let step_z: i64 = if dv[2] > 0.0 { 1 } else if dv[2] < 0.0 { -1 } else { 0 }
+
+    let t_delta_x: f32 = if step_x == 0 { std.f32.INFINITY } else { cs / std.f32.abs(dv[0]) }
+    let t_delta_y: f32 = if step_y == 0 { std.f32.INFINITY } else { cs / std.f32.abs(dv[1]) }
+    let t_delta_z: f32 = if step_z == 0 { std.f32.INFINITY } else { cs / std.f32.abs(dv[2]) }
+
+    let t_max_x: f32 = if step_x > 0 {
+        (vol.origin[0] + (ix.to_f32() + 1.0) * cs - a[0]) / dv[0]
+    } else if step_x < 0 {
+        (vol.origin[0] + ix.to_f32() * cs - a[0]) / dv[0]
+    } else {
+        std.f32.INFINITY
+    }
+    let t_max_y: f32 = if step_y > 0 {
+        (vol.origin[1] + (iy.to_f32() + 1.0) * cs - a[1]) / dv[1]
+    } else if step_y < 0 {
+        (vol.origin[1] + iy.to_f32() * cs - a[1]) / dv[1]
+    } else {
+        std.f32.INFINITY
+    }
+    let t_max_z: f32 = if step_z > 0 {
+        (vol.origin[2] + (iz.to_f32() + 1.0) * cs - a[2]) / dv[2]
+    } else if step_z < 0 {
+        (vol.origin[2] + iz.to_f32() * cs - a[2]) / dv[2]
+    } else {
+        std.f32.INFINITY
+    }
+
+    let dim = SMOKE_DIM.to_i64()
+    let blocked = false
+    let cells: u64 = 0
+    let t_enter: f32 = 0.0
+    let t_exit: f32 = 0.0
+    let path_in_smoke: f32 = 0.0
+    let steps: u64 = 0
+    let cur = t_cur
+    let entry = t0
+    let tx = t_max_x
+    let ty = t_max_y
+    let tz = t_max_z
+    let cx = ix
+    let cy = iy
+    let cz = iz
+    while steps < DDA_MAX_STEPS {
+        if cur > t1 + DDA_EPS { break }
+        if cx < 0 || cx >= dim || cy < 0 || cy >= dim || cz < 0 || cz >= dim { break }
+        let t_next = std.num.min(tx, std.num.min(ty, tz))
+        let t_cell_exit = std.num.min(t_next, t1)
+        let span_t = t_cell_exit - cur
+        if span_t > DDA_EPS {
+            cells += 1
+            if cell_bit(vol, cx, cy, cz) {
+                if !blocked {
+                    blocked = true
+                    t_enter = entry
+                }
+                t_exit = t_cell_exit
+                path_in_smoke += span_t * seg_len
+            }
+        }
+        if t_next > t1 + DDA_EPS { break }
+        // Advance every axis sharing the same crossing so corner hits do not
+        // visit zero-length side cells.
+        if tx <= t_next + DDA_EPS {
+            cx += step_x
+            tx += t_delta_x
+        }
+        if ty <= t_next + DDA_EPS {
+            cy += step_y
+            ty += t_delta_y
+        }
+        if tz <= t_next + DDA_EPS {
+            cz += step_z
+            tz += t_delta_z
+        }
+        cur = t_next
+        entry = t_next
+        steps += 1
+    }
+    SmokeRayResult {
+        blocked,
+        cells_traversed: cells.to_u32(),
+        t_enter,
+        t_exit,
+        path_length_in_smoke: path_in_smoke,
+    }
+}
+
+/// A ray hit against the static triangle mesh (closest triangle).
+@derive(Copy)
+pub struct StaticRayHit {
+    pub t: f32
+    pub normal: [f32; 3]
+    pub tri: u64
+}
+
+/// Scene-level ray hit, either from the static mesh or a dynamic OBB.
+@derive(Copy)
+pub struct SceneRayHit {
+    pub t: f32
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub is_dynamic: bool
+    pub entity_id: u32
+}
+
+/// Dynamic occlusion layers over a static `VisibilityMesh`.
+pub struct VisibilityScene {
+    pub obbs: Vec<DynamicObb>
+    pub smokes: Vec<SmokeVoxelVolume>
+}
+
+pub fn VisibilityScene.empty() -> VisibilityScene {
+    VisibilityScene { obbs: [], smokes: [] }
+}
+
+pub fn VisibilityScene.push_obb(mut scene: VisibilityScene, obb: DynamicObb) {
+    scene.obbs.push(obb)
+}
+
+pub fn VisibilityScene.push_smoke(mut scene: VisibilityScene, move smoke: SmokeVoxelVolume) {
+    scene.smokes.push(move smoke)
+}
+
+/// HE carve: clears a sphere from every smoke volume in the scene.
+pub fn VisibilityScene.carve_smokes(mut scene: VisibilityScene, center: [f32; 3], radius: f32) {
+    for smoke in mut scene.smokes {
+        smoke.carve_sphere(center, radius)
+    }
+}
+
+@inline(always)
+priv fn obb_occludes(obb: DynamicObb, a: [f32; 3], b: [f32; 3]) -> bool {
+    if !obb.solid { return false }
+    let d = bloodhound.geometry.vec3_sub(b, a)
+    if d[0] == 0.0 && d[1] == 0.0 && d[2] == 0.0 { return false }
+    let hit = obb.intersect_ray(a, d, 1.0)
+    hit.hit && hit.t_exit >= 0.0 && hit.t_enter <= 1.0
+}
+
+/// True when a dynamic OBB or smoke volume blocks the segment `a..b`.
+pub fn VisibilityScene.occludes_dynamic(scene: VisibilityScene, a: [f32; 3], b: [f32; 3]) -> bool {
+    for i in 0..scene.obbs.len() {
+        if obb_occludes(scene.obbs[i], a, b) { return true }
+    }
+    for i in 0..scene.smokes.len() {
+        if scene.smokes[i].ray_marched_cells(a, b).blocked { return true }
+    }
+    false
+}
+
+/// Segment occlusion combining dynamic layers with the static BVH4 mesh.
+pub fn is_occluded(
+    scene: VisibilityScene,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> bool {
+    if scene.occludes_dynamic(a, b) { return true }
+    mesh.is_occluded(a, b)
+}
+
+/// Segment occlusion with `ShadowCache` reuse. Dynamic occluders bypass the
+/// cached static result (returning `true` immediately) and never pollute the
+/// static triangle cache; if the dynamic pass does not block, the cached static
+/// result is exact for the same segment.
+pub fn is_occluded_cached(
+    scene: VisibilityScene,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    mut cache: bloodhound.geometry.ShadowCache,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> bool {
+    if scene.occludes_dynamic(a, b) { return true }
+    mesh.is_occluded_cached(a, b, mut cache)
+}
+
+// ── Nearest-hit raycast (static BVH4 + dynamic OBBs) ──
+
+@inline(always)
+priv fn slab_axis(o: f32, d: f32, lo: f32, hi: f32, t_min: f32, t_max: f32) -> (bool, f32, f32) {
+    if std.f32.abs(d) < 1e-12 {
+        if o < lo || o > hi { return (false, t_min, t_max) }
+        return (true, t_min, t_max)
+    }
+    let inv = 1.0 / d
+    let t1 = (lo - o) * inv
+    let t2 = (hi - o) * inv
+    let a: f32 = if t1 <= t2 { t1 } else { t2 }
+    let b: f32 = if t1 <= t2 { t2 } else { t1 }
+    let nlo: f32 = if a > t_min { a } else { t_min }
+    let nhi: f32 = if b < t_max { b } else { t_max }
+    (nlo <= nhi, nlo, nhi)
+}
+
+@inline(always)
+priv fn slab_child(
+    node: bloodhound.geometry.Bvh4Node,
+    slot: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_limit: f32,
+) -> f32 {
+    let okx = slab_axis(ox, dx, node.min_x[slot], node.max_x[slot], 0.0, t_limit)
+    if !okx.0 { return std.f32.INFINITY }
+    let oky = slab_axis(oy, dy, node.min_y[slot], node.max_y[slot], okx.1, okx.2)
+    if !oky.0 { return std.f32.INFINITY }
+    let okz = slab_axis(oz, dz, node.min_z[slot], node.max_z[slot], oky.1, oky.2)
+    if !okz.0 { return std.f32.INFINITY }
+    okz.1
+}
+
+@inline(always)
+priv fn tri_quad_hit(
+    q: bloodhound.geometry.TriQuad4,
+    lane: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+) -> (bool, f32, [f32; 3]) {
+    let v0 = [q.v0x[lane], q.v0y[lane], q.v0z[lane]]
+    let e1 = [q.e1x[lane], q.e1y[lane], q.e1z[lane]]
+    let e2 = [q.e2x[lane], q.e2y[lane], q.e2z[lane]]
+    let origin = [ox, oy, oz]
+    let dir = [dx, dy, dz]
+    let p = bloodhound.geometry.vec3_cross(dir, e2)
+    let det = bloodhound.geometry.vec3_dot(e1, p)
+    if std.f32.abs(det) < 1e-8 { return (false, 0.0, [0.0, 0.0, 0.0]) }
+    let inv = 1.0 / det
+    let s = bloodhound.geometry.vec3_sub(origin, v0)
+    let u = bloodhound.geometry.vec3_dot(s, p) * inv
+    if u < 0.0 || u > 1.0 { return (false, 0.0, [0.0, 0.0, 0.0]) }
+    let qv = bloodhound.geometry.vec3_cross(s, e1)
+    let v = bloodhound.geometry.vec3_dot(dir, qv) * inv
+    if v < 0.0 || u + v > 1.0 { return (false, 0.0, [0.0, 0.0, 0.0]) }
+    let t = bloodhound.geometry.vec3_dot(e2, qv) * inv
+    let n = bloodhound.geometry.vec3_cross(e1, e2)
+    let nlen = std.f32.sqrt(bloodhound.geometry.vec3_dot(n, n))
+    if nlen > 1e-8 {
+        n = [n[0] / nlen, n[1] / nlen, n[2] / nlen]
+    } else {
+        n = [0.0, 0.0, 1.0]
+    }
+    if bloodhound.geometry.vec3_dot(n, dir) > 0.0 {
+        n = [-n[0], -n[1], -n[2]]
+    }
+    (true, t, n)
+}
+
+/// Nearest triangle hit along a unit-direction ray against the static BVH4.
+/// Allocation-free; traverses with a fixed 256-entry stack.
+pub fn raycast_static_mesh(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> Option<StaticRayHit> {
+    if mesh.root_ref == BVH_EMPTY_CHILD || max_dist <= 0.0 { return .None }
+    let ox = origin[0]; let oy = origin[1]; let oz = origin[2]
+    let dx = dir[0]; let dy = dir[1]; let dz = dir[2]
+
+    let best_t = max_dist
+    let best_n: [f32; 3] = [0.0, 0.0, 1.0]
+    let best_tri: u64 = 0
+    let found = false
+
+    let lquads = mesh.leaf_quads.view_of()
+    if (mesh.root_ref & BVH_LEAF_FLAG) != 0 {
+        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
+        let vmask = (mesh.root_ref >> 27) & 0xF
+        for lane in 0..4u64 {
+            if (vmask & (1u32 << lane.to_u32())) == 0 { continue }
+            let (hit, t, n) = tri_quad_hit(lquads[lid], lane, ox, oy, oz, dx, dy, dz)
+            if hit && t > RAY_EPS && t <= best_t {
+                best_t = t
+                best_n = n
+                best_tri = (lid << 2) | lane
+                found = true
+            }
+        }
+    } else {
+        let nodes = mesh.nodes4.view_of()
+        let stack: [u32; 256] = [0; 256]
+        let sp: u64 = 1
+        stack[0] = mesh.root_ref
+        while sp > 0 {
+            sp -= 1
+            let ref = stack[sp]
+            if (ref & BVH_LEAF_FLAG) != 0 {
+                let lid = (ref & 0x07FF_FFFF).to_u64()
+                let vmask = (ref >> 27) & 0xF
+                for lane in 0..4u64 {
+                    if (vmask & (1u32 << lane.to_u32())) == 0 { continue }
+                    let (hit, t, n) = tri_quad_hit(lquads[lid], lane, ox, oy, oz, dx, dy, dz)
+                    if hit && t > RAY_EPS && t <= best_t {
+                        best_t = t
+                        best_n = n
+                        best_tri = (lid << 2) | lane
+                        found = true
+                    }
+                }
+            } else {
+                let node = nodes[ref.to_u64()]
+                let valid = node.valid_mask
+                for slot in 0..4u64 {
+                    if (valid & (1u32 << slot.to_u32())) == 0 { continue }
+                    let t_hit = slab_child(node, slot, ox, oy, oz, dx, dy, dz, best_t)
+                    if t_hit <= best_t {
+                        let child = node.child[slot]
+                        if (child & BVH_LEAF_FLAG) != 0 {
+                            let lid = (child & 0x07FF_FFFF).to_u64()
+                            let vmask = (child >> 27) & 0xF
+                            for lane in 0..4u64 {
+                                if (vmask & (1u32 << lane.to_u32())) == 0 { continue }
+                                let (hit, t, n) = tri_quad_hit(lquads[lid], lane, ox, oy, oz, dx, dy, dz)
+                                if hit && t > RAY_EPS && t <= best_t {
+                                    best_t = t
+                                    best_n = n
+                                    best_tri = (lid << 2) | lane
+                                    found = true
+                                }
+                            }
+                        } else if sp < 256 {
+                            stack[sp] = child
+                            sp += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !found { return .None }
+    .Some(StaticRayHit { t: best_t, normal: best_n, tri: best_tri })
+}
+
+/// Closest scene ray hit: static triangle or solid dynamic OBB.
+/// `dir` need not be unit length; `max_dist` and the returned `t` are in world
+/// units along the normalized direction.
+pub fn raycast_hit(
+    scene: VisibilityScene,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> Option<SceneRayHit> {
+    let dlen2 = bloodhound.geometry.vec3_dot(dir, dir)
+    if dlen2 <= 1e-16 || max_dist <= 0.0 { return .None }
+    let inv_len = 1.0 / std.f32.sqrt(dlen2)
+    let u = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len]
+
+    let best_t = max_dist
+    let best_normal: [f32; 3] = [0.0, 0.0, 1.0]
+    let best_dyn = false
+    let best_entity: u32 = STATIC_ENTITY_ID
+    let found = false
+
+    if raycast_static_mesh(mesh, origin, u, max_dist) is .Some(sh) {
+        if sh.t <= max_dist {
+            best_t = sh.t
+            best_normal = sh.normal
+            best_dyn = false
+            best_entity = STATIC_ENTITY_ID
+            found = true
+        }
+    }
+
+    for i in 0..scene.obbs.len() {
+        let obb = scene.obbs[i]
+        if !obb.solid { continue }
+        let hit = obb.intersect_ray(origin, u, best_t)
+        if !hit.hit || hit.t_exit < 0.0 { continue }
+        let t: f32 = if hit.t_enter > 0.0 { hit.t_enter } else { 0.0 }
+        if t <= best_t && (!found || t < best_t) {
+            let n: [f32; 3] = if hit.t_enter < 0.0 {
+                [-u[0], -u[1], -u[2]]
+            } else {
+                hit.hit_normal
+            }
+            best_t = t
+            best_normal = n
+            best_dyn = true
+            best_entity = obb.entity_id
+            found = true
+        }
+    }
+
+    if !found { return .None }
+    .Some(SceneRayHit {
+        t: best_t,
+        point: [
+            origin[0] + u[0] * best_t,
+            origin[1] + u[1] * best_t,
+            origin[2] + u[2] * best_t,
+        ],
+        normal: best_normal,
+        is_dynamic: best_dyn,
+        entity_id: best_entity,
+    })
+}

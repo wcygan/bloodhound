@@ -1,0 +1,386 @@
+namespace bloodhound.ballistics
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn add_box(mut mesh: bloodhound.geometry.Mesh, mn: [f32; 3], mx: [f32; 3]) {
+    let base = mesh.vertices.len().to_u32()
+    let v: [[f32; 3]; 8] = [
+        [mn[0], mn[1], mn[2]], [mx[0], mn[1], mn[2]],
+        [mx[0], mx[1], mn[2]], [mn[0], mx[1], mn[2]],
+        [mn[0], mn[1], mx[2]], [mx[0], mn[1], mx[2]],
+        [mx[0], mx[1], mx[2]], [mn[0], mx[1], mx[2]],
+    ]
+    for i in 0..8 {
+        mesh.vertices.push(v[i])
+    }
+    let tris: [[u32; 3]; 12] = [
+        [0, 1, 2], [0, 2, 3],
+        [4, 6, 5], [4, 7, 6],
+        [0, 5, 4], [0, 1, 5],
+        [3, 2, 6], [3, 6, 7],
+        [0, 3, 7], [0, 7, 4],
+        [1, 5, 6], [1, 6, 2],
+    ]
+    for i in 0..12 {
+        let t = tris[i]
+        mesh.triangles.push([base + t[0], base + t[1], base + t[2]])
+    }
+}
+
+priv fn box_mesh(mn: [f32; 3], mx: [f32; 3]) -> bloodhound.geometry.Mesh {
+    let mesh = bloodhound.geometry.Mesh.empty()
+    add_box(mut mesh, mn, mx)
+    mesh
+}
+
+priv fn wall_mesh(x: f32, half_y: f32, half_z: f32, z_center: f32) -> bloodhound.geometry.Mesh {
+    let vertices: Vec<[f32; 3]> = [
+        [x, -half_y, z_center - half_z],
+        [x, half_y, z_center - half_z],
+        [x, half_y, z_center + half_z],
+        [x, -half_y, z_center + half_z],
+    ]
+    let triangles: Vec<[u32; 3]> = [[0, 1, 2], [0, 2, 3]]
+    bloodhound.geometry.Mesh { vertices: move vertices, triangles: move triangles }
+}
+
+test "capsule side cap sphere miss and segment" {
+    let cap = Capsule.new([0.0, 0.0, -10.0], [0.0, 0.0, 10.0], 5.0, HITGROUP_CHEST)
+    let side = ray_capsule([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, cap)
+    assert side.hit
+    assert side.hitgroup == HITGROUP_CHEST
+    assert near(side.t, 45.0, 1e-3)
+    assert near(side.normal[0], -1.0, 1e-3)
+    assert near(side.normal[2], 0.0, 1e-3)
+
+    let top = ray_capsule([0.0, 0.0, 50.0], [0.0, 0.0, -1.0], 100.0, cap)
+    assert top.hit
+    // Top sphere center z=10, radius 5 -> surface z=15 -> t=35 from z=50.
+    assert near(top.t, 35.0, 1e-3)
+    assert near(top.normal[2], 1.0, 1e-3)
+
+    let miss = ray_capsule([-50.0, 10.0, 0.0], [1.0, 0.0, 0.0], 100.0, cap)
+    assert !miss.hit
+
+    let sphere = Capsule.sphere([0.0, 0.0, 0.0], 5.0, HITGROUP_HEAD)
+    let sh = ray_capsule([-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, sphere)
+    assert sh.hit
+    assert sh.hitgroup == HITGROUP_HEAD
+    assert near(sh.t, 45.0, 1e-3)
+
+    let seg = segment_capsule([-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], cap)
+    assert seg.hit
+    assert near(seg.t, 45.0, 1e-3)
+
+    // Origin inside the capsule reports t=0 facing the ray.
+    let inside = ray_capsule([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, cap)
+    assert inside.hit
+    assert near(inside.t, 0.0, 1e-6)
+    assert near(inside.normal[0], -1.0, 1e-3)
+
+    // Non-unit direction keeps world-distance t.
+    let nonunit = ray_capsule([-50.0, 0.0, 0.0], [2.0, 0.0, 0.0], 100.0, cap)
+    assert nonunit.hit
+    assert near(nonunit.t, 45.0, 1e-3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_capsule_rays(cap: Capsule, sphere: Capsule) -> u32 {
+    let eye: [f32; 3] = [-50.0, 0.0, 0.0]
+    let dir: [f32; 3] = [1.0, 0.0, 0.0]
+    let hits: u32 = 0
+    for i in 0..32 {
+        let y = (i % 5).to_f32() * 2.0
+        if ray_capsule(eye, [1.0, y * 0.1, 0.0], 100.0, cap).hit { hits += 1 }
+        if ray_capsule(eye, dir, 100.0, sphere).hit { hits += 1 }
+        if segment_capsule(eye, [50.0, y, y], cap).hit { hits += 1 }
+    }
+    hits
+}
+
+test "capsule hot ray loop allocates nothing" {
+    let cap = Capsule.new([0.0, 0.0, -10.0], [0.0, 0.0, 10.0], 5.0, HITGROUP_CHEST)
+    let sphere = Capsule.sphere([0.0, 0.0, 0.0], 5.0, HITGROUP_HEAD)
+    let hits = exercise_capsule_rays(cap, sphere)
+    assert hits > 0
+}
+
+test "canonical body rig layout crouch and yaw" {
+    let rig = BodyRig.standing([0.0, 0.0, 0.0], 0.0)
+    let caps = rig.capsules()
+    assert caps.len() == 7
+    assert caps[0].hitgroup == HITGROUP_HEAD
+    assert caps[1].hitgroup == HITGROUP_CHEST
+    assert caps[2].hitgroup == HITGROUP_STOMACH
+    assert caps[3].hitgroup == HITGROUP_LEFTARM
+    assert caps[4].hitgroup == HITGROUP_RIGHTARM
+    assert caps[5].hitgroup == HITGROUP_LEFTLEG
+    assert caps[6].hitgroup == HITGROUP_RIGHTLEG
+    assert near(caps[0].p0[2], 64.0, 1e-4)
+    assert near(caps[0].p1[2], 68.0, 1e-4)
+    assert near(caps[0].radius, 5.0, 1e-4)
+    // At yaw 0 left arm sits at +Y, right arm at -Y.
+    assert near(caps[3].p0[1], 14.0, 1e-4)
+    assert near(caps[4].p0[1], -14.0, 1e-4)
+    assert near(caps[3].p0[0], 0.0, 1e-4)
+
+    let low = BodyRig.crouch([0.0, 0.0, 0.0], 0.0).capsules()
+    assert near(low[0].p1[2], 68.0 * 0.75, 1e-4)
+    assert low[0].p1[2] < caps[0].p1[2]
+    assert near(low[0].radius, 5.0, 1e-4)
+
+    // Yaw 90 rotates local +Y onto world -X.
+    let turned = BodyRig.standing([0.0, 0.0, 0.0], 90.0).capsules()
+    assert near(turned[3].p0[0], -14.0, 1e-3)
+    assert near(turned[3].p0[1], 0.0, 1e-3)
+    assert near(turned[4].p0[0], 14.0, 1e-3)
+    assert near(turned[0].p1[2], 68.0, 1e-4)
+}
+
+test "body visibility open full wall partial cover and dynamic obb" {
+    let empty_mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let empty_scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let eye: [f32; 3] = [-200.0, 0.0, 64.0]
+    let rig = BodyRig.standing([0.0, 0.0, 0.0], 0.0)
+
+    let open = evaluate_body_visibility(empty_mesh, empty_scene, eye, rig)
+    assert open.head_visible
+    assert open.chest_visible
+    assert open.limb_visible
+    assert near(open.exposed_fraction, 1.0, 1e-4)
+    assert open.visible_sample_count == 35
+    assert open.total_sample_count == 35
+    assert near(open.angle_advantage_deg, 60.0, 1e-3)
+
+    // Giant wall covers every sample and every probe direction.
+    let big_mesh = bloodhound.geometry.VisibilityMesh.build(wall_mesh(-100.0, 500.0, 500.0, 40.0))
+    let blocked = evaluate_body_visibility(big_mesh, empty_scene, eye, rig)
+    assert !blocked.head_visible
+    assert !blocked.chest_visible
+    assert !blocked.limb_visible
+    assert near(blocked.exposed_fraction, 0.0, 1e-4)
+    assert blocked.visible_sample_count == 0
+    assert near(blocked.angle_advantage_deg, -60.0, 1e-3)
+
+    // Low wall up to z=59 blocks limbs and pelvis, leaves head and upper chest.
+    let low_mesh = bloodhound.geometry.VisibilityMesh.build(wall_mesh(-100.0, 100.0, 59.0, 0.0))
+    let partial = evaluate_body_visibility(low_mesh, empty_scene, eye, rig)
+    assert partial.head_visible
+    assert partial.chest_visible
+    assert !partial.limb_visible
+    assert partial.visible_sample_count > 0
+    assert partial.visible_sample_count < 35
+    assert near(partial.exposed_fraction,
+        partial.visible_sample_count.to_f32() / 35.0, 1e-4)
+    assert partial.angle_advantage_deg < 0.0
+
+    // Dynamic OBB occludes the open scene.
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    scene.push_obb(bloodhound.dynamic_scene.DynamicObb.axis_aligned(
+        50, [-100.0, 0.0, 40.0], [2.0, 200.0, 100.0], bloodhound.dynamic_scene.DynamicKind.Door))
+    let dyn_blocked = evaluate_body_visibility(empty_mesh, scene, eye, rig)
+    assert !dyn_blocked.head_visible
+    assert !dyn_blocked.chest_visible
+    assert !dyn_blocked.limb_visible
+    assert dyn_blocked.visible_sample_count == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_body_visibility(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    eye: [f32; 3],
+) -> u32 {
+    let rig = BodyRig.standing([0.0, 0.0, 0.0], 0.0)
+    let total_samples: u32 = 0
+    for i in 0..8 {
+        let yaw = (i * 45).to_f32()
+        let turned = BodyRig.standing([0.0, 0.0, 0.0], yaw)
+        total_samples += evaluate_body_visibility(mesh, scene, eye, rig).total_sample_count
+        total_samples += evaluate_body_visibility(mesh, scene, eye, turned).total_sample_count
+    }
+    total_samples
+}
+
+test "body visibility hot path allocates nothing" {
+    let mesh = bloodhound.geometry.VisibilityMesh.build(wall_mesh(-100.0, 500.0, 500.0, 40.0))
+    let scene = bloodhound.dynamic_scene.VisibilityScene.empty()
+    let samples = exercise_body_visibility(mesh, scene, [-200.0, 0.0, 64.0])
+    assert samples == 16 * 35
+}
+
+test "surface material defaults and blpen encode decode roundtrip" {
+    let mats = default_surface_materials()
+    assert mats.len() == 12
+    assert mats[SURFACE_CONCRETE.to_u64()].name == "concrete"
+    assert near(mats[SURFACE_CONCRETE.to_u64()].penetration_modifier, 0.25, 1e-6)
+    assert near(mats[SURFACE_CONCRETE.to_u64()].damage_modifier, 0.50, 1e-6)
+    assert mats[SURFACE_WOOD.to_u64()].name == "wood"
+    assert near(mats[SURFACE_WOOD.to_u64()].penetration_modifier, 0.40, 1e-6)
+    assert near(mats[SURFACE_GLASS.to_u64()].damage_modifier, 0.75, 1e-6)
+
+    let mesh = box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
+    let vis = bloodhound.geometry.VisibilityMesh.build(mesh)
+    let pen = PenetrationMesh.uniform(vis, move default_surface_materials(), SURFACE_CONCRETE)
+    assert pen.tri_count == 12
+    assert near(pen.penetration_modifier(SURFACE_CONCRETE), 0.25, 1e-6)
+    assert near(pen.damage_modifier(SURFACE_CONCRETE), 0.50, 1e-6)
+    assert pen.surface_id(0) == SURFACE_CONCRETE
+
+    let bytes = pen.encode()
+    assert bytes.len() == 24 + 12 * 40 + pen.leaf_count * 4 * 2
+    let back = PenetrationMesh.from_bytes(bytes.view_of())?
+    assert back.tri_count == pen.tri_count
+    assert back.leaf_count == pen.leaf_count
+    assert back.default_surface == pen.default_surface
+    assert back.materials.len() == pen.materials.len()
+    for i in 0..back.materials.len() {
+        assert back.materials[i].name == pen.materials[i].name
+        assert near(back.materials[i].penetration_modifier, pen.materials[i].penetration_modifier, 1e-6)
+        assert near(back.materials[i].damage_modifier, pen.materials[i].damage_modifier, 1e-6)
+    }
+    for i in 0..back.leaf_surface.len() {
+        assert back.leaf_surface[i] == pen.leaf_surface[i]
+    }
+
+    // Corruptions fail cleanly.
+    let bad_magic = pen.encode()
+    bad_magic[0] = 0
+    assert (try PenetrationMesh.from_bytes(bad_magic.view_of())) is .Err(_)
+
+    let bad_ver = pen.encode()
+    bad_ver[4] = 9
+    assert (try PenetrationMesh.from_bytes(bad_ver.view_of())) is .Err(_)
+
+    assert (try PenetrationMesh.from_bytes(bytes.view_of()[0..10])) is .Err(_)
+    assert (try PenetrationMesh.from_bytes(bytes.view_of()[0..bytes.len() - 1])) is .Err(_)
+
+    let bad_def = pen.encode()
+    std.bytes.store_u16_le_slice(mut bad_def, 20, 200)
+    assert (try PenetrationMesh.from_bytes(bad_def.view_of())) is .Err(_)
+
+    let bad_sid = pen.encode()
+    let surf_off = 24u64 + 12u64 * 40u64
+    std.bytes.store_u16_le_slice(mut bad_sid, surf_off, 200)
+    assert (try PenetrationMesh.from_bytes(bad_sid.view_of())) is .Err(_)
+}
+
+test "blpen build_for maps per triangle surfaces through bvh" {
+    let mesh = bloodhound.geometry.Mesh.empty()
+    add_box(mut mesh, [-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
+    add_box(mut mesh, [90.0, -10.0, -10.0], [110.0, 10.0, 10.0])
+    let surfaces: Vec<u16> = Vec.filled(24, SURFACE_CONCRETE)
+    // Second box (triangles 12..24) is wood.
+    for i in 12..24 {
+        surfaces[i] = SURFACE_WOOD
+    }
+    let (vis, pen) = PenetrationMesh.build_for(
+        mesh, surfaces.view_of(), move default_surface_materials(), SURFACE_DEFAULT)
+    assert vis.tri_count == 24
+    match bloodhound.dynamic_scene.raycast_static_mesh(vis, [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0) {
+        .Some(h1) => assert pen.surface_id(h1.tri) == SURFACE_CONCRETE
+        .None => assert false
+    }
+    match bloodhound.dynamic_scene.raycast_static_mesh(vis, [130.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 100.0) {
+        .Some(h2) => assert pen.surface_id(h2.tri) == SURFACE_WOOD
+        .None => assert false
+    }
+}
+
+test "ray solid intervals single box multi wall and miss" {
+    let box = box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
+    let vis = bloodhound.geometry.VisibilityMesh.build(box)
+    let intervals = ray_solid_intervals(vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0])
+    assert intervals.len() == 1
+    assert near(intervals[0].t_enter, 0.4, 1e-4)
+    assert near(intervals[0].t_exit, 0.6, 1e-4)
+    assert near(intervals[0].thickness, 20.0, 1e-3)
+
+    // Miss above the box.
+    let miss = ray_solid_intervals(vis, [-50.0, 50.0, 0.0], [50.0, 50.0, 0.0])
+    assert miss.len() == 0
+
+    // Segment stopped before the box.
+    let short = ray_solid_intervals(vis, [-50.0, 0.0, 0.0], [-20.0, 0.0, 0.0])
+    assert short.len() == 0
+
+    // Two separated boxes yield two intervals in ascending order.
+    let mesh2 = bloodhound.geometry.Mesh.empty()
+    add_box(mut mesh2, [-50.0, -10.0, -10.0], [-30.0, 10.0, 10.0])
+    add_box(mut mesh2, [30.0, -10.0, -10.0], [50.0, 10.0, 10.0])
+    let vis2 = bloodhound.geometry.VisibilityMesh.build(mesh2)
+    let two = ray_solid_intervals(vis2, [-100.0, 0.0, 0.0], [100.0, 0.0, 0.0])
+    assert two.len() == 2
+    assert near(two[0].t_enter, 0.25, 1e-4)
+    assert near(two[0].t_exit, 0.35, 1e-4)
+    assert near(two[1].t_enter, 0.65, 1e-4)
+    assert near(two[1].t_exit, 0.75, 1e-4)
+    assert near(two[0].thickness, 20.0, 1e-3)
+    assert near(two[1].thickness, 20.0, 1e-3)
+}
+
+test "simulate wallbang empty single multi thick and material attenuation" {
+    let weapon = WeaponPenetrationParams.default()
+    let empty_mesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let empty_pen = PenetrationMesh.uniform(empty_mesh, move default_surface_materials(), SURFACE_DEFAULT)
+    let open = simulate_wallbang(empty_pen, empty_mesh, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], weapon)
+    assert open.can_penetrate
+    assert open.wall_count == 0
+    assert near(open.total_thickness, 0.0, 1e-6)
+    let expected_open = weapon.base_damage * std.f32.pow(weapon.range_modifier, 100.0 / 500.0)
+    assert near(open.remaining_damage, expected_open, 1e-3)
+
+    // Single concrete wall, thickness 20.
+    let box = box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
+    let vis = bloodhound.geometry.VisibilityMesh.build(box)
+    let concrete_pen = PenetrationMesh.uniform(vis, move default_surface_materials(), SURFACE_CONCRETE)
+    let one = simulate_wallbang(concrete_pen, vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], weapon)
+    assert one.can_penetrate
+    assert one.wall_count == 1
+    assert near(one.total_thickness, 20.0, 1e-3)
+    assert one.intervals.len() == 1
+    let rf = std.f32.pow(weapon.range_modifier, 100.0 / 500.0)
+    let cost = 20.0 / (weapon.penetration_power * 0.25 * 100.0)
+    let expected_concrete = weapon.base_damage * rf * (1.0 - cost) * 0.50
+    assert near(one.remaining_damage, expected_concrete, 1e-2)
+
+    // Wood loses less damage than concrete for the same thickness.
+    let wood_pen = PenetrationMesh.uniform(vis, move default_surface_materials(), SURFACE_WOOD)
+    let wood = simulate_wallbang(wood_pen, vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], weapon)
+    assert wood.can_penetrate
+    assert wood.remaining_damage > one.remaining_damage
+
+    // Two concrete walls attenuate monotonically.
+    let mesh2 = bloodhound.geometry.Mesh.empty()
+    add_box(mut mesh2, [-50.0, -10.0, -10.0], [-30.0, 10.0, 10.0])
+    add_box(mut mesh2, [30.0, -10.0, -10.0], [50.0, 10.0, 10.0])
+    let vis2 = bloodhound.geometry.VisibilityMesh.build(mesh2)
+    let pen2 = PenetrationMesh.uniform(vis2, move default_surface_materials(), SURFACE_CONCRETE)
+    let two = simulate_wallbang(pen2, vis2, [-100.0, 0.0, 0.0], [100.0, 0.0, 0.0], weapon)
+    assert two.can_penetrate
+    assert two.wall_count == 2
+    assert near(two.total_thickness, 40.0, 1e-3)
+    assert two.remaining_damage > 0.0
+    assert two.remaining_damage < one.remaining_damage
+
+    // Thick concrete slab exceeds the penetration budget.
+    let thick = box_mesh([-40.0, -10.0, -10.0], [40.0, 10.0, 10.0])
+    let vis_t = bloodhound.geometry.VisibilityMesh.build(thick)
+    let pen_t = PenetrationMesh.uniform(vis_t, move default_surface_materials(), SURFACE_CONCRETE)
+    let blocked = simulate_wallbang(pen_t, vis_t, [-100.0, 0.0, 0.0], [100.0, 0.0, 0.0], weapon)
+    assert !blocked.can_penetrate
+    assert near(blocked.remaining_damage, 0.0, 1e-6)
+    assert blocked.wall_count == 1
+
+    // Zero penetration power cannot pass any wall.
+    let weak = WeaponPenetrationParams.new(0.0, 36.0, 0.98)
+    let no_pen = simulate_wallbang(concrete_pen, vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], weak)
+    assert !no_pen.can_penetrate
+    assert near(no_pen.remaining_damage, 0.0, 1e-6)
+
+    // Longer range reduces remaining damage.
+    let long = simulate_wallbang(empty_pen, empty_mesh, [-500.0, 0.0, 0.0], [500.0, 0.0, 0.0], weapon)
+    assert long.remaining_damage < open.remaining_damage
+}

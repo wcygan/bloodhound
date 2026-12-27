@@ -1,0 +1,1088 @@
+namespace bloodhound.ballistics
+
+// Multi-point body rig visibility and CS2-style wall penetration ballistics.
+//
+// - Exact ray-capsule intersection over a canonical multi-capsule player rig
+//   (head, chest, pelvis, upper arms, legs) positioned by origin/yaw/crouch.
+// - Per-zone visibility + exposed fraction + signed angular margin to the
+//   nearest occlusion boundary via edge probing.
+// - `PenetrationMesh` sidecar (`BLPN` v1) carrying per-triangle surface ids in
+//   BVH leaf-lane order plus a CS2-style material table (penetration & damage
+//   modifiers). Multi-hit solid wall intervals are found by collecting every
+//   BVH triangle crossing, deduplicating edges, and pairing entry/exit planes.
+// - `simulate_wallbang` attenuates damage across walls using weapon
+//   `penetration_power`, `base_damage`, and `range_modifier`.
+//
+// Zero `unsafe`. Shape ray tests, rig sampling, and body visibility allocate
+// nothing on the hot path (rig visibility only reads prebuilt scene/mesh).
+
+const DEG_TO_RAD: f32 = 3.14159265358979323846 / 180.0
+const PI: f32 = 3.14159265358979323846
+const RAD_TO_DEG: f32 = 180.0 / PI
+const F32_EPS: f32 = 1e-8
+const RAY_EPS: f32 = 1e-4
+const HIT_MERGE_EPS: f32 = 1e-4
+const ANGLE_PROBE_STEP_DEG: f32 = 1.0
+const ANGLE_PROBE_MAX_DEG: f32 = 60.0
+
+const BVH_LEAF_FLAG: u32 = 0x8000_0000
+const BVH_EMPTY_CHILD: u32 = 0xFFFF_FFFF
+
+/// Penetration budget unit: a wall of thickness
+/// `penetration_power * penetration_modifier * PENETRATION_UNIT` consumes the
+/// full remaining budget. 100 Hammer units keeps typical 16-unit walls well
+/// inside the penetrable range for rifles. Calibrate against CS2 weapon data.
+const PENETRATION_UNIT: f32 = 100.0
+const RANGE_DECAY_UNIT: f32 = 500.0
+
+pub const HITGROUP_HEAD: i32 = 1
+pub const HITGROUP_CHEST: i32 = 2
+pub const HITGROUP_STOMACH: i32 = 3
+pub const HITGROUP_LEFTARM: i32 = 4
+pub const HITGROUP_RIGHTARM: i32 = 5
+pub const HITGROUP_LEFTLEG: i32 = 6
+pub const HITGROUP_RIGHTLEG: i32 = 7
+
+pub const BODY_CAPSULE_COUNT: u64 = 7
+pub const BODY_SAMPLES_PER_CAPSULE: u64 = 5
+pub const BODY_TOTAL_SAMPLES: u64 = BODY_CAPSULE_COUNT * BODY_SAMPLES_PER_CAPSULE
+
+// ── Capsules & exact ray-capsule intersection ──
+
+@derive(Copy)
+pub struct Capsule {
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub radius: f32
+    pub hitgroup: i32
+}
+
+pub fn Capsule.new(p0: [f32; 3], p1: [f32; 3], radius: f32, hitgroup: i32) -> Capsule {
+    Capsule { p0, p1, radius, hitgroup }
+}
+
+pub fn Capsule.sphere(center: [f32; 3], radius: f32, hitgroup: i32) -> Capsule {
+    Capsule { p0: center, p1: center, radius, hitgroup }
+}
+
+@derive(Copy)
+pub struct RayCapsuleHit {
+    pub hit: bool
+    pub t: f32
+    pub normal: [f32; 3]
+    pub hitgroup: i32
+}
+
+priv fn capsule_miss(hitgroup: i32) -> RayCapsuleHit {
+    RayCapsuleHit { hit: false, t: 0.0, normal: [0.0, 0.0, 0.0], hitgroup }
+}
+
+@inline(always)
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+@inline(always)
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+@inline(always)
+priv fn v3_norm(a: [f32; 3]) -> [f32; 3] {
+    let l2 = bloodhound.geometry.vec3_dot(a, a)
+    if l2 <= 1e-16 { return [0.0, 0.0, 1.0] }
+    let inv = 1.0 / std.f32.sqrt(l2)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+// Nearest sphere hit in [0, max_dist]; origin inside sphere reports t = 0
+// with a normal facing back along the ray.
+priv fn ray_sphere_hit(
+    origin: [f32; 3],
+    d: [f32; 3],
+    max_dist: f32,
+    center: [f32; 3],
+    radius: f32,
+) -> Option<(f32, [f32; 3])> {
+    let oc = bloodhound.geometry.vec3_sub(origin, center)
+    let b = bloodhound.geometry.vec3_dot(oc, d)
+    let c = bloodhound.geometry.vec3_dot(oc, oc) - radius * radius
+    if c <= 0.0 {
+        return .Some((0.0, [-d[0], -d[1], -d[2]]))
+    }
+    let disc = b * b - c
+    if disc < 0.0 { return .None }
+    let t = -b - std.f32.sqrt(disc)
+    if t < 0.0 || t > max_dist { return .None }
+    let p = v3_add(oc, v3_scale(d, t))
+    .Some((t, v3_norm(v3_scale(p, 1.0 / radius))))
+}
+
+@inline(always)
+priv fn point_in_capsule(p: [f32; 3], capsule: Capsule) -> bool {
+    let ba = bloodhound.geometry.vec3_sub(capsule.p1, capsule.p0)
+    let pa = bloodhound.geometry.vec3_sub(p, capsule.p0)
+    let baba = bloodhound.geometry.vec3_dot(ba, ba)
+    let h: f32 = if baba <= F32_EPS {
+        0.0
+    } else {
+        bloodhound.geometry.vec3_dot(pa, ba) / baba
+    }
+    let hc: f32 = if h < 0.0 { 0.0 } else if h > 1.0 { 1.0 } else { h }
+    let closest = v3_add(capsule.p0, v3_scale(ba, hc))
+    let diff = bloodhound.geometry.vec3_sub(p, closest)
+    bloodhound.geometry.vec3_dot(diff, diff) <= capsule.radius * capsule.radius
+}
+
+/// Exact ray-vs-capsule intersection. `dir` need not be unit length; the
+/// returned `t` is world distance along the normalized direction.
+pub fn ray_capsule(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    capsule: Capsule,
+) -> RayCapsuleHit {
+    let miss = capsule_miss(capsule.hitgroup)
+    let dl2 = bloodhound.geometry.vec3_dot(dir, dir)
+    if dl2 <= 1e-16 || max_dist < 0.0 { return miss }
+    let inv_len = 1.0 / std.f32.sqrt(dl2)
+    let d = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len]
+    let r = capsule.radius
+
+    let ba = bloodhound.geometry.vec3_sub(capsule.p1, capsule.p0)
+    let baba = bloodhound.geometry.vec3_dot(ba, ba)
+    let best = miss
+    if baba <= F32_EPS {
+        if ray_sphere_hit(origin, d, max_dist, capsule.p0, r) is .Some((t, n)) {
+            return RayCapsuleHit { hit: true, t, normal: n, hitgroup: capsule.hitgroup }
+        }
+        return miss
+    }
+
+    let oa = bloodhound.geometry.vec3_sub(origin, capsule.p0)
+    let bard = bloodhound.geometry.vec3_dot(ba, d)
+    let baoa = bloodhound.geometry.vec3_dot(ba, oa)
+    let rdoa = bloodhound.geometry.vec3_dot(d, oa)
+    let oaoa = bloodhound.geometry.vec3_dot(oa, oa)
+    let a = baba - bard * bard
+    let b = baba * rdoa - baoa * bard
+    let c = baba * oaoa - baoa * baoa - r * r * baba
+
+    // Side of the cylinder.
+    if a > F32_EPS {
+        let h = b * b - a * c
+        if h >= 0.0 {
+            let t = (-b - std.f32.sqrt(h)) / a
+            if t >= 0.0 && t <= max_dist {
+                let y = baoa + t * bard
+                if y > 0.0 && y < baba {
+                    let on_axis = v3_add(capsule.p0, v3_scale(ba, y / baba))
+                    let point = v3_add(origin, v3_scale(d, t))
+                    let n = v3_norm(bloodhound.geometry.vec3_sub(point, on_axis))
+                    best = RayCapsuleHit { hit: true, t, normal: n, hitgroup: capsule.hitgroup }
+                }
+            }
+        }
+    }
+
+    // End caps (also covers rays parallel to the axis).
+    if ray_sphere_hit(origin, d, max_dist, capsule.p0, r) is .Some((t, n)) {
+        if !best.hit || t < best.t {
+            best = RayCapsuleHit { hit: true, t, normal: n, hitgroup: capsule.hitgroup }
+        }
+    }
+    if ray_sphere_hit(origin, d, max_dist, capsule.p1, r) is .Some((t, n)) {
+        if !best.hit || t < best.t {
+            best = RayCapsuleHit { hit: true, t, normal: n, hitgroup: capsule.hitgroup }
+        }
+    }
+
+    if !best.hit && point_in_capsule(origin, capsule) {
+        return RayCapsuleHit {
+            hit: true,
+            t: 0.0,
+            normal: [-d[0], -d[1], -d[2]],
+            hitgroup: capsule.hitgroup,
+        }
+    }
+    best
+}
+
+/// Segment query (eye to sample point): `t` is world distance from `a` to hit.
+pub fn segment_capsule(a: [f32; 3], b: [f32; 3], capsule: Capsule) -> RayCapsuleHit {
+    let d = bloodhound.geometry.vec3_sub(b, a)
+    let len = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d))
+    ray_capsule(a, d, len, capsule)
+}
+
+// ── Canonical multi-capsule player rig ──
+
+/// Player body anchor. `origin` is the feet position; `yaw` is in degrees
+/// (CS2 yaw convention: 0 faces +X). `crouched` compresses vertical layout
+/// to 0.75x while preserving limb radii.
+@derive(Copy)
+pub struct BodyRig {
+    pub origin: [f32; 3]
+    pub yaw: f32
+    pub crouched: bool
+}
+
+pub fn BodyRig.standing(origin: [f32; 3], yaw_deg: f32) -> BodyRig {
+    BodyRig { origin, yaw: yaw_deg, crouched: false }
+}
+
+pub fn BodyRig.crouch(origin: [f32; 3], yaw_deg: f32) -> BodyRig {
+    BodyRig { origin, yaw: yaw_deg, crouched: true }
+}
+
+pub fn BodyRig.new(origin: [f32; 3], yaw: f32, crouched: bool) -> BodyRig {
+    BodyRig { origin, yaw, crouched }
+}
+
+@inline(always)
+priv fn rig_point(
+    origin: [f32; 3],
+    cos_yaw: f32,
+    sin_yaw: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    z_scale: f32,
+) -> [f32; 3] {
+    [
+        origin[0] + lx * cos_yaw - ly * sin_yaw,
+        origin[1] + lx * sin_yaw + ly * cos_yaw,
+        origin[2] + lz * z_scale,
+    ]
+}
+
+/// Materialize the canonical 7-capsule standing/crouched rig.
+/// Order: head, chest, pelvis, left upper arm, right upper arm, left leg, right leg.
+pub fn BodyRig.capsules(rig: BodyRig) -> [Capsule; 7] {
+    let (sy64, cy64) = std.f64.sin_cos((rig.yaw * DEG_TO_RAD).to_f64())
+    let sy = sy64.to_f32()
+    let cy = cy64.to_f32()
+    let s: f32 = if rig.crouched { 0.75 } else { 1.0 }
+    let o = rig.origin
+
+    let head = Capsule.new(
+        rig_point(o, cy, sy, 0.0, 0.0, 64.0, s),
+        rig_point(o, cy, sy, 0.0, 0.0, 68.0, s),
+        5.0, HITGROUP_HEAD,
+    )
+    let chest = Capsule.new(
+        rig_point(o, cy, sy, 0.0, 0.0, 42.0, s),
+        rig_point(o, cy, sy, 0.0, 0.0, 58.0, s),
+        10.0, HITGROUP_CHEST,
+    )
+    let pelvis = Capsule.new(
+        rig_point(o, cy, sy, 0.0, 0.0, 30.0, s),
+        rig_point(o, cy, sy, 0.0, 0.0, 38.0, s),
+        10.0, HITGROUP_STOMACH,
+    )
+    let left_arm = Capsule.new(
+        rig_point(o, cy, sy, 0.0, 14.0, 52.0, s),
+        rig_point(o, cy, sy, 0.0, 15.0, 40.0, s),
+        4.5, HITGROUP_LEFTARM,
+    )
+    let right_arm = Capsule.new(
+        rig_point(o, cy, sy, 0.0, -14.0, 52.0, s),
+        rig_point(o, cy, sy, 0.0, -15.0, 40.0, s),
+        4.5, HITGROUP_RIGHTARM,
+    )
+    let left_leg = Capsule.new(
+        rig_point(o, cy, sy, 0.0, 6.0, 2.0, s),
+        rig_point(o, cy, sy, 0.0, 7.0, 28.0, s),
+        6.5, HITGROUP_LEFTLEG,
+    )
+    let right_leg = Capsule.new(
+        rig_point(o, cy, sy, 0.0, -6.0, 2.0, s),
+        rig_point(o, cy, sy, 0.0, -7.0, 28.0, s),
+        6.5, HITGROUP_RIGHTLEG,
+    )
+    [head, chest, pelvis, left_arm, right_arm, left_leg, right_leg]
+}
+
+// ── Multi-point body visibility & angle advantage ──
+
+@derive(Copy)
+pub struct BodyVisibilityResult {
+    pub head_visible: bool
+    pub chest_visible: bool
+    pub limb_visible: bool
+    pub exposed_fraction: f32
+    pub visible_sample_count: u32
+    pub total_sample_count: u32
+    pub angle_advantage_deg: f32
+}
+
+@inline(always)
+priv fn capsule_samples(cap: Capsule) -> [[f32; 3]; 5] {
+    let mid = v3_scale(v3_add(cap.p0, cap.p1), 0.5)
+    let r = cap.radius * 0.6
+    [
+        cap.p0,
+        cap.p1,
+        mid,
+        [mid[0] + r, mid[1], mid[2]],
+        [mid[0], mid[1] + r, mid[2]],
+    ]
+}
+
+priv fn probe_edge(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    eye: [f32; 3],
+    base_angle: f64,
+    dist_h: f32,
+    probe_z: f32,
+    dir_sign: f64,
+    center_visible: bool,
+) -> f32 {
+    let off = ANGLE_PROBE_STEP_DEG
+    while off <= ANGLE_PROBE_MAX_DEG {
+        let ang = base_angle + dir_sign * (off.to_f64() * DEG_TO_RAD.to_f64())
+        let (s, c) = std.f64.sin_cos(ang)
+        let p: [f32; 3] = [
+            eye[0] + c.to_f32() * dist_h,
+            eye[1] + s.to_f32() * dist_h,
+            probe_z,
+        ]
+        let vis = !bloodhound.dynamic_scene.is_occluded(scene, mesh, eye, p)
+        if vis != center_visible { return off }
+        off += ANGLE_PROBE_STEP_DEG
+    }
+    ANGLE_PROBE_MAX_DEG
+}
+
+/// Evaluate multi-point visibility of a player rig from `eye` against the
+/// static mesh + dynamic scene layers.
+///
+/// A sample counts as visible when the segment from `eye` to the sample point
+/// is unoccluded. Zone flags are ORs over their samples. `exposed_fraction` is
+/// `visible / total`. `angle_advantage_deg` probes horizontal azimuths around
+/// the chest center in 1° steps up to 60° and reports the signed margin to the
+/// nearest visibility transition: positive when the chest is visible, negative
+/// when it is occluded.
+pub fn evaluate_body_visibility(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    scene: bloodhound.dynamic_scene.VisibilityScene,
+    eye: [f32; 3],
+    target: BodyRig,
+) -> BodyVisibilityResult {
+    let caps = target.capsules()
+    let head_visible = false
+    let chest_visible = false
+    let limb_visible = false
+    let total: u32 = 0
+    let visible: u32 = 0
+    let chest_center = v3_scale(v3_add(caps[1].p0, caps[1].p1), 0.5)
+    let center_visible = !bloodhound.dynamic_scene.is_occluded(scene, mesh, eye, chest_center)
+
+    for ci in 0..BODY_CAPSULE_COUNT {
+        let cap = caps[ci]
+        let samples = capsule_samples(cap)
+        for si in 0..BODY_SAMPLES_PER_CAPSULE {
+            let p = samples[si]
+            total += 1
+            let vis = !bloodhound.dynamic_scene.is_occluded(scene, mesh, eye, p)
+            if vis {
+                visible += 1
+                if cap.hitgroup == HITGROUP_HEAD {
+                    head_visible = true
+                } else if cap.hitgroup == HITGROUP_CHEST || cap.hitgroup == HITGROUP_STOMACH {
+                    chest_visible = true
+                } else if cap.hitgroup >= HITGROUP_LEFTARM && cap.hitgroup <= HITGROUP_RIGHTLEG {
+                    limb_visible = true
+                }
+            }
+        }
+    }
+
+    let dx64 = (chest_center[0] - eye[0]).to_f64()
+    let dy64 = (chest_center[1] - eye[1]).to_f64()
+    let dist_h = std.f64.sqrt(dx64 * dx64 + dy64 * dy64).to_f32()
+    let advantage: f32 = if dist_h < 1e-3 {
+        0.0
+    } else {
+        let base_angle = std.f64.atan2(dy64, dx64)
+        let left = probe_edge(mesh, scene, eye, base_angle, dist_h, chest_center[2], 1.0, center_visible)
+        let right = probe_edge(mesh, scene, eye, base_angle, dist_h, chest_center[2], -1.0, center_visible)
+        let margin = std.num.min(left, right)
+        if center_visible { margin } else { -margin }
+    }
+
+    let exposed: f32 = if total > 0 { visible.to_f32() / total.to_f32() } else { 0.0 }
+    BodyVisibilityResult {
+        head_visible,
+        chest_visible,
+        limb_visible,
+        exposed_fraction: exposed,
+        visible_sample_count: visible,
+        total_sample_count: total,
+        angle_advantage_deg: advantage,
+    }
+}
+
+// ── Surface materials & BLPN v1 penetration sidecar ──
+
+pub const SURFACE_DEFAULT: u16 = 0
+pub const SURFACE_CONCRETE: u16 = 1
+pub const SURFACE_METAL: u16 = 2
+pub const SURFACE_WOOD: u16 = 3
+pub const SURFACE_GLASS: u16 = 4
+pub const SURFACE_BRICK: u16 = 5
+pub const SURFACE_TILE: u16 = 6
+pub const SURFACE_PLASTER: u16 = 7
+pub const SURFACE_DIRT: u16 = 8
+pub const SURFACE_SAND: u16 = 9
+pub const SURFACE_PLASTIC: u16 = 10
+pub const SURFACE_FLESH: u16 = 11
+
+pub const MATERIAL_NAME_BYTES: u64 = 32
+
+/// One CS2-style physical surface material. Values approximate
+/// `surfaceproperties_game.txt` defaults and are kept explicit so they can be
+/// calibrated against a specific CS2 build.
+pub struct SurfaceMaterial {
+    pub name: str
+    pub penetration_modifier: f32
+    pub damage_modifier: f32
+}
+
+pub fn SurfaceMaterial.new(move name: str, penetration_modifier: f32, damage_modifier: f32) -> SurfaceMaterial {
+    SurfaceMaterial { name, penetration_modifier, damage_modifier }
+}
+
+/// Canonical material table matching the `SURFACE_*` surface ids above.
+pub fn default_surface_materials() -> Vec<SurfaceMaterial> {
+    [
+        SurfaceMaterial.new("default", 0.25, 0.50),
+        SurfaceMaterial.new("concrete", 0.25, 0.50),
+        SurfaceMaterial.new("metal", 0.25, 0.50),
+        SurfaceMaterial.new("wood", 0.40, 0.75),
+        SurfaceMaterial.new("glass", 0.60, 0.75),
+        SurfaceMaterial.new("brick", 0.25, 0.50),
+        SurfaceMaterial.new("tile", 0.20, 0.50),
+        SurfaceMaterial.new("plaster", 0.50, 0.75),
+        SurfaceMaterial.new("dirt", 0.30, 0.50),
+        SurfaceMaterial.new("sand", 0.35, 0.50),
+        SurfaceMaterial.new("plastic", 0.35, 0.60),
+        SurfaceMaterial.new("flesh", 0.50, 0.90),
+    ]
+}
+
+/// Sidecar mapping BVH leaf triangles (`leaf_id * 4 + lane`, the same index
+/// returned by `VisibilityMesh.find_occluder_tri`) to material surface ids.
+pub struct PenetrationMesh {
+    pub tri_count: u64
+    pub leaf_count: u64
+    pub default_surface: u16
+    pub materials: Vec<SurfaceMaterial>
+    pub leaf_surface: Vec<u16>
+}
+
+pub fn PenetrationMesh.material_count(pen: PenetrationMesh) -> u64 {
+    pen.materials.len()
+}
+
+/// Surface id for a BVH leaf-lane triangle index.
+pub fn PenetrationMesh.surface_id(pen: PenetrationMesh, tri_index: u64) -> u16 {
+    let sid: u16 = if tri_index < pen.leaf_surface.len() {
+        pen.leaf_surface[tri_index]
+    } else {
+        pen.default_surface
+    }
+    if sid == 0xFFFF { pen.default_surface } else { sid }
+}
+
+pub fn PenetrationMesh.penetration_modifier(pen: PenetrationMesh, surface_id: u16) -> f32 {
+    let id = surface_id.to_u64()
+    if id < pen.materials.len() {
+        pen.materials[id].penetration_modifier
+    } else {
+        0.25
+    }
+}
+
+pub fn PenetrationMesh.damage_modifier(pen: PenetrationMesh, surface_id: u16) -> f32 {
+    let id = surface_id.to_u64()
+    if id < pen.materials.len() {
+        pen.materials[id].damage_modifier
+    } else {
+        0.5
+    }
+}
+
+/// Uniform surface assignment for every leaf lane in `vis`.
+pub fn PenetrationMesh.uniform(
+    vis: bloodhound.geometry.VisibilityMesh,
+    move materials: Vec<SurfaceMaterial>,
+    surface_id: u16,
+) -> PenetrationMesh {
+    let leaf_count = vis.leaf_quads.len()
+    PenetrationMesh {
+        tri_count: vis.tri_count,
+        leaf_count,
+        default_surface: surface_id,
+        materials: move materials,
+        leaf_surface: Vec.filled(leaf_count * 4, surface_id),
+    }
+}
+
+/// Build a penetration mesh aligned to an existing `VisibilityMesh` leaf
+/// packing from a leaf-lane surface id array.
+pub fn PenetrationMesh.from_visibility(
+    vis: bloodhound.geometry.VisibilityMesh,
+    leaf_surface: [u16],
+    move materials: Vec<SurfaceMaterial>,
+    default_surface: u16,
+) -> PenetrationMesh {
+    let leaf_count = vis.leaf_quads.len()
+    let n = leaf_count * 4
+    let out: Vec<u16> = Vec.filled(n, default_surface)
+    let copy_n = std.num.min(n, leaf_surface.len())
+    for i in 0..copy_n {
+        out[i] = leaf_surface[i]
+    }
+    PenetrationMesh {
+        tri_count: vis.tri_count,
+        leaf_count,
+        default_surface,
+        materials: move materials,
+        leaf_surface: move out,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0000_0100_0000_01B3u64
+}
+
+priv fn tri_geometry_key(v0: [f32; 3], e1: [f32; 3], e2: [f32; 3]) -> (u64, u64) {
+    let h0: u64 = 0xCBF2_9CE4_8422_2325u64
+    let h1: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let vals: [[f32; 3]; 3] = [v0, e1, e2]
+    for i in 0..3 {
+        for k in 0..3 {
+            let b = std.f32.to_bits(vals[i][k]).to_u64()
+            h0 = fnv_mix(h0, b)
+            h1 = fnv_mix(h1, b ^ (i * 3 + k))
+        }
+    }
+    (h0, h1)
+}
+
+/// Build a `VisibilityMesh` and a leaf-aligned `PenetrationMesh` together from
+/// an indexed mesh plus per-original-triangle surface ids. Matching triangles
+/// are located by exact geometry hashing; duplicate triangles take the first
+/// id in source order.
+pub fn PenetrationMesh.build_for(
+    mesh: bloodhound.geometry.Mesh,
+    tri_surface: [u16],
+    move materials: Vec<SurfaceMaterial>,
+    default_surface: u16,
+) -> (bloodhound.geometry.VisibilityMesh, PenetrationMesh) {
+    let vis = bloodhound.geometry.VisibilityMesh.build(mesh)
+    let n_orig = mesh.triangles.len()
+    let surf_n = std.num.min(n_orig, tri_surface.len())
+    let src_verts = mesh.vertices.view_of()
+    let src_tris = mesh.triangles.view_of()
+    let key_map: Map<(u64, u64), u16> = Map.new()
+    for i in 0..surf_n {
+        let t = src_tris[i]
+        let v0 = src_verts[t[0].to_u64()]
+        let v1 = src_verts[t[1].to_u64()]
+        let v2 = src_verts[t[2].to_u64()]
+        let e1 = bloodhound.geometry.vec3_sub(v1, v0)
+        let e2 = bloodhound.geometry.vec3_sub(v2, v0)
+        let key = tri_geometry_key(v0, e1, e2)
+        if key_map.lookup(key) is .None {
+            key_map.insert(key, tri_surface[i])
+        }
+    }
+    let leaf_count = vis.leaf_quads.len()
+    let out: Vec<u16> = Vec.filled(leaf_count * 4, default_surface)
+    let lquads = vis.leaf_quads.view_of()
+    for lid in 0..leaf_count {
+        let q = lquads[lid]
+        for lane in 0..4 {
+            let v0 = [q.v0x[lane], q.v0y[lane], q.v0z[lane]]
+            let e1 = [q.e1x[lane], q.e1y[lane], q.e1z[lane]]
+            let e2 = [q.e2x[lane], q.e2y[lane], q.e2z[lane]]
+            if v0[0] == 0.0 && v0[1] == 0.0 && v0[2] == 0.0
+                && e1[0] == 0.0 && e1[1] == 0.0 && e1[2] == 0.0
+                && e2[0] == 0.0 && e2[1] == 0.0 && e2[2] == 0.0
+            {
+                continue
+            }
+            let key = tri_geometry_key(v0, e1, e2)
+            if key_map.lookup(key) is .Some(sid) {
+                out[lid * 4 + lane] = sid
+            }
+        }
+    }
+    let pen = PenetrationMesh {
+        tri_count: vis.tri_count,
+        leaf_count,
+        default_surface,
+        materials: move materials,
+        leaf_surface: move out,
+    }
+    (vis, pen)
+}
+
+// ── BLPN v1 binary sidecar ──
+
+pub const MAGIC_BLPN: [u8; 4] = b"BLPN"
+const BLPN_VERSION: u8 = 1
+const BLPN_HEADER_BYTES: u64 = 24
+const BLPN_MATERIAL_BYTES: u64 = MATERIAL_NAME_BYTES + 8
+const BLPN_MAX_COUNT: u64 = 100_000_000
+const BLPN_MAX_MATERIALS: u64 = 256
+
+/// Serialize to the versioned `BLPN\x01` binary sidecar.
+pub fn PenetrationMesh.encode(pen: PenetrationMesh) -> Vec<u8> {
+    let n_mat = pen.materials.len()
+    let surf_bytes = pen.leaf_count * 4 * 2
+    let total = BLPN_HEADER_BYTES + n_mat * BLPN_MATERIAL_BYTES + surf_bytes
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.resize(total, 0)
+    let out = b.slice_mut(0, total)
+    for i in 0..4 { out[i] = MAGIC_BLPN[i] }
+    out[4] = BLPN_VERSION
+    out[5] = 0
+    std.bytes.store_u32_le_slice(mut out, 8, pen.tri_count.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 12, pen.leaf_count.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 16, n_mat.to_u32())
+    std.bytes.store_u16_le_slice(mut out, 20, pen.default_surface)
+
+    for i in 0..n_mat {
+        let m = pen.materials[i]
+        let off = BLPN_HEADER_BYTES + i * BLPN_MATERIAL_BYTES
+        let nb: [u8] = m.name
+        let copy_n = std.num.min(nb.len(), MATERIAL_NAME_BYTES - 1)
+        for k in 0..copy_n {
+            out[off + k] = nb[k]
+        }
+        std.bytes.store_u32_le_slice(mut out, off + MATERIAL_NAME_BYTES, std.f32.to_bits(m.penetration_modifier))
+        std.bytes.store_u32_le_slice(mut out, off + MATERIAL_NAME_BYTES + 4, std.f32.to_bits(m.damage_modifier))
+    }
+
+    let surf_off = BLPN_HEADER_BYTES + n_mat * BLPN_MATERIAL_BYTES
+    let n_lanes = pen.leaf_count * 4
+    for i in 0..n_lanes {
+        let sid: u16 = if i < pen.leaf_surface.len() { pen.leaf_surface[i] } else { pen.default_surface }
+        std.bytes.store_u16_le_slice(mut out, surf_off + i * 2, sid)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserialize and validate a `BLPN\x01` sidecar.
+pub fn PenetrationMesh.from_bytes(data: [u8]) -> PenetrationMesh fails { bloodhound.error.Error } {
+    if data.len() < BLPN_HEADER_BYTES {
+        fail bloodhound.error.parse_err("blpen: truncated header")
+    }
+    for i in 0..4 {
+        if data[i] != MAGIC_BLPN[i] {
+            fail bloodhound.error.Error.InvalidMagic { detail: "blpen: bad magic" }
+        }
+    }
+    let ver = data[4]
+    if ver != BLPN_VERSION {
+        fail bloodhound.error.parse_err("blpen: unsupported version ${ver}")
+    }
+    if data[5] != 0 || std.bytes.load_u16_le(data, 6) != 0 {
+        fail bloodhound.error.parse_err("blpen: non-zero header flags")
+    }
+    let tri_count = std.bytes.load_u32_le(data, 8).to_u64()
+    let leaf_count = std.bytes.load_u32_le(data, 12).to_u64()
+    let material_count = std.bytes.load_u32_le(data, 16).to_u64()
+    let default_surface = std.bytes.load_u16_le(data, 20)
+    if std.bytes.load_u16_le(data, 22) != 0 {
+        fail bloodhound.error.parse_err("blpen: non-zero reserved field")
+    }
+    if tri_count > BLPN_MAX_COUNT || leaf_count > BLPN_MAX_COUNT {
+        fail bloodhound.error.parse_err("blpen: counts out of range")
+    }
+    if material_count == 0 || material_count > BLPN_MAX_MATERIALS {
+        fail bloodhound.error.parse_err("blpen: material count out of range")
+    }
+    if default_surface.to_u64() >= material_count {
+        fail bloodhound.error.parse_err("blpen: default surface out of range")
+    }
+    if tri_count > leaf_count * 4 {
+        fail bloodhound.error.parse_err("blpen: triangle count exceeds leaf lanes")
+    }
+    let total = BLPN_HEADER_BYTES + material_count * BLPN_MATERIAL_BYTES + leaf_count * 4 * 2
+    if data.len() != total {
+        fail bloodhound.error.parse_err("blpen: invalid byte length")
+    }
+
+    let materials: Vec<SurfaceMaterial> = Vec.with_capacity(material_count)
+    for i in 0..material_count {
+        let off = BLPN_HEADER_BYTES + i * BLPN_MATERIAL_BYTES
+        let end = 0u64
+        while end < MATERIAL_NAME_BYTES && data[off + end] != 0 { end += 1 }
+        if end == 0 {
+            fail bloodhound.error.parse_err("blpen: empty material name")
+        }
+        let name = try {
+            std.text.from_utf8_slice(data[off..off + end])?
+        } catch {
+            _ => fail bloodhound.error.parse_err("blpen: invalid material name")
+        }
+        let pen_mod = std.f32.from_bits(std.bytes.load_u32_le(data, off + MATERIAL_NAME_BYTES))
+        let dmg_mod = std.f32.from_bits(std.bytes.load_u32_le(data, off + MATERIAL_NAME_BYTES + 4))
+        materials.push(SurfaceMaterial { name, penetration_modifier: pen_mod, damage_modifier: dmg_mod })
+    }
+
+    let surf_off = BLPN_HEADER_BYTES + material_count * BLPN_MATERIAL_BYTES
+    let n_lanes = leaf_count * 4
+    let leaf_surface: Vec<u16> = Vec.with_capacity(n_lanes)
+    for i in 0..n_lanes {
+        let sid = std.bytes.load_u16_le(data, surf_off + i * 2)
+        if sid != 0xFFFF && sid.to_u64() >= material_count {
+            fail bloodhound.error.parse_err("blpen: surface id out of range")
+        }
+        leaf_surface.push(sid)
+    }
+    PenetrationMesh {
+        tri_count,
+        leaf_count,
+        default_surface,
+        materials: move materials,
+        leaf_surface: move leaf_surface,
+    }
+}
+
+/// Write a `BLPN` sidecar to `path` (for example `de_dust2.blpen`).
+pub fn PenetrationMesh.save(pen: PenetrationMesh, path: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let encoded = pen.encode()
+    try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch {
+        _ => fail bloodhound.error.Error.Io { detail: "blpen: write failed: ${path}" }
+    }
+}
+
+/// Load a `BLPN` sidecar from `path` via read-only mmap.
+pub fn PenetrationMesh.load(path: str) -> PenetrationMesh needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        _ => fail bloodhound.error.parse_err("blpen: open failed: ${path}")
+    }
+    let res = try PenetrationMesh.from_bytes(map.view_of())
+    let closed = try std.ReadMap.close(move map)
+    match closed {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+// ── BVH multi-hit solid intervals ──
+
+@derive(Copy)
+pub struct SolidInterval {
+    /// Segment parameter in `[0, 1]` where the ray enters the wall.
+    pub t_enter: f32
+    /// Segment parameter in `[0, 1]` where the ray exits the wall.
+    pub t_exit: f32
+    /// World-space thickness `(t_exit - t_enter) * |b - a|`.
+    pub thickness: f32
+}
+
+@derive(Copy)
+priv struct TriHit {
+    t: f32
+    tri: u64
+}
+
+@derive(Copy)
+priv struct SolidSpan {
+    t_enter: f32
+    t_exit: f32
+    entry_tri: u64
+    exit_tri: u64
+}
+
+@inline(always)
+priv fn slab_interval(
+    o: f32, d: f32, lo: f32, hi: f32, t_min: f32, t_max: f32,
+) -> (bool, f32, f32) {
+    if std.f32.abs(d) < 1e-12 {
+        if o < lo || o > hi { return (false, t_min, t_max) }
+        return (true, t_min, t_max)
+    }
+    let inv = 1.0 / d
+    let t1 = (lo - o) * inv
+    let t2 = (hi - o) * inv
+    let a: f32 = if t1 <= t2 { t1 } else { t2 }
+    let b: f32 = if t1 <= t2 { t2 } else { t1 }
+    let nlo: f32 = if a > t_min { a } else { t_min }
+    let nhi: f32 = if b < t_max { b } else { t_max }
+    (nlo <= nhi, nlo, nhi)
+}
+
+@inline(always)
+priv fn child_overlaps_segment(
+    node: bloodhound.geometry.Bvh4Node,
+    slot: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+) -> bool {
+    let x = slab_interval(ox, dx, node.min_x[slot], node.max_x[slot], 0.0, 1.0)
+    if !x.0 { return false }
+    let y = slab_interval(oy, dy, node.min_y[slot], node.max_y[slot], x.1, x.2)
+    if !y.0 { return false }
+    let z = slab_interval(oz, dz, node.min_z[slot], node.max_z[slot], y.1, y.2)
+    z.0
+}
+
+@inline(always)
+priv fn segment_tri_t(
+    q: bloodhound.geometry.TriQuad4,
+    lane: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+) -> f32 {
+    let v0 = [q.v0x[lane], q.v0y[lane], q.v0z[lane]]
+    let e1 = [q.e1x[lane], q.e1y[lane], q.e1z[lane]]
+    let e2 = [q.e2x[lane], q.e2y[lane], q.e2z[lane]]
+    let origin = [ox, oy, oz]
+    let dir = [dx, dy, dz]
+    let p = bloodhound.geometry.vec3_cross(dir, e2)
+    let det = bloodhound.geometry.vec3_dot(e1, p)
+    if std.f32.abs(det) < 1e-8 { return -1.0 }
+    let inv = 1.0 / det
+    let s = bloodhound.geometry.vec3_sub(origin, v0)
+    let u = bloodhound.geometry.vec3_dot(s, p) * inv
+    if u < 0.0 || u > 1.0 { return -1.0 }
+    let qv = bloodhound.geometry.vec3_cross(s, e1)
+    let v = bloodhound.geometry.vec3_dot(dir, qv) * inv
+    if v < 0.0 || u + v > 1.0 { return -1.0 }
+    bloodhound.geometry.vec3_dot(e2, qv) * inv
+}
+
+priv fn collect_triangle_hits(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> Vec<TriHit> {
+    let out: Vec<TriHit> = []
+    if mesh.root_ref == BVH_EMPTY_CHILD { return out }
+    let ox = a[0]; let oy = a[1]; let oz = a[2]
+    let dx = b[0] - ox; let dy = b[1] - oy; let dz = b[2] - oz
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return out }
+    let lquads = mesh.leaf_quads.view_of()
+    if (mesh.root_ref & BVH_LEAF_FLAG) != 0 {
+        let lid = (mesh.root_ref & 0x07FF_FFFF).to_u64()
+        let vmask = (mesh.root_ref >> 27) & 0xF
+        for lane in 0..4 {
+            if (vmask & (1u32 << lane.to_u32())) == 0 { continue }
+            let t = segment_tri_t(lquads[lid], lane, ox, oy, oz, dx, dy, dz)
+            if t > RAY_EPS && t < 1.0 - RAY_EPS {
+                out.push(TriHit { t, tri: (lid << 2) | lane })
+            }
+        }
+        return out
+    }
+    let nodes = mesh.nodes4.view_of()
+    let stack: [u32; 256] = [0; 256]
+    let sp: u64 = 1
+    stack[0] = mesh.root_ref
+    while sp > 0 {
+        sp -= 1
+        let ref = stack[sp]
+        if (ref & BVH_LEAF_FLAG) != 0 {
+            let lid = (ref & 0x07FF_FFFF).to_u64()
+            let vmask = (ref >> 27) & 0xF
+            for lane in 0..4 {
+                if (vmask & (1u32 << lane.to_u32())) == 0 { continue }
+                let t = segment_tri_t(lquads[lid], lane, ox, oy, oz, dx, dy, dz)
+                if t > RAY_EPS && t < 1.0 - RAY_EPS {
+                    out.push(TriHit { t, tri: (lid << 2) | lane })
+                }
+            }
+        } else {
+            let node = nodes[ref.to_u64()]
+            let valid = node.valid_mask
+            for slot in 0..4 {
+                if (valid & (1u32 << slot.to_u32())) == 0 { continue }
+                if child_overlaps_segment(node, slot, ox, oy, oz, dx, dy, dz) {
+                    let child = node.child[slot]
+                    if sp < 256 {
+                        stack[sp] = child
+                        sp += 1
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn less_f32(a: f32, b: f32) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Sorted, deduplicated surface crossings paired into solid spans.
+priv fn segment_solid_spans(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> Vec<SolidSpan> {
+    let raw = collect_triangle_hits(mesh, a, b)
+    let spans: Vec<SolidSpan> = []
+    if raw.len() < 2 { return spans }
+    raw.sort_by { x, y => less_f32(x.t, y.t) }
+    let uniq: Vec<TriHit> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let h = raw[i]
+        if uniq.is_empty() || h.t - uniq[uniq.len() - 1].t > HIT_MERGE_EPS {
+            uniq.push(h)
+        }
+    }
+    let i: u64 = 0
+    while i + 1 < uniq.len() {
+        let enter = uniq[i]
+        let exit = uniq[i + 1]
+        if exit.t > enter.t {
+            spans.push(SolidSpan {
+                t_enter: enter.t,
+                t_exit: exit.t,
+                entry_tri: enter.tri,
+                exit_tri: exit.tri,
+            })
+        }
+        i += 2
+    }
+    spans
+}
+
+/// Collect solid wall intervals along segment `a..b`.
+///
+/// Consecutive pairs of deduplicated triangle crossings define entry/exit
+/// spans; grazing hits on a shared quad diagonal are merged within an epsilon.
+/// Closed collision brushes yield one interval per wall crossed.
+pub fn ray_solid_intervals(
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> Vec<SolidInterval> {
+    let out: Vec<SolidInterval> = []
+    let d = bloodhound.geometry.vec3_sub(b, a)
+    let seg_len = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d))
+    let spans = segment_solid_spans(mesh, a, b)
+    for i in 0..spans.len() {
+        let s = spans[i]
+        out.push(SolidInterval {
+            t_enter: s.t_enter,
+            t_exit: s.t_exit,
+            thickness: (s.t_exit - s.t_enter) * seg_len,
+        })
+    }
+    out
+}
+
+// ── Wallbang penetration penetration simulation ──
+
+/// Weapon-level penetration inputs (CS2-style `penetration`, base damage, and
+/// range falloff per 500 units).
+@derive(Copy)
+pub struct WeaponPenetrationParams {
+    pub penetration_power: f32
+    pub base_damage: f32
+    pub range_modifier: f32
+}
+
+pub fn WeaponPenetrationParams.default() -> WeaponPenetrationParams {
+    WeaponPenetrationParams {
+        penetration_power: 1.5,
+        base_damage: 36.0,
+        range_modifier: 0.98,
+    }
+}
+
+pub fn WeaponPenetrationParams.new(
+    penetration_power: f32,
+    base_damage: f32,
+    range_modifier: f32,
+) -> WeaponPenetrationParams {
+    WeaponPenetrationParams { penetration_power, base_damage, range_modifier }
+}
+
+pub struct WallbangResult {
+    pub can_penetrate: bool
+    pub remaining_damage: f32
+    pub wall_count: u32
+    pub total_thickness: f32
+    pub intervals: Vec<SolidInterval>
+}
+
+/// Simulate damage attenuation across every solid wall interval between `a` and `b`.
+///
+/// Range falloff: `base_damage * range_modifier^(distance / 500)`.
+/// Per wall: `cost = thickness / (penetration_power * pen_modifier * 100)`.
+/// A wall with `cost >= 1` stops the bullet. Otherwise remaining damage is
+/// multiplied by `(1 - cost) * damage_modifier`. The entry surface material is
+/// used for the wall.
+pub fn simulate_wallbang(
+    pen_mesh: PenetrationMesh,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    weapon: WeaponPenetrationParams,
+) -> WallbangResult {
+    let d = bloodhound.geometry.vec3_sub(b, a)
+    let seg_len = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d))
+    let spans = segment_solid_spans(mesh, a, b)
+    let intervals: Vec<SolidInterval> = Vec.with_capacity(spans.len())
+    let rm: f32 = if weapon.range_modifier > 0.0 { weapon.range_modifier } else { 1.0 }
+    let range_factor = if seg_len > 0.0 {
+        std.f32.pow(rm, seg_len / RANGE_DECAY_UNIT)
+    } else {
+        1.0
+    }
+    let damage = weapon.base_damage * range_factor
+    let can_penetrate = true
+    let total_thickness: f32 = 0.0
+
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let thickness = (s.t_exit - s.t_enter) * seg_len
+        total_thickness += thickness
+        intervals.push(SolidInterval {
+            t_enter: s.t_enter,
+            t_exit: s.t_exit,
+            thickness,
+        })
+        if !can_penetrate { continue }
+        let sid = pen_mesh.surface_id(s.entry_tri)
+        let pen_mod = pen_mesh.penetration_modifier(sid)
+        let dmg_mod = pen_mesh.damage_modifier(sid)
+        let eff = weapon.penetration_power * pen_mod
+        if eff <= 0.0 || thickness <= 0.0 {
+            damage = 0.0
+            can_penetrate = false
+            continue
+        }
+        let cost = thickness / (eff * PENETRATION_UNIT)
+        if cost >= 1.0 {
+            damage = 0.0
+            can_penetrate = false
+            continue
+        }
+        damage = damage * (1.0 - cost) * dmg_mod
+        if damage <= 0.0 {
+            damage = 0.0
+            can_penetrate = false
+        }
+    }
+
+    WallbangResult {
+        can_penetrate: can_penetrate && damage > 0.0,
+        remaining_damage: if can_penetrate { damage } else { 0.0 },
+        wall_count: spans.len().to_u32(),
+        total_thickness,
+        intervals,
+    }
+}
