@@ -113,9 +113,9 @@ This is a store-backed Blood workspace (`.blood/` auto-syncs disk edits). Use `b
 
 ## Performance Work Guidance
 
-Before optimizing any path, measure where wall-clock time actually goes (`prep`, `parse`, `stats`, spatial build, or query) and establish the hardware speed limit (memory bandwidth, branch/decode bound, or straggler tail):
+Before optimizing any path, measure where wall-clock time actually goes (`prep`, `parse`, `stats`, spatial build, or query) and establish the hardware speed limit (memory bandwidth, branch/decode bound, or straggler tail). For consumer-driven performance triage, telemetry profiling, and crosslinked `wcygan/bloodhound` ↔ `wcygan/deadeye` feedback loops, use [$perf-feedback-loop](.agents/skills/perf-feedback-loop/SKILL.md):
 
-- **Demo parsing (`demo.blood`, `entity.blood`, `field_path.blood`):** Cold full-match throughput is already ~11.2–11.8 GB/s on 18-core M5 Max. Avoid changes that bloat per-entity state or break `limit == 0` fast skips, `DatasetMask` pruning, or per-keyframe LPT balance.
+- **Demo parsing (`demo.blood`, `entity.blood`, `field_path.blood`):** Cold full-match throughput is already ~11.2–13.4 GB/s on 18-core M5 Max (~139.5× faster than `awpy 3.7.0`). Avoid changes that bloat per-entity state or break `limit == 0` fast skips, `DatasetMask` pruning, or per-keyframe LPT balance.
 - **Spatial queries (`nav.blood`, `geometry.blood`, `map_control.blood`):** Keep BVH4 nodes and `TriQuad4` leaves cache-friendly and SIMD-aligned; keep `.nav` lookup tables dense and CSR-backed.
 - **Open roadmap:** Larger architectural ideas (schema-specialized decoders, exact volumetric PVS, ALT pathfinding, `.blmesh`/`.blnav` caches, Arrow/Parquet + Python bindings, Linux/Windows CI) are tracked in GitHub Issues (`wcygan/bloodhound/issues`).
 
