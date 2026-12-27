@@ -696,15 +696,7 @@ priv fn build_kf_tables_pre(
     kf_tables_pre
 }
 
-/// Parse a single demo buffer while reusing compiled schemas and plans from `cache`
-/// with zero `Schema`, `CompiledPlan`, or `FieldPathTables` deep-cloning on cache hits.
-pub fn parse_match_cached(
-    data: [u8],
-    mut cache: SchemaCache,
-    opts: BatchOptions,
-) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
-    let mask = bloodhound.demo.normalize_mask(opts.mask)
-    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+priv fn cached_header(data: [u8]) -> (bloodhound.wire.DemoFileInfo, f32, u64) fails { bloodhound.error.Error } {
     bloodhound.demo.verify_magic(data)?
     let finfo_res = try bloodhound.demo.read_file_info(data)
     let finfo = match finfo_res {
@@ -731,25 +723,22 @@ pub fn parse_match_cached(
         }
     }
 
-    let pb_ticks = finfo.playback_ticks
-    let parts = std.tasks.run_workers(2, { wid =>
-        if wid == 0 {
-            CachedPrepPart.Signon { res: try parse_signon_raw(data, signon_end_offset) }
-        } else {
-            CachedPrepPart.Scan { res: try bloodhound.demo.scan_demo_index_fast(data, signon_end_offset, pb_ticks) }
-        }
-    })
-    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
-    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
-    let scan_part = match move p_scan {
-        .Scan { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
-        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
-    }
-    let signon_part = match move p_signon {
-        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
-        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
-    }
+    (finfo, tickrate, signon_end_offset)
+}
 
+// A valid returned handle means prep holds the cached schema during decode.
+// Restore it before propagating any worker error or starting the merge.
+priv fn plan_cached_match(
+    mut cache: SchemaCache,
+    opts: BatchOptions,
+    mask: bloodhound.datasets.DatasetMask,
+    workers: u64,
+    finfo: bloodhound.wire.DemoFileInfo,
+    tickrate: f32,
+    signon_end_offset: u64,
+    move signon_part: CachedSignonOut,
+    move scan_part: bloodhound.demo.IndexScanOut,
+) -> (bloodhound.demo.PreparedDemo, bloodhound.demo.ParseRequestPlan, SchemaHandle, i64, Option<bloodhound.entity.CompiledPlan>) fails { bloodhound.error.Error } {
     let (handle, fallback_opt) = cache.resolve_schema_handle(
         signon_part.header.build_num,
         signon_part.st_bytes.view_of(),
@@ -758,21 +747,9 @@ pub fn parse_match_cached(
     ensure_fpt_cached(mut cache)
     let kf_tables_pre = build_kf_tables_pre(signon_part.signon_tables, scan_part.kf_string_tables.view_of())?
 
-    // Temporarily move cached Schema into `prep` (zero clone) and restore it unconditionally after decode.
-    let swapped = false
-    let swap_ei: u64 = 0
-    let swap_vi: u64 = 0
-    let schema: bloodhound.serializer.Schema = if fallback_opt is .Some(fs) {
-        move fs
-    } else if is_valid_handle(cache, handle) {
-        swapped = true
-        swap_ei = handle.entry_idx.to_u64()
-        swap_vi = handle.variant_idx.to_u64()
-        std.mem.replace(mut cache.entries[swap_ei].class_variants[swap_vi].schema, bloodhound.serializer.Schema.empty())
-    } else {
-        bloodhound.serializer.Schema.empty()
-    }
-
+    // Request planning depends on the index and mask. Leave the schema
+    // in the cache until we know which plan and fields to compile.
+    let schema = fallback_opt ?? bloodhound.serializer.Schema.empty()
     let prep = bloodhound.demo.PreparedDemo {
         header: move signon_part.header,
         file_info: finfo,
@@ -794,56 +771,81 @@ pub fn parse_match_cached(
         prep, mask, opts.snap_every, opts.snap_ticks,
         opts.snap_start, opts.snap_end, workers, opts.selective,
     )
-    if req.skip_entities {
-        if swapped {
-            cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
-        }
-        let out = bloodhound.datasets.MatchData.empty()
-        out.map_name = prep.header.map_name.clone()
-        out.tickrate = prep.tickrate
-        if mask.has(bloodhound.datasets.DS_CHAT) {
-            out.chat = bloodhound.demo.read_chat(data, prep, workers)?
-        }
-        return out
+    if req.skip_entities || req.plan.is_empty() {
+        return (move prep, move req, SchemaHandle.none(), -1, .None)
     }
-    let n_plan = req.plan.len()
-    if n_plan == 0 {
-        if swapped {
-            cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
-        }
-        let empty = bloodhound.datasets.MatchData.empty()
-        empty.map_name = prep.header.map_name.clone()
-        empty.tickrate = prep.tickrate
-        return empty
-    }
-
-    // Ensure plan while cached schema is temporarily restored if missing.
-    let plan_idx: i64 = -1
+    let plan_idx = ensure_plan_idx(mut cache, handle, req.cls_mask, req.fg)
     let inline_plan: Option<bloodhound.entity.CompiledPlan> = .None
-    if swapped {
-        let plans = cache.entries[swap_ei].class_variants[swap_vi].plans.view_of()
-        for pi in 0..plans.len() {
-            if plans[pi].cls_mask == req.cls_mask && plans[pi].fg == req.fg {
-                cache.stats.plan_hits += 1
-                plan_idx = pi.to_i64()
-                break
-            }
-        }
-        if plan_idx < 0 {
-            cache.stats.plan_misses += 1
-            let tp0 = std.perf.now_ns()
-            let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
-            cache.compile_ns += std.perf.now_ns() - tp0
-            plan_idx = cache.entries[swap_ei].class_variants[swap_vi].plans.len().to_i64()
-            cache.entries[swap_ei].class_variants[swap_vi].plans.push(CachedPlan { cls_mask: req.cls_mask, fg: req.fg, plan: move compiled })
-            cache.stats.compiled_plans += 1
-        }
+    if plan_idx >= 0 {
+        let ei = handle.entry_idx.to_u64()
+        let vi = handle.variant_idx.to_u64()
+        prep.schema = std.mem.replace(mut cache.entries[ei].class_variants[vi].schema, bloodhound.serializer.Schema.empty())
     } else {
         cache.stats.plan_misses += 1
-        let tp1 = std.perf.now_ns()
-        let inline_compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
-        cache.compile_ns += std.perf.now_ns() - tp1
-        inline_plan = .Some(move inline_compiled)
+        let t = std.perf.now_ns()
+        let compiled = bloodhound.entity.CompiledPlan.build_projected(prep.schema, req.cls_mask, req.fg)
+        cache.compile_ns += std.perf.now_ns() - t
+        inline_plan = .Some(move compiled)
+    }
+    (move prep, move req, handle, plan_idx, move inline_plan)
+}
+
+priv fn restore_cached_schema(mut cache: SchemaCache, h: SchemaHandle, mut prep: bloodhound.demo.PreparedDemo) {
+    if is_valid_handle(cache, h) {
+        let schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
+        cache.entries[h.entry_idx.to_u64()].class_variants[h.variant_idx.to_u64()].schema = move schema
+    }
+}
+
+priv fn empty_cached_match(
+    data: [u8], prep: bloodhound.demo.PreparedDemo, mask: bloodhound.datasets.DatasetMask,
+    skip_entities: bool, workers: u64,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let out = bloodhound.datasets.MatchData.empty()
+    out.map_name = prep.header.map_name.clone()
+    out.tickrate = prep.tickrate
+    if skip_entities && mask.has(bloodhound.datasets.DS_CHAT) {
+        out.chat = bloodhound.demo.read_chat(data, prep, workers)?
+    }
+    out
+}
+
+/// Parse a single demo buffer while reusing compiled schemas and plans from `cache`
+/// with zero `Schema`, `CompiledPlan`, or `FieldPathTables` deep-cloning on cache hits.
+pub fn parse_match_cached(
+    data: [u8],
+    mut cache: SchemaCache,
+    opts: BatchOptions,
+) -> bloodhound.datasets.MatchData needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let mask = bloodhound.demo.normalize_mask(opts.mask)
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let (finfo, tickrate, signon_end_offset) = cached_header(data)?
+    let pb_ticks = finfo.playback_ticks
+    let parts = std.tasks.run_workers(2, { wid =>
+        if wid == 0 {
+            CachedPrepPart.Signon { res: try parse_signon_raw(data, signon_end_offset) }
+        } else {
+            CachedPrepPart.Scan { res: try bloodhound.demo.scan_demo_index_fast(data, signon_end_offset, pb_ticks) }
+        }
+    })
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
+    let scan_part = match move p_scan {
+        .Scan { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+    let signon_part = match move p_signon {
+        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+
+    let (prep, req, handle, plan_idx, inline_plan) = plan_cached_match(
+        mut cache, opts, mask, workers, finfo, tickrate, signon_end_offset, move signon_part, move scan_part,
+    )?
+    let n_plan = req.plan.len()
+    if req.skip_entities || n_plan == 0 {
+        restore_cached_schema(mut cache, handle, mut prep)
+        return empty_cached_match(data, prep, mask, req.skip_entities, workers)?
     }
 
     let ordered: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>> = Vec.with_capacity(n_plan)
@@ -855,8 +857,8 @@ pub fn parse_match_cached(
         let snap_all = req.snap_all
         let snap_reserve = req.snap_reserve
 
-        if swapped && plan_idx >= 0 {
-            let compiled_ref = cache.entries[swap_ei].class_variants[swap_vi].plans[plan_idx.to_u64()].plan
+        if plan_idx >= 0 {
+            let compiled_ref = cache.entries[handle.entry_idx.to_u64()].class_variants[handle.variant_idx.to_u64()].plans[plan_idx.to_u64()].plan
             if n_plan == 1 || workers <= 1 {
                 for i in 0..n_plan {
                     let stop = if limits.is_empty() { std.i32.MAX } else { limits[i] }
@@ -911,10 +913,119 @@ pub fn parse_match_cached(
         }
     }
 
-    if swapped {
-        cache.entries[swap_ei].class_variants[swap_vi].schema = std.mem.replace(mut prep.schema, bloodhound.serializer.Schema.empty())
-    }
+    restore_cached_schema(mut cache, handle, mut prep)
     bloodhound.demo.merge_segment_outs(prep, mask, workers, move ordered)?
+}
+
+priv enum ProfiledCachedPart {
+    Signon { res: Result<CachedSignonOut, bloodhound.error.Error> }
+    Scan { start_ns: u64, res: Result<(bloodhound.demo.IndexScanOut, u64, bool), bloodhound.error.Error> }
+}
+
+priv fn cache_delta_profiled(cache: SchemaCache, before: bloodhound.profile.CacheProfile) -> bloodhound.profile.CacheProfile {
+    let delta = cache.profile()
+    delta.schema_cache_hits -= before.schema_cache_hits
+    delta.schema_cache_misses -= before.schema_cache_misses
+    delta.schema_compile_ns -= before.schema_compile_ns
+    delta
+}
+
+/// Parse one caller-owned buffer using the same options and cache as
+/// parse_match_cached. Cache counters cover this call only. Preparation
+/// includes schema and plan lookup. The scan overlaps signon within prep.
+/// Statistics and Layer 2 processing remain separate caller operations.
+pub fn parse_match_cached_profiled_traced(
+    data: [u8],
+    mut cache: SchemaCache,
+    opts: BatchOptions,
+) -> (bloodhound.demo.ParseTraceOut, bloodhound.profile.CacheProfile) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let t0_ns = std.perf.now_ns()
+    let before = cache.profile()
+    let mask = bloodhound.demo.normalize_mask(opts.mask)
+    let workers = if opts.max_workers == 0 { std.tasks.Tasks.width() } else { opts.max_workers }
+    let (finfo, tickrate, signon_end_offset) = cached_header(data)?
+    let pb_ticks = finfo.playback_ticks
+    let parts = std.tasks.run_workers(2, { wid =>
+        if wid == 0 {
+            ProfiledCachedPart.Signon { res: try parse_signon_raw(data, signon_end_offset) }
+        } else {
+            let start_ns = std.perf.now_ns()
+            ProfiledCachedPart.Scan {
+                start_ns, res: try bloodhound.demo.scan_demo_index_fast_profiled(data, signon_end_offset, pb_ticks),
+            }
+        }
+    })
+    let .Ok(p_scan) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep scan worker") }
+    let .Ok(p_signon) = try parts.pop() else { fail bloodhound.error.parse_err("missing prep signon worker") }
+    let (scan_part, scan_start_ns, keyframe_scan_ns, fallback_sequential) = match move p_scan {
+        .Scan { start_ns, res } => match move res {
+            .Ok((part, elapsed, fallback)) => (move part, start_ns, elapsed, fallback)
+            .Err(e) => fail e
+        }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+    let signon_part = match move p_signon {
+        .Signon { res } => match move res { .Ok(v) => move v, .Err(e) => fail e }
+        _ => fail bloodhound.error.parse_err("unexpected prep worker order")
+    }
+
+    let (prep, req, handle, plan_idx, inline_plan) = plan_cached_match(
+        mut cache, opts, mask, workers, finfo, tickrate, signon_end_offset, move signon_part, move scan_part,
+    )?
+    let parse_start_ns = std.perf.now_ns()
+    let empty = req.skip_entities || req.plan.is_empty()
+    let skip_entities = req.skip_entities
+    let (ordered, spans, profile) = if empty {
+        let results: Vec<Option<Result<bloodhound.demo.SegmentOut, bloodhound.error.Error>>> = []
+        let spans: Vec<bloodhound.profile.WorkerSpan> = []
+        (move results, move spans, bloodhound.profile.ParseProfile.zero())
+    } else if cache.fpt is .Some(fpt_ref) {
+        let index = build_field_path_index(fpt_ref, (req.cls_mask & bloodhound.entity.MASK_PAWN) != 0)
+        if plan_idx >= 0 {
+            let compiled = cache.entries[handle.entry_idx.to_u64()].class_variants[handle.variant_idx.to_u64()].plans[plan_idx.to_u64()].plan
+            bloodhound.demo.decode_segments_profiled(
+                data, prep, mask, move req, opts.snap_start, opts.snap_end, workers, compiled, index, parse_start_ns,
+            )
+        } else if inline_plan is .Some(compiled) {
+            bloodhound.demo.decode_segments_profiled(
+                data, prep, mask, move req, opts.snap_start, opts.snap_end, workers, compiled, index, parse_start_ns,
+            )
+        } else {
+            restore_cached_schema(mut cache, handle, mut prep)
+            fail bloodhound.error.parse_err("missing cached plan")
+        }
+    } else {
+        restore_cached_schema(mut cache, handle, mut prep)
+        fail bloodhound.error.parse_err("missing cached field path tables")
+    }
+    restore_cached_schema(mut cache, handle, mut prep)
+
+    let merge_start_ns = std.perf.now_ns()
+    let out = if empty {
+        empty_cached_match(data, prep, mask, skip_entities, workers)?
+    } else {
+        bloodhound.demo.merge_segment_outs(prep, mask, workers, move ordered)?
+    }
+    profile.merge_ns = std.perf.now_ns() - merge_start_ns
+    profile.prep_ns = parse_start_ns - t0_ns
+    profile.keyframe_scan_ns = keyframe_scan_ns
+    profile.fallback_sequential = fallback_sequential
+    profile.input_bytes = data.len()
+    let tr = bloodhound.demo.ParseTraceOut {
+        data: move out, profile, spans: move spans, t0_ns,
+        prep_start_ns: t0_ns, scan_start_ns, parse_start_ns, merge_start_ns,
+    }
+    (move tr, cache_delta_profiled(cache, before))
+}
+
+/// Return match data and the per-call parse and schema-cache measurements.
+pub fn parse_match_cached_profiled(
+    data: [u8],
+    mut cache: SchemaCache,
+    opts: BatchOptions,
+) -> (bloodhound.datasets.MatchData, bloodhound.profile.ParseProfile, bloodhound.profile.CacheProfile) needs { std.tasks.Tasks } fails { bloodhound.error.Error } {
+    let (tr, cp) = parse_match_cached_profiled_traced(data, mut cache, opts)?
+    (move tr.data, tr.profile, move cp)
 }
 
 @derive(Copy)

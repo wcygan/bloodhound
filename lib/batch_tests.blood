@@ -336,3 +336,126 @@ test "batch skip_entities chat-only path closes mappings cleanly and matches sin
         dir.close()?
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn cached_profile_measurement(cache: SchemaCache, before: bloodhound.profile.CacheProfile) -> u64 {
+    let delta = cache_delta_profiled(cache, before)
+    delta.schema_cache_hits + delta.schema_cache_misses + delta.schema_compile_ns
+}
+
+test "cached profile counters measure only the current call without allocating" {
+    let cache = SchemaCache.new()
+    cache.stats.plan_hits = 5
+    cache.stats.send_table_misses = 2
+    cache.compile_ns = 100
+    let before = cache.profile()
+    cache.stats.class_info_hits += 1
+    cache.stats.plan_misses += 1
+    cache.compile_ns += 10
+    assert cached_profile_measurement(cache, before) == 12
+}
+
+test "cached profiled parsing reuses schemas, isolates per-call counters and normalizes trace lanes" {
+    provide { std.tasks.PoolTasks } {
+        let d = build_synthetic_demo(14000, "test_map", "m_iHealth", "private_a", "private_b")
+        let opts = BatchOptions.default()
+        opts.snap_every = .Some(4)
+        let cache = SchemaCache.new()
+        let (tr, first) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
+        assert first.schema_cache_misses == 3 && first.schema_cache_hits == 0
+        assert first == cache.profile()
+        assert tr.data.chat.len() == 2 && tr.data.chat[1].message == "private_b"
+        let pp = tr.profile
+        assert pp.input_bytes == d.len() && pp.fallback_sequential
+        assert pp.prep_ns >= pp.keyframe_scan_ns && pp.keyframe_scan_ns > 0
+        assert pp.parse_ns > 0 && pp.merge_ns > 0 && pp.worker_count > 0
+        assert tr.t0_ns <= tr.prep_start_ns && tr.prep_start_ns <= tr.scan_start_ns
+        assert tr.scan_start_ns + pp.keyframe_scan_ns <= tr.parse_start_ns
+        assert tr.parse_start_ns + pp.parse_ns <= tr.merge_start_ns
+        assert tr.spans.len() > 0
+        for i in 0..tr.spans.len() {
+            assert tr.spans[i].worker_id.to_u64() < pp.worker_count
+            assert tr.spans[i].start_ns >= tr.parse_start_ns
+            assert tr.spans[i].start_ns + tr.spans[i].dur_ns <= tr.merge_start_ns
+        }
+        let trace = bloodhound.profile.encode_chrome_trace_parse(
+            pp, tr.spans.view_of(), tr.t0_ns, tr.prep_start_ns, tr.scan_start_ns,
+            tr.parse_start_ns, tr.merge_start_ns, tr.merge_start_ns + pp.merge_ns,
+        )
+        let cur = std.json.Cursor.new(trace)
+        let _ = cur.field("traceEvents")?
+        assert trace.contains("\"seg_0\"") && trace.contains("\"keyframe_scan\"")
+        assert !trace.contains("private_") && !trace.contains("test_map")
+
+        opts.max_workers = 1
+        let (again, p, second) = parse_match_cached_profiled(d.view_of(), mut cache, opts)?
+        assert second.schema_cache_hits == 3 && second.schema_cache_misses == 0
+        assert second.schema_compile_ns == 0 && p.worker_count == 1
+        assert cache.profile().schema_cache_misses == 3 && cache.profile().schema_cache_hits == 3
+        let normal = parse_match_cached(d.view_of(), mut cache, opts)?
+        let bytes = bloodhound.cache.encode_match(normal)
+        assert bytes_eq(bytes.view_of(), bloodhound.cache.encode_match(again).view_of())
+        assert bytes_eq(bytes.view_of(), bloodhound.cache.encode_match(tr.data).view_of())
+    }
+}
+
+test "cached profiled empty and selective queries preserve the schema on early return" {
+    provide { std.tasks.PoolTasks } {
+        let d = build_synthetic_demo(14000, "test_map", "m_iHealth", "a", "b")
+        let opts = BatchOptions.default()
+        let cache = SchemaCache.new()
+        opts.selective = true
+        opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_CHAT)
+        let (chat, cold) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
+        assert chat.data.chat.len() == 2 && chat.spans.is_empty()
+        assert chat.profile.worker_count == 0 && chat.profile.parse_ns == 0
+        assert cold.schema_cache_misses == 2 && cache.stats.plan_misses == 0
+        opts.mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SNAPSHOTS)
+        opts.snap_start = 500
+        opts.snap_end = 600
+        let (empty, warm) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
+        assert empty.spans.is_empty() && empty.data.snapshots.len() == 0
+        assert warm.schema_cache_hits == 2 && warm.schema_cache_misses == 0
+        assert cache.entries[0].class_variants[0].schema.classes.len() == 1
+        let (full, _, cp) = parse_match_cached_profiled(d.view_of(), mut cache, BatchOptions.default())?
+        assert cp.schema_cache_hits == 2 && cp.schema_cache_misses == 1
+        assert full.chat.len() == 2
+    }
+}
+
+test "cached profiled decode failures return the schema before the next parse" {
+    provide { std.tasks.PoolTasks } {
+        let d = build_synthetic_demo(14000, "test_map", "m_iHealth", "a", "b")
+        let bad = std.bytes.Bytes.new()
+        // Replace the final three-byte stop command with a truncated packet.
+        bad.push_bytes(d.view_of()[0..d.len() - 3])
+        push_cmd(mut bad, bloodhound.wire.DEM_PACKET.to_u64(), 21, b"\x1a\x04\x00")
+        push_cmd(mut bad, bloodhound.wire.DEM_STOP.to_u64(), 21, b"")
+        let cache = SchemaCache.new()
+        let opts = BatchOptions.default()
+        let .Err(expected) = try parse_match_cached(bad.view_of(), mut cache, opts) else { assert false; return }
+        let .Err(actual) = try parse_match_cached_profiled_traced(bad.view_of(), mut cache, opts) else { assert false; return }
+        assert actual == expected
+        assert cache.entries[0].class_variants[0].schema.classes.len() == 1
+        let (ok, _, cp) = parse_match_cached_profiled(d.view_of(), mut cache, opts)?
+        assert cp.schema_cache_hits == 3 && ok.chat.len() == 2
+    }
+}
+
+test "cached profiled buffers without send tables use a per-call plan" {
+    provide { std.tasks.PoolTasks } {
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(b"PBDEMS2\x00")
+        d.resize(16, 0)
+        push_cmd(mut d, bloodhound.wire.DEM_SYNC_TICK.to_u64(), 0, b"")
+        push_chat_cmd(mut d, bloodhound.wire.DEM_PACKET.to_u64(), 1, "message")
+        push_cmd(mut d, bloodhound.wire.DEM_STOP.to_u64(), 1, b"")
+        let cache = SchemaCache.new()
+        let opts = BatchOptions.default()
+        let reference = parse_match_cached(d.view_of(), mut cache, opts)?
+        let (tr, cp) = parse_match_cached_profiled_traced(d.view_of(), mut cache, opts)?
+        assert cache.is_empty() && cp.schema_cache_misses == 1 && cp.schema_cache_hits == 0
+        assert tr.spans.len() == 1 && tr.data.chat.len() == 1
+        assert tr.data.chat[0].message == reference.chat[0].message
+    }
+}
