@@ -50,6 +50,8 @@ pub const DS_CUSTOM_PROPS: u32 = 1 << 26     // opt-in custom schema-prop watche
 /// Adds flash_detonations and blind_attributions. Also requests rounds
 /// and blinds so every event and selected blind has a stable key.
 pub const DS_FLASH_EVIDENCE: u32 = 1 << 27
+/// Observe CC4.m_bStartedArming at every decoded tick in the requested window.
+pub const DS_C4_ARMING: u32 = 1 << 28
 
 pub const DS_EVENT_DATASETS: u32 = DS_KILLS | DS_DAMAGES | DS_BOMB | DS_BLINDS | DS_SHOTS
 pub const DS_PROJECTILES: u32 = DS_GRENADES | DS_FIRES | DS_SMOKES
@@ -207,6 +209,42 @@ pub struct BombEvent {
     pub x: Option<f32>
     pub y: Option<f32>
     pub z: Option<f32>
+}
+
+/// No decoded segments with the flag (including an empty window), a missing
+/// boolean property, or a usable field which may have zero active samples.
+@derive(Copy, Eq)
+pub enum C4ArmingStatus {
+    NotDecoded
+    MissingField
+    Available
+}
+
+@derive(Copy, Eq)
+pub struct C4ArmingSample {
+    pub tick: i32
+    pub started_arming: bool
+}
+
+/// Inclusive run of equal observations on consecutive ticks for one CC4.
+/// Outside these bounds coverage is unknown. The last tick never implies
+/// a cancellation. A first observed true can be mid-plant.
+@derive(Copy, Eq)
+pub struct C4ArmingRun {
+    pub tick: i32
+    pub end_tick: i32
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub started_arming: bool
+    /// Last observed sample for this identity, possibly before a gap.
+    pub previous: Option<C4ArmingSample>
+}
+
+/// True only for a measured change between adjacent observed ticks.
+@budget(max_heap_allocs: 0)
+pub fn C4ArmingRun.is_transition(r: C4ArmingRun) -> bool {
+    let .Some(prev) = r.previous else { return false }
+    prev.tick.to_i64() + 1 == r.tick.to_i64() && prev.started_arming != r.started_arming
 }
 
 /// Separate defuse start/abort stream (`bomb_begindefuse` / `bomb_abortdefuse`)
@@ -1358,6 +1396,8 @@ pub struct MatchData {
     pub kills: Vec<Kill>
     pub damages: Vec<Damage>
     pub bomb: Vec<BombEvent>
+    pub c4_arming_status: C4ArmingStatus
+    pub c4_arming: Vec<C4ArmingRun>
     pub blinds: Vec<Blind>
     pub flash_detonations: Vec<FlashDetonation>
     pub blind_attributions: Vec<BlindAttribution>
@@ -1404,6 +1444,8 @@ pub fn MatchData.empty() -> MatchData {
         kills: [],
         damages: [],
         bomb: [],
+        c4_arming_status: .NotDecoded,
+        c4_arming: [],
         blinds: [],
         flash_detonations: [],
         blind_attributions: [],

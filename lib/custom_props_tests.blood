@@ -40,20 +40,20 @@ priv fn push_entity_tick(mut data: std.bytes.Bytes, cmd: u8, tick: u8, flag: boo
     push_demo_msg(mut data, cmd, tick, bloodhound.wire.SVC_PACKET_ENTITIES.to_u64(), msg)
 }
 
-priv fn install_custom_schema(mut prep: bloodhound.demo.PreparedDemo) {
+priv fn install_custom_schema(mut prep: bloodhound.demo.PreparedDemo, name: str, prop: str) {
     let flag = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_BOOL)
     let byte = bloodhound.serializer.DecoderSpec.scalar(bloodhound.serializer.DEC_U64_FIXED8)
     let fields: Vec<bloodhound.serializer.SerField> = [
-        bloodhound.serializer.SerField { var_name: "m_bScoped", send_node: "", spec: flag, child_ser: -1 },
+        bloodhound.serializer.SerField { var_name: prop.clone(), send_node: "", spec: flag, child_ser: -1 },
         bloodhound.serializer.SerField { var_name: "m_iCustomHp", send_node: "", spec: byte, child_ser: -1 },
     ]
     prep.schema.classes.push(bloodhound.serializer.ClassEntry {
-        class_id: 0, network_name: "CCSPlayerPawn", table_name: "CCSPlayerPawn",
+        class_id: 0, network_name: name.clone(), table_name: name.clone(),
     })
     prep.schema.class_to_ser.push(0)
     prep.schema.class_to_entry.push(0)
-    prep.schema.serializers.push(bloodhound.serializer.Serializer { name: "CCSPlayerPawn", fields: move fields })
-    prep.schema.ser_by_name.insert("CCSPlayerPawn", 0)
+    prep.schema.serializers.push(bloodhound.serializer.Serializer { name: name.clone(), fields: move fields })
+    prep.schema.ser_by_name.insert(name.clone(), 0)
     prep.schema.max_class_id = 0
 }
 
@@ -97,7 +97,7 @@ test "parse_custom_props and sample_props_at_events work across keyframes with 1
         push_entity_tick(mut data, 13, 5, false, 20)
 
         let prep = bloodhound.demo.prepare_demo_par(data.view_of())?
-        install_custom_schema(mut prep)
+        install_custom_schema(mut prep, "CCSPlayerPawn", "m_bScoped")
         assert prep.keyframes.len() == 2
 
         let specs = [
@@ -141,5 +141,63 @@ test "parse_custom_props and sample_props_at_events work across keyframes with 1
         assert bloodhound.custom_props.prop_value_eq(ev.value_at(1), .Uint(75))
         assert bloodhound.custom_props.prop_value_eq(ev.value_at(2), .Bool(false))
         assert bloodhound.custom_props.prop_value_eq(ev.value_at(3), .Uint(20))
+    }
+}
+
+test "C4 arming runs reproduce the dense property watcher across keyframes and gaps" {
+    provide { std.tasks.PoolTasks } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b"PBDEMS2\x00")
+        data.resize(16, 0)
+        data.push_bytes(b"\x03\x00\x00")
+        push_entity_tick(mut data, 7, 1, false, 0)
+        push_entity_tick(mut data, 7, 2, true, 0)
+        push_entity_tick(mut data, 13, 3, true, 0)
+        push_entity_tick(mut data, 7, 4, true, 0)
+        push_entity_tick(mut data, 7, 5, false, 0)
+        push_entity_tick(mut data, 13, 6, true, 0)
+        push_entity_tick(mut data, 7, 9, false, 0)
+
+        let prep = bloodhound.demo.prepare_demo_par(data.view_of())?
+        install_custom_schema(mut prep, "CC4", "m_bStartedArming")
+        assert prep.keyframes.len() == 2
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_C4_ARMING)
+        let specs = [bloodhound.custom_props.CustomPropSpec.of("CC4", "m_bStartedArming")]
+        let dense = bloodhound.custom_props.parse_custom_props(
+            data.view_of(), prep, specs, bloodhound.custom_props.PropStateFilter.all(), 1,
+        )?
+        let a = bloodhound.demo.parse_match_with_workers(data.view_of(), prep, mask, .Some(64), Set.new(), 0, 99, 1)?
+        let b = bloodhound.demo.parse_match_selective(data.view_of(), prep, mask, .Some(4), Set.new(), 0, 99, 4)?
+        assert a.c4_arming_status == .Available && a.c4_arming == b.c4_arming
+        assert a.bomb.is_empty() && a.snapshots.len() == 0
+        assert a.c4_arming.len() == 5 && dense.len() == 7
+        let i = 0u64
+        for r in a.c4_arming {
+            for tick in r.tick..r.end_tick + 1 {
+                assert dense.ticks[i] == tick && dense.entity_ids[i] == r.entity_id
+                assert dense.entity_serials[i] == r.entity_serial
+                assert bloodhound.custom_props.prop_value_eq(dense.value_at(i), .Bool(r.started_arming))
+                i += 1
+            }
+        }
+        assert i == dense.len()
+        assert a.c4_arming[1].is_transition() && a.c4_arming[1].end_tick == 4
+        assert a.c4_arming[2].is_transition() && !a.c4_arming[2].started_arming
+        assert a.c4_arming[3].is_transition() && a.c4_arming[3].started_arming
+        assert !a.c4_arming[4].is_transition()
+        let .Some(prev) = a.c4_arming[4].previous else { assert false; return }
+        assert prev.tick == 6 && prev.started_arming
+
+        // Enter mid-run. An observed true on the left edge has no start evidence.
+        let clip = bloodhound.demo.parse_match_selective(data.view_of(), prep, mask, .None, Set.new(), 3, 4, 4)?
+        assert clip.c4_arming.len() == 1
+        let r = clip.c4_arming[0]
+        assert r.tick == 3 && r.end_tick == 4 && r.started_arming && r.previous.is_none()
+
+        let off = bloodhound.demo.parse_match(data.view_of(), prep, bloodhound.datasets.DatasetMask.awpy_v3_7(), .None)?
+        assert off.c4_arming_status == .NotDecoded && off.c4_arming.is_empty()
+        prep.schema.serializers[0].fields[0].var_name = "unrelated"
+        let missing = bloodhound.demo.parse_match(data.view_of(), prep, mask, .None)?
+        assert missing.c4_arming_status == .MissingField && missing.c4_arming.is_empty()
     }
 }

@@ -59,6 +59,8 @@ pub const FG_SMOKE_VOXELS: u32 = 1 << 14        // DS_SMOKE_VOXELS (NOT in FG_AL
 pub const FG_GRENADE_PHYSICS: u32 = 1 << 15     // DS_GRENADE_PHYSICS (NOT in FG_ALL)
 pub const FG_INFERNO_DETAIL: u32 = 1 << 16      // DS_INFERNO_DETAIL (NOT in FG_ALL)
 
+pub const FG_C4_ARMING: u32 = 1 << 17           // DS_C4_ARMING
+
 // Watched field slot IDs (unique per class category, 0 = unwatched)
 // GameRules:
 const GR_WARMUP: u16 = 1
@@ -152,6 +154,7 @@ const WP_XUID_LO: u16 = 8
 const WP_XUID_HI: u16 = 9
 const WP_DROPPED_TIME: u16 = 10
 const WP_NEAR_BUY: u16 = 11
+const WP_STARTED_ARMING: u16 = 12
 
 // Projectile:
 const PR_CELL_X: u16 = 1
@@ -483,6 +486,30 @@ pub fn CompiledPlan.build_filtered(s: bloodhound.serializer.Schema, mask: u8, fi
     CompiledPlan.build_projected(s, mask, (field_groups & FG_ALL) | FG_PAWN_POSITION)
 }
 
+/// Require a boolean CC4 field. A missing or differently typed property
+/// must not turn into a negative observation.
+priv fn c4_arming_key(s: bloodhound.serializer.Schema) -> Option<u64> {
+    let cid = s.class_id_of("CC4")
+    if cid < 0 || cid.to_u64() >= s.class_to_ser.len() { return .None }
+    let sid = s.class_to_ser[cid.to_u64()]
+    if sid < 0 || sid.to_u64() >= s.serializers.len() { return .None }
+    let .Some(key) = s.resolve_field_key("CC4", "m_bStartedArming") else { return .None }
+    let .Ok(spec) = try s.resolve_spec(sid, bloodhound.field_path.unpack_field_path(key)) else { return .None }
+    if prop_kind_for_spec(spec) == bloodhound.datasets.PROP_KIND_BOOL { .Some(key) } else { .None }
+}
+
+/// Whether the selected class plan can report C4 arming observations.
+@budget(max_heap_allocs: 0)
+pub fn CompiledPlan.watches_c4_arming(p: CompiledPlan) -> bool {
+    for c in p.plans {
+        if c.kind != CLS_WEAPON || c.base_wpn_id != bloodhound.tables.WPN_C4 { continue }
+        for e in c.watch.entries {
+            if e.slot == WP_STARTED_ARMING { return true }
+        }
+    }
+    false
+}
+
 /// Select pawn positions independently for identity-only projections.
 pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, field_groups: u32) -> CompiledPlan {
     let cap = (s.max_class_id + 1).to_u64()
@@ -707,8 +734,13 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
                 plans[ucid].grenade_label = "grenade"
             }
             plans[ucid].watch = WatchTable.build(pairs.view_of())
-        } else if (mask & MASK_WEAPON) != 0 && bloodhound.tables.weapon_id_for_class(name) is .Some(wid) {
+        } else if ((mask & MASK_WEAPON) != 0 || ((field_groups & FG_C4_ARMING) != 0 && name == "CC4"))
+            && bloodhound.tables.weapon_id_for_class(name) is .Some(wid)
+        {
             let pairs: Vec<(u64, u16)> = []
+            if (field_groups & FG_C4_ARMING) != 0 && name == "CC4" && c4_arming_key(s) is .Some(key) {
+                pairs.push((key, WP_STARTED_ARMING))
+            }
             let _ = add_watch(s, name, "m_AttributeManager.m_Item.m_iItemDefinitionIndex", WP_DEF_IDX, mut pairs)
             let _ = add_watch(s, name, "m_nSubclassID", WP_SUBCLASS, mut pairs)
             if (field_groups & FG_WPN_SHOT) != 0 {
@@ -1660,6 +1692,7 @@ pub struct WeaponState {
     pub xuid_high: u32
     pub dropped_time: f32
     pub near_buy_zone: bool
+    pub started_arming: Option<bool>
 }
 
 pub fn WeaponState.empty() -> WeaponState {
@@ -1668,7 +1701,7 @@ pub fn WeaponState.empty() -> WeaponState {
         base_wpn_id: 0, variant_family: 0, schema_has_reload: false, schema_has_stealthy: false,
         def_idx: 0, subclass: 0, clip1: 0, has_clip1: false, accuracy_penalty: 0.0,
         in_reload: false, stealthy: false, owner: INVALID_HANDLE, has_owner: false,
-        xuid_low: 0, xuid_high: 0, dropped_time: 0.0, near_buy_zone: false,
+        xuid_low: 0, xuid_high: 0, dropped_time: 0.0, near_buy_zone: false, started_arming: .None,
     }
 }
 
@@ -2491,6 +2524,7 @@ priv fn apply_weapon_fields(
             9 => { wp.xuid_high = fast_u64(ff, qfs, mut br)?.to_u32() }
             10 => { wp.dropped_time = fast_f32(ff, qfs, tick_interval, mut br)? }
             11 => { wp.near_buy_zone = fast_bool(ff, qfs, mut br)? }
+            12 => { wp.started_arming = .Some(fast_bool(ff, qfs, mut br)?) }
             _ => skip_fast_field(ff, qfs, mut br)?
         }
     }

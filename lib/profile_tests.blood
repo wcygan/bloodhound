@@ -35,6 +35,7 @@ priv fn zero_alloc_profile_ops(mut buf: std.bytes.Bytes, mut durs: [u64]) -> u64
     cp.ext_bytes_by_tag[1] = 4096
     cp.ext_bytes_by_tag[3] = 8192
     cp.ext_bytes_by_tag[12] = 256
+    cp.ext_bytes_by_tag[13] = 128
     cp.schema_cache_hits = 10
     cp.schema_cache_misses = 2
     cp.schema_compile_ns = 5_000_000
@@ -242,4 +243,23 @@ test "generic trace retains measured allocation counts and distinguishes unknown
     assert trace.contains("\"name\":\"commit\",\"cat\":\"host\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":0.000,\"dur\":1.000}")
     assert trace.contains(zero)
     assert trace.contains("\"args\":{\"heap_allocs\":11,\"heap_bytes\":4294967298}")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_widest_cache_profile(mut buf: std.bytes.Bytes) {
+    let p = CacheProfile.zero()
+    p.encode_ns = std.u64.MAX
+    p.decode_ns = std.u64.MAX
+    p.total_bytes = std.u64.MAX
+    p.schema_cache_hits = std.u64.MAX
+    p.schema_cache_misses = std.u64.MAX
+    p.schema_compile_ns = std.u64.MAX
+    for i in 1..p.ext_bytes_by_tag.len() { p.ext_bytes_by_tag[i] = std.u64.MAX }
+    p.push_json(mut buf)
+}
+
+test "C4 arming profile fits full-width tag counters without allocating" {
+    let buf = std.bytes.Bytes.with_capacity(544)
+    push_widest_cache_profile(mut buf)
+    assert buf.len() == 523
 }

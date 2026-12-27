@@ -910,3 +910,39 @@ test "rebuildable save preserves the existing directory on rename failure" {
         assert (try save_rebuildable("/missing/m.bhc", m, mut buffer)).is_err()
     }
 }
+
+test "C4 arming cache preserves coverage and rejects malformed runs" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let original = encode_match(m)
+    assert decode_match(original)?.c4_arming_status == .NotDecoded
+    m.c4_arming_status = .MissingField
+    let missing = encode_match(m)
+    assert decode_match(missing)?.c4_arming_status == .MissingField
+    m.c4_arming_status = .Available
+    assert decode_match(encode_match(m))?.c4_arming_status == .Available
+    m.c4_arming.push(bloodhound.datasets.C4ArmingRun {
+        tick: 10, end_tick: 25, entity_id: 7, entity_serial: 8, started_arming: true, previous: .None,
+    })
+    m.c4_arming.push(bloodhound.datasets.C4ArmingRun {
+        tick: 30, end_tick: 31, entity_id: 7, entity_serial: 8, started_arming: false,
+        previous: .Some(bloodhound.datasets.C4ArmingSample { tick: 25, started_arming: true }),
+    })
+    let (data, p) = encode_match_profiled(m)
+    let dir = parse_dir(data)?
+    let .Some((off, len)) = find_ext(data, dir, EXT_TAG_C4_ARMING) else { assert false; return }
+    assert len == 47 && p.ext_bytes_by_tag[13] == len && p.ext_total_bytes() == len
+    let (decoded, summary) = decode_match_profiled(data)?
+    assert decoded.c4_arming == m.c4_arming && !decoded.c4_arming[1].is_transition()
+    assert summary.ext_bytes_by_tag[13] == len && summary.to_json().contains(",47]")
+    data[off + len - 1] |= 128
+    assert (try decode_match(data)).is_err()
+    data[off + len - 1] = 6
+    std.bytes.store_u32_le(mut data.items, off + len - 5, 30)
+    assert (try decode_match(data)).is_err()
+    std.bytes.store_u32_le(mut data.items, off + len - 5, 25)
+    std.bytes.store_u32_le(mut data.items, off + 9, 9)
+    assert (try decode_match(data)).is_err()
+    std.bytes.store_u32_le(mut data.items, off + 9, 25)
+    std.bytes.store_u32_le(mut data.items, off + 1, std.u32.MAX)
+    assert (try decode_match(data)).is_err()
+}
