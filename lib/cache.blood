@@ -1399,6 +1399,19 @@ priv fn ext_capacity_estimate(m: bloodhound.datasets.MatchData) -> u64 {
 /// Encode `MatchData` into a compact binary `.bhc` v3 buffer with O(1) section
 /// directory and an optional TLV extension directory for opt-in tables.
 pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    encode_buffer(m, mut b, 0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Replace the contents of a caller-owned buffer with a standard BHND v3
+/// encoding. Retain its allocation between calls and leave at least 256 spare
+/// bytes for an optional caller trailer. Only the BHND bytes count toward len.
+pub fn encode_match_into(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes) {
+    encode_buffer(m, mut b, 256)
+}
+
+priv fn encode_buffer(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes, spare: u64) {
     // Size the two largest sections exactly. Use a capacity hint for
     // the other rows and let the buffer grow for longer strings.
     let grenade_size = grenade_bytes(m.grenades.view_of())
@@ -1410,7 +1423,12 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
         + (m.kills.len() + m.damages.len() + m.blinds.len()) * 224
         + (m.players.len() + m.rounds.len() + m.bomb.len() + m.fires.len()
             + m.smokes.len() + m.chat.len() + m.round_economy.len() + m.player_names.len()) * 96
-    let b = std.bytes.Bytes.with_capacity(capacity)
+    // Discard the previous contents before growing. A slightly larger
+    // match should not double a persistent worker's high-water capacity.
+    b.clear()
+    if b.cap() < capacity + spare {
+        b = std.bytes.Bytes.with_capacity(capacity + spare)
+    }
     b.resize(V3_HEADER_BYTES, 0)
 
     let sec_off: [u64; 15] = [0; 15]
@@ -1589,6 +1607,32 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
     b.resize(sec_off[SEC_SNAPS] + snap_size, 0)
     write_snapshots(mut b.slice_mut(sec_off[SEC_SNAPS], b.len()), m.snapshots)
 
+    let (ext_dir_off, ext_n) = write_extensions(mut b, m)
+
+    // Patch the directory after all sections have been written.
+    let hdr = b.slice_mut(0, V3_HEADER_BYTES)
+    for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
+    std.bytes.store_u32_le_slice(mut hdr, 4, CACHE_VERSION)
+    std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(m.tickrate))
+    std.bytes.store_u32_le_slice(mut hdr, 12, map_name_len)
+    std.bytes.store_u64_le_slice(mut hdr, 16, map_name_off)
+    for s in 0..NUM_SECTIONS {
+        let h = 24 + s * 16
+        std.bytes.store_u64_le_slice(mut hdr, h, sec_off[s])
+        std.bytes.store_u32_le_slice(mut hdr, h + 8, sec_cnt[s])
+        std.bytes.store_u32_le_slice(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
+    }
+    std.bytes.store_u64_le_slice(mut hdr, HEADER_BYTES, ext_dir_off)
+    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 8, ext_n.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 12, 0)
+
+    // Long strings can exceed the estimate above.
+    b.reserve(spare)
+}
+
+// Keep the optional section writers out of the core encoder's stack frame.
+@inline(never)
+priv fn write_extensions(mut b: std.bytes.Bytes, m: bloodhound.datasets.MatchData) -> (u64, u64) {
     // Optional v3 tagged extension sections, appended in tag order.
     let ext_tags: [u32; 11] = [0; 11]
     let ext_offs: [u64; 11] = [0; 11]
@@ -1698,25 +1742,7 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
             put_u64(mut b, ext_lens[i])
         }
     }
-
-    // Patch the directory after all sections have been written.
-    let hdr = b.slice_mut(0, V3_HEADER_BYTES)
-    for i in 0..4 { hdr[i] = CACHE_MAGIC[i] }
-    std.bytes.store_u32_le_slice(mut hdr, 4, CACHE_VERSION)
-    std.bytes.store_u32_le_slice(mut hdr, 8, std.f32.to_bits(m.tickrate))
-    std.bytes.store_u32_le_slice(mut hdr, 12, map_name_len)
-    std.bytes.store_u64_le_slice(mut hdr, 16, map_name_off)
-    for s in 0..NUM_SECTIONS {
-        let h = 24 + s * 16
-        std.bytes.store_u64_le_slice(mut hdr, h, sec_off[s])
-        std.bytes.store_u32_le_slice(mut hdr, h + 8, sec_cnt[s])
-        std.bytes.store_u32_le_slice(mut hdr, h + 12, if s == SEC_SNAPS { SNAP_RECORD_BYTES.to_u32() } else { 0 })
-    }
-    std.bytes.store_u64_le_slice(mut hdr, HEADER_BYTES, ext_dir_off)
-    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 8, ext_n.to_u32())
-    std.bytes.store_u32_le_slice(mut hdr, HEADER_BYTES + 12, 0)
-
-    std.bytes.Bytes.into_vec(move b)
+    (ext_dir_off, ext_n)
 }
 
 /// Encode like `encode_match` and report encode time, total bytes, and the
@@ -1724,15 +1750,27 @@ pub fn encode_match(m: bloodhound.datasets.MatchData) -> Vec<u8> {
 pub fn encode_match_profiled(m: bloodhound.datasets.MatchData) -> (Vec<u8>, bloodhound.profile.CacheProfile) {
     let t0 = std.perf.now_ns()
     let raw = encode_match(m)
-    let dt = std.perf.now_ns() - t0
-    let res = try inspect_cache_profile(raw.view_of())
+    let p = encoding_profile(raw.view_of(), std.perf.now_ns() - t0)
+    (move raw, p)
+}
+
+/// Encode into reusable storage and measure only this encoding, before
+/// any caller trailer. Extension byte counts follow encode_match_profiled.
+pub fn encode_match_into_profiled(m: bloodhound.datasets.MatchData, mut b: std.bytes.Bytes) -> bloodhound.profile.CacheProfile {
+    let t0 = std.perf.now_ns()
+    encode_match_into(m, mut b)
+    encoding_profile(b.view_of(), std.perf.now_ns() - t0)
+}
+
+priv fn encoding_profile(raw: [u8], dt: u64) -> bloodhound.profile.CacheProfile {
+    let res = try inspect_cache_profile(raw)
     let p = match res {
         .Ok(prof) => prof
         .Err(_) => bloodhound.profile.CacheProfile.zero()
     }
     p.encode_ns = dt
     p.total_bytes = raw.len()
-    (move raw, p)
+    p
 }
 
 @inline(never)
