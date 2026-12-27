@@ -26,6 +26,7 @@ priv fn zero_alloc_profile_ops(mut buf: std.bytes.Bytes, mut durs: [u64]) -> u64
     cp.total_bytes = 12_345_678
     cp.ext_bytes_by_tag[1] = 4096
     cp.ext_bytes_by_tag[3] = 8192
+    cp.ext_bytes_by_tag[12] = 256
     cp.schema_cache_hits = 10
     cp.schema_cache_misses = 2
     cp.schema_compile_ns = 5_000_000

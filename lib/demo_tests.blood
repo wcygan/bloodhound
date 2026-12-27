@@ -1642,3 +1642,165 @@ test "merge attaches a late smoke bloom across a keyframe only for the original 
         assert out.grenade_throws[1].throw_tick == 100 && out.grenade_throws[1].detonate_tick == .Some(521)
     }
 }
+
+priv fn test_flash(x: f32) -> FlashDet {
+    FlashDet { thrower_uid: 1, thrower_pawn: 0, has_pos: true, x, y: 0.0, z: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_flash_choice(
+    candidates: [FlashDet], victim: ResolvedPlayer, expected: Option<u64>,
+    method: bloodhound.datasets.FlashMatchMethod,
+) {
+    let (selected, evidence) = choose_flash(candidates, victim)
+    assert selected == expected && evidence == method
+}
+
+test "flash attribution separates absent, unique, nearest and ambiguous evidence" {
+    let m = normalize_mask(bloodhound.datasets.DatasetMask.awpy_v3_7())
+    assert !m.has(bloodhound.datasets.DS_FLASH_EVIDENCE) && m.bits == bloodhound.datasets.DS_ALL
+    let opt = normalize_mask(bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_FLASH_EVIDENCE | bloodhound.datasets.DS_SNAP_INVENTORY))
+    assert opt.has(bloodhound.datasets.DS_BLINDS) && opt.has(bloodhound.datasets.DS_ROUNDS)
+    assert opt.has(bloodhound.datasets.DS_SNAPSHOTS)
+    let v = ResolvedPlayer {
+        entity_id: .None, entity_serial: .None, steamid: .None, name: .None,
+        side: .None, x: .None, y: .None, z: .None,
+    }
+    let dets = [test_flash(-5.0), test_flash(5.0), test_flash(1.0)]
+    check_flash_choice([], v, .None, .Absent)
+    check_flash_choice(dets[0..1], v, .Some(0), .Unique)
+    check_flash_choice(dets[0..3], v, .Some(0), .Ambiguous)
+    v.x = .Some(0.0)
+    v.y = .Some(0.0)
+    v.z = .Some(0.0)
+    check_flash_choice(dets[0..2], v, .Some(0), .Ambiguous)
+    check_flash_choice(dets[0..3], v, .Some(2), .Nearest)
+    dets[0].has_pos = false
+    check_flash_choice(dets[0..3], v, .Some(2), .Ambiguous)
+    dets[1].has_pos = false
+    check_flash_choice(dets[0..2], v, .Some(0), .Ambiguous)
+}
+
+test "flash detonation cannot borrow a discarded or reused slot" {
+    let w = bloodhound.entity.EntityWorld.new(1.0 / 64.0)
+    let p = bloodhound.entity.ProjectileState.empty()
+    p.entity_idx = 18
+    p.serial = 9
+    p.active = true
+    p.occupied = true
+    p.grenade_label = "flashbang"
+    w.projectiles.push(move p)
+    w.active_proj_count = 1
+    w.slot_serial[18] = 9
+    let active: Vec<bloodhound.entity.EntityId> = []
+    remember_flashes(w, mut active)
+    assert flash_serial(w, active.view_of(), 18) == .Some(9)
+    w.slot_serial[18] = 10
+    assert flash_serial(w, active.view_of(), 18).is_none()
+    w.slot_kind[18] = bloodhound.entity.CLS_PROJECTILE
+    w.projectiles[0].serial = 10
+    remember_flashes(w, mut active)
+    assert flash_serial(w, active.view_of(), 18) == .Some(10)
+    w.projectiles[0].grenade_label = "he"
+    remember_flashes(w, mut active)
+    assert flash_serial(w, active.view_of(), 18).is_none()
+    w.active_proj_count = 0
+    remember_flashes(w, mut active)
+    assert active.is_empty() && flash_serial(w, active.view_of(), -1).is_none()
+}
+
+priv fn test_detonation(tick: i32, ordinal: u64, slot: i32, x: f32) -> bloodhound.datasets.FlashDetonation {
+    bloodhound.datasets.FlashDetonation {
+        tick, ordinal, round_num: 0, entity_id: .Some(slot), entity_serial: .None,
+        thrower_entity_id: .Some(20), thrower_entity_serial: .Some(7), thrower_steamid: .None,
+        x: .Some(x), y: .Some(0.0), z: .Some(0.0),
+    }
+}
+
+priv fn test_flash_observation(
+    tick: i32, victim: i32, n: u64, row: Option<u64>,
+) -> bloodhound.datasets.BlindAttribution {
+    bloodhound.datasets.BlindAttribution {
+        tick, round_num: 0, victim_entity_id: victim, victim_entity_serial: 1, victim_steamid: .None,
+        duration: 2.0, blind_idx: row, candidate_count: n,
+        selected_ordinal: if n == 0 { .None } else { .Some(0) },
+        method: if n == 0 { .Absent } else if n == 1 { .Unique } else { .Ambiguous },
+    }
+}
+
+priv fn test_flash_blind(tick: i32, victim: i32) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick, attacker_entity_id: .Some(20), attacker_entity_serial: .Some(7),
+        attacker_steamid: .None, attacker_name: .None, attacker_side: .None,
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .Some(victim), victim_entity_serial: .Some(1),
+        victim_steamid: .None, victim_name: .None, victim_side: .None,
+        victim_x: .Some(0.0), victim_y: .Some(0.0), victim_z: .Some(0.0),
+        duration: 2.0,
+    }
+}
+
+test "flash evidence survives a keyframe, a missing victim and a filtered cache round trip" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        data.push_bytes(b"\x03\x00\x00")
+        let prep = prepare_demo_par(data.view_of())?
+        let mask = normalize_mask(bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_FLASH_EVIDENCE))
+        let plan = bloodhound.entity.CompiledPlan.build(prep.schema, bloodhound.entity.MASK_PROJECTILE)
+        let index = bloodhound.field_path.FieldPathIndex.basic(prep.fpt)
+        let parts: Vec<Option<Result<SegmentOut, bloodhound.error.Error>>> = []
+        for si in 0..2 {
+            let seg = SegmentPlan { seg_idx: si, is_first: si == 0, pre_tick_offset: 19, kf_offset: 19, kf_tick: 0, end_offset: 19 }
+            let part = decode_segment_worker(data.view_of(), seg, prep, plan, index, mask, [], false, 0, 900, 0, 900)?
+            if si == 0 {
+                part.first_tick = .Some(1)
+                part.flash.active.push(bloodhound.entity.EntityId { index: 11, serial: 2 })
+                part.last_flash.insert(bloodhound.entity.EntityId { index: 3, serial: 1 }, 2.0)
+                part.flash.detonations.push(test_detonation(5, 0, 10, 1.0))
+                part.blinds.push(test_flash_blind(5, 3))
+                part.flash.attributions.push(test_flash_observation(5, 3, 1, .Some(0)))
+            } else {
+                part.first_tick = .Some(20)
+                part.flash.detonations.push(test_detonation(20, 0, 11, -5.0))
+                part.flash.pending.push(0)
+                part.flash.detonations.push(test_detonation(20, 1, 12, 5.0))
+                part.flash.detonations.push(test_detonation(30, 0, 13, 0.0))
+                // First victim was already flashed. Only the second edge survives.
+                part.blinds.push(test_flash_blind(20, 3))
+                part.flash.attributions.push(test_flash_observation(20, 3, 2, .Some(0)))
+                part.blinds.push(test_flash_blind(20, 4))
+                part.flash.attributions.push(test_flash_observation(20, 4, 2, .Some(1)))
+                part.flash.attributions.push(test_flash_observation(40, 5, 0, .None))
+            }
+            parts.push(.Some(.Ok(move part)))
+        }
+        let out = merge_segment_outs(prep, mask, 2, move parts)?
+        assert out.blinds.len() == 2 && out.blind_attributions.len() == 3
+        assert out.blind_attributions[1].victim_entity_id == 4 && out.blind_attributions[1].blind_idx == .Some(1)
+        filter_match_tick_range(mut out, 20, 40)
+        assert out.flash_detonations.len() == 3 && out.blinds.len() == 1 && out.blind_attributions.len() == 2
+        assert out.flash_detonations[0].entity_serial == .Some(2) && out.flash_detonations[1].entity_serial.is_none()
+        assert out.flash_detonations[2].tick == 30 && out.flash_detonations[2].ordinal == 0
+        let a = out.blind_attributions[0]
+        assert a.method == .Ambiguous && a.candidate_count == 2 && a.blind_idx == .Some(0)
+        assert a.selected_ordinal == .Some(0) && out.blind_attributions[1].method == .Absent
+        let (bytes, p) = bloodhound.cache.encode_match_profiled(out)
+        let (again, q) = bloodhound.cache.decode_match_profiled(bytes.view_of())?
+        assert p.ext_bytes_by_tag[12] > 0 && p.ext_total_bytes() == q.ext_bytes_by_tag[12]
+        assert again.flash_detonations == out.flash_detonations && again.blind_attributions == out.blind_attributions
+        assert bloodhound.cache.encode_match(again) == bytes
+    }
+}
+
+test "flash round keys exclude warmup and give shared boundaries to the new round" {
+    let first = completed_round(keyframe_rules(200, 1, false).rules, 200, .Some(100), .Some(120))
+    first.official_end_tick = .Some(220)
+    let next = completed_round(keyframe_rules(300, 2, false).rules, 300, .Some(220), .Some(240))
+    let rounds: Vec<bloodhound.datasets.Round> = [move first, move next]
+    assert flash_round(rounds.view_of(), 99) == 0
+    assert flash_round(rounds.view_of(), 100) == 1
+    assert flash_round(rounds.view_of(), 219) == 1
+    assert flash_round(rounds.view_of(), 220) == 2
+    assert flash_round(rounds.view_of(), 300) == 2
+    assert flash_round(rounds.view_of(), 301) == 0
+}

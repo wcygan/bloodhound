@@ -104,8 +104,8 @@ pub struct CacheProfile {
     pub encode_ns: u64
     pub decode_ns: u64
     pub total_bytes: u64
-    /// Extension section byte sizes indexed directly by `EXT_TAG_*` (1..11; index 0 is 0).
-    pub ext_bytes_by_tag: [u64; 12]
+    /// Extension payload sizes indexed by `EXT_TAG_*` (1 through 12, index 0 unused).
+    pub ext_bytes_by_tag: [u64; 13]
     pub schema_cache_hits: u64
     pub schema_cache_misses: u64
     pub schema_compile_ns: u64
@@ -116,17 +116,17 @@ pub fn CacheProfile.zero() -> CacheProfile {
         encode_ns: 0,
         decode_ns: 0,
         total_bytes: 0,
-        ext_bytes_by_tag: [0; 12],
+        ext_bytes_by_tag: [0; 13],
         schema_cache_hits: 0,
         schema_cache_misses: 0,
         schema_compile_ns: 0,
     }
 }
 
-/// Sum of all extension section payload bytes across tags `1..11`.
+/// Sum of all extension section payload bytes across all known tags.
 pub fn CacheProfile.ext_total_bytes(p: CacheProfile) -> u64 {
     let sum: u64 = 0
-    for i in 0..12 {
+    for i in 0..13 {
         sum += p.ext_bytes_by_tag[i]
     }
     sum
@@ -137,7 +137,7 @@ pub fn CacheProfile.merge(mut p: CacheProfile, other: CacheProfile) {
     p.encode_ns += other.encode_ns
     p.decode_ns += other.decode_ns
     if other.total_bytes > p.total_bytes { p.total_bytes = other.total_bytes }
-    for i in 0..12 {
+    for i in 0..13 {
         if other.ext_bytes_by_tag[i] > 0 {
             p.ext_bytes_by_tag[i] += other.ext_bytes_by_tag[i]
         }
@@ -282,7 +282,9 @@ pub fn CacheProfile.push_json(p: CacheProfile, mut b: std.bytes.Bytes) {
     b.push_str(",\"decode_ns\":"); b.push_u64(p.decode_ns)
     b.push_str(",\"total_bytes\":"); b.push_u64(p.total_bytes)
     b.push_str(",\"ext_bytes_by_tag\":[")
-    for i in 0..12 {
+    // Keep the existing JSON shape unless the opt-in tag is present.
+    let slots: u64 = if p.ext_bytes_by_tag[12] == 0 { 12 } else { 13 }
+    for i in 0..slots {
         if i > 0 { b.push_byte(',') }
         b.push_u64(p.ext_bytes_by_tag[i])
     }

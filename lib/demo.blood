@@ -1401,6 +1401,111 @@ priv struct FlashDet {
     z: f32
 }
 
+priv struct FlashEvidence {
+    enabled: bool
+    detonations: Vec<bloodhound.datasets.FlashDetonation>
+    attributions: Vec<bloodhound.datasets.BlindAttribution>
+    active: Vec<bloodhound.entity.EntityId>
+    pending: Vec<u64>
+}
+
+priv fn FlashEvidence.new(mask: bloodhound.datasets.DatasetMask) -> FlashEvidence {
+    FlashEvidence {
+        enabled: mask.has(bloodhound.datasets.DS_FLASH_EVIDENCE),
+        detonations: [], attributions: [], active: [], pending: [],
+    }
+}
+
+// Flash projectiles usually disappear on the detonation tick. Remember
+// only the last observed active set, never a history of throws by slot.
+priv fn remember_flashes(
+    w: bloodhound.entity.EntityWorld, mut active: Vec<bloodhound.entity.EntityId>,
+) {
+    active.clear()
+    if w.active_proj_count == 0 { return }
+    for p in w.projectiles.view_of() {
+        if p.active && p.occupied && p.grenade_label == "flashbang" {
+            active.push(bloodhound.entity.EntityId { index: p.entity_idx, serial: p.serial })
+        }
+    }
+}
+
+priv fn prior_flash_serial(active: [bloodhound.entity.EntityId], id: i32) -> Option<u32> {
+    for p in active {
+        if p.index == id { return .Some(p.serial) }
+    }
+    .None
+}
+
+// A deletion leaves the slot serial intact. Reject reuse, including a
+// different flashbang created in that same slot on the detonation tick.
+priv fn flash_serial(
+    w: bloodhound.entity.EntityWorld, active: [bloodhound.entity.EntityId], id: i32,
+) -> Option<u32> {
+    if id <= 0 || id.to_u64() >= w.slot_kind.len() { return .None }
+    let slot = id.to_u64()
+    let .Some(serial) = prior_flash_serial(active, id) else { return .None }
+    if w.slot_serial[slot] != serial { return .None }
+    if w.slot_kind[slot] != bloodhound.entity.CLS_IGNORE &&
+        w.slot_kind[slot] != bloodhound.entity.CLS_PROJECTILE { return .None }
+    .Some(serial)
+}
+
+// Keep the original first-event tie break and nearest finite distance.
+// Report uncertainty separately so a missing coordinate or tied minimum
+// cannot silently turn a deterministic choice into a unique observation.
+priv fn choose_flash(
+    candidates: [FlashDet], victim: ResolvedPlayer,
+) -> (Option<u64>, bloodhound.datasets.FlashMatchMethod) {
+    if candidates.is_empty() { return (.None, .Absent) }
+    if candidates.len() == 1 { return (.Some(0), .Unique) }
+    let (.Some(x), .Some(y), .Some(z)) = (victim.x, victim.y, victim.z) else {
+        return (.Some(0), .Ambiguous)
+    }
+    let best: u64 = 0
+    let best_d2 = std.f32.INFINITY
+    let tied = false
+    let incomplete = false
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if !c.has_pos { incomplete = true; continue }
+        let dx = c.x - x
+        let dy = c.y - y
+        let dz = c.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if !std.f32.is_finite(d2) { incomplete = true; continue }
+        if d2 < best_d2 {
+            best = i
+            best_d2 = d2
+            tied = false
+        } else if d2 == best_d2 {
+            tied = true
+        }
+    }
+    if incomplete || tied { (.Some(best), .Ambiguous) } else { (.Some(best), .Nearest) }
+}
+
+// Keep warmup and unassigned events available without counting them
+// against an unrelated round. A new round owns a shared boundary tick.
+priv fn flash_round(rounds: [bloodhound.datasets.Round], tick: i32) -> i32 {
+    let i = rounds.len()
+    while i > 0 {
+        i -= 1
+        let r = rounds[i]
+        if tick < r.live_start() { continue }
+        if tick <= (r.official_end_tick ?? r.end_tick) { return r.round_num }
+        break
+    }
+    0
+}
+
+priv fn keep_flash_edge(
+    previous: Map<bloodhound.entity.EntityId, f32>, id: i32, serial: u32, duration: f32,
+) -> bool {
+    let prev = previous.lookup(bloodhound.entity.EntityId { index: id, serial }) ?? 0.0
+    duration > prev + bloodhound.datasets.FLASH_EDGE_MARGIN
+}
+
 @derive(Copy)
 priv struct BufferedEvent {
     tick: i32
@@ -1947,6 +2052,7 @@ pub struct SegmentOut {
     item_entity_ids: Vec<Option<i32>>
     item_refunds: Vec<bool>
     refund_events: Vec<bloodhound.datasets.RefundEvent>
+    flash: FlashEvidence
 }
 
 @inline(always)
@@ -2304,7 +2410,7 @@ priv fn want_event_kind(kind: u8, mask: bloodhound.datasets.DatasetMask) -> bool
         1 => mask.has(bloodhound.datasets.DS_KILLS) || mask.has(bloodhound.datasets.DS_ROUNDS)
         2 => mask.has(bloodhound.datasets.DS_DAMAGES)
         3 => mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE) || mask.has(bloodhound.datasets.DS_DAMAGES) || mask.has(bloodhound.datasets.DS_SHOT_CONTEXT)
-        4 => mask.has(bloodhound.datasets.DS_BLINDS) || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
+        4 => mask.has(bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_GRENADE_THROWS | bloodhound.datasets.DS_FLASH_EVIDENCE)
         5 | 6 | 8 | 9 | 10 => mask.has(bloodhound.datasets.DS_BOMB)
         7 => mask.has(bloodhound.datasets.DS_BOMB) || mask.has(bloodhound.datasets.DS_ROUND_TRIGGERS)
         11 | 12 => mask.has(bloodhound.datasets.DS_FIRES) || mask.has(bloodhound.datasets.DS_GRENADE_THROWS)
@@ -2604,6 +2710,7 @@ priv struct SegState {
     item_refunds: Vec<bool>
     refund_events: Vec<bloodhound.datasets.RefundEvent>
     known_weapons: Map<u32, (i32, u8)>
+    flash: FlashEvidence
 }
 
 priv fn visit_ctrl_player(mut s: SegState, ci: u64) {
@@ -3666,13 +3773,32 @@ priv fn flush_tick(
                             x: ox ?? 0.0, y: oy ?? 0.0, z: oz ?? 0.0,
                         })
                     }
-                    if s.want_grenade_throws {
+                    if s.want_grenade_throws || s.flash.enabled {
                         let p = resolve_event_player(s.world, get_ev_i32(ks, es.k_userid), get_ev_i64(ks, es.k_userid_pawn))
-                        s.tick_det_events.push(DetEventPos {
-                            kind: 4, entity_id: get_ev_i32(ks, es.k_entityid),
-                            steamid: p.steamid ?? 0, has_pos: has_p,
-                            x: ox ?? 0.0, y: oy ?? 0.0, z: oz ?? 0.0,
-                        })
+                        let id = get_ev_i32(ks, es.k_entityid)
+                        if s.flash.enabled {
+                            // The full packet omits entities deleted on its own tick.
+                            // Carry only unoccupied slots to the preceding segment.
+                            if is_first_seg_tick && has_prior && id > 0 && (id.to_u64() >= s.world.slot_kind.len()
+                                || (s.world.slot_kind[id.to_u64()] == bloodhound.entity.CLS_IGNORE
+                                    && s.world.slot_serial[id.to_u64()] == 0)) {
+                                s.flash.pending.push(s.flash.detonations.len())
+                            }
+                            s.flash.detonations.push(bloodhound.datasets.FlashDetonation {
+                                round_num: 0, tick, ordinal: s.tick_dets.len() - 1,
+                                entity_id: if id > 0 { .Some(id) } else { .None },
+                                entity_serial: flash_serial(s.world, s.flash.active.view_of(), id),
+                                thrower_entity_id: p.entity_id, thrower_entity_serial: p.entity_serial,
+                                thrower_steamid: p.steamid, x: ox, y: oy, z: oz,
+                            })
+                        }
+                        if s.want_grenade_throws {
+                            s.tick_det_events.push(DetEventPos {
+                                kind: 4, entity_id: id,
+                                steamid: p.steamid ?? 0, has_pos: has_p,
+                                x: ox ?? 0.0, y: oy ?? 0.0, z: oz ?? 0.0,
+                            })
+                        }
                     }
                 }
                 5 | 6 | 7 | 8 | 9 | 10 => {
@@ -3861,23 +3987,19 @@ priv fn flush_tick(
             if cur_f <= bloodhound.datasets.FLASH_MIN_DURATION || cur_f <= prev_f + bloodhound.datasets.FLASH_EDGE_MARGIN {
                 continue
             }
-            if s.tick_dets.is_empty() { continue }
+            if s.tick_dets.is_empty() && !s.flash.enabled { continue }
             let vic = resolve_from_pawn_idx(s.world, pi)
-            let chosen_det = s.tick_dets[0]
-            if s.tick_dets.len() > 1 && vic.x is .Some(vx) && vic.y is .Some(vy) && vic.z is .Some(vz) {
-                let best_d2: f32 = std.f32.INFINITY
-                for di in 0..s.tick_dets.len() {
-                    let d = s.tick_dets[di]
-                    let d2: f32 = if d.has_pos {
-                        let dx = d.x - vx; let dy = d.y - vy; let dz = d.z - vz
-                        dx * dx + dy * dy + dz * dz
-                    } else { std.f32.INFINITY }
-                    if d2 < best_d2 {
-                        best_d2 = d2
-                        chosen_det = d
-                    }
-                }
+            let (selected, method) = choose_flash(s.tick_dets.view_of(), vic)
+            if s.flash.enabled {
+                s.flash.attributions.push(bloodhound.datasets.BlindAttribution {
+                    round_num: 0, tick, victim_entity_id: eid.index, victim_entity_serial: eid.serial,
+                    victim_steamid: vic.steamid, duration: cur_f,
+                    blind_idx: if selected.is_some() { .Some(s.blinds.len()) } else { .None },
+                    candidate_count: s.tick_dets.len(), selected_ordinal: selected, method,
+                })
             }
+            let .Some(di) = selected else { continue }
+            let chosen_det = s.tick_dets[di]
             let att = resolve_event_player(s.world, chosen_det.thrower_uid, chosen_det.thrower_pawn)
             s.blinds.push(bloodhound.datasets.Blind {
                 tick,
@@ -4284,6 +4406,9 @@ priv fn flush_tick(
         flush_pending_shot_ctx(mut s, tick, false)
     }
 
+    if s.flash.enabled && (s.world.active_proj_count > 0 || !s.flash.active.is_empty()) {
+        remember_flashes(s.world, mut s.flash.active)
+    }
     s.world.clear_tick_changes()
 }
 
@@ -4462,7 +4587,7 @@ pub fn decode_segment_worker(
         want_kills,
         want_damages: mask.has(bloodhound.datasets.DS_DAMAGES),
         want_bomb: mask.has(bloodhound.datasets.DS_BOMB),
-        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS),
+        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_FLASH_EVIDENCE),
         want_shots: mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE),
         full_shots: mask.has(bloodhound.datasets.DS_SHOTS),
         want_shot_ctx: mask.has(bloodhound.datasets.DS_SHOT_CONTEXT),
@@ -4496,6 +4621,7 @@ pub fn decode_segment_worker(
         player_init: false,
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
+        flash: FlashEvidence.new(mask),
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.with_capacity(if seg.end_offset > seg.pre_tick_offset { snap_reserve } else { 0 }),
         econ_samples: [],
@@ -4799,6 +4925,7 @@ pub fn decode_segment_worker(
         damages: move st.damages,
         bomb: move st.bomb,
         blinds: move st.blinds,
+        flash: move st.flash,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,
@@ -5032,11 +5159,12 @@ pub struct ParseRequestPlan {
 }
 
 pub fn normalize_mask(req_mask: bloodhound.datasets.DatasetMask) -> bloodhound.datasets.DatasetMask {
-    if req_mask.has(bloodhound.datasets.DS_SNAP_INVENTORY) && !req_mask.has(bloodhound.datasets.DS_SNAPSHOTS) {
-        bloodhound.datasets.DatasetMask.of(req_mask.bits | bloodhound.datasets.DS_SNAPSHOTS)
-    } else {
-        req_mask
+    let bits = req_mask.bits
+    if req_mask.has(bloodhound.datasets.DS_SNAP_INVENTORY) { bits |= bloodhound.datasets.DS_SNAPSHOTS }
+    if req_mask.has(bloodhound.datasets.DS_FLASH_EVIDENCE) {
+        bits |= bloodhound.datasets.DS_ROUNDS | bloodhound.datasets.DS_BLINDS
     }
+    bloodhound.datasets.DatasetMask.of(bits)
 }
 
 pub fn plan_parse_request(
@@ -5105,6 +5233,7 @@ pub fn plan_parse_request(
         || mask.has(bloodhound.datasets.DS_SMOKE_VOXELS)
         || mask.has(bloodhound.datasets.DS_GRENADE_PHYSICS)
         || mask.has(bloodhound.datasets.DS_INFERNO_DETAIL)
+        || mask.has(bloodhound.datasets.DS_FLASH_EVIDENCE)
     {
         cls_mask |= bloodhound.entity.MASK_PROJECTILE
     }
@@ -5530,6 +5659,7 @@ pub fn merge_segment_outs(
     out.tickrate = prep.tickrate
 
     let merged_flash: Map<bloodhound.entity.EntityId, f32> = Map.new()
+    let last_flashes: Vec<bloodhound.entity.EntityId> = []
     let merged_weapon: Map<u32, u8> = Map.new()
     let merged_players: Map<bloodhound.entity.EntityId, bloodhound.datasets.Player> = Map.new()
     let global_name_map: Map<str, u16> = Map.new()
@@ -5611,6 +5741,28 @@ pub fn merge_segment_outs(
             merged_players.insert(eid, move pl)
         }
 
+        // Apply the same boundary rule to linked and unlinked observations.
+        // Reindex only the retained Blind rows, in source order.
+        if part.flash.enabled {
+            for idx in part.flash.pending {
+                if part.flash.detonations[idx].entity_id is .Some(id) {
+                    part.flash.detonations[idx].entity_serial = prior_flash_serial(last_flashes.view_of(), id)
+                }
+            }
+            last_flashes = move part.flash.active
+            out.flash_detonations.append_move(move part.flash.detonations)
+            let next_blind = out.blinds.len()
+            for a in move part.flash.attributions {
+                if si > 0 && part.first_tick == .Some(a.tick)
+                    && !keep_flash_edge(merged_flash, a.victim_entity_id, a.victim_entity_serial, a.duration) { continue }
+                if a.blind_idx.is_some() {
+                    a.blind_idx = .Some(next_blind)
+                    next_blind += 1
+                }
+                out.blind_attributions.push(move a)
+            }
+        }
+
         // Check for a flash that was already active at the boundary.
         if si == 0 {
             out.blinds.append_move(move part.blinds)
@@ -5619,8 +5771,7 @@ pub fn merge_segment_outs(
                 let keep = if part.first_tick != .Some(b.tick) {
                     true
                 } else if b.victim_entity_id is .Some(vi) && b.victim_entity_serial is .Some(vs) {
-                    let prev = merged_flash.lookup(bloodhound.entity.EntityId { index: vi, serial: vs }) ?? 0.0
-                    b.duration > prev + bloodhound.datasets.FLASH_EDGE_MARGIN
+                    keep_flash_edge(merged_flash, vi, vs, b.duration)
                 } else {
                     true
                 }
@@ -6139,6 +6290,15 @@ pub fn merge_segment_outs(
             }
         }
     }
+    if mask.has(bloodhound.datasets.DS_FLASH_EVIDENCE) {
+        let rounds = out.rounds.view_of()
+        for row in mut out.flash_detonations {
+            row.round_num = flash_round(rounds, row.tick)
+        }
+        for row in mut out.blind_attributions {
+            row.round_num = flash_round(rounds, row.tick)
+        }
+    }
     if want_throws {
         stitch_grenade_throws_and_fires(mut out.grenade_throws, all_infernos.view_of())
         let rs = out.rounds.view_of()
@@ -6650,6 +6810,15 @@ priv fn filter_match_tick_range(mut m: bloodhound.datasets.MatchData, tick_lo: i
     m.damages.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
     m.bomb.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
     m.blinds.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.flash_detonations.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    m.blind_attributions.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
+    let blind_idx: u64 = 0
+    for i in 0..m.blind_attributions.len() {
+        if m.blind_attributions[i].blind_idx.is_some() {
+            m.blind_attributions[i].blind_idx = .Some(blind_idx)
+            blind_idx += 1
+        }
+    }
     m.shots.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
     m.grenades.retain { x => x.tick >= tick_lo && x.tick <= tick_hi }
     m.fires.retain { x => x.end_tick >= tick_lo && x.start_tick <= tick_hi }
@@ -7096,7 +7265,7 @@ pub fn decode_segment_worker_profiled(
         want_kills,
         want_damages: mask.has(bloodhound.datasets.DS_DAMAGES),
         want_bomb: mask.has(bloodhound.datasets.DS_BOMB),
-        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS),
+        want_blinds: mask.has(bloodhound.datasets.DS_BLINDS | bloodhound.datasets.DS_FLASH_EVIDENCE),
         want_shots: mask.has(bloodhound.datasets.DS_SHOTS) || mask.has(bloodhound.datasets.DS_SHOTS_LITE),
         full_shots: mask.has(bloodhound.datasets.DS_SHOTS),
         want_shot_ctx: mask.has(bloodhound.datasets.DS_SHOT_CONTEXT),
@@ -7130,6 +7299,7 @@ pub fn decode_segment_worker_profiled(
         player_init: false,
 
         kills: [], damages: [], bomb: [], blinds: [], shots: [],
+        flash: FlashEvidence.new(mask),
         grenades: [], fires: [], smokes: [], item_events: [], chat: [],
         snapshots: bloodhound.datasets.PlayerTickSoA.with_capacity(if seg.end_offset > seg.pre_tick_offset { snap_reserve } else { 0 }),
         econ_samples: [],
@@ -7445,6 +7615,7 @@ pub fn decode_segment_worker_profiled(
         damages: move st.damages,
         bomb: move st.bomb,
         blinds: move st.blinds,
+        flash: move st.flash,
         shots: move st.shots,
         grenades: move st.grenades,
         fires: move st.fires,

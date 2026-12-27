@@ -760,3 +760,39 @@ test "reused BHND buffers clear trailers and retain capacity across large and sm
     assert warm.total_bytes == tiny.len() && warm.ext_total_bytes() == 0
     assert std.bytes.eq(buf.view_of(), tiny)
 }
+
+test "flash cache rejects impossible counts, methods, ordinals and links" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.flash_detonations.push(bloodhound.datasets.FlashDetonation {
+        round_num: 3, tick: 50, ordinal: 0, entity_id: .None, entity_serial: .None,
+        thrower_entity_id: .None, thrower_entity_serial: .None, thrower_steamid: .None,
+        x: .None, y: .None, z: .None,
+    })
+    m.blind_attributions.push(bloodhound.datasets.BlindAttribution {
+        round_num: 3, tick: 55, victim_entity_id: 2, victim_entity_serial: 3, victim_steamid: .None,
+        duration: 1.5, blind_idx: .None, candidate_count: 0, selected_ordinal: .None, method: .Absent,
+    })
+    let bytes = encode_match(m)
+    let dir = parse_dir(bytes)?
+    let .Some((off, len)) = find_ext(bytes, dir, EXT_TAG_FLASH_EVIDENCE) else { assert false; return }
+    assert len == 8 + 24 + 32
+    let restored = decode_match(bytes)?
+    assert restored.flash_detonations == m.flash_detonations && restored.blind_attributions == m.blind_attributions
+    bytes[off + len - 1] = 255
+    assert (try decode_match(bytes)).is_err()
+    bytes[off + len - 1] = 0
+    std.bytes.store_u32_le(mut bytes.items, off, 0xFFFFFFFF)
+    assert (try decode_match(bytes)).is_err()
+    std.bytes.store_u32_le(mut bytes.items, off, 1)
+    std.bytes.store_u32_le(mut bytes.items, off + 28, 0xFFFFFFFF)
+    assert (try decode_match(bytes)).is_err()
+    m.flash_detonations[0].ordinal = 2
+    assert (try decode_match(encode_match(m))).is_err()
+    m.flash_detonations[0].ordinal = 0
+    m.blind_attributions[0].tick = 50
+    m.blind_attributions[0].candidate_count = 1
+    m.blind_attributions[0].selected_ordinal = .Some(0)
+    m.blind_attributions[0].method = .Unique
+    m.blind_attributions[0].blind_idx = .Some(0)
+    assert (try decode_match(encode_match(m))).is_err()
+}
