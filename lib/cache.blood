@@ -414,9 +414,10 @@ pub fn parse_dir(data: [u8]) -> CacheDir fails { bloodhound.error.Error } {
     if ver == CACHE_VERSION {
         ext_dir_off = std.bytes.load_u64_le(data, HEADER_BYTES)
         ext_count = std.bytes.load_u32_le(data, HEADER_BYTES + 8)
+        if ext_dir_off > data.len() { fail bloodhound.error.parse_err("cache: extension directory out of range") }
         if ext_count > 0 {
             let count64 = ext_count.to_u64()
-            if ext_dir_off > data.len() || count64 * EXT_ENTRY_BYTES > data.len() - ext_dir_off {
+            if count64 * EXT_ENTRY_BYTES > data.len() - ext_dir_off {
                 fail bloodhound.error.parse_err("cache: extension directory out of range")
             }
             let canonical_end = sec_off[SEC_SNAPS] + sec_cnt[SEC_SNAPS].to_u64() * SNAP_RECORD_BYTES
@@ -489,6 +490,7 @@ pub fn inspect_cache_profile(data: [u8]) -> bloodhound.profile.CacheProfile fail
 /// columns can be queried directly via `snapshot_at(i)` without cloning any strings.
 pub linear struct CacheView {
     map: std.ReadMap
+    body_len: u64
     pub dir: CacheDir
 }
 
@@ -496,23 +498,46 @@ pub fn CacheView.open(path: str) -> CacheView needs { std.sys.Fs } fails { blood
     let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         _ => fail bloodhound.error.parse_err("cache: open failed: ${path}")
     }
-    let dir_res = try parse_dir(map.view_of())
+    let body_len = map.view_of().len()
+    CacheView.from_mapping(move map, body_len)?
+}
+
+priv fn prefix_directory(data: [u8], body_len: u64) -> CacheDir fails { bloodhound.error.Error } {
+    if body_len > data.len() { fail bloodhound.error.parse_err("cache: body length exceeds mapping") }
+    parse_dir(data[..body_len])?
+}
+
+/// Take ownership of a read-only mapping and open just its BHND prefix.
+/// A caller can check a host trailer first, then pass the length excluding
+/// the trailer. Failure closes the mapping. On success call CacheView.close
+/// once, just as for CacheView.open. No path lookup or payload copy occurs.
+pub fn CacheView.from_mapping(
+    move map: std.ReadMap, body_len: u64,
+) -> CacheView fails { bloodhound.error.Error } {
+    let dir_res = try prefix_directory(map.view_of(), body_len)
     match dir_res {
-        .Ok(dir) => CacheView { map: move map, dir }
+        .Ok(dir) => CacheView { map: move map, body_len, dir }
         .Err(e) => {
-            let _ = try std.ReadMap.close(move map)
+            try { std.ReadMap.close(move map)? } catch {
+                _ => fail bloodhound.error.parse_err("cache: failed to close invalid mapping")
+            }
             fail e
         }
     }
 }
 
-pub fn CacheView.close(move v: CacheView) needs { std.sys.Fs } fails { std.os.Errno } {
-    let CacheView { map, dir: _ } = move v
+@inline(always)
+priv fn CacheView.payload(v: CacheView) -> [u8] {
+    v.map.view_of()[..v.body_len]
+}
+
+pub fn CacheView.close(move v: CacheView) fails { std.os.Errno } {
+    let CacheView { map, body_len: _, dir: _ } = move v
     std.ReadMap.close(move map)?
 }
 
 pub fn CacheView.map_name(v: CacheView) -> str {
-    let d = v.map.view_of()
+    let d = v.payload()
     std.text.from_utf8_lossy(d[v.dir.map_name_off..v.dir.map_name_off + v.dir.map_name_len])
 }
 
@@ -521,7 +546,7 @@ pub fn CacheView.version(v: CacheView) -> u32 { v.dir.version }
 
 /// True when a v3 cache carries the tagged extension payload for `tag`.
 pub fn CacheView.has_extension(v: CacheView, tag: u32) -> bool {
-    find_ext(v.map.view_of(), v.dir, tag).is_some()
+    find_ext(v.payload(), v.dir, tag).is_some()
 }
 pub fn CacheView.round_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_ROUNDS].to_u64() }
 pub fn CacheView.player_count(v: CacheView) -> u64 { v.dir.sec_cnt[SEC_PLAYERS].to_u64() }
@@ -538,7 +563,7 @@ pub fn CacheView.snapshot_at(v: CacheView, i: u64) -> bloodhound.datasets.Player
         fail bloodhound.error.parse_err("cache: snapshot index out of bounds")
     }
     let off = v.dir.sec_off[SEC_SNAPS] + i * SNAP_RECORD_BYTES
-    read_snap_record(v.map.view_of(), off)
+    read_snap_record(v.payload(), off)
 }
 
 @inline(always)
@@ -554,7 +579,7 @@ priv fn sum_positions(rows: [u8], n: u64, mut alive: u64, mut acc: f64) {
 
 /// Zero-copy scan over all snapshots in mmap (no string clones, no intermediate MatchData).
 pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
-    let d = v.map.view_of()
+    let d = v.payload()
     let base = v.dir.sec_off[SEC_SNAPS]
     let n = v.dir.sec_cnt[SEC_SNAPS].to_u64()
     let rows = d[base..base + n * SNAP_RECORD_BYTES]
@@ -573,13 +598,13 @@ pub fn CacheView.sum_alive_positions(v: CacheView) -> (u64, f64) {
 
 /// Full materialization of all sections from an open `CacheView`.
 pub fn CacheView.decode_all(v: CacheView) -> bloodhound.datasets.MatchData fails { bloodhound.error.Error } {
-    decode_match(v.map.view_of())?
+    decode_match(v.payload())?
 }
 
-/// Zero-allocation profile summary of an open `CacheView`: mapped file size
+/// Zero-allocation profile summary of an open `CacheView`: BHND payload size
 /// plus extension payload bytes indexed by `EXT_TAG_*`.
 pub fn CacheView.profile(v: CacheView) -> bloodhound.profile.CacheProfile {
-    let bytes = v.map.view_of()
+    let bytes = v.payload()
     let p = bloodhound.profile.CacheProfile.zero()
     p.total_bytes = bytes.len()
     fill_ext_bytes_by_tag(bytes, v.dir, mut p)
