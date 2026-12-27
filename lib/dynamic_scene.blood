@@ -1096,9 +1096,95 @@ pub fn SmokeVoxelVolume.from_voxel_frame(
     vol
 }
 
+/// Temporal coverage for one smoke entity slot. Indices refer to
+/// `MatchData.smoke_voxels`. Even an active frame may have an unknown
+/// spatial layout. Use `SmokeVoxelVolume.from_voxel_frame_checked` to
+/// check that separately.
+@derive(Copy, Eq, Show)
+pub enum SmokeFrameSelection {
+    Active { frame_index: u64 }
+    Inactive
+    MissingFrame
+    UnknownLifetime { frame_index: Option<u64> }
+}
+
+// Smokes can survive the round result. The next round start resets the
+// slots. Use the freeze end only if the start marker was not captured.
+priv fn smoke_round_start(m: bloodhound.datasets.MatchData, tick: i32) -> i32 {
+    let start = std.i32.MIN
+    for r in m.rounds.view_of() {
+        let t = r.start_tick ?? (r.freeze_end_tick ?? std.i32.MIN)
+        if t <= tick && t > start { start = t }
+    }
+    start
+}
+
+// Select the most recent bloom before checking its end so slot reuse
+// cannot bring back a previous volume, even for repeated serials.
+priv fn select_smoke_frame(
+    m: bloodhound.datasets.MatchData, slot: i32, tick: i32,
+    floor: i32, latest: Option<u64>,
+) -> SmokeFrameSelection {
+    let owner: Option<u64> = .None
+    let recorded = false
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        if s.entity_id != slot { continue }
+        // An earlier round cannot establish coverage for a new observation.
+        if s.start_tick < floor && latest.is_some() { continue }
+        recorded = true
+        if s.start_tick < floor || s.start_tick > tick { continue }
+        if owner is .Some(prev) {
+            if s.start_tick < m.smokes[prev].start_tick { continue }
+        }
+        owner = .Some(i)
+    }
+    let .Some(idx) = owner else {
+        if recorded { return .Inactive }
+        return .UnknownLifetime { frame_index: latest }
+    }
+    let s = m.smokes[idx]
+    if s.end_tick >= s.start_tick && tick > s.end_tick { return .Inactive }
+    let frame: Option<u64> = .None
+    if latest is .Some(j) {
+        let f = m.smoke_voxels[j]
+        if f.entity_serial == s.entity_serial && f.tick >= s.start_tick {
+            frame = .Some(j)
+        }
+    }
+    if s.end_tick < s.start_tick { return .UnknownLifetime { frame_index: frame } }
+    let .Some(j) = frame else { return .MissingFrame }
+    .Active { frame_index: j }
+}
+
+/// Query the latest observation for this slot, without assuming sorted
+/// input. Ties use the last row. A smoke covers [start_tick, end_tick],
+/// including its last observed tick, as in the parser's tick-range filter.
+/// A later bloom or round start supersedes it. Missing lifetime rows and
+/// ends before the start give unknown coverage. Missing or mismatched
+/// frames inside a recorded lifetime never establish clear visibility.
+pub fn smoke_frame_at_tick(
+    m: bloodhound.datasets.MatchData, entity_id: i32, tick: i32,
+) -> SmokeFrameSelection {
+    let floor = smoke_round_start(m, tick)
+    let latest: Option<u64> = .None
+    for i in 0..m.smoke_voxels.len() {
+        let f = m.smoke_voxels[i]
+        if f.tick < floor || f.tick > tick || f.entity_id != entity_id { continue }
+        if latest is .Some(prev) {
+            if f.tick < m.smoke_voxels[prev].tick { continue }
+        }
+        latest = .Some(i)
+    }
+    select_smoke_frame(m, entity_id, tick, floor, latest)
+}
+
 /// Build a `VisibilityScene` at `tick` from Layer-1 `MatchData.dynamic_occluders`
 /// (doors and breakables; C4 is excluded) and `MatchData.smoke_voxels`.
-/// Selects the latest state per `entity_id` with event tick `<= tick`.
+/// Apply the lifetimes described by `smoke_frame_at_tick`. For compatibility
+/// with voxel-only input, a slot without lifetime data still shows its last
+/// frame this round. Check temporal coverage before relying on this scene.
+/// The payload conversion uses the legacy zero-padding convention.
 pub fn VisibilityScene.from_match_at_tick(
     m: bloodhound.datasets.MatchData,
     tick: i32,
@@ -1130,10 +1216,11 @@ pub fn VisibilityScene.from_match_at_tick(
         }
     }
 
+    let floor = smoke_round_start(m, tick)
     let latest_smoke: Map<i32, u64> = Map.new()
     for i in 0..m.smoke_voxels.len() {
         let fr = m.smoke_voxels[i]
-        if fr.tick > tick { continue }
+        if fr.tick < floor || fr.tick > tick { continue }
         match latest_smoke.lookup(fr.entity_id) {
             .Some(prev) => {
                 if fr.tick >= m.smoke_voxels[prev].tick {
@@ -1145,10 +1232,15 @@ pub fn VisibilityScene.from_match_at_tick(
     }
     let smoke_keys = latest_smoke.keys_view()
     for ki in 0..smoke_keys.len() {
-        if latest_smoke.lookup(smoke_keys[ki]) is .Some(idx) {
-            let vol = SmokeVoxelVolume.from_voxel_frame(m.smoke_voxels[idx], smoke_cell_size, 1u32)
-            scene.push_smoke(move vol)
+        let slot = smoke_keys[ki]
+        let latest = latest_smoke.lookup(slot)
+        let idx = match select_smoke_frame(m, slot, tick, floor, latest) {
+            .Active { frame_index } => frame_index
+            .UnknownLifetime { frame_index: .Some(j) } => j
+            _ => continue
         }
+        let vol = SmokeVoxelVolume.from_voxel_frame(m.smoke_voxels[idx], smoke_cell_size, 1u32)
+        scene.push_smoke(move vol)
     }
     scene
 }
