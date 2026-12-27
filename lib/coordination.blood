@@ -28,6 +28,26 @@ priv fn area_target(nav: bloodhound.nav.Nav, idx: u64, params: bloodhound.map_co
 }
 
 @inline(always)
+priv fn observer_in_fov(
+    o: bloodhound.map_control.Observer,
+    target: [f32; 3],
+    params: bloodhound.map_control.Params,
+) -> bool {
+    if !(params.fov < 360.0) { return true }
+    let .Some(yaw) = o.yaw else { return true }
+    if params.fov <= 0.0 { return false }
+    let dx = target[0].to_f64() - o.pos[0].to_f64()
+    let dy = target[1].to_f64() - o.pos[1].to_f64()
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12 { return true }
+    let (sin_yaw, cos_yaw) = std.f64.sin_cos(yaw.to_f64() * DEG_TO_RAD)
+    let dot = cos_yaw * dx + sin_yaw * dy
+    let cos_angle = std.num.max(-1.0, std.num.min(1.0, dot / std.f64.sqrt(len_sq)))
+    let half_cos = std.f64.cos(params.fov.to_f64() * 0.5 * DEG_TO_RAD)
+    cos_angle >= half_cos - 1e-9
+}
+
+@inline(always)
 priv fn point_visible(
     mesh: bloodhound.geometry.VisibilityMesh,
     eye: [f32; 3],
@@ -99,6 +119,42 @@ pub fn evaluate_crossfire_with(
     params: bloodhound.map_control.Params,
     mut sc: bloodhound.nav.DijkstraScratch,
 ) -> CrossfireResult {
+    evaluate_crossfire_impl(nav, mesh, observers, params, false, mut sc)
+}
+
+/// Evaluate FOV-constrained geometric crossfire across allied observers.
+///
+/// Matches `evaluate_crossfire`, except visibility respects each observer's facing
+/// `yaw` and `params.fov < 360.0` (matching `map_control.vision_control`). Observers
+/// with `yaw == .None` or `params.fov >= 360.0` remain 360-degree pure LOS.
+pub fn evaluate_crossfire_vision(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [bloodhound.map_control.Observer],
+    params: bloodhound.map_control.Params,
+) -> CrossfireResult {
+    let sc = bloodhound.nav.DijkstraScratch.new(nav.areas.len())
+    evaluate_crossfire_vision_with(nav, mesh, observers, params, mut sc)
+}
+
+pub fn evaluate_crossfire_vision_with(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [bloodhound.map_control.Observer],
+    params: bloodhound.map_control.Params,
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> CrossfireResult {
+    evaluate_crossfire_impl(nav, mesh, observers, params, true, mut sc)
+}
+
+priv fn evaluate_crossfire_impl(
+    nav: bloodhound.nav.Nav,
+    mesh: bloodhound.geometry.VisibilityMesh,
+    observers: [bloodhound.map_control.Observer],
+    params: bloodhound.map_control.Params,
+    use_fov: bool,
+    mut sc: bloodhound.nav.DijkstraScratch,
+) -> CrossfireResult {
     let n = nav.areas.len()
     let visible_any: Vec<u8> = Vec.filled(n, 0u8)
     let visible_sets: Vec<bloodhound.belief.ReachableBitset> = Vec.with_capacity(observers.len())
@@ -109,6 +165,7 @@ pub fn evaluate_crossfire_with(
             let eye = observer_eye(o, params)
             for i in 0..n {
                 let target = area_target(nav, i, params)
+                if use_fov && !observer_in_fov(o, target, params) { continue }
                 if point_visible(mesh, eye, target, params) {
                     bits.set(i)
                     visible_any[i] = 1

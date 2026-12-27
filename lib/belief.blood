@@ -9,6 +9,9 @@ namespace bloodhound.belief
 //   physically occupy, bounded by graph travel time and friendly LOS clear history.
 
 const MIN_TRAVEL_EPS: f64 = 1e-12
+/// CS2 wall occlusion attenuation as an amplitude dB drop. One obstructing
+/// surface applies `10^(-WALL_OCCLUSION_DB/20)` (~0.355 for 9 dB).
+pub const WALL_OCCLUSION_DB: f32 = 9.0
 
 @derive(Copy, Eq)
 pub enum SoundKind {
@@ -19,6 +22,24 @@ pub enum SoundKind {
     Defuse
     GrenadeBounce
     JumpLand
+}
+
+/// CS2 KV3 per-sound audible radius in Hammer units.
+pub fn SoundKind.audible_radius(kind: SoundKind) -> f32 {
+    match kind {
+        .Footstep => 1100.0
+        .Gunshot => 3500.0
+        .Reload => 1100.0
+        .BombPlant => 1200.0
+        .Defuse => 1200.0
+        .GrenadeBounce => 900.0
+        .JumpLand => 1100.0
+    }
+}
+
+pub fn db_to_linear_gain(db: f32) -> f32 {
+    if db <= 0.0 { return 1.0 }
+    std.f32.pow(10.0, -db / 20.0)
 }
 
 @derive(Copy)
@@ -63,15 +84,29 @@ pub fn AcousticCurve.new(move points: Vec<AcousticPoint>, occlusion_attenuation:
     AcousticCurve { points, occlusion_attenuation }
 }
 
-pub fn AcousticCurve.default() -> AcousticCurve {
-    let points: Vec<AcousticPoint> = [
+/// Normalized gain curve reaching zero at `radius` (the CS2 KV3 audible radius).
+pub fn acoustic_points_for_radius(radius: f32) -> Vec<AcousticPoint> {
+    let r: f32 = if radius > 0.0 { radius } else { 1.0 }
+    [
         AcousticPoint { distance: 0.0, gain: 1.0 },
-        AcousticPoint { distance: 512.0, gain: 0.8 },
-        AcousticPoint { distance: 1024.0, gain: 0.45 },
-        AcousticPoint { distance: 2048.0, gain: 0.15 },
-        AcousticPoint { distance: 3200.0, gain: 0.0 },
+        AcousticPoint { distance: r * 0.25, gain: 0.85 },
+        AcousticPoint { distance: r * 0.50, gain: 0.55 },
+        AcousticPoint { distance: r * 0.75, gain: 0.25 },
+        AcousticPoint { distance: r, gain: 0.0 },
     ]
-    AcousticCurve { points, occlusion_attenuation: 0.35 }
+}
+
+/// Calibrated per-`SoundKind` audibility curve using CS2 KV3 audible radii and
+/// a `WALL_OCCLUSION_DB` wall drop.
+pub fn AcousticCurve.for_kind(kind: SoundKind) -> AcousticCurve {
+    AcousticCurve {
+        points: acoustic_points_for_radius(kind.audible_radius()),
+        occlusion_attenuation: db_to_linear_gain(WALL_OCCLUSION_DB),
+    }
+}
+
+pub fn AcousticCurve.default() -> AcousticCurve {
+    AcousticCurve.for_kind(SoundKind.Gunshot)
 }
 
 /// Piecewise-linear interpolation of the curve gain at `distance`.

@@ -21,14 +21,22 @@ const REST_SPEED: f32 = 20.0
 const REST_CONFIRM_STEPS: u64 = 4
 const COLLISION_EPS: f32 = 0.05
 const MAX_SUBSTEPS: u64 = 128 * 60
-const MOLOTOV_GROUND_Z: f32 = 0.5
+const FLOOR_NORMAL_Z: f32 = 0.7
 const FUSE_EPS: f32 = 1e-5
 
 pub const EYE_HEIGHT_STANDING: f32 = 64.0
 pub const EYE_HEIGHT_CROUCHED: f32 = 46.0
-pub const THROW_SPEED_LMB_SCALE: f32 = 1.0
-pub const THROW_SPEED_RMB_SCALE: f32 = 0.67
-pub const THROW_SPEED_BOTH_SCALE: f32 = 0.83
+/// CS2 grenade gravity: `sv_gravity` (800 u/s^2) scaled by Source 2's 0.4
+/// grenade-gravity factor => 320 u/s^2.
+pub const GRENADE_GRAVITY: f32 = 320.0
+/// CS2 `CS_GRENADE_THROW_SPEED` base speed (u/s). Throw strength multiplies it.
+pub const GRENADE_THROW_SPEED: f32 = 750.0
+/// Calibrated CS2 throw strength scales relative to `GRENADE_THROW_SPEED`.
+pub const THROW_SPEED_LMB_SCALE: f32 = 0.9
+pub const THROW_SPEED_BOTH_SCALE: f32 = 0.70
+pub const THROW_SPEED_RMB_SCALE: f32 = 0.45
+/// CS2 adds `1.25 * player_velocity` to the grenade's initial velocity.
+pub const PLAYER_VELOCITY_INHERIT: f32 = 1.25
 
 const COARSE_KEEP: u64 = 3
 
@@ -38,25 +46,33 @@ pub enum GrenadeKind {
     Flash
     He
     Molotov
+    /// Same CS2 projectile behavior as Molotov (floor detonation / airburst).
+    Incendiary
+    Decoy
 }
 
-/// CS2 detonation criteria: Molotov detonates on a ground-facing impact;
-/// smoke/flash/HE detonate on their fuse (all kinds still explode at fuse end).
+/// CS2 detonation criteria: Molotov/Incendiary detonate on a flat ground-facing
+/// impact; smoke/flash/HE/decoy detonate on their fuse or rest (all kinds still
+/// explode at fuse end).
 pub fn GrenadeKind.detonates_on_impact(kind: GrenadeKind) -> bool {
     match kind {
         .Molotov => true
+        .Incendiary => true
         .Smoke => false
         .Flash => false
         .He => false
+        .Decoy => false
     }
 }
 
 pub fn GrenadeKind.has_fuse(kind: GrenadeKind) -> bool {
     match kind {
         .Molotov => true
+        .Incendiary => true
         .Smoke => true
         .Flash => true
         .He => true
+        .Decoy => true
     }
 }
 
@@ -139,34 +155,85 @@ pub struct GrenadeSimParams {
     pub max_bounces: u32
     pub surface_friction: f32
     pub kind: GrenadeKind
+    /// Detonate when the grenade settles to rest (fallback `detonate_time` fuse).
+    pub detonate_on_rest: bool
+    /// Near-rest speed threshold in u/s for rest detonation.
+    pub rest_speed_threshold: f32
+    /// Detonate on a flat floor impact (Molotov / Incendiary).
+    pub detonate_on_floor: bool
+    /// Minimum surface normal Z required to count as a flat floor (`n[2] >= threshold`).
+    pub floor_normal_z: f32
+    /// Player velocity at release; CS2 adds `1.25 * player_vel` to throw velocity.
+    pub player_vel: [f32; 3]
 }
 
 pub fn GrenadeSimParams.default() -> GrenadeSimParams {
     GrenadeSimParams {
-        gravity: 320.0,
+        gravity: GRENADE_GRAVITY,
         substep_dt: 1.0 / 128.0,
         elasticity: 0.45,
-        throw_speed: 750.0,
-        detonate_time: 1.6,
+        throw_speed: GRENADE_THROW_SPEED,
+        detonate_time: 18.0,
         radius: 2.0,
         max_bounces: 16,
         surface_friction: 0.85,
         kind: GrenadeKind.Smoke,
+        detonate_on_rest: true,
+        rest_speed_threshold: 0.1,
+        detonate_on_floor: false,
+        floor_normal_z: FLOOR_NORMAL_Z,
+        player_vel: [0.0, 0.0, 0.0],
     }
 }
 
+/// CS2 per-grenade smoke/flash/HE/Molotov calibration:
+/// - Smoke: rest-based detonation (`rest_speed_threshold = 0.1`), 18 s fallback fuse.
+/// - Flashbang: 1.5 s fuse.
+/// - HE grenade: 1.6 s fuse.
+/// - Molotov / Incendiary: flat-floor impact (`n[2] >= 0.7`) or 2.0 s airburst.
+/// - Decoy: rest-based detonation, 15 s fallback fuse.
 pub fn GrenadeSimParams.for_kind(kind: GrenadeKind) -> GrenadeSimParams {
     let p = GrenadeSimParams.default()
-    GrenadeSimParams {
-        gravity: p.gravity,
-        substep_dt: p.substep_dt,
-        elasticity: p.elasticity,
-        throw_speed: p.throw_speed,
-        detonate_time: p.detonate_time,
-        radius: p.radius,
-        max_bounces: p.max_bounces,
-        surface_friction: p.surface_friction,
-        kind,
+    match kind {
+        .Smoke => p,
+        .Flash => GrenadeSimParams {
+            detonate_time: 1.5,
+            kind: .Flash,
+            detonate_on_rest: false,
+            detonate_on_floor: false,
+            ..p
+        },
+        .He => GrenadeSimParams {
+            detonate_time: 1.6,
+            kind: .He,
+            detonate_on_rest: false,
+            detonate_on_floor: false,
+            ..p
+        },
+        .Molotov => GrenadeSimParams {
+            detonate_time: 2.0,
+            kind: .Molotov,
+            detonate_on_rest: false,
+            detonate_on_floor: true,
+            floor_normal_z: FLOOR_NORMAL_Z,
+            ..p
+        },
+        .Incendiary => GrenadeSimParams {
+            detonate_time: 2.0,
+            kind: .Incendiary,
+            detonate_on_rest: false,
+            detonate_on_floor: true,
+            floor_normal_z: FLOOR_NORMAL_Z,
+            ..p
+        },
+        .Decoy => GrenadeSimParams {
+            detonate_time: 15.0,
+            kind: .Decoy,
+            detonate_on_rest: true,
+            detonate_on_floor: false,
+            rest_speed_threshold: 0.1,
+            ..p
+        },
     }
 }
 
@@ -281,7 +348,7 @@ pub fn integrate_step(
             } else {
                 v
             }
-            let grounded = n[2] > MOLOTOV_GROUND_Z
+            let grounded = n[2] >= params.floor_normal_z
             return GrenadeStepResult {
                 pos: contact,
                 vel: new_vel,
@@ -353,19 +420,33 @@ pub fn simulate_grenade(
                 normal: r.bounce_normal,
                 speed_after: r.speed_after,
             })
-            if params.kind.detonates_on_impact() && r.hit_ground {
+            let floor_hit = r.hit_ground && r.bounce_normal[2] >= params.floor_normal_z
+            if (params.detonate_on_floor || params.kind.detonates_on_impact()) && floor_hit {
                 detonated = true
             }
-            if r.speed_after < REST_SPEED {
-                rest_streak += 1
-                if rest_streak >= REST_CONFIRM_STEPS {
-                    resting = true
-                }
-            } else {
-                rest_streak = 0
+            if params.detonate_on_rest && floor_hit && r.speed_after <= params.rest_speed_threshold {
+                detonated = true
             }
-            if bounce_count >= params.max_bounces {
-                resting = true
+            if !detonated {
+                if r.speed_after < REST_SPEED {
+                    rest_streak += 1
+                    if rest_streak >= REST_CONFIRM_STEPS {
+                        if params.detonate_on_rest {
+                            detonated = true
+                        } else {
+                            resting = true
+                        }
+                    }
+                } else {
+                    rest_streak = 0
+                }
+                if bounce_count >= params.max_bounces {
+                    if params.detonate_on_rest {
+                        detonated = true
+                    } else {
+                        resting = true
+                    }
+                }
             }
         } else {
             rest_streak = 0
@@ -500,10 +581,32 @@ pub fn throw_direction(pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
     [cp * cy, cp * sy, -sp]
 }
 
-pub fn throw_velocity(params: GrenadeSimParams, mode: ThrowMode, pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
-    let d = throw_direction(pitch_deg, yaw_deg)
+/// CS2 throw-upward pitch offset: `pitch - (90 - |pitch|) * 10 / 90`.
+/// Level aim (`pitch = 0`) throws 10 degrees upward; vertical throws are unchanged.
+pub fn calibrated_throw_pitch(pitch_deg: f32) -> f32 {
+    pitch_deg - (90.0 - std.f32.abs(pitch_deg)) * 10.0 / 90.0
+}
+
+/// Throw velocity including CS2 player-velocity inheritance (`1.25 * player_vel`)
+/// and the calibrated pitch-lift offset.
+pub fn throw_velocity_with_player_vel(
+    params: GrenadeSimParams,
+    mode: ThrowMode,
+    pitch_deg: f32,
+    yaw_deg: f32,
+    player_vel: [f32; 3],
+) -> [f32; 3] {
+    let d = throw_direction(calibrated_throw_pitch(pitch_deg), yaw_deg)
     let speed = params.throw_speed * mode.speed_scale()
-    [d[0] * speed, d[1] * speed, d[2] * speed]
+    [
+        d[0] * speed + player_vel[0] * PLAYER_VELOCITY_INHERIT,
+        d[1] * speed + player_vel[1] * PLAYER_VELOCITY_INHERIT,
+        d[2] * speed + player_vel[2] * PLAYER_VELOCITY_INHERIT,
+    ]
+}
+
+pub fn throw_velocity(params: GrenadeSimParams, mode: ThrowMode, pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
+    throw_velocity_with_player_vel(params, mode, pitch_deg, yaw_deg, params.player_vel)
 }
 
 pub fn practice_command(
@@ -558,19 +661,33 @@ priv fn evaluate_landing(
         time_s = time_s + dt
         if r.bounced {
             bounce_count += 1
-            if params.kind.detonates_on_impact() && r.hit_ground {
+            let floor_hit = r.hit_ground && r.bounce_normal[2] >= params.floor_normal_z
+            if (params.detonate_on_floor || params.kind.detonates_on_impact()) && floor_hit {
                 detonated = true
             }
-            if r.speed_after < REST_SPEED {
-                rest_streak += 1
-                if rest_streak >= REST_CONFIRM_STEPS {
-                    resting = true
-                }
-            } else {
-                rest_streak = 0
+            if params.detonate_on_rest && floor_hit && r.speed_after <= params.rest_speed_threshold {
+                detonated = true
             }
-            if bounce_count >= params.max_bounces {
-                resting = true
+            if !detonated {
+                if r.speed_after < REST_SPEED {
+                    rest_streak += 1
+                    if rest_streak >= REST_CONFIRM_STEPS {
+                        if params.detonate_on_rest {
+                            detonated = true
+                        } else {
+                            resting = true
+                        }
+                    }
+                } else {
+                    rest_streak = 0
+                }
+                if bounce_count >= params.max_bounces {
+                    if params.detonate_on_rest {
+                        detonated = true
+                    } else {
+                        resting = true
+                    }
+                }
             }
         } else {
             rest_streak = 0

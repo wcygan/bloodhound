@@ -121,7 +121,7 @@ test "acoustic occlusion applies wall attenuation while clear side rays remain d
     let edges = evaluate_audibility(mesh, events, listener, curve)
     assert edges.len() == 2
     assert edges[0].occluded
-    let expected = curve.gain_at(1000.0) * 0.35
+    let expected = curve.gain_at(1000.0) * curve.occlusion_attenuation
     assert bel_approx(edges[0].effective_volume, expected, 1e-4)
     assert edges[0].audible
     assert !edges[1].occluded
@@ -295,4 +295,54 @@ test "reachable propagation excludes current LOS but keeps re-reachability after
     let sc3 = bloodhound.nav.DijkstraScratch.new(3)
     let early = propagate_reachable(nav, .None, mut sc3, knowledge, 64, 64.0, 250.0, early_clear)
     assert early.possible_count() == 3 && early.area_possible(1)
+}
+
+
+test "acoustic curves calibrate cs2 kv3 audible radii and wall db attenuation" {
+    assert bel_approx(SoundKind.Footstep.audible_radius(), 1100.0, 1e-6)
+    assert bel_approx(SoundKind.Reload.audible_radius(), 1100.0, 1e-6)
+    assert bel_approx(SoundKind.Gunshot.audible_radius(), 3500.0, 1e-6)
+    assert bel_approx(SoundKind.BombPlant.audible_radius(), 1200.0, 1e-6)
+    assert bel_approx(SoundKind.Defuse.audible_radius(), 1200.0, 1e-6)
+    assert bel_approx(SoundKind.GrenadeBounce.audible_radius(), 900.0, 1e-6)
+    assert bel_approx(SoundKind.JumpLand.audible_radius(), 1100.0, 1e-6)
+
+    let kinds: [SoundKind; 7] = [
+        SoundKind.Footstep,
+        SoundKind.Reload,
+        SoundKind.Gunshot,
+        SoundKind.BombPlant,
+        SoundKind.Defuse,
+        SoundKind.GrenadeBounce,
+        SoundKind.JumpLand,
+    ]
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let radius = kind.audible_radius()
+        let curve = AcousticCurve.for_kind(kind)
+        assert bel_approx(curve.gain_at(0.0), 1.0, 1e-6)
+        assert bel_approx(curve.gain_at(radius), 0.0, 1e-6)
+        assert curve.gain_at(radius - 1.0) > 0.0
+        assert bel_approx(curve.gain_at(radius + 500.0), 0.0, 1e-6)
+        // -9 dB wall drop => ~0.3548 linear amplitude gain.
+        let expected_occ = std.f32.pow(10.0, -WALL_OCCLUSION_DB / 20.0)
+        assert bel_approx(curve.occlusion_attenuation, expected_occ, 1e-6)
+        assert bel_approx(curve.occlusion_attenuation, 0.354813, 1e-4)
+    }
+
+    // Default curve matches the Gunshot radius.
+    let default_curve = AcousticCurve.default()
+    assert bel_approx(default_curve.gain_at(3500.0), 0.0, 1e-6)
+    assert default_curve.gain_at(1749.0) > 0.0
+
+    // Occluded gunshot at 1000u attenuates by the calibrated wall drop.
+    let mesh = bel_wall_mesh(500.0, -100.0, 100.0, 0.0, 200.0)
+    let listener: [Listener; 1] = [Listener { steamid: 1, pos: [0.0, 0.0, 64.0] }]
+    let events: [SoundEvent; 1] = [
+        SoundEvent { tick: 1, source_steamid: 2, pos: [1000.0, 0.0, 64.0], kind: SoundKind.Gunshot, max_audible_radius: 3500.0 },
+    ]
+    let edges = evaluate_audibility(mesh, events, listener, default_curve)
+    assert edges[0].occluded
+    assert bel_approx(edges[0].effective_volume,
+        default_curve.gain_at(1000.0) * default_curve.occlusion_attenuation, 1e-5)
 }

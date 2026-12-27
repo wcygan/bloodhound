@@ -22,8 +22,37 @@ pub const SMOKE_DIM: u64 = 32
 pub const SMOKE_CELL_COUNT: u64 = SMOKE_DIM * SMOKE_DIM * SMOKE_DIM
 pub const SMOKE_BITSET_BYTES: u64 = SMOKE_CELL_COUNT / 8
 pub const SMOKE_DEFAULT_CELL_SIZE: f32 = 20.0
+/// CS2 HE grenade smoke-carve radius in Hammer units. An HE detonation clears
+/// every smoke voxel within this radius of the blast center (160u ~ 8 cells at
+/// the default 20u cell size).
+pub const HE_SMOKE_CARVE_RADIUS: f32 = 160.0
 const DDA_MAX_STEPS: u64 = 3 * SMOKE_DIM + 4
 const DDA_EPS: f32 = 1e-7
+const MORTON_BITS: u64 = 10
+
+/// Voxel indexing layout for `SmokeVoxelVolume`.
+/// `LinearXyz` is CS2's default raster order (`ix + iy*32 + iz*1024`);
+/// `Morton3D` interleaves bits for cache-coherent spatial queries. The DDA
+/// traversal path is identical for both layouts — only cell addressing changes.
+@derive(Copy, Eq)
+pub enum VoxelOrder {
+    LinearXyz
+    Morton3D
+}
+
+/// Zero-allocation 3D Morton (Z-order) index: interleaves the low 10 bits of
+/// `ix`, `iy`, `iz` into `(x,y,z)` bit triples. A 32^3 smoke grid uses 5 bits
+/// per axis, so the index is always in `[0, 32768)`.
+pub fn morton3d_index(ix: u64, iy: u64, iz: u64) -> u64 {
+    let out: u64 = 0
+    for bit in 0..MORTON_BITS {
+        let shift = bit * 3
+        out |= ((ix >> bit) & 1) << shift
+        out |= ((iy >> bit) & 1) << (shift + 1)
+        out |= ((iz >> bit) & 1) << (shift + 2)
+    }
+    out
+}
 
 const BVH_LEAF_FLAG: u32 = 0x8000_0000
 const BVH_EMPTY_CHILD: u32 = 0xFFFF_FFFF
@@ -262,13 +291,15 @@ priv fn smoke_miss() -> SmokeRayResult {
 }
 
 /// CS2 volumetric smoke smoke grid: 32x32x32 cells stored as a 4096-byte bitset.
-/// Cell index layout is `ix + iy * 32 + iz * 1024`.
+/// `order` selects the cell index layout (`LinearXyz`: `ix + iy * 32 + iz * 1024`,
+/// or `Morton3D`: `morton3d_index(ix, iy, iz)`).
 pub struct SmokeVoxelVolume {
     pub entity_id: u32
     pub origin: [f32; 3]
     pub cell_size: f32
     pub bits: Vec<u8>
     pub density_threshold: u32
+    pub order: VoxelOrder
 }
 
 pub fn SmokeVoxelVolume.empty(entity_id: u32, origin: [f32; 3]) -> SmokeVoxelVolume {
@@ -278,6 +309,7 @@ pub fn SmokeVoxelVolume.empty(entity_id: u32, origin: [f32; 3]) -> SmokeVoxelVol
         cell_size: SMOKE_DEFAULT_CELL_SIZE,
         bits: Vec.filled(SMOKE_BITSET_BYTES, 0u8),
         density_threshold: 1,
+        order: VoxelOrder.LinearXyz,
     }
 }
 
@@ -289,10 +321,12 @@ pub fn SmokeVoxelVolume.empty_with_cell(entity_id: u32, origin: [f32; 3], cell_s
         cell_size: cs,
         bits: Vec.filled(SMOKE_BITSET_BYTES, 0u8),
         density_threshold: 1,
+        order: VoxelOrder.LinearXyz,
     }
 }
 
-/// Build a volume from a 32768-entry density grid; cells at or above `threshold` are filled.
+/// Build a volume from a 32768-entry linear-XYZ density grid; cells at or above
+/// `threshold` are filled. Bits are stored using `vol.order`.
 pub fn SmokeVoxelVolume.from_density(
     entity_id: u32,
     origin: [f32; 3],
@@ -308,22 +342,33 @@ pub fn SmokeVoxelVolume.from_density(
         cell_size: cs,
         bits: move bits,
         density_threshold: std.num.max(1u32, threshold),
+        order: VoxelOrder.LinearXyz,
     }
     let n = std.num.min(density.len(), SMOKE_CELL_COUNT)
     for i in 0..n {
         if density[i].to_u32() >= vol.density_threshold {
-            let idx = i
-            vol.bits[idx >> 3] |= 1u8 << (idx & 7).to_u8()
+            let ix = (i % SMOKE_DIM).to_i64()
+            let iy = ((i / SMOKE_DIM) % SMOKE_DIM).to_i64()
+            let iz = (i / (SMOKE_DIM * SMOKE_DIM)).to_i64()
+            set_cell_bit(mut vol, ix, iy, iz, true)
         }
     }
     vol
 }
 
 @inline(always)
+priv fn cell_index(vol: SmokeVoxelVolume, ix: u64, iy: u64, iz: u64) -> u64 {
+    match vol.order {
+        .LinearXyz => ix + iy * SMOKE_DIM + iz * SMOKE_DIM * SMOKE_DIM
+        .Morton3D => morton3d_index(ix, iy, iz)
+    }
+}
+
+@inline(always)
 priv fn cell_bit(vol: SmokeVoxelVolume, ix: i64, iy: i64, iz: i64) -> bool {
     let d = SMOKE_DIM.to_i64()
     if ix < 0 || ix >= d || iy < 0 || iy >= d || iz < 0 || iz >= d { return false }
-    let idx = ix.to_u64() + iy.to_u64() * SMOKE_DIM + iz.to_u64() * SMOKE_DIM * SMOKE_DIM
+    let idx = cell_index(vol, ix.to_u64(), iy.to_u64(), iz.to_u64())
     (vol.bits[idx >> 3] & (1u8 << (idx & 7).to_u8())) != 0
 }
 
@@ -331,7 +376,7 @@ priv fn cell_bit(vol: SmokeVoxelVolume, ix: i64, iy: i64, iz: i64) -> bool {
 priv fn set_cell_bit(mut vol: SmokeVoxelVolume, ix: i64, iy: i64, iz: i64, present: bool) {
     let d = SMOKE_DIM.to_i64()
     if ix < 0 || ix >= d || iy < 0 || iy >= d || iz < 0 || iz >= d { return }
-    let idx = ix.to_u64() + iy.to_u64() * SMOKE_DIM + iz.to_u64() * SMOKE_DIM * SMOKE_DIM
+    let idx = cell_index(vol, ix.to_u64(), iy.to_u64(), iz.to_u64())
     let byte = idx >> 3
     let bit = 1u8 << (idx & 7).to_u8()
     if present {
@@ -409,6 +454,12 @@ pub fn SmokeVoxelVolume.carve_sphere(mut vol: SmokeVoxelVolume, center: [f32; 3]
         }
         iz += 1
     }
+}
+
+/// Carve an HE grenade detonation from smoke using CS2's calibrated
+/// `HE_SMOKE_CARVE_RADIUS`. Equivalent to `carve_sphere(center, HE_SMOKE_CARVE_RADIUS)`.
+pub fn SmokeVoxelVolume.carve_he_explosion(mut vol: SmokeVoxelVolume, center: [f32; 3]) {
+    vol.carve_sphere(center, HE_SMOKE_CARVE_RADIUS)
 }
 
 /// Query the filled bit for the voxel containing world point `p`.

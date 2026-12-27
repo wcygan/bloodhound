@@ -118,8 +118,11 @@ test "canonical body rig layout crouch and yaw" {
     assert caps[4].hitgroup == HITGROUP_RIGHTARM
     assert caps[5].hitgroup == HITGROUP_LEFTLEG
     assert caps[6].hitgroup == HITGROUP_RIGHTLEG
-    assert near(caps[0].p0[2], 64.0, 1e-4)
-    assert near(caps[0].p1[2], 68.0, 1e-4)
+    // Head capsule is centered at CS2's 64u standing eye height, top at 72u hull.
+    assert near(caps[0].p0[2], 61.0, 1e-4)
+    assert near(caps[0].p1[2], 67.0, 1e-4)
+    assert near((caps[0].p0[2] + caps[0].p1[2]) * 0.5, BODY_EYE_HEIGHT_STANDING, 1e-4)
+    assert near(caps[0].p1[2] + caps[0].radius, BODY_HEIGHT_STANDING, 1e-4)
     assert near(caps[0].radius, 5.0, 1e-4)
     // At yaw 0 left arm sits at +Y, right arm at -Y.
     assert near(caps[3].p0[1], 14.0, 1e-4)
@@ -127,16 +130,23 @@ test "canonical body rig layout crouch and yaw" {
     assert near(caps[3].p0[0], 0.0, 1e-4)
 
     let low = BodyRig.crouch([0.0, 0.0, 0.0], 0.0).capsules()
-    assert near(low[0].p1[2], 68.0 * 0.75, 1e-4)
+    // CS2 crouched hull is 54u with eye/head center at 46u.
+    assert near(low[0].p0[2], 43.0, 1e-4)
+    assert near(low[0].p1[2], 49.0, 1e-4)
+    assert near((low[0].p0[2] + low[0].p1[2]) * 0.5, BODY_EYE_HEIGHT_CROUCHED, 1e-4)
+    assert near(low[0].p1[2] + low[0].radius, BODY_HEIGHT_CROUCHED, 1e-4)
     assert low[0].p1[2] < caps[0].p1[2]
     assert near(low[0].radius, 5.0, 1e-4)
+    assert near(BODY_HEIGHT_STANDING, 72.0, 1e-6)
+    assert near(BODY_HEIGHT_CROUCHED, 54.0, 1e-6)
+    assert near(BODY_EYE_HEIGHT_CROUCHED, 46.0, 1e-6)
 
     // Yaw 90 rotates local +Y onto world -X.
     let turned = BodyRig.standing([0.0, 0.0, 0.0], 90.0).capsules()
     assert near(turned[3].p0[0], -14.0, 1e-3)
     assert near(turned[3].p0[1], 0.0, 1e-3)
     assert near(turned[4].p0[0], 14.0, 1e-3)
-    assert near(turned[0].p1[2], 68.0, 1e-4)
+    assert near(turned[0].p1[2], 67.0, 1e-4)
 }
 
 test "body visibility open full wall partial cover and dynamic obb" {
@@ -213,13 +223,32 @@ test "body visibility hot path allocates nothing" {
 
 test "surface material defaults and blpen encode decode roundtrip" {
     let mats = default_surface_materials()
-    assert mats.len() == 12
+    assert mats.len() == 15
     assert mats[SURFACE_CONCRETE.to_u64()].name == "concrete"
     assert near(mats[SURFACE_CONCRETE.to_u64()].penetration_modifier, 0.25, 1e-6)
     assert near(mats[SURFACE_CONCRETE.to_u64()].damage_modifier, 0.50, 1e-6)
+    assert mats[SURFACE_BRICK.to_u64()].name == "brick"
+    assert near(mats[SURFACE_BRICK.to_u64()].penetration_modifier, 0.25, 1e-6)
+    assert near(mats[SURFACE_BRICK.to_u64()].damage_modifier, 0.50, 1e-6)
     assert mats[SURFACE_WOOD.to_u64()].name == "wood"
     assert near(mats[SURFACE_WOOD.to_u64()].penetration_modifier, 0.40, 1e-6)
-    assert near(mats[SURFACE_GLASS.to_u64()].damage_modifier, 0.75, 1e-6)
+    assert near(mats[SURFACE_WOOD.to_u64()].damage_modifier, 0.75, 1e-6)
+    assert mats[SURFACE_GLASS.to_u64()].name == "glass"
+    assert near(mats[SURFACE_GLASS.to_u64()].damage_modifier, 0.85, 1e-6)
+    assert mats[SURFACE_METAL_THIN.to_u64()].name == "metal_thin"
+    assert near(mats[SURFACE_METAL_THIN.to_u64()].penetration_modifier, 0.65, 1e-6)
+    assert near(mats[SURFACE_METAL_THIN.to_u64()].damage_modifier, 0.80, 1e-6)
+    assert mats[SURFACE_WOOD_CRATE.to_u64()].name == "wood_crate"
+    assert near(mats[SURFACE_WOOD_CRATE.to_u64()].penetration_modifier, 0.50, 1e-6)
+    assert near(mats[SURFACE_WOOD_CRATE.to_u64()].damage_modifier, 0.80, 1e-6)
+    assert mats[SURFACE_CARDBOARD.to_u64()].name == "cardboard"
+    assert near(mats[SURFACE_CARDBOARD.to_u64()].penetration_modifier, 0.70, 1e-6)
+    assert near(mats[SURFACE_CARDBOARD.to_u64()].damage_modifier, 0.85, 1e-6)
+    assert mats[SURFACE_PLASTER.to_u64()].name == "plaster"
+    assert near(mats[SURFACE_PLASTER.to_u64()].penetration_modifier, 0.50, 1e-6)
+    assert near(mats[SURFACE_PLASTER.to_u64()].damage_modifier, 0.75, 1e-6)
+    assert near(mats[SURFACE_FLESH.to_u64()].penetration_modifier, 0.50, 1e-6)
+    assert near(mats[SURFACE_FLESH.to_u64()].damage_modifier, 0.90, 1e-6)
 
     let mesh = box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
     let vis = bloodhound.geometry.VisibilityMesh.build(mesh)
@@ -230,7 +259,7 @@ test "surface material defaults and blpen encode decode roundtrip" {
     assert pen.surface_id(0) == SURFACE_CONCRETE
 
     let bytes = pen.encode()
-    assert bytes.len() == 24 + 12 * 40 + pen.leaf_count * 4 * 2
+    assert bytes.len() == 24 + 15 * 40 + pen.leaf_count * 4 * 2
     let back = PenetrationMesh.from_bytes(bytes.view_of())?
     assert back.tri_count == pen.tri_count
     assert back.leaf_count == pen.leaf_count
@@ -262,7 +291,7 @@ test "surface material defaults and blpen encode decode roundtrip" {
     assert (try PenetrationMesh.from_bytes(bad_def.view_of())) is .Err(_)
 
     let bad_sid = pen.encode()
-    let surf_off = 24u64 + 12u64 * 40u64
+    let surf_off = 24u64 + 15u64 * 40u64
     std.bytes.store_u16_le_slice(mut bad_sid, surf_off, 200)
     assert (try PenetrationMesh.from_bytes(bad_sid.view_of())) is .Err(_)
 }
@@ -342,8 +371,10 @@ test "simulate wallbang empty single multi thick and material attenuation" {
     assert near(one.total_thickness, 20.0, 1e-3)
     assert one.intervals.len() == 1
     let rf = std.f32.pow(weapon.range_modifier, 100.0 / 500.0)
-    let cost = 20.0 / (weapon.penetration_power * 0.25 * 100.0)
-    let expected_concrete = weapon.base_damage * rf * (1.0 - cost) * 0.50
+    let avg_pen = (0.25 + 0.25) * 0.5
+    let avg_dmg = (0.50 + 0.50) * 0.5
+    let cost = 20.0 * 20.0 / (24.0 * avg_pen) + 3.0 / avg_pen
+    let expected_concrete = weapon.base_damage * rf * (1.0 - cost / weapon.penetration_power) * avg_dmg
     assert near(one.remaining_damage, expected_concrete, 1e-2)
 
     // Wood loses less damage than concrete for the same thickness.
@@ -383,4 +414,35 @@ test "simulate wallbang empty single multi thick and material attenuation" {
     // Longer range reduces remaining damage.
     let long = simulate_wallbang(empty_pen, empty_mesh, [-500.0, 0.0, 0.0], [500.0, 0.0, 0.0], weapon)
     assert long.remaining_damage < open.remaining_damage
+}
+
+
+test "wallbang averages entry and exit surface modifiers and applies cs2 cost" {
+    let mesh = bloodhound.geometry.Mesh.empty()
+    add_box(mut mesh, [-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])
+    // x=mn face triangles are 8,9; x=mx face triangles are 10,11.
+    let surfaces: Vec<u16> = Vec.filled(12, SURFACE_DEFAULT)
+    surfaces[8] = SURFACE_CONCRETE
+    surfaces[9] = SURFACE_CONCRETE
+    surfaces[10] = SURFACE_CARDBOARD
+    surfaces[11] = SURFACE_CARDBOARD
+    let (vis, pen) = PenetrationMesh.build_for(
+        mesh, surfaces.view_of(), move default_surface_materials(), SURFACE_DEFAULT)
+    let weapon = WeaponPenetrationParams.default()
+    let r = simulate_wallbang(pen, vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], weapon)
+    assert r.can_penetrate
+    assert r.wall_count == 1
+    assert near(r.total_thickness, 20.0, 1e-3)
+    let avg_pen = (0.25 + 0.70) * 0.5
+    let avg_dmg = (0.50 + 0.85) * 0.5
+    let cost = 400.0 / (24.0 * avg_pen) + 3.0 / avg_pen
+    let rf = std.f32.pow(weapon.range_modifier, 100.0 / 500.0)
+    let expected = weapon.base_damage * rf * (1.0 - cost / weapon.penetration_power) * avg_dmg
+    assert near(r.remaining_damage, expected, 1e-3)
+
+    // Weapon penetration_power scales the remaining damage loss fraction.
+    let stronger = WeaponPenetrationParams.new(400.0, 36.0, 0.98)
+    let r_strong = simulate_wallbang(pen, vis, [-50.0, 0.0, 0.0], [50.0, 0.0, 0.0], stronger)
+    assert r_strong.can_penetrate
+    assert r_strong.remaining_damage > r.remaining_damage
 }

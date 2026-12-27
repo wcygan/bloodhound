@@ -273,6 +273,85 @@ test "hot obb dda cache and raycast paths allocate nothing" {
     assert hits > 0
 }
 
+test "morton3d index bit interleaves and smoke dda matches linear order" {
+    assert morton3d_index(0, 0, 0) == 0
+    assert morton3d_index(1, 0, 0) == 1
+    assert morton3d_index(0, 1, 0) == 2
+    assert morton3d_index(0, 0, 1) == 4
+    assert morton3d_index(1, 1, 1) == 7
+    assert morton3d_index(31, 31, 31) == 32767
+    assert morton3d_index(5, 10, 20) == 17745
+
+    let linear = SmokeVoxelVolume.empty(41, [0.0, 0.0, 0.0])
+    linear.fill_sphere([110.0, 110.0, 110.0], 25.0)
+    let morton = SmokeVoxelVolume.empty(42, [0.0, 0.0, 0.0])
+    morton.order = VoxelOrder.Morton3D
+    morton.fill_sphere([110.0, 110.0, 110.0], 25.0)
+
+    assert morton.contains_point([110.0, 110.0, 110.0])
+    assert !morton.contains_point([10.0, 10.0, 10.0])
+    let a: [f32; 3] = [-10.0, 110.0, 110.0]
+    let b: [f32; 3] = [130.0, 110.0, 110.0]
+    let rl = linear.ray_marched_cells(a, b)
+    let rm = morton.ray_marched_cells(a, b)
+    assert rl.blocked && rm.blocked
+    assert rm.cells_traversed == rl.cells_traversed
+    assert near(rm.t_enter, rl.t_enter, 1e-5)
+    assert near(rm.t_exit, rl.t_exit, 1e-5)
+    assert near(rm.path_length_in_smoke, rl.path_length_in_smoke, 1e-4)
+    let miss = morton.ray_marched_cells([-10.0, 50.0, 50.0], [130.0, 50.0, 50.0])
+    assert !miss.blocked
+
+    // Linear vs Morton volumes carry identical bitsets under their own layouts.
+    let density: Vec<u8> = Vec.filled(SMOKE_CELL_COUNT, 0u8)
+    density[5u64 + 5u64 * SMOKE_DIM + 5u64 * SMOKE_DIM * SMOKE_DIM] = 9
+    let dlin = SmokeVoxelVolume.from_density(43, [0.0, 0.0, 0.0], 20.0, density.view_of(), 3)
+    let dmort = SmokeVoxelVolume.empty(44, [0.0, 0.0, 0.0])
+    dmort.order = VoxelOrder.Morton3D
+    dmort.fill_sphere([110.0, 110.0, 110.0], 0.5)
+    assert dlin.contains_point([110.0, 110.0, 110.0])
+    assert dmort.contains_point([110.0, 110.0, 110.0])
+    let lin_idx = 5u64 + 5u64 * SMOKE_DIM + 5u64 * SMOKE_DIM * SMOKE_DIM
+    let mort_idx = morton3d_index(5u64, 5u64, 5u64)
+    assert (dlin.bits[lin_idx >> 3] & (1u8 << (lin_idx & 7).to_u8())) != 0
+    assert (dmort.bits[mort_idx >> 3] & (1u8 << (mort_idx & 7).to_u8())) != 0
+    assert (dmort.bits[lin_idx >> 3] & (1u8 << (lin_idx & 7).to_u8())) == 0
+}
+
+test "smoke he carve explosion uses calibrated 160 unit radius" {
+    assert near(HE_SMOKE_CARVE_RADIUS, 160.0, 1e-6)
+    let vol = SmokeVoxelVolume.empty(45, [0.0, 0.0, 0.0])
+    vol.fill_sphere([320.0, 320.0, 320.0], 300.0)
+    assert vol.contains_point([320.0, 320.0, 320.0])
+    assert vol.contains_point([500.0, 320.0, 320.0])
+    vol.carve_he_explosion([320.0, 320.0, 320.0])
+    assert !vol.contains_point([320.0, 320.0, 320.0])
+    // Cell center at (430,330,330) is ~111u away (<160u) and cleared too.
+    assert !vol.contains_point([420.0, 320.0, 320.0])
+    // Cell center at (510,330,330) is ~190u away (>160u) and remains.
+    assert vol.contains_point([500.0, 320.0, 320.0])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_morton_hot_paths(smoke: SmokeVoxelVolume) -> u32 {
+    let hits: u32 = 0
+    for i in 0..32 {
+        let y = 100.0 + (i % 5).to_f32() * 10.0
+        if smoke.ray_marched_cells([-10.0, y, 110.0], [130.0, y, 110.0]).blocked { hits += 1 }
+        if smoke.contains_point([110.0, y, 110.0]) { hits += 1 }
+        if morton3d_index(i, 3, 7) != 0 { hits += 1 }
+    }
+    hits
+}
+
+test "morton3d dda hot path allocates nothing" {
+    let smoke = SmokeVoxelVolume.empty(46, [0.0, 0.0, 0.0])
+    smoke.order = VoxelOrder.Morton3D
+    smoke.fill_sphere([110.0, 110.0, 110.0], 25.0)
+    let hits = exercise_morton_hot_paths(smoke)
+    assert hits > 0
+}
+
 test "match data adapter bridges dynamic occluders and rle smoke voxel frames" {
     let m = bloodhound.datasets.MatchData.empty()
     // Door at x=0, breakable at x=100 (intact at tick 50, broken at tick 80), C4 ignored.
