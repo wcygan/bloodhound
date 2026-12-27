@@ -471,3 +471,52 @@ test "direct smoke expansion matches each source cell across byte, row and plane
     assert v.bits[0] == 3 && v.bits[4] == 3 && v.bits[128] == 3 && v.bits[132] == 3
     assert v.bits[1] == 0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn unsupported_smoke(f: bloodhound.datasets.SmokeVoxelFrame, expected: SmokeVoxelError) -> bool {
+    let result = try SmokeVoxelVolume.from_voxel_frame_checked(f, 20.0, 1)
+    let .Err(e) = result else { return false }
+    e == expected
+}
+
+test "checked smoke rejects ambiguous RLE without materializing a padded grid" {
+    let f = smoke_frame(7, 8, 9, [])
+    assert unsupported_smoke(f, .EmptyPayload)
+    f.rle_voxels = [1, 7, 4]
+    assert unsupported_smoke(f, .MalformedRle)
+    f.rle_voxels = [0, 0]
+    assert unsupported_smoke(f, .MalformedRle)
+    let raw: Vec<u8> = Vec.filled(4097, 1u8)
+    for n in [3072u64, 4095, 4097] {
+        f.rle_voxels = bloodhound.datasets.rle_encode_voxels(raw.view_of()[0..n])
+        assert unsupported_smoke(f, .UnsupportedLayout { decoded_bytes: n })
+        let decoded = bloodhound.datasets.rle_decode_voxels(f.rle_voxels.view_of())
+        assert std.bytes.eq(decoded.view_of(), raw.view_of()[0..n])
+        f.rle_voxels.push(0)
+        f.rle_voxels.push(7)
+        assert unsupported_smoke(f, .MalformedRle)
+    }
+}
+
+test "checked smoke distinguishes known clear, sparse occupied and invalid geometry" {
+    let raw: Vec<u8> = Vec.filled(4096, 0u8)
+    let f = smoke_frame(4, 7, 32, bloodhound.datasets.rle_encode_voxels(raw.view_of()))
+    let clear = SmokeVoxelVolume.from_voxel_frame_checked(f, 10.0, 1)?
+    for b in clear.bits.view_of() { assert b == 0 }
+    // Cell (1, 6, 13) spans x [-140,-120), y [-40,-20), z [100,120).
+    raw[1 + 6 * 16 + 13 * 256] = 2
+    f.rle_voxels = bloodhound.datasets.rle_encode_voxels(raw.view_of())
+    let v = SmokeVoxelVolume.from_voxel_frame_checked(f, 10.0, 2)?
+    assert v.entity_id == 4 && v.origin == [-160.0, -160.0, -160.0]
+    assert v.contains_point([-139.0, -39.0, 101.0])
+    assert v.contains_point([-121.0, -21.0, 119.0])
+    assert !v.contains_point([-119.0, -21.0, 119.0])
+    let ray = v.ray_marched_cells([-200.0, -35.0, 105.0], [200.0, -35.0, 105.0])
+    assert ray.blocked && near(ray.path_length_in_smoke, 20.0, 0.001)
+    assert !v.ray_marched_cells([-200.0, -15.0, 105.0], [200.0, -15.0, 105.0]).blocked
+    let high = SmokeVoxelVolume.from_voxel_frame_checked(f, 10.0, 3)?
+    assert !high.contains_point([-139.0, -39.0, 101.0])
+    assert (try SmokeVoxelVolume.from_voxel_frame_checked(f, 0.0, 1)) is .Err(.InvalidGeometry)
+    f.detonation_pos[2] = std.f32.from_bits(0x7fc00000)
+    assert unsupported_smoke(f, .InvalidGeometry)
+}
