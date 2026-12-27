@@ -381,6 +381,7 @@ pub struct ClassPlan {
     pub is_smoke: bool
     pub grenade_label: str
     pub occluder_kind: u8         // 0=none, OCCLUDER_DOOR(1), OCCLUDER_BREAKABLE(2), OCCLUDER_C4(3)
+    pub occluder_has_health: bool // true if schema networks m_iHealth on this occluder class
     pub smoke_voxel_root_d0: i16  // root field index of m_VoxelFrameData when FG_SMOKE_VOXELS set, else -1
     pub custom_prop_count: u16    // > 0 only for CLS_CUSTOM_ONLY plans
     pub watch: WatchTable
@@ -403,7 +404,7 @@ pub fn occluder_kind_for_class(name: str) -> u8 {
             bloodhound.datasets.OCCLUDER_DOOR
         }
         "CBreakableProp" | "CBreakable" | "CFuncBreakable" | "CFuncBreakableSurf"
-        | "CPhysicsPropMultiplayer" | "CDynamicProp" => {
+        | "CPhysicsPropMultiplayer" | "CDynamicProp" | "CShatterGlassShardPhysics" => {
             bloodhound.datasets.OCCLUDER_BREAKABLE
         }
         _ => 0
@@ -499,6 +500,7 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
             is_smoke: false,
             grenade_label: "",
             occluder_kind: 0,
+            occluder_has_health: false,
             smoke_voxel_root_d0: -1,
             custom_prop_count: 0,
             watch: WatchTable.empty(),
@@ -648,8 +650,10 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
                         if !add_watch(s, name, "m_bCreatedInSmoke", PR_INF_IN_SMOKE, mut pairs) {
                             let _ = add_watch(s, name, "m_bInPostEffectTime", PR_INF_IN_SMOKE, mut pairs)
                         }
-                        if !add_watch(s, name, "m_vNormal", PR_INF_NORMAL, mut pairs) {
-                            let _ = add_watch(s, name, "m_vecBurnNormal", PR_INF_NORMAL, mut pairs)
+                        if !add_watch(s, name, "m_BurnNormal.0", PR_INF_NORMAL, mut pairs) {
+                            if !add_watch(s, name, "m_vNormal", PR_INF_NORMAL, mut pairs) {
+                                let _ = add_watch(s, name, "m_vecBurnNormal", PR_INF_NORMAL, mut pairs)
+                            }
                         }
                     }
                 } else {
@@ -740,15 +744,17 @@ pub fn CompiledPlan.build_projected(s: bloodhound.serializer.Schema, mask: u8, f
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecY", OC_OFF_Y, mut pairs)
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_vecZ", OC_OFF_Z, mut pairs)
             let _ = add_watch(s, name, "CBodyComponent.m_skeletonInstance.m_angRotation", OC_ANGLES, mut pairs)
+            let has_hp = false
             if okind == bloodhound.datasets.OCCLUDER_DOOR {
                 let _ = add_watch(s, name, "m_eDoorState", OC_DOOR_STATE, mut pairs)
                 let _ = add_watch(s, name, "m_bLocked", OC_LOCKED, mut pairs)
             } else {
-                let _ = add_watch(s, name, "m_iHealth", OC_HEALTH, mut pairs)
+                has_hp = add_watch(s, name, "m_iHealth", OC_HEALTH, mut pairs)
                 let _ = add_watch(s, name, "m_lifeState", OC_LIFESTATE, mut pairs)
             }
             plans[ucid].kind = CLS_OCCLUDER
             plans[ucid].occluder_kind = okind
+            plans[ucid].occluder_has_health = has_hp
             plans[ucid].watch = WatchTable.build(pairs.view_of())
         }
     }
@@ -778,6 +784,7 @@ pub fn CompiledPlan.build_custom(
             is_smoke: false,
             grenade_label: "",
             occluder_kind: 0,
+            occluder_has_health: false,
             smoke_voxel_root_d0: -1,
             custom_prop_count: 0,
             watch: WatchTable.empty(),
@@ -1912,6 +1919,7 @@ pub struct EntityWorld {
     pub base_gr: GameRulesState
     pub base_c4_valid: bool
     pub base_c4: PlantedC4State
+    pub base_c4_occ: OccluderState
     pub base_team_valid: bool
     pub base_team: TeamState
     pub base_wpn_valid: Vec<bool>
@@ -1990,6 +1998,7 @@ pub fn EntityWorld.new(tick_interval: f32) -> EntityWorld {
         base_gr: GameRulesState.empty(),
         base_c4_valid: false,
         base_c4: PlantedC4State.empty(),
+        base_c4_occ: OccluderState.empty(),
         base_team_valid: false,
         base_team: TeamState.empty(),
         base_wpn_valid: [],
@@ -3063,6 +3072,10 @@ priv fn alloc_custom_slot(mut w: EntityWorld, num_props: u64) -> i16 {
 }
 
 priv fn EntityWorld.delete_slot(mut w: EntityWorld, idx: u64) {
+    w.delete_slot_impl(idx, true)
+}
+
+priv fn EntityWorld.delete_slot_impl(mut w: EntityWorld, idx: u64, record_occ_delete: bool) {
     let k = w.slot_kind[idx]
     let pi = w.slot_pool[idx]
     if k == CLS_PAWN && pi >= 0 {
@@ -3085,10 +3098,12 @@ priv fn EntityWorld.delete_slot(mut w: EntityWorld, idx: u64) {
         w.planted_c4.present = false
         w.planted_c4.active = false
         if !w.c4_occluder.is_empty() {
-            let dead = w.c4_occluder[0]
-            dead.active = false
-            dead.state_bits |= 1u32 << 31
-            w.deleted_occluders.push(dead)
+            if record_occ_delete {
+                let dead = w.c4_occluder[0]
+                dead.active = false
+                dead.state_bits |= 1u32 << 31
+                w.deleted_occluders.push(dead)
+            }
             w.c4_occluder[0].occupied = false
             w.c4_occluder[0].active = false
         }
@@ -3104,11 +3119,13 @@ priv fn EntityWorld.delete_slot(mut w: EntityWorld, idx: u64) {
         w.custom_entities[pi.to_u64()].active = false
     } else if k == CLS_OCCLUDER && pi >= 0 {
         let upi = pi.to_u64()
-        let dead = w.occluders[upi]
-        dead.active = false
-        dead.health = 0
-        dead.state_bits |= 1u32 << 31
-        w.deleted_occluders.push(dead)
+        if record_occ_delete {
+            let dead = w.occluders[upi]
+            dead.active = false
+            dead.health = 0
+            dead.state_bits |= 1u32 << 31
+            w.deleted_occluders.push(dead)
+        }
         w.occluders[upi].occupied = false
         w.occluders[upi].active = false
     }
@@ -3364,9 +3381,10 @@ priv fn apply_packet_impl(
             let serial = br.read_bits(NUM_SERIAL_NUM_BITS)?.to_u32()
             let _ = br.read_uvarint32()? // unknown protocol varint
 
-            // Replace any prior occupant
+            // Replace any prior occupant (suppress spurious occluder delete on same-entity keyframe recreate)
+            let same_recreate = w.slot_kind[uidx] != CLS_IGNORE && w.slot_class[uidx] == cid && w.slot_serial[uidx] == serial
             if w.slot_kind[uidx] != CLS_IGNORE {
-                w.delete_slot(uidx)
+                w.delete_slot_impl(uidx, !same_recreate)
             }
             w.slot_class[uidx] = cid
             w.slot_serial[uidx] = serial
@@ -3493,7 +3511,10 @@ priv fn apply_packet_impl(
                         w.base_c4 = bc4
                         w.base_c4_valid = true
                         if plans[ucid].occluder_kind != 0 && !base_c4_occ.is_empty() {
-                            w.c4_occluder = move base_c4_occ
+                            w.base_c4_occ = base_c4_occ[0]
+                        } else {
+                            w.base_c4_occ = OccluderState.empty()
+                            w.base_c4_occ.class_kind = bloodhound.datasets.OCCLUDER_C4
                         }
                     }
                     let c4 = w.base_c4
@@ -3503,7 +3524,9 @@ priv fn apply_packet_impl(
                     c4.serial = serial
                     if plans[ucid].occluder_kind != 0 {
                         if w.c4_occluder.is_empty() {
-                            w.c4_occluder.push(OccluderState.empty())
+                            w.c4_occluder.push(w.base_c4_occ)
+                        } else {
+                            w.c4_occluder[0] = w.base_c4_occ
                         }
                         w.c4_occluder[0].occupied = true
                         w.c4_occluder[0].active = true
@@ -3583,8 +3606,14 @@ priv fn apply_packet_impl(
                         }
                     }
                     if pr.is_smoke {
+                        let prev_emitted: i32 = if same_recreate {
+                            if w.smoke_voxels.index_of_opt(real_eid) is .Some(ei) {
+                                w.smoke_voxels.values_view()[ei].last_emitted_update
+                            } else { -1 }
+                        } else { -1 }
                         if w.smoke_voxels.index_of_opt(base_eid) is .Some(bi) {
                             let bsv = w.smoke_voxels.values_view()[bi].clone()
+                            bsv.last_emitted_update = prev_emitted
                             w.smoke_voxels.insert(real_eid, move bsv)
                         }
                     }
@@ -3651,6 +3680,9 @@ priv fn apply_packet_impl(
                     oc.entity_idx = entity_index
                     oc.serial = serial
                     oc.class_kind = plans[ucid].occluder_kind
+                    if plans[ucid].occluder_kind == bloodhound.datasets.OCCLUDER_BREAKABLE && !plans[ucid].occluder_has_health {
+                        oc.health = 1
+                    }
                     apply_occluder_fields(mut oc, mut br, ser_id, plans[ucid], schema, fpt, w.tick_interval, mut w.ff_buf, blen)?
                     w.occluders[pi.to_u64()] = oc
                     w.updated_occluders.push(pi)

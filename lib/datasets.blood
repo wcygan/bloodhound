@@ -184,6 +184,29 @@ pub struct BombEvent {
     pub z: Option<f32>
 }
 
+/// Separate defuse start/abort stream (`bomb_begindefuse` / `bomb_abortdefuse`)
+/// kept outside `MatchData.bomb` to preserve frozen awpy 3.7.0 `bomb.tsv` parity.
+pub struct DefuseEvent {
+    pub tick: i32
+    pub event: str        // "begin_defuse" | "abort_defuse"
+    pub steamid: Option<u64>
+    pub has_kit: bool
+    pub site: Option<str>
+}
+
+/// Buy-zone sell-back refund detected when a purchased weapon disappears with a
+/// matching money increase (kept outside `MatchData.item_events` to preserve awpy parity).
+pub struct RefundEvent {
+    pub tick: i32
+    pub entity_id: Option<i32>
+    pub weapon_entity_id: Option<i32>
+    pub steamid: Option<u64>
+    pub name: Option<str>
+    pub side: Option<str>
+    pub item: str
+    pub amount: i32
+}
+
 pub struct Blind {
     pub tick: i32
     pub attacker_entity_id: Option<i32>
@@ -510,6 +533,8 @@ pub struct BulletHitEvent {
     pub penetrated: i32
     pub thrusmoke: bool
     pub hitgroup: i32
+    pub damage: i32
+    pub killed: bool
 }
 
 pub struct PingEvent {
@@ -519,6 +544,10 @@ pub struct PingEvent {
     pub name: Option<str>
     pub ping: i32
     pub loss: i32
+    pub x: Option<f32>
+    pub y: Option<f32>
+    pub z: Option<f32>
+    pub urgent: bool
 }
 
 pub struct RadioEvent {
@@ -795,6 +824,9 @@ pub struct PlayerTickSoA {
     pub inv_dict: Vec<str>
     /// Per-snapshot index into `inv_dict` (empty unless DS_SNAP_INVENTORY is set).
     pub inv_idx: Vec<u32>
+    /// Per-snapshot active weapon `m_iClip1` or `-1` when unknown (empty on DS_ALL;
+    /// populated only when DS_SHOT_CONTEXT or DS_SNAP_INVENTORY is enabled).
+    pub snap_clip_ammo: Vec<i16>
 }
 
 pub struct PlayerTickSoAView {
@@ -832,6 +864,7 @@ pub struct PlayerTickSoAView {
     pub inventory_mask: [u64]
     pub inv_dict: [str]
     pub inv_idx: [u32]
+    pub snap_clip_ammo: [i16]
 }
 
 pub fn PlayerTickSoA.new() -> PlayerTickSoA {
@@ -843,7 +876,7 @@ pub fn PlayerTickSoA.new() -> PlayerTickSoA {
         active_weapon: [], primary_weapon: [], secondary_weapon: [],
         he_grenades: [], flashbangs: [], smoke_grenades: [], fire_grenades: [], decoy_grenades: [],
         status_bits: [], flash_duration: [], name_idx: [], inventory_mask: [],
-        inv_dict: [], inv_idx: [],
+        inv_dict: [], inv_idx: [], snap_clip_ammo: [],
     }
 }
 
@@ -865,7 +898,7 @@ pub fn PlayerTickSoA.with_capacity(cap: u64) -> PlayerTickSoA {
         decoy_grenades: Vec.with_capacity(cap),
         status_bits: Vec.with_capacity(cap), flash_duration: Vec.with_capacity(cap),
         name_idx: Vec.with_capacity(cap), inventory_mask: Vec.with_capacity(cap),
-        inv_dict: [], inv_idx: [],
+        inv_dict: [], inv_idx: [], snap_clip_ammo: [],
     }
 }
 
@@ -922,6 +955,7 @@ pub fn PlayerTickSoA.view_of(s: PlayerTickSoA) -> PlayerTickSoAView {
         status_bits: s.status_bits.view_of(), flash_duration: s.flash_duration.view_of(),
         name_idx: s.name_idx.view_of(), inventory_mask: s.inventory_mask.view_of(),
         inv_dict: s.inv_dict.view_of(), inv_idx: s.inv_idx.view_of(),
+        snap_clip_ammo: s.snap_clip_ammo.view_of(),
     }
 }
 
@@ -999,6 +1033,26 @@ pub fn PlayerTickSoAView.inventory_at(v: PlayerTickSoAView, i: u64) -> str {
         let di = v.inv_idx[i].to_u64()
         if di < v.inv_dict.len() { v.inv_dict[di].clone() } else { "" }
     } else { "" }
+}
+
+@inline(always)
+pub fn PlayerTickSoA.has_clip_ammo(s: PlayerTickSoA) -> bool {
+    !s.tick.is_empty() && s.snap_clip_ammo.len() == s.tick.len()
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.has_clip_ammo(v: PlayerTickSoAView) -> bool {
+    !v.tick.is_empty() && v.snap_clip_ammo.len() == v.tick.len()
+}
+
+@inline(always)
+pub fn PlayerTickSoA.clip_ammo_at(s: PlayerTickSoA, i: u64) -> i16 {
+    if i < s.snap_clip_ammo.len() { s.snap_clip_ammo[i] } else { -1 }
+}
+
+@inline(always)
+pub fn PlayerTickSoAView.clip_ammo_at(v: PlayerTickSoAView, i: u64) -> i16 {
+    if i < v.snap_clip_ammo.len() { v.snap_clip_ammo[i] } else { -1 }
 }
 
 priv fn identity_name_remap(remap: [u16]) -> bool {
@@ -1085,6 +1139,9 @@ pub fn PlayerTickSoA.append_move_remapped_with_inv(
     dst.name_idx.append_copy(src.name_idx)
     if !src.inv_idx.is_empty() {
         dst.inv_idx.append_copy(src.inv_idx)
+    }
+    if !src.snap_clip_ammo.is_empty() {
+        dst.snap_clip_ammo.append_copy(src.snap_clip_ammo)
     }
 }
 
@@ -1203,6 +1260,12 @@ pub struct MatchData {
     pub smoke_voxels: Vec<SmokeVoxelFrame>
     pub grenade_physics: Vec<GrenadePhysicsSample>
     pub inferno_detail: Vec<InfernoDetailFrame>
+    // Upstream schema sidecars (zero-cost defaults on DS_ALL)
+    pub c4_timer_seconds: Option<f32>
+    pub defuse_events: Vec<DefuseEvent>
+    pub item_entity_ids: Vec<Option<i32>>
+    pub item_refunds: Vec<bool>
+    pub refund_events: Vec<RefundEvent>
 }
 
 pub fn MatchData.empty() -> MatchData {
@@ -1238,6 +1301,11 @@ pub fn MatchData.empty() -> MatchData {
         smoke_voxels: [],
         grenade_physics: [],
         inferno_detail: [],
+        c4_timer_seconds: .None,
+        defuse_events: [],
+        item_entity_ids: [],
+        item_refunds: [],
+        refund_events: [],
     }
 }
 

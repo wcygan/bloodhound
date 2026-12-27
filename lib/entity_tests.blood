@@ -483,3 +483,85 @@ test "CompiledPlan.build_custom resolves wildcard and class-specific fields with
     assert plan.plans[2].kind == CLS_IGNORE
     assert kinds.len() == 2 && kinds[0] == bloodhound.datasets.PROP_KIND_INT && kinds[1] == bloodhound.datasets.PROP_KIND_STR
 }
+
+test "calibrated breakable classes, CInferno m_BurnNormal.0, and same-entity keyframe recreate" {
+    assert occluder_kind_for_class("CShatterGlassShardPhysics") == bloodhound.datasets.OCCLUDER_BREAKABLE
+
+    // Build schema with CShatterGlassShardPhysics (no m_iHealth, matching live CS2 2026) and CInferno with m_BurnNormal[64].
+    let s = bloodhound.serializer.Schema.empty()
+    let vec3_spec = bloodhound.serializer.DecoderSpec {
+        kind: bloodhound.serializer.DEC_VEC3,
+        inner_kind: bloodhound.serializer.DEC_F32_NOSCALE,
+        bit_count: 0, vec_count: 0,
+        special: bloodhound.serializer.SPEC_FIXED_ARRAY,
+        qf_idx: 0, fixed_len: 64,
+    }
+    let elem_spec = bloodhound.serializer.DecoderSpec {
+        kind: bloodhound.serializer.DEC_VEC3,
+        inner_kind: bloodhound.serializer.DEC_F32_NOSCALE,
+        bit_count: 0, vec_count: 0,
+        special: bloodhound.serializer.SPEC_NONE,
+        qf_idx: 0, fixed_len: 0,
+    }
+    let bn_elems: Vec<bloodhound.serializer.SerField> = []
+    for _ in 0..4 {
+        bn_elems.push(bloodhound.serializer.SerField { var_name: "m_BurnNormal", send_node: "", spec: elem_spec, child_ser: -1 })
+    }
+    s.serializers.push(bloodhound.serializer.Serializer { name: "CShatterGlassShardPhysics", fields: [] })
+    s.serializers.push(bloodhound.serializer.Serializer {
+        name: "CInferno",
+        fields: [bloodhound.serializer.SerField { var_name: "m_BurnNormal", send_node: "", spec: vec3_spec, child_ser: 2 }],
+    })
+    s.serializers.push(bloodhound.serializer.Serializer { name: "", fields: move bn_elems })
+    s.ser_by_name.insert("CShatterGlassShardPhysics", 0)
+    s.ser_by_name.insert("CInferno", 1)
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 0, network_name: "CShatterGlassShardPhysics", table_name: "CShatterGlassShardPhysics" })
+    s.classes.push(bloodhound.serializer.ClassEntry { class_id: 1, network_name: "CInferno", table_name: "CInferno" })
+    s.class_to_ser = [0, 1]
+    s.class_to_entry = [0, 1]
+    s.max_class_id = 1
+    s.class_id_bits = 1
+
+    let plan = CompiledPlan.build_projected(s, MASK_OCCLUDER | MASK_PROJECTILE, FG_DYNAMIC_OCCLUDERS | FG_INFERNO_DETAIL)
+    assert plan.plans[0].kind == CLS_OCCLUDER && plan.plans[0].occluder_kind == bloodhound.datasets.OCCLUDER_BREAKABLE
+    assert !plan.plans[0].occluder_has_health
+    assert plan.plans[1].kind == CLS_PROJECTILE && plan.plans[1].is_fire
+    let bn0_key = s.resolve_field_key("CInferno", "m_BurnNormal.0")
+    assert bn0_key.is_some()
+    if bn0_key is .Some(k) {
+        assert plan.plans[1].watch.get(k) == PR_INF_NORMAL
+    }
+
+    // Create breakable (entity 0, class 0, serial 0), then recreate same entity (keyframe) -> NO bogus delete; then real delete -> health=0 + bit31.
+    let tables = bloodhound.field_path.FieldPathTables.build()
+    let strings = bloodhound.string_table.StringTables.new()
+    let world = EntityWorld.new(0.015625)
+    // Entity 0 Create (0b10), class 0 (1 bit), serial 0 (17 bits), unknown 0 (8 bits), Finish (0b01 -> 2 bits)
+    let create_bits: Vec<u8> = []
+    // delta=0 (6 bits: 000000), cmd=Create (2 bits: 0, 1 -> 0b10)
+    for _ in 0..6 { create_bits.push(0) }
+    create_bits.push(0); create_bits.push(1)
+    // class_id=0 (1 bit), serial=0 (17 bits), unknown=0 (8 bits)
+    for _ in 0..26 { create_bits.push(0) }
+    push_huff_op(tables, 39, mut create_bits)
+    let create_raw = pack_bits(create_bits.view_of())
+    let pkt = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: create_raw.view_of(), serialized_entities: b"", has_pvs_vis_bits: 0,
+    }
+    world.apply_packet_entities(pkt, s, plan, strings, tables)?
+    assert world.occluders.len() == 1 && world.occluders[0].health == 1 && world.deleted_occluders.is_empty()
+    world.clear_tick_changes()
+
+    // Same-entity keyframe recreate: must NOT push to deleted_occluders!
+    world.apply_packet_entities(pkt, s, plan, strings, tables)?
+    assert world.deleted_occluders.is_empty() && world.occluders[0].health == 1
+    world.clear_tick_changes()
+
+    // Real delete (delta=0, cmd=0b11 -> 0xC0): must push deleted_occluder with health=0 and bit 31!
+    let del_pkt = bloodhound.wire.PacketEntitiesSlice {
+        updated_entries: 1, entity_data: b"\xC0", serialized_entities: b"", has_pvs_vis_bits: 0,
+    }
+    world.apply_packet_entities(del_pkt, s, plan, strings, tables)?
+    assert world.deleted_occluders.len() == 1
+    assert world.deleted_occluders[0].health == 0 && (world.deleted_occluders[0].state_bits & (1u32 << 31)) != 0
+}

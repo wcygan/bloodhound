@@ -650,6 +650,8 @@ priv fn match_tick_bounds(m: bloodhound.datasets.MatchData) -> (bool, i32, i32) 
     for sv in m.smoke_voxels { if sv.tick < lo { lo = sv.tick }; if sv.tick > hi { hi = sv.tick }; any = true }
     for gp in m.grenade_physics { if gp.tick < lo { lo = gp.tick }; if gp.tick > hi { hi = gp.tick }; any = true }
     for idf in m.inferno_detail { if idf.tick < lo { lo = idf.tick }; if idf.tick > hi { hi = idf.tick }; any = true }
+    for df in m.defuse_events { if df.tick < lo { lo = df.tick }; if df.tick > hi { hi = df.tick }; any = true }
+    for rf in m.refund_events { if rf.tick < lo { lo = rf.tick }; if rf.tick > hi { hi = rf.tick }; any = true }
     (any, lo, hi)
 }
 
@@ -663,6 +665,7 @@ priv fn append_filtered_snapshots(
 ) {
     let n = src.len()
     let has_inv = !src.inv_idx.is_empty() && src.inv_idx.len() == n
+    let has_clip = !src.snap_clip_ammo.is_empty() && src.snap_clip_ammo.len() == n
     for i in 0..n {
         let adj_t = src.tick[i] + tick_offset
         if adj_t <= cutoff_tick { continue }
@@ -700,6 +703,9 @@ priv fn append_filtered_snapshots(
             let ii = src.inv_idx[i]
             let new_ii: u32 = if ii.to_u64() < inv_remap.len() { inv_remap[ii.to_u64()] } else { ii }
             dst.inv_idx.push(new_ii)
+        }
+        if has_clip {
+            dst.snap_clip_ammo.push(src.snap_clip_ammo[i])
         }
     }
 }
@@ -742,6 +748,9 @@ pub fn stitch_matches(move parts: Vec<bloodhound.datasets.MatchData>) -> bloodho
         }
         if out.tickrate <= 0.0 && part.tickrate > 0.0 {
             out.tickrate = part.tickrate
+        }
+        if out.c4_timer_seconds.is_none() && part.c4_timer_seconds.is_some() {
+            out.c4_timer_seconds = part.c4_timer_seconds
         }
         if part.has_subtick_usercmds { out.has_subtick_usercmds = true }
 
@@ -892,11 +901,30 @@ pub fn stitch_matches(move parts: Vec<bloodhound.datasets.MatchData>) -> bloodho
             sm.end_tick = et
             out.smokes.push(move sm)
         }
+        let has_ie_eids = part.item_entity_ids.len() == part.item_events.len()
+        let has_ie_refs = part.item_refunds.len() == part.item_events.len()
+        let ie_idx: u64 = 0
         for it in move part.item_events {
             let t = it.tick + tick_offset
+            if t > cutoff_tick {
+                it.tick = t
+                out.item_events.push(move it)
+                if has_ie_eids { out.item_entity_ids.push(part.item_entity_ids[ie_idx]) }
+                if has_ie_refs { out.item_refunds.push(part.item_refunds[ie_idx]) }
+            }
+            ie_idx += 1
+        }
+        for df in move part.defuse_events {
+            let t = df.tick + tick_offset
             if t <= cutoff_tick { continue }
-            it.tick = t
-            out.item_events.push(move it)
+            df.tick = t
+            out.defuse_events.push(move df)
+        }
+        for rf in move part.refund_events {
+            let t = rf.tick + tick_offset
+            if t <= cutoff_tick { continue }
+            rf.tick = t
+            out.refund_events.push(move rf)
         }
         for c in move part.chat {
             let t = c.tick + tick_offset

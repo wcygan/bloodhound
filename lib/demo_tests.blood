@@ -431,7 +431,8 @@ test "snapshot velocity preserves both fused multiply-add roundings" {
     let inv_dict: Vec<str> = []
     let inv_map: Map<str, u32> = Map.new()
     let inv_cache: Vec<CachedSnapInv> = []
-    emit_player_tick(world, 0, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut inv_cache)
+    let clip_ammo: Vec<i16> = []
+    emit_player_tick(world, 0, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut inv_cache, false, mut clip_ammo)
     assert std.f32.to_bits(rows[0].velocity) == 0x435EEA07
 }
 
@@ -477,7 +478,7 @@ test "compact economy matches full snapshots with side changes and missing ident
         for tick in [t, t+10, t+20] {
             let inv_map: Map<str, u32> = Map.new()
             let inv_cache: Vec<CachedSnapInv> = []
-            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names, false, mut full.inv_idx, mut full.inv_dict, mut inv_map, mut inv_cache)
+            emit_player_tick(world, tick, mut batch, mut full_ids, mut full_names, false, mut full.inv_idx, mut full.inv_dict, mut inv_map, mut inv_cache, false, mut full.snap_clip_ammo)
             flush_snapshot_rows(mut full, mut batch)
             let pending: Vec<BoundaryEconomy> = []
             capture_boundary_economy(world, tick, true, mut pending)
@@ -822,25 +823,26 @@ test "snapshot inventory cache tracks additions, in-place swaps, and empties" {
     let inv_dict: Vec<str> = []
     let inv_map: Map<str, u32> = Map.new()
     let cache: Vec<CachedSnapInv> = []
+    let clip_ammo: Vec<i16> = []
 
     // Initial build
-    emit_player_tick(w, 1, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 1, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
     // Cache hit with identical loadout
-    emit_player_tick(w, 2, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 2, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
     // Weapon added
     w.pawns[0].weapon_count = 3
     w.pawns[0].weapons[2] = 4 | (1 << 14)
-    emit_player_tick(w, 3, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 3, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
     // In-place weapon ID swap with same count
     w.weapons[1].base_wpn_id = bloodhound.tables.WPN_AWP
-    emit_player_tick(w, 4, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 4, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
     // Empty inventory
     w.pawns[0].weapon_count = 0
-    emit_player_tick(w, 5, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 5, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
     // Re-equip initial loadout — must reuse existing dictionary entry
     w.pawns[0].weapon_count = 2
     w.weapons[1].base_wpn_id = bloodhound.tables.WPN_AK47
-    emit_player_tick(w, 6, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache)
+    emit_player_tick(w, 6, mut rows, mut ids, mut names, true, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clip_ammo)
 
     assert inv_idx.len() == 6
     assert inv_dict.len() == 4
@@ -1104,11 +1106,11 @@ test "DS_VOICE and DS_BULLET_EVENTS capture opt-in wire streams with 1w == 4w pa
         ]
         push_test_message(mut data, 7, 1, bloodhound.wire.SVC_VOICE_DATA.to_u64(), vd_payload[0..24])
 
-        // Tick 2 (keyframe): FireBullets (weapon_id=7, seed=42, player=3) + BulletHit (att=3, vic=5, pen=1, smoke=1, hg=1)
+        // Tick 2 (keyframe): FireBullets (weapon_id=7, seed=42, player=3) + BulletHit (att=3, vic=5, hg=1, dmg=116, pen=1, killed=1, smoke=1)
         let fb_payload: [u8; 10] = [0x18, 0x07, 0x28, 0x2A, 0x35, 0x03, 0x00, 0x00, 0x00, 0x90]
         push_test_message(mut data, 13, 2, bloodhound.wire.GE_FIRE_BULLETS.to_u64(), fb_payload[0..9])
-        let bh_payload: [u8; 12] = [0x08, 0x03, 0x10, 0x05, 0x20, 0x01, 0x28, 0x01, 0x30, 0x01, 0x00, 0x00]
-        push_test_message(mut data, 7, 2, bloodhound.wire.GE_PLAYER_BULLET_HIT.to_u64(), bh_payload[0..10])
+        let bh_payload: [u8; 14] = [0x08, 0x03, 0x10, 0x05, 0x20, 0x01, 0x28, 0x74, 0x30, 0x01, 0x38, 0x01, 0x40, 0x01]
+        push_test_message(mut data, 7, 2, bloodhound.wire.GE_PLAYER_BULLET_HIT.to_u64(), bh_payload)
         // Tick 3: RadioText user message (mt=321: client=2, msg_name="#Cstrike_TitlesTXT_Cover_me")
         push_test_message(mut data, 7, 3, 321, b"\x10\x02\x1a\x08cover_me")
 
@@ -1128,7 +1130,7 @@ test "DS_VOICE and DS_BULLET_EVENTS capture opt-in wire streams with 1w == 4w pa
         assert m1.fire_bullets.len() == 1 && m4.fire_bullets.len() == 1
         assert m1.fire_bullets[0].tick == 2 && m1.fire_bullets[0].weapon_id == 7 && m1.fire_bullets[0].seed == 42 && m1.fire_bullets[0].player_slot == 3
         assert m1.bullet_hits.len() == 1 && m4.bullet_hits.len() == 1
-        assert m1.bullet_hits[0].attacker == 3 && m1.bullet_hits[0].victim == 5 && m1.bullet_hits[0].thrusmoke && m1.bullet_hits[0].hitgroup == 1
+        assert m1.bullet_hits[0].attacker == 3 && m1.bullet_hits[0].victim == 5 && m1.bullet_hits[0].thrusmoke && m1.bullet_hits[0].hitgroup == 1 && m1.bullet_hits[0].damage == 116 && m1.bullet_hits[0].penetrated == 1 && m1.bullet_hits[0].killed
         assert m1.player_radio.len() == 1 && m4.player_radio.len() == 1
         assert m1.player_radio[0].tick == 3 && m1.player_radio[0].msg == "cover_me" && m1.player_radio[0].slot == 2
     }
@@ -1275,10 +1277,234 @@ test "Tier 3 smoke voxel RLE roundtrip and Layer-1 opt-in occluder/smoke/physics
         assert r1.inferno_detail.len() == 1 && r4.inferno_detail.len() == 1
         assert r1.inferno_detail[0].tick == 5 && r1.inferno_detail[0].spread_count == 3 && r1.inferno_detail[0].created_in_smoke
 
-        // Dynamic occluders: tick 1 (state=1) + tick 3 (state=2); tick 2 keyframe duplicate deduped!
-        assert r4.dynamic_occluders.len() >= 2
-        assert r4.dynamic_occluders[0].class_kind == bloodhound.datasets.OCCLUDER_DOOR
-        assert r4.dynamic_occluders[0].state_bits == 1
-        assert r4.dynamic_occluders[r4.dynamic_occluders.len() - 1].state_bits == 2
+        // Dynamic occluders: tick 1 (state=1) + tick 3 (state=2); tick 2 keyframe duplicate deduped identically in 1w & 4w!
+        assert r1.dynamic_occluders.len() == 2 && r4.dynamic_occluders.len() == 2
+        assert r1.dynamic_occluders[0].class_kind == bloodhound.datasets.OCCLUDER_DOOR
+        assert r1.dynamic_occluders[0].state_bits == 1 && r4.dynamic_occluders[0].state_bits == 1
+        assert r1.dynamic_occluders[1].state_bits == 2 && r4.dynamic_occluders[1].state_bits == 2
     }
+}
+
+priv fn pb_varint_dt(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7F).to_u8()
+        v >>= 7
+        if v == 0 { b.push_byte(byte); return }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+priv fn pb_bytes_dt(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    pb_varint_dt(mut b, (field << 3) | 2)
+    pb_varint_dt(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn make_set_convar_payload(key: str, val: str) -> Vec<u8> {
+    let entry = std.bytes.Bytes.new()
+    pb_bytes_dt(mut entry, 1, key)
+    pb_bytes_dt(mut entry, 2, val)
+    let list = std.bytes.Bytes.new()
+    pb_bytes_dt(mut list, 1, entry.view_of())
+    let root = std.bytes.Bytes.new()
+    pb_bytes_dt(mut root, 1, list.view_of())
+    std.bytes.Bytes.into_vec(move root)
+}
+
+priv fn make_event_desc_payload(eid: u64, name: str, keys: [str]) -> Vec<u8> {
+    let desc = std.bytes.Bytes.new()
+    pb_varint_dt(mut desc, (1 << 3) | 0); pb_varint_dt(mut desc, eid)
+    pb_bytes_dt(mut desc, 2, name)
+    for k in keys {
+        let kf = std.bytes.Bytes.new()
+        pb_bytes_dt(mut kf, 2, k)
+        pb_bytes_dt(mut desc, 3, kf.view_of())
+    }
+    let root = std.bytes.Bytes.new()
+    pb_bytes_dt(mut root, 1, desc.view_of())
+    std.bytes.Bytes.into_vec(move root)
+}
+
+priv fn push_ev_key_i32(mut ev: std.bytes.Bytes, v: i32) {
+    let k = std.bytes.Bytes.new()
+    pb_varint_dt(mut k, (4 << 3) | 0); pb_varint_dt(mut k, v.to_u64())
+    pb_bytes_dt(mut ev, 3, k.view_of())
+}
+
+priv fn push_ev_key_f32(mut ev: std.bytes.Bytes, v: f32) {
+    let k = std.bytes.Bytes.new()
+    pb_varint_dt(mut k, (3 << 3) | 5); k.push_u32_le(std.f32.to_bits(v))
+    pb_bytes_dt(mut ev, 3, k.view_of())
+}
+
+priv fn push_ev_key_bool(mut ev: std.bytes.Bytes, v: bool) {
+    let k = std.bytes.Bytes.new()
+    pb_varint_dt(mut k, (7 << 3) | 0); pb_varint_dt(mut k, if v { 1 } else { 0 })
+    pb_bytes_dt(mut ev, 3, k.view_of())
+}
+
+test "upstream MatchData gaps: c4_timer_seconds, defuse_events, spatial PingEvent, snap_clip_ammo, and item sidecars" {
+    provide { std.tasks.PoolTasks } {
+        let data = test_demo_header()
+        // Signon: mp_c4timer=35 convar + legacy event list for bomb_begindefuse, bomb_abortdefuse, player_ping
+        let cv_payload = make_set_convar_payload("mp_c4timer", "35")
+        push_test_message(mut data, 8, 0, bloodhound.wire.NET_SET_CON_VAR.to_u64(), cv_payload.view_of())
+
+        let ev_list = std.bytes.Bytes.new()
+        let d1 = make_event_desc_payload(1, "bomb_begindefuse", ["userid", "userid_pawn", "haskit"])
+        let d2 = make_event_desc_payload(2, "bomb_abortdefuse", ["userid", "userid_pawn"])
+        let d3 = make_event_desc_payload(3, "player_ping", ["userid", "userid_pawn", "entityid", "x", "y", "z", "urgent"])
+        ev_list.push_bytes(d1.view_of()); ev_list.push_bytes(d2.view_of()); ev_list.push_bytes(d3.view_of())
+        // Use long-form packet builder for >40B signon message
+        let signon_bits = std.bytes.Bytes.new()
+        let ev_len = ev_list.len()
+        // mt=205 (GE_LEGACY_GAME_EVENT_LIST) in 10-bit UBitVar: (205 & 15) | 16 | ((205 >> 4) << 6) = 13 | 16 | (12 << 6) = 797
+        let hdr_buf: [u8; 4] = [0; 4]
+        put_bits(mut hdr_buf, 0, (205 & 15) | 16 | ((205 >> 4) << 6), 10)
+        // 2-byte varint if >= 128, else 1-byte
+        let sz_bits: u64 = if ev_len < 128 {
+            put_bits(mut hdr_buf, 10, ev_len, 8)
+            18
+        } else {
+            put_bits(mut hdr_buf, 10, (ev_len & 0x7F) | 0x80, 8)
+            put_bits(mut hdr_buf, 18, ev_len >> 7, 8)
+            26
+        }
+        let pkt_bytes: Vec<u8> = Vec.filled((sz_bits + 7) / 8 + ev_len + 1, 0u8)
+        for bi in 0..sz_bits {
+            if ((hdr_buf[bi >> 3] >> (bi & 7).to_u8()) & 1) != 0 {
+                pkt_bytes[bi >> 3] |= 1u8 << (bi & 7).to_u8()
+            }
+        }
+        for i in 0..ev_len {
+            let b = ev_list.view_of()[i]
+            put_bits(mut pkt_bytes.view_of_mut(), sz_bits + i * 8, b.to_u64(), 8)
+        }
+        let pkt_len = (sz_bits + ev_len * 8 + 7) / 8
+        let cdemo_pkt = std.bytes.Bytes.new()
+        pb_bytes_dt(mut cdemo_pkt, 3, pkt_bytes.view_of()[0..pkt_len])
+        let cmd_hdr = std.bytes.Bytes.new()
+        pb_varint_dt(mut cmd_hdr, 8)
+        pb_varint_dt(mut cmd_hdr, 0)
+        pb_varint_dt(mut cmd_hdr, cdemo_pkt.len())
+        data.push_bytes(cmd_hdr.view_of())
+        data.push_bytes(cdemo_pkt.view_of())
+        let _ = signon_bits
+
+        data.push_bytes(b"\x03\x00\x00") // DEM_SyncTick
+
+        // Tick 10: bomb_begindefuse (haskit=true)
+        let ev1 = std.bytes.Bytes.new()
+        pb_varint_dt(mut ev1, (2 << 3) | 0); pb_varint_dt(mut ev1, 1)
+        push_ev_key_i32(mut ev1, 65535); push_ev_key_i32(mut ev1, 0); push_ev_key_bool(mut ev1, true)
+        push_test_message(mut data, 7, 10, bloodhound.wire.GE_LEGACY_GAME_EVENT.to_u64(), ev1.view_of())
+
+        // Tick 15 (keyframe): bomb_abortdefuse
+        let ev2 = std.bytes.Bytes.new()
+        pb_varint_dt(mut ev2, (2 << 3) | 0); pb_varint_dt(mut ev2, 2)
+        push_ev_key_i32(mut ev2, 65535); push_ev_key_i32(mut ev2, 0)
+        push_test_message(mut data, 13, 15, bloodhound.wire.GE_LEGACY_GAME_EVENT.to_u64(), ev2.view_of())
+
+        // Tick 20: player_ping with spatial coords + urgent=true + entityid=289
+        let ev3 = std.bytes.Bytes.new()
+        pb_varint_dt(mut ev3, (2 << 3) | 0); pb_varint_dt(mut ev3, 3)
+        push_ev_key_i32(mut ev3, 65535); push_ev_key_i32(mut ev3, 0); push_ev_key_i32(mut ev3, 289)
+        push_ev_key_f32(mut ev3, -120.5); push_ev_key_f32(mut ev3, 340.25); push_ev_key_f32(mut ev3, 64.0)
+        push_ev_key_bool(mut ev3, true)
+        let ev3_len = ev3.len()
+        let p3: Vec<u8> = Vec.filled(ev3_len + 4, 0u8)
+        put_bits(mut p3.view_of_mut(), 0, (207 & 15) | 16 | ((207 >> 4) << 6), 10)
+        put_bits(mut p3.view_of_mut(), 10, ev3_len, 8)
+        for i in 0..ev3_len { put_bits(mut p3.view_of_mut(), 18 + i * 8, ev3.view_of()[i].to_u64(), 8) }
+        let p3_len = (18 + ev3_len * 8 + 7) / 8
+        let c3 = std.bytes.Bytes.new()
+        pb_bytes_dt(mut c3, 3, p3.view_of()[0..p3_len])
+        let h3 = std.bytes.Bytes.new()
+        pb_varint_dt(mut h3, 7); pb_varint_dt(mut h3, 20); pb_varint_dt(mut h3, c3.len())
+        data.push_bytes(h3.view_of()); data.push_bytes(c3.view_of())
+
+        let prep = prepare_demo_par(data.view_of())?
+        let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_BOMB | bloodhound.datasets.DS_BULLET_EVENTS)
+        let m1 = parse_match_with_workers(data.view_of(), prep, mask, .None, Set.new(), 0, 100, 1)?
+        let m4 = parse_match_with_workers(data.view_of(), prep, mask, .None, Set.new(), 0, 100, 4)?
+
+        // c4_timer_seconds populated from mp_c4timer convar
+        assert m1.c4_timer_seconds == .Some(35.0) && m4.c4_timer_seconds == .Some(35.0)
+        // defuse_events populated WITHOUT altering m.bomb (awpy 3.7.0 bomb.tsv stays 0-diff!)
+        assert m1.bomb.is_empty() && m4.bomb.is_empty()
+        assert m1.defuse_events.len() == 2 && m4.defuse_events.len() == 2
+        assert m1.defuse_events[0].tick == 10 && m1.defuse_events[0].event == "begin_defuse" && m1.defuse_events[0].has_kit
+        assert m1.defuse_events[1].tick == 15 && m1.defuse_events[1].event == "abort_defuse" && !m1.defuse_events[1].has_kit
+        // player_ping spatial fields populated identically in 1w & 4w
+        assert m1.player_pings.len() == 1 && m4.player_pings.len() == 1
+        assert m1.player_pings[0].tick == 20 && m1.player_pings[0].entity_id == .Some(289)
+        assert m1.player_pings[0].x == .Some(-120.5) && m1.player_pings[0].y == .Some(340.25) && m1.player_pings[0].z == .Some(64.0)
+        assert m1.player_pings[0].urgent
+    }
+
+    // Verify opt-in snap_clip_ammo via emit_player_tick (empty when disabled, active clip1 / -1 when enabled)
+    let w = bloodhound.entity.EntityWorld.new(0.015625)
+    let pawn = bloodhound.entity.PawnState.empty()
+    pawn.occupied = true; pawn.active = true; pawn.entity_idx = 2; pawn.team = 2
+    pawn.has_active_weapon = true; pawn.active_weapon = 5 | (1 << 14)
+    w.pawns.push(pawn)
+    let wp = bloodhound.entity.WeaponState.empty()
+    wp.occupied = true; wp.active = true; wp.entity_idx = 5; wp.serial = 1
+    wp.base_wpn_id = bloodhound.tables.WPN_AK47; wp.clip1 = 27; wp.has_clip1 = true
+    w.weapons.push(wp)
+    w.slot_kind[5] = bloodhound.entity.CLS_WEAPON; w.slot_pool[5] = 0; w.slot_serial[5] = 1
+
+    let rows: Vec<bloodhound.datasets.PlayerTick> = []
+    let ids: Map<str, u16> = Map.new()
+    let names: Vec<str> = []
+    let inv_idx: Vec<u32> = []; let inv_dict: Vec<str> = []; let inv_map: Map<str, u32> = Map.new(); let cache: Vec<CachedSnapInv> = []
+    let clips_off: Vec<i16> = []
+    let clips_on: Vec<i16> = []
+    emit_player_tick(w, 1, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut cache, false, mut clips_off)
+    assert clips_off.is_empty()
+    emit_player_tick(w, 2, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut cache, true, mut clips_on)
+    w.weapons[0].has_clip1 = false
+    emit_player_tick(w, 3, mut rows, mut ids, mut names, false, mut inv_idx, mut inv_dict, mut inv_map, mut cache, true, mut clips_on)
+    assert clips_on.len() == 2 && clips_on[0] == 27 && clips_on[1] == -1
+
+    // Verify zero-alloc order_item_events_with_sidecars keeps item_entity_ids & item_refunds aligned
+    let ie: Vec<bloodhound.datasets.ItemEvent> = [test_item(2, 44, "awp"), test_item(2, 12, "ak47")]
+    let eids: Vec<Option<i32>> = [.Some(501), .Some(502)]
+    let refs: Vec<bool> = [true, false]
+    order_item_events_with_sidecars(mut ie, mut eids, mut refs)
+    assert ie[0].item == "ak47" && eids[0] == .Some(502) && !refs[0]
+    assert ie[1].item == "awp" && eids[1] == .Some(501) && refs[1]
+
+    // Verify finalize_grenade_physics deterministic bounce normal + zero-velocity tick count
+    let gps: Vec<bloodhound.datasets.GrenadePhysicsSample> = [
+        bloodhound.datasets.GrenadePhysicsSample {
+            tick: 10, entity_id: 99, entity_serial: 1, grenade_type: 3,
+            pos: [0.0, 0.0, 50.0], vel: [200.0, 0.0, -100.0],
+            last_hit_normal: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0],
+            ticks_at_zero_vel: -1, time_to_detonate: 1.0, opponents_hit: 0,
+        },
+        bloodhound.datasets.GrenadePhysicsSample {
+            tick: 11, entity_id: 99, entity_serial: 1, grenade_type: 3,
+            pos: [3.0, 0.0, 49.0], vel: [-180.0, 0.0, 80.0],
+            last_hit_normal: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0],
+            ticks_at_zero_vel: -1, time_to_detonate: 0.98, opponents_hit: 0,
+        },
+        bloodhound.datasets.GrenadePhysicsSample {
+            tick: 12, entity_id: 99, entity_serial: 1, grenade_type: 3,
+            pos: [3.0, 0.0, 49.0], vel: [0.0, 0.0, 0.0],
+            last_hit_normal: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0],
+            ticks_at_zero_vel: -1, time_to_detonate: 0.96, opponents_hit: 0,
+        },
+        bloodhound.datasets.GrenadePhysicsSample {
+            tick: 13, entity_id: 99, entity_serial: 1, grenade_type: 3,
+            pos: [3.0, 0.0, 49.0], vel: [0.0, 0.0, 0.0],
+            last_hit_normal: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0],
+            ticks_at_zero_vel: -1, time_to_detonate: 0.94, opponents_hit: 0,
+        },
+    ]
+    finalize_grenade_physics(mut gps.view_of_mut())
+    assert gps[0].ticks_at_zero_vel == 0 && gps[1].ticks_at_zero_vel == 0
+    assert gps[2].ticks_at_zero_vel == 1 && gps[3].ticks_at_zero_vel == 2
+    assert gps[1].last_hit_normal[0] < -0.5 && gps[1].last_hit_normal[2] > 0.3
 }
