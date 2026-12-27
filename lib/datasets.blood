@@ -435,6 +435,13 @@ pub struct ShotContext {
     pub subtick_aim_vel_deg_s: Option<f32>
 }
 
+/// Identify the reference of both movement deltas, including after a cache reload.
+/// No movement delta means no reference. Aim alone can set `has_subtick`.
+@budget(max_heap_allocs: 0)
+pub fn ShotContext.movement_reference(s: ShotContext) -> Option<bloodhound.subtick.MovementReference> {
+    bloodhound.subtick.MovementReference.from_deltas(s.click_when, s.last_move_release_dt_ms, s.last_move_press_dt_ms)
+}
+
 pub struct Shot {
     pub tick: i32
     pub entity_id: Option<i32>

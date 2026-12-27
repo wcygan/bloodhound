@@ -19,10 +19,13 @@ pub struct ShotMechanics {
     pub speed_at_shot_xy: f32
     pub accurate_speed_threshold: f32
     pub speed_ratio: f32
+    /// Speed-based deceleration estimate, independent of recorded input.
     pub counter_strafed: bool
     pub stop_to_shot_ticks: i32
     pub decel_efficiency: f32
+    /// Signed overlap of opposite keys. Both deltas share a reference, which cancels.
     pub ad_overlap_ms: Option<f32>
+    /// Release to observed click, only for an observed opposite-key pair.
     pub counter_strafe_to_click_ms: Option<f32>
     pub counter_strafe_overshoot_xy: f32
     pub stationary_micro_jitter_xy: f32
@@ -46,6 +49,7 @@ pub struct MechanicsSummary {
     pub mean_decel_efficiency: f32
     pub mean_stop_to_shot_ticks: f32
     pub mean_ad_overlap_ms: Option<f32>
+    /// Mean across observed pairs with a click. Missing timings contribute no samples.
     pub mean_counter_strafe_to_click_ms: Option<f32>
     pub mean_overshoot_xy: f32
     pub mean_micro_jitter_xy: f32
@@ -214,23 +218,13 @@ pub fn analyze_shots(shots: [bloodhound.datasets.ShotContext]) -> Vec<ShotMechan
         // Subtick A/D overlap and counter-strafe-to-click timing.
         let ad_overlap_ms: Option<f32> = .None
         let counter_strafe_to_click_ms: Option<f32> = .None
-        if s.has_subtick {
-            if s.last_move_release_btn is .Some(rbtn) {
-                if s.last_move_release_dt_ms is .Some(rdt) {
-                    if s.last_move_press_btn is .Some(pbtn) {
-                        if s.last_move_press_dt_ms is .Some(pdt) {
-                            if is_opposite_move(rbtn, pbtn) {
-                                // Positive overlap = opposite key pressed BEFORE previous key was released.
-                                ad_overlap_ms = .Some(pdt - rdt)
-                                counter_strafe_to_click_ms = .Some(rdt)
-                            }
-                        }
-                    }
-                    if counter_strafe_to_click_ms.is_none() {
-                        counter_strafe_to_click_ms = .Some(rdt)
-                    }
-                }
-            }
+        if s.has_subtick
+            && s.last_move_release_btn is .Some(rbtn) && s.last_move_release_dt_ms is .Some(rdt)
+            && s.last_move_press_btn is .Some(pbtn) && s.last_move_press_dt_ms is .Some(pdt)
+            && is_opposite_move(rbtn, pbtn) {
+            // Positive when the opposite key was pressed before the release.
+            ad_overlap_ms = .Some(pdt - rdt)
+            if !s.click_when.is_none() { counter_strafe_to_click_ms = .Some(rdt) }
         }
 
         out.push(ShotMechanics {
