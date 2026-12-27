@@ -33,10 +33,10 @@ pub struct ParseProfile {
     pub peak_scratch_bytes: u64
     /// Thread-local allocation deltas summed over successful segment decodes.
     /// Includes inline work. Adding the caller's count can double count it.
-    pub segment_heap_allocs: u64
+    pub segment_heap_allocs: u64 = 0
     /// Cumulative requested bytes over the same decodes. Excludes preparation,
     /// scheduling and merge. This measures allocation traffic, not live memory.
-    pub segment_heap_bytes: u64
+    pub segment_heap_bytes: u64 = 0
 }
 
 pub fn ParseProfile.zero() -> ParseProfile {
@@ -214,8 +214,8 @@ pub struct WorkerSpan {
     pub fast_skips_limit0: u64
     /// Allocations on this executing thread from table setup through the
     /// final row flush, before returning the segment to the scheduler.
-    pub heap_allocs: u64
-    pub heap_bytes: u64
+    pub heap_allocs: u64 = 0
+    pub heap_bytes: u64 = 0
 }
 
 pub fn WorkerSpan.zero() -> WorkerSpan {
@@ -232,6 +232,18 @@ pub fn WorkerSpan.zero() -> WorkerSpan {
     }
 }
 
+/// Allocation deltas for one measured interval. Both values remain numeric
+/// in the trace even when they are zero.
+@derive(Copy, Eq)
+pub struct TraceHeap {
+    pub heap_allocs: u64
+    pub heap_bytes: u64
+}
+
+pub fn WorkerSpan.trace_heap(sp: WorkerSpan) -> TraceHeap {
+    TraceHeap { heap_allocs: sp.heap_allocs, heap_bytes: sp.heap_bytes }
+}
+
 /// Generic Chrome Trace complete (`"X"`) event for CLI/C ABI traces.
 /// Never store file paths, demo names, player names, or SteamIDs in `name` or `cat`.
 pub struct TraceEvent {
@@ -240,6 +252,8 @@ pub struct TraceEvent {
     pub tid: u32
     pub start_ns: u64
     pub dur_ns: u64
+    /// Leave absent for unmeasured events. For a segment use .Some(sp.trace_heap()).
+    pub heap: Option<TraceHeap> = .None
 }
 
 // ── Zero-alloc JSON encoding into caller-owned `std.bytes.Bytes` ────────
@@ -441,7 +455,17 @@ priv fn push_meta_thread(mut b: std.bytes.Bytes, tid: u32, name: str) {
     b.push_str("}}")
 }
 
-priv fn push_complete_event(mut b: std.bytes.Bytes, name: str, cat: str, tid: u32, rel_start_ns: u64, dur_ns: u64) {
+priv fn push_heap_fields(mut b: std.bytes.Bytes, heap: TraceHeap) {
+    b.push_str("\"heap_allocs\":")
+    b.push_u64(heap.heap_allocs)
+    b.push_str(",\"heap_bytes\":")
+    b.push_u64(heap.heap_bytes)
+}
+
+priv fn push_complete_event(
+    mut b: std.bytes.Bytes, name: str, cat: str, tid: u32,
+    rel_start_ns: u64, dur_ns: u64, heap: Option<TraceHeap>,
+) {
     b.push_str(",{\"name\":")
     push_json_str(mut b, name)
     b.push_str(",\"cat\":")
@@ -452,6 +476,11 @@ priv fn push_complete_event(mut b: std.bytes.Bytes, name: str, cat: str, tid: u3
     push_us_from_ns(mut b, rel_start_ns)
     b.push_str(",\"dur\":")
     push_us_from_ns(mut b, dur_ns)
+    if heap is .Some(h) {
+        b.push_str(",\"args\":{")
+        push_heap_fields(mut b, h)
+        b.push_byte('}')
+    }
     b.push_byte('}')
 }
 
@@ -495,27 +524,27 @@ pub fn encode_chrome_trace_parse(
 
     if profile.prep_ns > 0 {
         let rel = if prep_start_ns >= t0_ns { prep_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "prep", "phase", 0, rel, profile.prep_ns)
+        push_complete_event(mut b, "prep", "phase", 0, rel, profile.prep_ns, .None)
     }
     if profile.keyframe_scan_ns > 0 {
         let rel = if scan_start_ns >= t0_ns { scan_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "keyframe_scan", "phase", 0, rel, profile.keyframe_scan_ns)
+        push_complete_event(mut b, "keyframe_scan", "phase", 0, rel, profile.keyframe_scan_ns, .None)
     }
     if profile.parse_ns > 0 {
         let rel = if parse_start_ns >= t0_ns { parse_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "parse", "phase", 0, rel, profile.parse_ns)
+        push_complete_event(mut b, "parse", "phase", 0, rel, profile.parse_ns, .None)
     }
     if profile.merge_ns > 0 {
         let rel = if merge_start_ns >= t0_ns { merge_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "merge", "phase", 0, rel, profile.merge_ns)
+        push_complete_event(mut b, "merge", "phase", 0, rel, profile.merge_ns, .None)
     }
     if profile.stats_ns > 0 {
         let rel = if stats_start_ns >= t0_ns { stats_start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, "stats", "phase", 0, rel, profile.stats_ns)
+        push_complete_event(mut b, "stats", "phase", 0, rel, profile.stats_ns, .None)
     }
     if profile.l2_ns > 0 {
         let rel = if stats_start_ns >= t0_ns { (stats_start_ns - t0_ns) + profile.stats_ns } else { 0 }
-        push_complete_event(mut b, "l2", "phase", 0, rel, profile.l2_ns)
+        push_complete_event(mut b, "l2", "phase", 0, rel, profile.l2_ns, .None)
     }
 
     for i in 0..spans.len() {
@@ -537,10 +566,8 @@ pub fn encode_chrome_trace_parse(
         b.push_u64(sp.entity_updates)
         b.push_str(",\"fast_skips_limit0\":")
         b.push_u64(sp.fast_skips_limit0)
-        b.push_str(",\"heap_allocs\":")
-        b.push_u64(sp.heap_allocs)
-        b.push_str(",\"heap_bytes\":")
-        b.push_u64(sp.heap_bytes)
+        b.push_byte(',')
+        push_heap_fields(mut b, sp.trace_heap())
         b.push_str("}}")
     }
 
@@ -555,7 +582,11 @@ pub fn encode_chrome_trace_events(
     lane_names: [(u32, str)],
     t0_ns: u64,
 ) -> str {
-    let b = std.bytes.Bytes.with_capacity(512 + events.len() * 144)
+    let capacity = 512 + events.len() * 144
+    for ev in events {
+        if ev.heap is .Some(_) { capacity += 80 }
+    }
+    let b = std.bytes.Bytes.with_capacity(capacity)
     b.push_str("{\"traceEvents\":[")
     push_meta_process(mut b, "bloodhound", true)
     if lane_names.is_empty() {
@@ -568,7 +599,7 @@ pub fn encode_chrome_trace_events(
     for i in 0..events.len() {
         let ev = events[i]
         let rel = if ev.start_ns >= t0_ns { ev.start_ns - t0_ns } else { 0 }
-        push_complete_event(mut b, ev.name, ev.cat, ev.tid, rel, ev.dur_ns)
+        push_complete_event(mut b, ev.name, ev.cat, ev.tid, rel, ev.dur_ns, ev.heap)
     }
     b.push_str("],\"displayTimeUnit\":\"ms\"}")
     std.bytes.Bytes.into_str_lossy(move b)
