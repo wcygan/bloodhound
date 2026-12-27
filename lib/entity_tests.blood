@@ -20,7 +20,7 @@ priv fn test_byte_plan(schema: bloodhound.serializer.Schema) -> CompiledPlan {
 @budget(max_heap_allocs: 0)
 priv fn check_pawn_bytes(
     data: [u8], plan: ClassPlan, schema: bloodhound.serializer.Schema,
-    tables: bloodhound.field_path.FieldPathIndex, mut prefixes: [PawnPrefix],
+    tables: bloodhound.field_path.FieldPathIndex, mut paths: PawnPaths,
     mut out: Vec<FastField>, len: Option<u64>,
 ) -> (i32, u64) fails { bloodhound.error.Error } {
     let br = bloodhound.bits.BitCursor.new(data)
@@ -29,7 +29,7 @@ priv fn check_pawn_bytes(
     let place_dict: Vec<str> = []
     let place_map: Map<str, u16> = Map.new()
     apply_pawn_fields(mut pawn, mut br, 0, plan, schema, tables, 0.015625,
-        mut out, mut prefixes, 0, mut scratch, mut place_dict, mut place_map, len)?
+        mut out, mut paths, 0, mut scratch, mut place_dict, mut place_map, len)?
     (pawn.team, br.bit_pos())
 }
 
@@ -49,10 +49,10 @@ test "unwatched byte runs preserve payload alignment with and without lengths" {
         bytes.resize(64, 255)
         let bits = 28 + n + 8 * (n + 2)
         let (team, end) = check_pawn_bytes(bytes.view_of(), compiled.plans[0], schema,
-            tables, mut decoder.prefixes.view_of_mut(), mut out, .None)?
+            tables, mut decoder.pawn_paths, mut out, .None)?
         assert team == 255 && end == bits
         let (cached, padded) = check_pawn_bytes(bytes.view_of(), compiled.plans[0], schema,
-            tables, mut decoder.prefixes.view_of_mut(), mut out, .Some(bits + 3))?
+            tables, mut decoder.pawn_paths, mut out, .Some(bits + 3))?
         assert cached == team && padded == bits + 3
     }
     assert out[1].raw > 8 && out[1].raw <= 248
@@ -61,8 +61,85 @@ test "unwatched byte runs preserve payload alignment with and without lengths" {
     let truncated = std.bytes.Bytes.new()
     truncated.push_u64_le(0x0F | (0x13B << 10) | (0x73 << 24))
     let .Err(err) = try check_pawn_bytes(truncated.view_of()[0..7], compiled.plans[0], schema,
-        tables, mut decoder.prefixes.view_of_mut(), mut out, .None) else { assert false; return }
+        tables, mut decoder.pawn_paths, mut out, .None) else { assert false; return }
     assert err == bloodhound.error.Error.Overflow { needed: 8, available: 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_pawn_skip(
+    data: [u8], start: u64, length: u64, class_id: u32, plan: ClassPlan,
+    schema: bloodhound.serializer.Schema, tables: bloodhound.field_path.FieldPathIndex,
+    mut paths: PawnPaths, mut out: Vec<FastField>,
+) -> (i32, bool) fails { bloodhound.error.Error } {
+    let br = bloodhound.bits.BitCursor.new(data)
+    br.skip_bits(start)?
+    let pawn = PawnState.empty()
+    let scratch = std.bytes.Bytes.new()
+    let dict: Vec<str> = []
+    let names: Map<str, u16> = Map.new()
+    reset_ff_buf_sentinel(mut out)
+    apply_pawn_fields(mut pawn, mut br, 0, plan, schema, tables, 0.015625,
+        mut out, mut paths, class_id, mut scratch, mut dict, mut names, .Some(length))?
+    assert br.bit_pos() == start + length
+    let hit = out[0].raw == FF_PROF_SENTINEL
+    assert check_and_clear_ff_unwatched(mut out) == (pawn.team == 0)
+    (pawn.team, hit)
+}
+
+test "unwatched pawn skips compare every bit through Finish at any alignment" {
+    let schema = bloodhound.serializer.Schema.empty()
+    let compiled = test_byte_plan(schema)
+    let base = bloodhound.field_path.FieldPathTables.build()
+    let tables = bloodhound.field_path.FieldPathIndex.build(base)
+    let decoder = SegmentDecoder.new(compiled, schema, tables)
+    let out: Vec<FastField> = []
+    for _ in 0..64 { out.push(FastField { raw: 0 }) }
+
+    // PushPack6, PushLeftDeltaN(0), 97 PlusOnes and Finish use 120 bits.
+    let prefix = 0x0Fu64 | (0x13Bu64 << 10)
+    let bytes = std.bytes.Bytes.with_capacity(128)
+    for shift in 0u64..8 {
+        bytes.clear()
+        bytes.push_u64_le(prefix << shift)
+        bytes.push_u64_le(1u64 << (54 + shift))
+        bytes.resize(128, shift.to_u8())
+        let (team, hit) = check_pawn_skip(bytes.view_of(), shift, 928, 0,
+            compiled.plans[0], schema, tables, mut decoder.pawn_paths, mut out)?
+        assert team == 0 && hit == (shift != 0)
+    }
+    // A truncated payload must report the same remaining length after
+    // reading the 120 path bits, even when there is a matching entry.
+    let .Err(err) = try check_pawn_skip(bytes.view_of()[0..32], 7, 928, 0,
+        compiled.plans[0], schema, tables, mut decoder.pawn_paths, mut out) else { assert false; return }
+    assert err == bloodhound.error.Error.Overflow { needed: 808, available: 129 }
+
+    // With the same first 119 bits and length, PopAllPlusOne instead
+    // of Finish selects the watched team field.
+    bytes.clear()
+    bytes.push_u64_le(prefix)
+    bytes.push_u64_le((0x73u64 << 54) | (3u64 << 62))
+    bytes.resize(128, 255)
+    let (team, hit) = check_pawn_skip(bytes.view_of(), 0, 928, 0,
+        compiled.plans[0], schema, tables, mut decoder.pawn_paths, mut out)?
+    assert team == 255 && !hit
+
+    // A different length selects the same slot here. Force an ordinary
+    // decode before verifying that a second class cannot reuse it.
+    assert pawn_skip_slot(prefix, 928) == pawn_skip_slot(prefix, 933)
+    bytes.clear()
+    bytes.push_u64_le(prefix)
+    bytes.push_u64_le((1u64 << 54) | (255u64 << 56))
+    bytes.resize(128, 255)
+    let (unwatched, same_slot) = check_pawn_skip(bytes.view_of(), 0, 933, 0,
+        compiled.plans[0], schema, tables, mut decoder.pawn_paths, mut out)?
+    assert unwatched == 0 && !same_slot
+
+    // Equal paths in another class may be watched.
+    let other = test_byte_plan(schema)
+    other.plans[0].d1[1].raw |= 1 << 8
+    let (other_team, reused) = check_pawn_skip(bytes.view_of(), 0, 933, 1,
+        other.plans[0], schema, tables, mut decoder.pawn_paths, mut out)?
+    assert other_team == 255 && !reused
 }
 
 test "grouped byte paths match the bitwise tree across refills and short tails" {
@@ -132,13 +209,13 @@ test "watched arrays and different classes cannot reuse an unwatched run" {
     bytes.push_u64_le(0x0F | (0x13B << 10) | (1 << 31))
     let br = bloodhound.bits.BitCursor.new(bytes.view_of())
     let (n, limit) = read_and_resolve_fields(mut br, tables, compiled.plans[0], schema, 0,
-        mut out, mut decoder.prefixes.view_of_mut(), 0)?
+        mut out, mut decoder.pawn_paths.prefixes.view_of_mut(), 0)?
     assert n == 2 && limit == 0 && out[1].raw == 88
     let watched = test_byte_plan(schema)
     watched.plans[0].d2[0].raw |= 1 << 8
     br = bloodhound.bits.BitCursor.new(bytes.view_of())
     let (n2, limit2) = read_and_resolve_fields(mut br, tables, watched.plans[0], schema, 0,
-        mut out, mut decoder.prefixes.view_of_mut(), 1)?
+        mut out, mut decoder.pawn_paths.prefixes.view_of_mut(), 1)?
     assert n2 == 12 && limit2 == 12 && br.bit_pos() == 33
     for i in 1..12 { assert ff_slot(out[i]) == 1 }
 }
