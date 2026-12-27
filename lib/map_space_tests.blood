@@ -1,0 +1,239 @@
+namespace bloodhound.map_space_tests
+
+const EPS: f32 = 1e-4
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= EPS
+}
+
+priv fn test_manifest(move sections: Vec<bloodhound.map_space.VerticalSection>, move callouts: Vec<bloodhound.map_space.CalloutHull>) -> bloodhound.map_space.MapManifest {
+    bloodhound.map_space.MapManifest {
+        map_name: "test_map",
+        build_num: 1,
+        nav_sha256_hex: "",
+        mesh_sha256_hex: "",
+        pos_x: 0.0,
+        pos_y: 0.0,
+        scale: 1.0,
+        radar_size_px: 1024,
+        vertical_sections: move sections,
+        callouts: move callouts,
+    }
+}
+
+test "world_to_radar and radar_to_world follow the exact CS2 overview transform" {
+    let ms = bloodhound.map_space.MapSpace.for_map("de_mirage") ?? bloodhound.map_space.MapSpace.empty()
+    assert ms.manifest.map_name == "de_mirage"
+    let origin = bloodhound.map_space.world_to_radar(ms, -3230.0, 1713.0)
+    assert approx(origin[0], 0.0) && approx(origin[1], 0.0)
+
+    let p = bloodhound.map_space.world_to_radar(ms, -3230.0 + 5.0 * 123.5, 1713.0 - 5.0 * 456.25)
+    assert approx(p[0], 123.5) && approx(p[1], 456.25)
+    let w = bloodhound.map_space.radar_to_world(ms, p[0], p[1])
+    assert approx(w[0], -3230.0 + 5.0 * 123.5)
+    assert approx(w[1], 1713.0 - 5.0 * 456.25)
+
+    let dust = bloodhound.map_space.MapSpace.for_map("de_dust2") ?? bloodhound.map_space.MapSpace.empty()
+    let dp = bloodhound.map_space.world_to_radar(dust, 2029.0, -1267.0)
+    // scale = 4.4, pos_x = -2476, pos_y = 3239
+    assert approx(dp[0], (2029.0 + 2476.0) / 4.4)
+    assert approx(dp[1], (3239.0 + 1267.0) / 4.4)
+
+    let px = bloodhound.map_space.world_to_radar_px(ms, -3230.0 + 5.0 * 512.0, 1713.0 - 5.0 * 512.0)
+    assert approx(px[0], 512.0) && approx(px[1], 512.0)
+
+    let scaled_m = test_manifest([], [])
+    scaled_m.radar_size_px = 2048
+    let scaled = bloodhound.map_space.MapSpace.from_manifest(move scaled_m)
+    let sp = bloodhound.map_space.world_to_radar_px(scaled, 512.0, -256.0)
+    assert approx(sp[0], 1024.0) && approx(sp[1], 512.0)
+}
+
+test "active_sections handles multi-floor maps like Nuke, Train, and Vertigo" {
+    let nuke = bloodhound.map_space.MapSpace.for_map("de_nuke") ?? bloodhound.map_space.MapSpace.empty()
+    assert nuke.manifest.vertical_sections.len() == 2
+    assert bloodhound.map_space.active_sections(nuke, 0.0).view_of() == ["default"]
+    assert bloodhound.map_space.active_sections(nuke, -700.0).view_of() == ["lower"]
+    assert bloodhound.map_space.active_sections(nuke, -495.0).view_of() == ["lower", "default"]
+    assert bloodhound.map_space.active_sections(nuke, 20000.0).len() == 0
+
+    let vertigo = bloodhound.map_space.MapSpace.for_map("de_vertigo") ?? bloodhound.map_space.MapSpace.empty()
+    assert bloodhound.map_space.active_sections(vertigo, 12000.0).view_of() == ["default"]
+    assert bloodhound.map_space.active_sections(vertigo, 0.0).view_of() == ["lower"]
+    assert vertigo.manifest.vertical_sections[0].radar_suffix == "_lower"
+
+    let train = bloodhound.map_space.MapSpace.for_map("de_train") ?? bloodhound.map_space.MapSpace.empty()
+    assert bloodhound.map_space.active_sections(train, -100.0).view_of() == ["lower"]
+    assert bloodhound.map_space.active_sections(train, 0.0).view_of() == ["default"]
+
+    let mirage = bloodhound.map_space.MapSpace.for_map("de_mirage") ?? bloodhound.map_space.MapSpace.empty()
+    assert bloodhound.map_space.active_sections(mirage, -50.0).view_of() == ["default"]
+
+    let empty = bloodhound.map_space.MapSpace.empty()
+    assert bloodhound.map_space.active_sections(empty, 0.0).len() == 0
+}
+
+test "resolve_callout picks the highest-priority containing hull deterministically" {
+    let hulls: Vec<bloodhound.map_space.CalloutHull> = []
+    hulls.push(bloodhound.map_space.CalloutHull { name: "A", min: [0.0, 0.0, 0.0], max: [100.0, 100.0, 100.0], priority: 5 })
+    hulls.push(bloodhound.map_space.CalloutHull { name: "B", min: [20.0, 20.0, 20.0], max: [80.0, 80.0, 80.0], priority: 10 })
+    hulls.push(bloodhound.map_space.CalloutHull { name: "C", min: [30.0, 30.0, 30.0], max: [70.0, 70.0, 70.0], priority: 10 })
+    let ms = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], move hulls))
+    assert bloodhound.map_space.resolve_callout(ms, [10.0, 10.0, 10.0]) is .Some("A")
+    assert bloodhound.map_space.resolve_callout(ms, [40.0, 40.0, 40.0]) is .Some("B")
+    assert bloodhound.map_space.resolve_callout(ms, [200.0, 0.0, 0.0]).is_none()
+
+    let mirage = bloodhound.map_space.MapSpace.for_map("de_mirage") ?? bloodhound.map_space.MapSpace.empty()
+    // Inside both A Site (priority 10) and Mid (priority 5)
+    assert bloodhound.map_space.resolve_callout(mirage, [-800.0, -500.0, 0.0]) is .Some("A Site")
+    // Inside T Spawn only
+    assert bloodhound.map_space.resolve_callout(mirage, [-1000.0, -2400.0, 0.0]) is .Some("T Spawn")
+    assert bloodhound.map_space.resolve_callout(mirage, [100000.0, 100000.0, 0.0]).is_none()
+}
+
+test "C4ShockwaveGrid analytical fallback and baked grid damage" {
+    assert approx(bloodhound.map_space.estimate_c4_damage(0.0, 500.0, 0), 500.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 0), 250.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(250.0, 500.0, 100), 125.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(500.0, 500.0, 0), 0.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(600.0, 500.0, 0), 0.0)
+    assert approx(bloodhound.map_space.estimate_c4_damage(10.0, 0.0, 0), 0.0)
+
+    let empty = bloodhound.map_space.C4ShockwaveGrid.empty()
+    assert !empty.is_baked()
+    assert empty.sample_base([0.0, 0.0, 0.0]).is_none()
+    assert approx(bloodhound.map_space.c4_damage_at(empty, [0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 0.0)
+
+    let damage: Vec<f32> = []
+    damage.push(10.0)
+    damage.push(20.0)
+    damage.push(30.0)
+    damage.push(40.0)
+    let grid = bloodhound.map_space.C4ShockwaveGrid {
+        origin: [100.0, 0.0, 0.0],
+        cell_size: 10.0,
+        nx: 2,
+        ny: 2,
+        nz: 1,
+        base_damage: move damage,
+    }
+    assert grid.is_baked()
+    assert grid.sample_base([100.0, 0.0, 0.0]) is .Some(d) && approx(d, 10.0)
+    assert grid.sample_base([119.9, 19.9, 0.0]) is .Some(d) && approx(d, 40.0)
+    assert grid.sample_base([99.9, 0.0, 0.0]).is_none()
+    assert grid.sample_base([120.0, 0.0, 0.0]).is_none()
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [115.0, 5.0, 0.0], 500.0, 0), 20.0)
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [115.0, 5.0, 0.0], 500.0, 100), 10.0)
+    // Outside the grid falls back to analytical around blast_origin [0,0,0].
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [300.0, 400.0, 0.0], 500.0, 0), 0.0)
+    assert approx(grid.damage_at([0.0, 0.0, 0.0], [250.0, 0.0, 0.0], 500.0, 0), 250.0)
+}
+
+test "BLC4 v1 binary encode/decode round trip and validation" {
+    let damage: Vec<f32> = []
+    damage.push(12.5)
+    damage.push(-3.0)
+    damage.push(500.0)
+    let grid = bloodhound.map_space.C4ShockwaveGrid {
+        origin: [1.0, 2.0, 3.0],
+        cell_size: 4.5,
+        nx: 3,
+        ny: 1,
+        nz: 1,
+        base_damage: move damage,
+    }
+    let raw = bloodhound.map_space.encode_c4_shockwave_grid(grid)
+    assert raw.len() == 36 + 12
+    assert raw[0] == 66 && raw[1] == 76 && raw[2] == 67 && raw[3] == 52 // "BLC4"
+    assert std.bytes.load_u32_le(raw, 4) == 1
+    let dec = bloodhound.map_space.decode_c4_shockwave_grid(raw)?
+    assert dec.nx == 3 && dec.ny == 1 && dec.nz == 1
+    assert approx(dec.cell_size, 4.5)
+    assert approx(dec.origin[0], 1.0) && approx(dec.origin[1], 2.0) && approx(dec.origin[2], 3.0)
+    assert dec.base_damage.len() == 3
+    assert approx(dec.base_damage[0], 12.5) && approx(dec.base_damage[1], -3.0) && approx(dec.base_damage[2], 500.0)
+
+    let enc_method = grid.encode()
+    let dec_method = bloodhound.map_space.C4ShockwaveGrid.decode(enc_method.view_of())?
+    assert approx(dec_method.base_damage[2], 500.0)
+
+    // Empty grid round trip.
+    let emp = bloodhound.map_space.C4ShockwaveGrid.empty()
+    let eraw = bloodhound.map_space.encode_c4_shockwave_grid(emp)
+    assert eraw.len() == 36
+    let edec = bloodhound.map_space.decode_c4_shockwave_grid(eraw)?
+    assert !edec.is_baked() && edec.base_damage.len() == 0
+
+    // Bad magic.
+    let mut_bad = std.bytes.Bytes.with_capacity(raw.len())
+    mut_bad.push_bytes(raw)
+    mut_bad.set(0, 88)
+    let r_magic = try bloodhound.map_space.decode_c4_shockwave_grid(mut_bad.view_of())
+    assert r_magic.is_err()
+
+    // Truncated header.
+    let r_trunc = try bloodhound.map_space.decode_c4_shockwave_grid(raw[0..10])
+    assert r_trunc.is_err()
+
+    // Wrong version.
+    let mut_ver = std.bytes.Bytes.with_capacity(raw.len())
+    mut_ver.push_bytes(raw)
+    mut_ver.put_u32_le(4, 2)
+    let r_ver = try bloodhound.map_space.decode_c4_shockwave_grid(mut_ver.view_of())
+    assert r_ver.is_err()
+
+    // Cell count mismatch (declares 2 cells but carries 3).
+    let mut_cnt = std.bytes.Bytes.with_capacity(raw.len())
+    mut_cnt.push_bytes(raw)
+    mut_cnt.put_u32_le(24, 2)
+    let r_cnt = try bloodhound.map_space.decode_c4_shockwave_grid(mut_cnt.view_of())
+    assert r_cnt.is_err()
+
+    // Dimension product overflow is rejected before allocation.
+    let mut_big = std.bytes.Bytes.with_capacity(36)
+    mut_big.push_bytes(raw[0..36])
+    mut_big.put_u32_le(24, 0xFFFF_FFFF)
+    mut_big.put_u32_le(28, 0xFFFF_FFFF)
+    mut_big.put_u32_le(32, 0xFFFF_FFFF)
+    let r_big = try bloodhound.map_space.decode_c4_shockwave_grid(mut_big.view_of())
+    assert r_big.is_err()
+}
+
+test "sha256_hex matches standard test vectors" {
+    assert bloodhound.map_space.sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: [u8; 3] = [97, 98, 99]
+    assert bloodhound.map_space.sha256_hex(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    // NIST 56-byte vector forces 2 compression blocks (56 + 1 + 8 = 65 > 64).
+    let two_block: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert bloodhound.map_space.sha256_hex(two_block) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "built-in active-duty presets pin transforms, sections, and asset digests" {
+    let names = bloodhound.map_space.builtin_map_names()
+    assert names.len() == 9
+    for i in 0..names.len() {
+        let nm = names[i]
+        let ms = bloodhound.map_space.MapSpace.for_map(nm) ?? bloodhound.map_space.MapSpace.empty()
+        assert ms.manifest.map_name == nm
+        assert ms.manifest.build_num == bloodhound.map_space.DEFAULT_ASSET_BUILD
+        assert ms.manifest.radar_size_px == 1024
+        assert ms.manifest.scale > 0.0
+        assert ms.manifest.nav_sha256_hex.len() == 64
+        assert ms.manifest.mesh_sha256_hex.len() == 64
+        assert ms.manifest.vertical_sections.len() >= 1
+        assert ms.manifest.callouts.len() >= 4
+    }
+    assert bloodhound.map_space.default_manifest("de_unknown_map").is_none()
+    assert bloodhound.map_space.MapSpace.for_map("de_unknown_map").is_none()
+
+    let nuke = bloodhound.map_space.MapSpace.for_map("de_nuke") ?? bloodhound.map_space.MapSpace.empty()
+    assert approx(nuke.manifest.pos_x, -3453.0)
+    assert approx(nuke.manifest.pos_y, 2887.0)
+    assert approx(nuke.manifest.scale, 7.0)
+    assert nuke.manifest.vertical_sections[0].altitude_max == -495.0
+
+    let vertigo = bloodhound.map_space.MapSpace.for_map("de_vertigo") ?? bloodhound.map_space.MapSpace.empty()
+    assert approx(vertigo.manifest.scale, 4.0)
+    assert vertigo.manifest.vertical_sections[0].altitude_min == -10000.0
+    assert vertigo.manifest.vertical_sections[0].altitude_max == 11700.0
+}
