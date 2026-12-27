@@ -4,8 +4,8 @@ namespace bloodhound.map_space
 // vertical sections, and the baked C4 shockwave damage grid (`BLC4` v1).
 // Built-in presets pin the exact active-duty overview transforms and asset
 // digests from the awpy 2000951 / build 27045800 asset set. Callout boxes in
-// the built-in presets are coarse defaults; calibrated manifests should
-// replace them when exact in-game callout volumes are available.
+// the built-in presets are coarse defaults. Only explicit caller-supplied
+// regions in CalloutCalibration qualify for calibrated searches.
 
 const C4_MAGIC: [u8; 4] = b"BLC4"
 const C4_VERSION: u32 = 1
@@ -428,13 +428,19 @@ pub fn active_sections(ms: MapSpace, z: f32) -> Vec<str> {
     out
 }
 
-/// Resolve the highest-priority callout hull containing `pos`.
-/// Ties keep the earlier manifest entry for deterministic resolution.
+/// Resolve the highest-priority manifest hull containing `pos`. A result
+/// from this legacy lookup can be a coarse preset or a generated area name.
+/// Use `CalloutCalibration.resolve` when a search requires a calibrated name.
 pub fn resolve_callout(ms: MapSpace, pos: [f32; 3]) -> Option<str> {
+    resolve_hulls(ms.manifest.callouts.view_of(), pos)
+}
+
+// Ties keep the earlier entry for deterministic resolution.
+priv fn resolve_hulls(regions: [CalloutHull], pos: [f32; 3]) -> Option<str> {
     let best_idx: i64 = -1
     let best_prio: i32 = std.i32.MIN
-    for i in 0..ms.manifest.callouts.len() {
-        let h = ms.manifest.callouts[i]
+    for i in 0..regions.len() {
+        let h = regions[i]
         if !h.contains(pos) { continue }
         if best_idx < 0 || h.priority > best_prio {
             best_prio = h.priority
@@ -444,8 +450,92 @@ pub fn resolve_callout(ms: MapSpace, pos: [f32; 3]) -> Option<str> {
     if best_idx < 0 {
         .None
     } else {
-        .Some(ms.manifest.callouts[best_idx.to_u64()].name.clone())
+        .Some(regions[best_idx.to_u64()].name.clone())
     }
+}
+
+/// Named volumes explicitly calibrated by the caller for one asset revision.
+/// Map and asset identity prevent accidental reuse across revisions. They do
+/// not certify the geometry or identify the game build from a recording.
+pub struct CalloutCalibration {
+    map_name: str
+    build_num: i32
+    nav_sha256_hex: str
+    mesh_sha256_hex: str
+    regions: Vec<CalloutHull>
+}
+
+/// No calibrated labels. The overview, fallback hulls and nav remain usable.
+pub fn CalloutCalibration.empty() -> CalloutCalibration {
+    CalloutCalibration {
+        map_name: "", build_num: 0, nav_sha256_hex: "", mesh_sha256_hex: "", regions: [],
+    }
+}
+
+/// Register only regions the caller has independently checked against this
+/// asset revision. No hulls are imported from the manifest. Reject unnamed or
+/// unversioned maps, empty or reserved names, and invalid bounding boxes.
+pub fn CalloutCalibration.from_regions(
+    ms: MapSpace, move regions: Vec<CalloutHull>,
+) -> Option<CalloutCalibration> {
+    let m = ms.manifest
+    if m.map_name.trim().is_empty() || m.build_num <= 0 { return .None }
+    for h in regions.view_of() {
+        let name = h.name.trim()
+        if name.is_empty() || name.starts_with("area_") { return .None }
+        for axis in 0..3 {
+            if !std.f32.is_finite(h.min[axis]) || !std.f32.is_finite(h.max[axis])
+                || h.min[axis] > h.max[axis] { return .None }
+        }
+    }
+    .Some(CalloutCalibration {
+        map_name: m.map_name.clone(), build_num: m.build_num,
+        nav_sha256_hex: m.nav_sha256_hex.clone(), mesh_sha256_hex: m.mesh_sha256_hex.clone(),
+        regions: move regions,
+    })
+}
+
+/// Strict semantic lookup. A miss stays unknown, even over an exact nav
+/// area or an identically named preset. No fallback hulls are scanned.
+pub fn CalloutCalibration.resolve(
+    c: CalloutCalibration, ms: MapSpace, pos: [f32; 3],
+) -> Option<str> {
+    let m = ms.manifest
+    if c.regions.is_empty() || c.build_num != m.build_num || c.map_name != m.map_name
+        || c.nav_sha256_hex != m.nav_sha256_hex || c.mesh_sha256_hex != m.mesh_sha256_hex {
+        return .None
+    }
+    resolve_hulls(c.regions.view_of(), pos)
+}
+
+/// Independent evidence at one position. Only `calibrated_name` qualifies
+/// for strict searches. The raw manifest result may contain an area label
+/// when generated hulls are installed. Neither label changes an event site.
+@derive(Eq)
+pub struct CalloutEvidence {
+    pub calibrated_name: Option<str>
+    pub fallback_name: Option<str>
+    pub nav_area_id: Option<u32>
+}
+
+pub fn resolve_callout_evidence(
+    ms: MapSpace, c: CalloutCalibration, pos: [f32; 3],
+) -> CalloutEvidence {
+    CalloutEvidence {
+        calibrated_name: c.resolve(ms, pos),
+        fallback_name: resolve_callout(ms, pos),
+        nav_area_id: .None,
+    }
+}
+
+/// Preserve numeric area membership independently of both named layers.
+/// Supply the nav mesh for this map. No derived hulls are required.
+pub fn resolve_callout_evidence_with_nav(
+    ms: MapSpace, nav: bloodhound.nav.Nav, c: CalloutCalibration, pos: [f32; 3],
+) -> CalloutEvidence {
+    let evidence = resolve_callout_evidence(ms, c, pos)
+    evidence.nav_area_id = nav.find_area(pos)
+    move evidence
 }
 
 // ── Nav-derived callout hulls ──
@@ -554,21 +644,24 @@ pub fn resolve_callout_with_nav(
     let .Some(area_id) = nav.find_area(pos) else {
         return resolve_callout(ms, pos)
     }
+    // The stable label depends only on the area. Retain manifest order so
+    // an earlier custom name for the same geometry still wins.
+    let label = nav_area_callout_name(area_id)
     let .Some(idx) = nav.area_idx(area_id) else {
-        return .Some(nav_area_callout_name(area_id))
+        return .Some(move label)
     }
     let area = nav.areas[idx.to_u64()]
     for i in 0..ms.manifest.callouts.len() {
         let h = ms.manifest.callouts[i]
-        if h.name == nav_area_callout_name(area_id)
-            || (approx_f32(h.min[0], area.min_x) && approx_f32(h.max[0], area.max_x)
-                && approx_f32(h.min[1], area.min_y) && approx_f32(h.max[1], area.max_y)
-                && approx_f32(h.min[2], area.min_z - NAV_CALLOUT_Z_MARGIN)
-                && approx_f32(h.max[2], area.max_z + NAV_CALLOUT_Z_MARGIN)) {
+        if h.name == label { return .Some(move label) }
+        if approx_f32(h.min[0], area.min_x) && approx_f32(h.max[0], area.max_x)
+            && approx_f32(h.min[1], area.min_y) && approx_f32(h.max[1], area.max_y)
+            && approx_f32(h.min[2], area.min_z - NAV_CALLOUT_Z_MARGIN)
+            && approx_f32(h.max[2], area.max_z + NAV_CALLOUT_Z_MARGIN) {
             return .Some(h.name.clone())
         }
     }
-    .Some(nav_area_callout_name(area_id))
+    .Some(move label)
 }
 
 priv fn approx_f32(a: f32, b: f32) -> bool {
@@ -724,7 +817,8 @@ pub fn default_manifest(map_name: str) -> Option<MapManifest> {
     }
 }
 
-/// Built-in `MapSpace` preset for an active-duty map.
+/// Built-in `MapSpace` preset for an active-duty map. Its overview and asset
+/// identifiers do not establish calibration of the coarse callout boxes.
 pub fn MapSpace.for_map(map_name: str) -> Option<MapSpace> {
     match default_manifest(map_name) {
         .Some(m) => .Some(MapSpace { manifest: move m })

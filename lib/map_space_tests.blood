@@ -309,6 +309,20 @@ test "nav-derived callout hulls tighten resolution and exact find_area lookup" {
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [249.0, 1.0, 0.0]) is .Some("area_20")
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [280.0, 150.0, 0.0]) is .Some("Coarse Site")
     assert bloodhound.map_space.resolve_callout_with_nav(with_nav, nav, [600.0, 600.0, 0.0]).is_none()
+
+    // A custom label for identical geometry can precede or follow the
+    // canonical name. The first matching entry wins in either order.
+    let custom = bloodhound.map_space.callouts_from_nav(nav)
+    custom[0].name = "Corner"
+    let named = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], move custom))
+    let first = named.with_nav_callouts(nav)
+    assert bloodhound.map_space.resolve_callout_with_nav(first, nav, [25.0, 30.0, 0.0]) is .Some("Corner")
+    let second = ms.with_nav_callouts(nav)
+    second.manifest.callouts.push(bloodhound.map_space.CalloutHull {
+        name: "Corner", min: hulls[0].min, max: hulls[0].max, priority: 999,
+    })
+    assert bloodhound.map_space.resolve_callout_with_nav(second, nav, [25.0, 30.0, 0.0]) is .Some("area_10")
+    assert bloodhound.map_space.resolve_callout_with_nav(ms, nav, [25.0, 30.0, 0.0]) is .Some("area_10")
 }
 
 priv fn wall_mesh_at_x(x0: f32, half_y: f32, half_z: f32) -> bloodhound.geometry.Mesh {
@@ -375,4 +389,80 @@ test "bake_c4_shockwave_grid attenuates occluded cells and round-trips through B
     assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 0.0, 200.0, 100.0, 0.75).is_baked()
     assert !bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, 20.0, 100.0, 0.75).is_baked()
     assert bloodhound.map_space.bake_c4_shockwave_grid(mesh, [0.0; 3], 500.0, 50.0, 100.0, 0.75).nx == 1
+}
+
+priv fn test_region(name: str, priority: i32) -> bloodhound.map_space.CalloutHull {
+    bloodhound.map_space.CalloutHull {
+        name: name.clone(), min: [0.0, 0.0, 0.0], max: [10.0, 10.0, 10.0], priority,
+    }
+}
+
+test "strict callout lookup distinguishes trusted volumes from coarse manifest labels" {
+    let ms = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], [test_region("B Site", 99)]))
+    let pos: [f32; 3] = [5.0, 2.0, 3.0]
+    let none = bloodhound.map_space.CalloutCalibration.empty()
+    let raw = bloodhound.map_space.resolve_callout_evidence(ms, none, pos)
+    assert raw.calibrated_name.is_none() && raw.nav_area_id.is_none()
+    assert raw.fallback_name is .Some("B Site")
+    let .Some(c) = bloodhound.map_space.CalloutCalibration.from_regions(
+        ms, [test_region("Room", 0), test_region("A Site", 2), test_region("Tie", 2)],
+    ) else { assert false; return }
+    let inside = bloodhound.map_space.resolve_callout_evidence(ms, c, pos)
+    assert inside.calibrated_name is .Some("A Site")
+    assert inside.fallback_name == raw.fallback_name && inside.nav_area_id.is_none()
+    assert c.resolve(ms, [0.0, 0.0, 0.0]) == inside.calibrated_name
+    let outside = bloodhound.map_space.resolve_callout_evidence(ms, c, [5.0, 2.0, 10.5])
+    assert outside.calibrated_name.is_none() && outside.fallback_name.is_none()
+
+    ms.manifest.build_num += 1
+    assert c.resolve(ms, pos).is_none()
+    ms.manifest.build_num -= 1
+    ms.manifest.nav_sha256_hex = "different"
+    assert c.resolve(ms, pos).is_none()
+    ms.manifest.nav_sha256_hex = ""
+    ms.manifest.mesh_sha256_hex = "different"
+    assert c.resolve(ms, pos).is_none()
+    ms.manifest.mesh_sha256_hex = ""
+    ms.manifest.map_name = "another"
+    assert c.resolve(ms, pos).is_none()
+    assert bloodhound.map_space.resolve_callout(ms, pos) is .Some("B Site")
+}
+
+test "callout calibration rejects anonymous maps, invalid volumes and generated area labels" {
+    let unknown = bloodhound.map_space.MapSpace.empty()
+    assert bloodhound.map_space.CalloutCalibration.from_regions(unknown, [test_region("A", 1)]).is_none()
+    let ms = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], []))
+    assert bloodhound.map_space.CalloutCalibration.from_regions(ms, [test_region("  ", 1)]).is_none()
+    assert bloodhound.map_space.CalloutCalibration.from_regions(ms, [test_region("area_7", 1)]).is_none()
+    let broken = test_region("Invalid", 0)
+    broken.min[1] = 11.0
+    assert bloodhound.map_space.CalloutCalibration.from_regions(ms, [move broken]).is_none()
+    let invalid = test_region("Invalid", 0)
+    invalid.max[0] = std.f32.from_bits(0x7fc00000)
+    assert bloodhound.map_space.CalloutCalibration.from_regions(ms, [move invalid]).is_none()
+}
+
+test "callout evidence preserves navigation-only points and the overview" {
+    let nav = bloodhound.nav.Nav.from_areas([
+        bloodhound.nav.NavArea.new(
+            17, 0, 0,
+            [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]],
+            [], [], [],
+        ),
+    ])
+    let ms = bloodhound.map_space.MapSpace.from_manifest(move test_manifest([], []))
+    let .Some(c) = bloodhound.map_space.CalloutCalibration.from_regions(ms, [test_region("Corner", 1)])
+        else { assert false; return }
+    let pos: [f32; 3] = [50.0, 50.0, 0.0]
+    let before = bloodhound.map_space.world_to_radar(ms, pos[0], pos[1])
+    let area = bloodhound.map_space.resolve_callout_evidence_with_nav(ms, nav, c, pos)
+    assert area.nav_area_id == .Some(17)
+    assert area.calibrated_name.is_none() && area.fallback_name.is_none()
+    let named = bloodhound.map_space.resolve_callout_evidence_with_nav(ms, nav, c, [1.0, 1.0, 0.0])
+    assert named.nav_area_id == .Some(17) && named.calibrated_name is .Some("Corner")
+    let derived = ms.with_nav_callouts(nav)
+    let raw = bloodhound.map_space.resolve_callout_evidence_with_nav(derived, nav, c, pos)
+    assert raw.nav_area_id == .Some(17) && raw.fallback_name is .Some("area_17")
+    assert raw.calibrated_name.is_none()
+    assert bloodhound.map_space.world_to_radar(derived, pos[0], pos[1]) == before
 }
