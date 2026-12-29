@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.19"
-  BLOOD_SHA256_LINUX_X86_64: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
-  BLOOD_SHA256_MACOS_ARM64: "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_SHA256_LINUX_X86_64: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  BLOOD_SHA256_MACOS_ARM64: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
@@ -68,7 +68,7 @@ jobs:
               flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
               for feat in avx2 bmi2; do
                 if ! grep -qw "$feat" <<< "$flags"; then
-                  echo "::error::Linux x86-64-v3 CPU feature '$feat' not found (required by Blood 0.0.19 linux-x86_64)"
+                  echo "::error::Linux x86-64-v3 CPU feature '$feat' not found (required by Blood 0.0.25 linux-x86_64)"
                   exit 1
                 fi
               done

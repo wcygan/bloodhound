@@ -200,7 +200,7 @@ pub fn select_key_ticks(m: bloodhound.datasets.MatchData, heartbeat_ticks: i32) 
         let item = raw[i]
         if !out.is_empty() && item.tick == prev_tick { continue }
         prev_tick = item.tick
-        out.push(KeyTick { tick: item.tick, round_num: item.round_num, trigger: item.trigger })
+        out.push(KeyTick { tick: item.tick, round_num: item.round_num, trigger: item.trigger.clone() })
     }
     out
 }

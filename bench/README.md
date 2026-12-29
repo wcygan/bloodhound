@@ -4,7 +4,7 @@
 
 ## Compare against Rust
 
-Use [Blood](https://github.com/anomalyco/blood) 0.0.19, Cargo and rustc with Rust 2024 support, Python 3.9 or newer and a CS2 demo with its matching map. To get map assets, run `uvx awpy get navs` and `uvx awpy get tris`. Select a single patch directory under `~/.awpy/`.
+Use [Blood](https://github.com/anomalyco/blood) 0.0.25, Cargo and rustc with Rust 2024 support, Python 3.9 or newer and a CS2 demo with its matching map. To get map assets, run `uvx awpy get navs` and `uvx awpy get tris`. Select a single patch directory under `~/.awpy/`.
 
 ```sh
 demo=/path/to/match.dem

@@ -1,6 +1,6 @@
 # Bloodhound for CS2 as a GitHub dependency
 
-Run from the repository root with Blood 0.0.19 and GitHub access.
+Run from the repository root with Blood 0.0.25 and GitHub access.
 
 ```sh
 ./examples/test-github.sh

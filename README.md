@@ -48,7 +48,7 @@ Written in safe Blood with zero `unsafe`, one dependency (`snappy`), and compile
 
 ## Use the CLI
 
-Requires [Blood 0.0.19](https://github.com/anomalyco/blood). Set `BLOOD_THREADS` to match your worker count.
+Requires [Blood 0.0.25](https://github.com/anomalyco/blood). Set `BLOOD_THREADS` to match your worker count.
 
 ```sh
 blood check && blood test && blood lint
