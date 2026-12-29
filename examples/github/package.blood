@@ -2,5 +2,5 @@ Package {
     name: "consumer"
     version: "0.1.0"
     entry: "consumer.main"
-    deps: [Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "e3a8a9cf4f37d09999045bb850428c8c5d54157f", path: "lib" }, caps: [.Fs, .Scheduler] }]
+    deps: [Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "6cba0fa63fd9845cd987d5c258497d90c379999b", path: "lib" }, caps: [.Fs, .Scheduler] }]
 }

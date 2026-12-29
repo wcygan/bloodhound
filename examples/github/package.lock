@@ -4,8 +4,8 @@ Lock {
       name: "bloodhound"
       url: "https://github.com/wcygan/bloodhound.git"
       version: "0.1.0"
-      commit: "e3a8a9cf4f37d09999045bb850428c8c5d54157f"
-      hash: "blake3:217a1f307269f0d3c901054e7f6918cd1086c68e66513a3886e9eefe907571ea"
+      commit: "6cba0fa63fd9845cd987d5c258497d90c379999b"
+      hash: "blake3:75b4edf2b975b21738870887838649ae38f8158d361fb40b2d8e06c7eb7ad5bc"
       path: "lib"
       deps: ["snappy"]
       caps: [.Fs, .Scheduler]
@@ -14,9 +14,9 @@ Lock {
       name: "snappy"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
-      hash: "blake3:726ef39ca49826c5cf5141a1085680fe9bc2918663dd71badff34fa722d85f98"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:cab1d73357c467d87d2174b52a59ce55577aab6c7ad69fa3c1e7b8a62fa1a839"
       path: "pkg/snappy"
     }
   ]
