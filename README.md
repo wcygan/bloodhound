@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/wcygan/bloodhound.svg)](https://bloodpkg.org/pkg/wcygan/bloodhound/)
+
 <p align="center">
   <img src="assets/brand/logo.png" alt="Bloodhound for CS2" width="564" />
 </p>
